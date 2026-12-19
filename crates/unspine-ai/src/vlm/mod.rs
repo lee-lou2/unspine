@@ -17,7 +17,8 @@ pub use schema::{
     PageTranscriptionV1, VlmAnchorDiscrepancy, VlmBlock, VlmDroppedElement, VlmInline,
     VlmInlinePayload, VlmListItem, VlmRubySeg, VlmSlotAccounting, VlmTableCell, VlmTableRow,
     lower_to_page_draft, lower_to_page_draft_with_origin, lower_to_page_draft_with_origin_and_dir,
-    parse_transcription_json, stitch_tile_transcriptions, system_prompt_v1,
+    parse_transcription_json, reconcile_special_cjk_from_anchor, stitch_tile_transcriptions,
+    system_prompt_v1,
 };
 pub use som::{
     DEFAULT_VLM_MAX_LONG_EDGE, MAX_VLM_JPEG_BYTES, draw_som_overlay, encode_clean_page_jpeg,
@@ -411,8 +412,9 @@ mod tests {
             reqs[1].anchor_text.is_none(),
             "Rung 1 must flip to image-only"
         );
-        assert_eq!(reqs[1].max_tokens, 12288);
+        assert_eq!(reqs[1].max_tokens, 14_336);
         assert_eq!(reqs[1].reasoning_effort.as_deref(), Some("low"));
+        assert!(reqs[0].max_tokens >= 6144);
     }
 
     #[tokio::test]
@@ -626,5 +628,79 @@ mod tests {
         )
         .expect("lower");
         assert_eq!(draft.writing_direction, WritingDirection::VerticalRl);
+    }
+
+    #[tokio::test]
+    async fn recovery_short_circuits_timeout_and_503_without_amplification() {
+        for err_step in [
+            ReplayVlmStep::Transient {
+                message: "VLM HTTP request failed: operation timed out".into(),
+            },
+            ReplayVlmStep::Transient {
+                message: "HTTP 503: upstream unavailable".into(),
+            },
+        ] {
+            let primary_cfg = VisionConfig::default();
+            let provider = ReplayVlmProvider::new("m").with_sequence(1, vec![err_step]);
+            let img = white_page(800, 1200);
+            let plan = make_plan(1, AnchorTrust::None, ColumnLayout::Single, Vec::new());
+            let signals = make_signals(1, "");
+            let out = transcribe_with_recovery(
+                RecoveryContext {
+                    primary: &provider,
+                    supervisor: None,
+                    primary_cfg: &primary_cfg,
+                    supervisor_cfg: None,
+                    max_cost_usd: 5.0,
+                    spent_usd: 0.0,
+                },
+                RecoveryInput {
+                    page_num: 1,
+                    page_img: &img,
+                    plan: &plan,
+                    signals: &signals,
+                    asset_map: &HashMap::new(),
+                    prev_tail: None,
+                    open_thead_hint: None,
+                    full_page_raster_asset_id: None,
+                },
+            )
+            .await
+            .expect("must fall back cleanly");
+            assert_eq!(out.rung_used, RecoveryRung::Rung4RasterFallback);
+            assert_eq!(
+                provider.recorded_requests().len(),
+                1,
+                "must not retry Rung 1/2 tiles after timeout or 503"
+            );
+        }
+    }
+
+    #[test]
+    fn reconcile_special_cjk_restores_ivs_and_jis_compat_only_in_context() {
+        let anchor = "葛\u{E0101}飾区の鶴見\u{FA2D}町を歩く";
+        let raw = r#"{"blocks":[{"type":"paragraph","content":["葛飾区の鶴見鶴町を歩く。葛の葉と鶴の声。"]}]}"#;
+        let tx = parse_transcription_json(raw).expect("parse");
+        let mut draft = lower_to_page_draft_with_origin_and_dir(
+            tx,
+            1,
+            PageRoute::VlmAnchored,
+            AnchorTrust::High,
+            unspine_core::OriginTier::VlmPrimary,
+            WritingDirection::LtrHorizontal,
+            &[],
+            &HashMap::new(),
+        )
+        .expect("lower");
+
+        reconcile_special_cjk_from_anchor(&mut draft, anchor);
+        let text = draft.blocks[0].plain_text();
+        assert!(text.contains("葛\u{E0101}飾区"), "got {text}");
+        assert!(text.contains("鶴見\u{FA2D}町"), "got {text}");
+        // Unrelated occurrences must remain untouched.
+        assert!(text.contains("葛の葉"), "got {text}");
+        assert!(text.contains("鶴の声"), "got {text}");
+        // Leading 鶴 in 鶴見 must not be converted to 鶴.
+        assert!(text.contains("の鶴見"), "got {text}");
     }
 }

@@ -103,8 +103,13 @@ pub fn compute_proxy_score(checks: &[VerifyCheck]) -> f32 {
     }
 
     let mut score = (weighted_sum / weight_total) * 100.0;
+    let degraded_raster_fallback = checks
+        .iter()
+        .any(|c| c.name == "non_empty_content" && c.detail.contains("RasterFallback"));
     if non_empty_failed {
         score = score.min(20.0);
+    } else if degraded_raster_fallback {
+        score = score.min(50.0);
     } else if hard_invariant_failed {
         score = score.min(75.0);
     }
@@ -830,9 +835,21 @@ fn check_slot_accounting_bijection(
     let dangling = find_dangling_placeholders(all_text);
 
     // Prevent silent VLM laundering of real body paragraphs into dropped_elements.
+    // On rotated or empty-span pages, accept legitimate non-financial running H/F or watermark drops
+    // so Tier-0 does not falsely cap proxy_score at 75.0.
+    let page_rotated_or_empty_spans = signals.spans.is_empty()
+        || signals.transform.rotation_deg != 0
+        || signals.spans.iter().any(|s| s.angle_deg.abs() > 1.0);
     let mut unverified_drops = Vec::new();
     for el in &draft.dropped_elements {
-        if !is_verified_dropped_element(&el.kind, &el.text_preview, el.bbox, &signals.spans) {
+        let k = el.kind.to_ascii_lowercase();
+        let hf_or_wm = is_header_footer_kind(&k) || k == "watermark";
+        let tolerated_rot_or_empty = page_rotated_or_empty_spans
+            && hf_or_wm
+            && !has_financial_or_multi_numeric_tokens(&el.text_preview);
+        if !is_verified_dropped_element(&el.kind, &el.text_preview, el.bbox, &signals.spans)
+            && !tolerated_rot_or_empty
+        {
             unverified_drops.push(format!(
                 "{}({})",
                 el.kind,
@@ -1180,7 +1197,8 @@ fn check_non_empty_content(draft: &PageDraft, signals: &PageSignals) -> VerifyCh
     }
 
     let is_raster_fallback = matches!(draft.degraded, Some(DegradedReason::RasterFallback))
-        || draft.verify_state == PageVerifyState::FallbackRaster;
+        || draft.verify_state == PageVerifyState::FallbackRaster
+        || (draft.route == PageRoute::FixedLayoutRaster && draft.degraded.is_some());
     let has_substantive_block = draft.blocks.iter().any(|b| match b {
         Block::PageBreak { .. } | Block::ThematicBreak { .. } => false,
         Block::Figure { .. } | Block::Table { .. } | Block::Equation { .. } => true,
@@ -1192,10 +1210,16 @@ fn check_non_empty_content(draft: &PageDraft, signals: &PageSignals) -> VerifyCh
         name: "non_empty_content".into(),
         tier: 0,
         passed,
-        score: Some(if passed { 1.0 } else { 0.0 }),
+        score: Some(if is_raster_fallback {
+            0.50
+        } else if passed {
+            1.0
+        } else {
+            0.0
+        }),
         threshold: Some(1.0),
         detail: if is_raster_fallback {
-            "preserved via RasterFallback".into()
+            "preserved via RasterFallback (degraded)".into()
         } else if passed {
             format!("{} block(s) present", draft.blocks.len())
         } else {

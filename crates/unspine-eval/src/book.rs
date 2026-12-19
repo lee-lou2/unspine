@@ -436,14 +436,15 @@ fn compute_cross_page_stitch_rate(
 }
 
 fn looks_like_regex(pattern: &str) -> bool {
-    pattern.contains("\\d")
-        || pattern.contains("\\s")
-        || pattern.contains("\\w")
+    pattern.contains(r"\.")
+        || pattern.contains(r"\d")
+        || pattern.contains(r"\s")
+        || pattern.contains(r"\w")
         || pattern.contains('^')
         || pattern.contains('$')
         || pattern.contains('|')
         || pattern.contains('[')
-        || pattern.contains("(?:")
+        || pattern.contains('(')
         || pattern.contains(".*")
         || pattern.contains(".+")
 }
@@ -1354,5 +1355,13 @@ mod tests {
             sc.book_composite_100
         );
         Ok(())
+    }
+
+    #[test]
+    fn looks_like_regex_handles_escaped_dot_and_parens() {
+        assert!(looks_like_regex(r"Vol\.19"));
+        assert!(looks_like_regex(r"Page \d+"));
+        assert!(looks_like_regex(r"Section (A)"));
+        assert!(!looks_like_regex("Annual Report 2026"));
     }
 }

@@ -986,4 +986,63 @@ mod tests {
         );
         assert_eq!(rep_fallback.orphan_assets, 0);
     }
+
+    #[test]
+    fn tier0_degraded_raster_fallback_caps_proxy_score_at_50() {
+        let signals = base_signals("Some digital text", LangTag::En);
+        let mut draft = base_draft("");
+        draft.route = PageRoute::FixedLayoutRaster;
+        draft.anchor_trust = AnchorTrust::None;
+        draft.verify_state = PageVerifyState::FallbackRaster;
+        draft.degraded = Some(DegradedReason::RasterFallback);
+        draft.blocks = vec![Block::Figure {
+            id: "f1".into(),
+            slot_id: "raster_p0001".into(),
+            asset_id: "raster_p0001".into(),
+            alt: "Page 1".into(),
+            caption: None,
+            placement: unspine_core::FigurePlacement::FullWidth,
+            original_bbox: None,
+            source_page: 1,
+        }];
+        draft.slot_accounting = vec![SlotLedgerEntry {
+            slot_id: "raster_p0001".into(),
+            region_id: "raster_p0001".into(),
+            disposition: SlotDisposition::RasterFallback,
+            verified_by: "recovery_rung4".into(),
+        }];
+
+        let checks = run_tier0_checks(&draft, &signals, &[]);
+        assert!(find_check(&checks, "non_empty_content").passed);
+        assert!(
+            compute_proxy_score(&checks) <= 50.0,
+            "degraded FixedLayoutRaster must cap proxy_score <= 50.0"
+        );
+    }
+
+    #[test]
+    fn tier0_tolerates_non_financial_hf_drop_on_rotated_or_empty_spans() {
+        let mut signals = base_signals("Running Title", LangTag::En);
+        signals.spans.clear();
+        let mut draft = base_draft("Body text");
+        draft.anchor_trust = AnchorTrust::None;
+        draft.dropped_elements.push(DroppedElement {
+            kind: "running_header".into(),
+            text_preview: "Chapter 2 Overview".into(),
+            reason: "header".into(),
+            bbox: None,
+        });
+        draft.dropped_elements.push(DroppedElement {
+            kind: "watermark".into(),
+            text_preview: "CONFIDENTIAL".into(),
+            reason: "stamp".into(),
+            bbox: None,
+        });
+        let checks = run_tier0_checks(&draft, &signals, &[]);
+        assert!(
+            find_check(&checks, "slot_accounting_bijection").passed,
+            "non-financial H/F/watermark drops on empty-span page should not fail slot accounting: {:?}",
+            find_check(&checks, "slot_accounting_bijection")
+        );
+    }
 }

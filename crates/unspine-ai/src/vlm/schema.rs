@@ -1089,7 +1089,9 @@ impl<'a> LowerCtx<'a> {
                     source_page: self.page_num,
                 })
             }
-            VlmBlock::Equation { slot, latex, .. } => {
+            VlmBlock::Equation {
+                slot, latex, label, ..
+            } => {
                 let id = self.next_id();
                 let fallback_asset_id =
                     slot.as_deref().and_then(|s| self.asset_map.get(s).cloned());
@@ -1099,6 +1101,7 @@ impl<'a> LowerCtx<'a> {
                 Some(Block::Equation {
                     id,
                     latex,
+                    label: label.filter(|s| !s.trim().is_empty()),
                     fallback_asset_id,
                     source_page: self.page_num,
                 })
@@ -1421,4 +1424,254 @@ fn blocks_similar(a: &str, b: &str) -> bool {
 fn char_bigrams(s: &str) -> HashSet<(char, char)> {
     let chars: Vec<char> = s.chars().collect();
     chars.windows(2).map(|w| (w[0], w[1])).collect()
+}
+
+/// Exact Unicode NFC canonical mappings for JIS-protected compatibility ideographs
+/// (`U+FA0E..=U+FA2D`, `U+FA6B..=U+FA6D`) whose compatibility codepoint differs from NFC.
+const JIS_COMPAT_TO_NFC: &[(char, char)] = &[
+    ('\u{FA10}', '\u{585A}'),  // 塚 -> 塚
+    ('\u{FA12}', '\u{6674}'),  // 晴 -> 晴
+    ('\u{FA15}', '\u{51DE}'),  // 凞 -> 凞
+    ('\u{FA16}', '\u{732A}'),  // 猪 -> 猪
+    ('\u{FA17}', '\u{76CA}'),  // 益 -> 益
+    ('\u{FA18}', '\u{793C}'),  // 礼 -> 礼
+    ('\u{FA19}', '\u{795E}'),  // 神 -> 神
+    ('\u{FA1A}', '\u{7965}'),  // 祥 -> 祥
+    ('\u{FA1B}', '\u{798F}'),  // 福 -> 福
+    ('\u{FA1C}', '\u{9756}'),  // 靖 -> 靖
+    ('\u{FA1D}', '\u{7CBE}'),  // 精 -> 精
+    ('\u{FA1E}', '\u{7FBD}'),  // 羽 -> 羽
+    ('\u{FA20}', '\u{8612}'),  // 蘒 -> 蘒
+    ('\u{FA22}', '\u{8AF8}'),  // 諸 -> 諸
+    ('\u{FA25}', '\u{9038}'),  // 逸 -> 逸
+    ('\u{FA26}', '\u{90FD}'),  // 都 -> 都
+    ('\u{FA2A}', '\u{98EF}'),  // 飯 -> 飯
+    ('\u{FA2B}', '\u{98FC}'),  // 飼 -> 飼
+    ('\u{FA2C}', '\u{9928}'),  // 館 -> 館
+    ('\u{FA2D}', '\u{9DB4}'),  // 鶴 -> 鶴
+    ('\u{FA6B}', '\u{6075}'),  // 恵 -> 恵
+    ('\u{FA6C}', '\u{242EE}'), // 𤋮 -> 𤋮
+    ('\u{FA6D}', '\u{8218}'),  // 舘 -> 舘
+];
+
+#[derive(Debug, Clone)]
+struct SpecialCjkRule {
+    left: Vec<char>,
+    target: char,
+    right: Vec<char>,
+    replacement: Vec<char>,
+}
+
+fn is_han_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2A6DF | 0x2A700..=0x2EE5F
+    )
+}
+
+fn is_ivs_char(c: char) -> bool {
+    matches!(c as u32, 0xE0100..=0xE01EF)
+}
+
+fn jis_compat_nfc(c: char) -> Option<char> {
+    JIS_COMPAT_TO_NFC
+        .iter()
+        .find(|&&(compat, _)| compat == c)
+        .map(|&(_, nfc)| nfc)
+}
+
+fn collect_special_cjk_rules(anchor_text: &str) -> Vec<SpecialCjkRule> {
+    let raw_chars: Vec<char> = anchor_text.chars().collect();
+    // Pre-build non-IVS sequence indices so context skips variation selectors cleanly.
+    let mut base_positions: Vec<usize> = Vec::with_capacity(raw_chars.len());
+    for (idx, &ch) in raw_chars.iter().enumerate() {
+        if !is_ivs_char(ch) {
+            base_positions.push(idx);
+        }
+    }
+
+    let mut rules = Vec::new();
+    for (bpos, &idx) in base_positions.iter().enumerate() {
+        let ch = raw_chars[idx];
+        let ivs_after = raw_chars.get(idx + 1).copied().filter(|&c| is_ivs_char(c));
+        let (target, replacement) = if let Some(vs) = ivs_after
+            && is_han_char(ch)
+        {
+            (ch, vec![ch, vs])
+        } else if let Some(canon) = jis_compat_nfc(ch) {
+            (canon, vec![ch])
+        } else {
+            continue;
+        };
+
+        let left: Vec<char> = base_positions[bpos.saturating_sub(2)..bpos]
+            .iter()
+            .map(|&i| raw_chars[i])
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let r_end = (bpos + 3).min(base_positions.len());
+        let right: Vec<char> = base_positions[(bpos + 1)..r_end]
+            .iter()
+            .map(|&i| raw_chars[i])
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        if left.is_empty() && right.is_empty() {
+            continue;
+        }
+        rules.push(SpecialCjkRule {
+            left,
+            target,
+            right,
+            replacement,
+        });
+    }
+    rules
+}
+
+fn apply_special_cjk_rules(text: &str, rules: &[SpecialCjkRule]) -> String {
+    if rules.is_empty() || text.is_empty() {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut base_positions: Vec<usize> = Vec::with_capacity(chars.len());
+    for (idx, &ch) in chars.iter().enumerate() {
+        if !is_ivs_char(ch) {
+            base_positions.push(idx);
+        }
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut bpos = 0usize;
+    while bpos < base_positions.len() {
+        let idx = base_positions[bpos];
+        let ch = chars[idx];
+        let existing_ivs = chars.get(idx + 1).copied().filter(|&c| is_ivs_char(c));
+
+        let mut matched_repl: Option<&[char]> = None;
+        if existing_ivs.is_none() {
+            for rule in rules {
+                if rule.target != ch {
+                    continue;
+                }
+                let left_start = bpos.saturating_sub(rule.left.len());
+                let cand_left: Vec<char> = base_positions[left_start..bpos]
+                    .iter()
+                    .map(|&i| chars[i])
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                let right_end = (bpos + 1 + rule.right.len()).min(base_positions.len());
+                let cand_right: Vec<char> = base_positions[(bpos + 1)..right_end]
+                    .iter()
+                    .map(|&i| chars[i])
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                if cand_left.len() == rule.left.len()
+                    && cand_right.len() == rule.right.len()
+                    && cand_left == rule.left
+                    && cand_right == rule.right
+                {
+                    matched_repl = Some(&rule.replacement);
+                    break;
+                }
+            }
+        }
+
+        if let Some(repl) = matched_repl {
+            for &r in repl {
+                out.push(r);
+            }
+        } else {
+            out.push(ch);
+            if let Some(vs) = existing_ivs {
+                out.push(vs);
+            }
+        }
+        bpos += 1;
+    }
+    out
+}
+
+fn reconcile_inlines(inlines: &mut [Inline], rules: &[SpecialCjkRule]) {
+    for inl in inlines {
+        match inl {
+            Inline::Text { text } | Inline::EmDot { text } => {
+                let updated = apply_special_cjk_rules(text, rules);
+                if updated != *text {
+                    *text = updated;
+                }
+            }
+            Inline::Ruby { segments, .. } => {
+                for seg in segments {
+                    let updated = apply_special_cjk_rules(&seg.base, rules);
+                    if updated != seg.base {
+                        seg.base = updated;
+                    }
+                }
+            }
+            Inline::Strong { children }
+            | Inline::Emphasis { children }
+            | Inline::Underline { children }
+            | Inline::Strike { children }
+            | Inline::Sup { children }
+            | Inline::Sub { children }
+            | Inline::SmallCaps { children }
+            | Inline::Bidi { children, .. }
+            | Inline::Lang { children, .. } => reconcile_inlines(children, rules),
+            _ => {}
+        }
+    }
+}
+
+fn reconcile_block(block: &mut Block, rules: &[SpecialCjkRule]) {
+    match block {
+        Block::Heading { content, .. }
+        | Block::Paragraph { content, .. }
+        | Block::FootnoteDef { content, .. } => reconcile_inlines(content, rules),
+        Block::List { items, .. } => {
+            for item in items {
+                reconcile_inlines(item, rules);
+            }
+        }
+        Block::Blockquote { blocks, .. } | Block::Callout { blocks, .. } => {
+            for b in blocks {
+                reconcile_block(b, rules);
+            }
+        }
+        Block::Table {
+            caption,
+            headers,
+            rows,
+            ..
+        } => {
+            if let Some(cap) = caption {
+                reconcile_inlines(cap, rules);
+            }
+            for row in headers.iter_mut().chain(rows.iter_mut()) {
+                for cell in &mut row.cells {
+                    reconcile_inlines(&mut cell.content, rules);
+                }
+            }
+        }
+        Block::Figure { caption, .. } => {
+            if let Some(cap) = caption {
+                reconcile_inlines(cap, rules);
+            }
+        }
+        Block::CodeBlock { .. }
+        | Block::Equation { .. }
+        | Block::ThematicBreak { .. }
+        | Block::PageBreak { .. } => {}
+    }
+}
+
+/// Restore Japanese IVS sequences (`base + U+E0100..=U+E01EF`) and JIS-protected compatibility
+/// ideographs (`U+FA0E..=U+FA2D`, `U+FA6B..=U+FA6D`) from a clean native text anchor when the
+/// surrounding 2-char context matches verbatim in the lowered VLM output.
+pub fn reconcile_special_cjk_from_anchor(draft: &mut PageDraft, anchor_text: &str) {
+    let rules = collect_special_cjk_rules(anchor_text);
+    if rules.is_empty() {
+        return;
+    }
+    for block in &mut draft.blocks {
+        reconcile_block(block, &rules);
+    }
 }

@@ -350,7 +350,20 @@ pub(crate) async fn submit_jobs(
             Ok(Some(f)) => f,
             Ok(None) => break,
             Err(err) => {
-                return bad_request("invalid_multipart", format!("failed to read upload: {err}"));
+                let msg = err.to_string();
+                if is_body_limit_error(&msg) {
+                    return (
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        Json(ErrorEnvelope {
+                            error: ErrorBody {
+                                code: "file_too_large",
+                                message: "upload exceeded server body size limit".into(),
+                            },
+                        }),
+                    )
+                        .into_response();
+                }
+                return bad_request("invalid_multipart", format!("failed to read upload: {msg}"));
             }
         };
 
@@ -378,12 +391,7 @@ pub(crate) async fn submit_jobs(
             Ok(b) => b,
             Err(err) => {
                 let msg = err.to_string();
-                let lower = msg.to_ascii_lowercase();
-                if lower.contains("length limit")
-                    || lower.contains("size limit")
-                    || lower.contains("body limit")
-                    || lower.contains("too large")
-                {
+                if is_body_limit_error(&msg) {
                     return (
                         StatusCode::PAYLOAD_TOO_LARGE,
                         Json(ErrorEnvelope {
@@ -468,6 +476,14 @@ pub(crate) async fn submit_jobs(
 }
 
 const MAX_FILENAME_BYTES: usize = 120;
+
+fn is_body_limit_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("length limit")
+        || lower.contains("size limit")
+        || lower.contains("body limit")
+        || lower.contains("too large")
+}
 
 /// ISO 32000 permits `%PDF-` anywhere within the first 1,024 bytes of a PDF file.
 pub(crate) fn has_pdf_magic(bytes: &[u8]) -> bool {

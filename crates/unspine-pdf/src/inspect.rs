@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 use tracing::debug;
 use unicode_normalization::UnicodeNormalization;
 use unspine_core::cjk::{
-    CjkNormStats, FontHealthHint, NormCtx, detect_broken_cmap, detect_dominant_lang, normalize_span,
+    CjkNormStats, FontHealthHint, NormCtx, detect_broken_cmap, detect_broken_cmap_page,
+    detect_dominant_lang, normalize_span,
 };
 use unspine_core::{
     AppError, CmapVerdict, ImageObjectHint, LangTag, NormBox, PageSignals, PageTextHealth,
@@ -24,7 +25,7 @@ use unspine_core::{
 };
 
 use crate::render::{
-    MAX_SUBPROCESS_STDOUT_BYTES, PDF_TOOL_TIMEOUT, is_subprocess_limit_error,
+    MAX_SUBPROCESS_STDOUT_BYTES, is_subprocess_limit_error, pdfinfo_timeout, pdftotext_timeout,
     run_command_with_timeout,
 };
 
@@ -74,16 +75,16 @@ struct FontMeta {
 }
 
 #[derive(Debug, Clone)]
-struct StreamTextEntry {
-    bbox: NormBox,
-    font_key: Vec<u8>,
-    size_pt: f32,
-    tr_mode: u8,
-    fill_alpha: f32,
-    fill_lum: f32,
-    angle_deg: f32,
-    z_index: usize,
-    text_hint: String,
+pub(crate) struct StreamTextEntry {
+    pub(crate) bbox: NormBox,
+    pub(crate) font_key: Vec<u8>,
+    pub(crate) size_pt: f32,
+    pub(crate) tr_mode: u8,
+    pub(crate) fill_alpha: f32,
+    pub(crate) fill_lum: f32,
+    pub(crate) angle_deg: f32,
+    pub(crate) z_index: usize,
+    pub(crate) text_hint: String,
 }
 
 #[derive(Debug, Clone)]
@@ -394,6 +395,17 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
 
         let mut spans: Vec<RawTextSpan> = Vec::new();
         if let Some(bp) = bbox_page {
+            let plain_lines: HashMap<usize, String> = if used_plain_fallback && tr3_text_ops > 0 {
+                let mut acc: HashMap<usize, Vec<&str>> = HashMap::new();
+                for w in &bp.words {
+                    acc.entry(w.line_idx).or_default().push(w.text.as_str());
+                }
+                acc.into_iter()
+                    .map(|(idx, parts)| (idx, parts.join(" ").to_lowercase()))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
             for w in &bp.words {
                 let Some(word_bbox) = (if has_lopdf_geom {
                     geom.pdftotext_rect_to_crop_norm(w.raw_pt)
@@ -431,11 +443,20 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
                         ),
                     };
 
-                // Catch `3 Tr` invisible OCR words whose bbox fell outside the stream op's
-                // estimated horizontal extent or slightly shifted y-band.
+                // On plain-text fallback (no real bboxes), suppress `3 Tr` lines/words by content.
                 if tr_mode != 3
                     && tr3_text_ops > 0
-                    && matches_tr3_y_band(&word_bbox, &w.text, matched, &text_entries)
+                    && ((used_plain_fallback
+                        && matches_plain_fallback_tr3(
+                            &w.text,
+                            plain_lines
+                                .get(&w.line_idx)
+                                .map(String::as_str)
+                                .unwrap_or(""),
+                            &text_entries,
+                        ))
+                        || (!used_plain_fallback
+                            && matches_tr3_y_band(&word_bbox, &w.text, matched, &text_entries)))
                 {
                     tr_mode = 3;
                 }
@@ -613,7 +634,8 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
         } else {
             detect_dominant_lang(&sanitized_text)
         };
-        let ks_x_1001_ratio = compute_ks_x_1001_ratio(&sanitized_text);
+        let (page_script_broken, ks_x_1001_ratio, page_cmap_reasons) =
+            detect_broken_cmap_page(&sanitized_text);
         let page_cmap_verdict = detect_broken_cmap(
             &agg_stats,
             &FontHealthHint {
@@ -631,6 +653,7 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
             || (agg_stats.fffd_count as f32 / denom) > 0.01
             || (pua_chars as f32 / denom) > 0.04
             || tainted_span_ratio > 0.35
+            || page_script_broken
             || page_cmap_verdict == CmapVerdict::BrokenCMap
         {
             CmapVerdict::BrokenCMap
@@ -664,7 +687,9 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
         if used_plain_fallback {
             notes.push("pdftotext_plain_fallback".into());
         }
-        if page_cmap_verdict == CmapVerdict::BrokenCMap && tainted_span_ratio <= 0.35 {
+        if page_script_broken {
+            notes.extend(page_cmap_reasons);
+        } else if page_cmap_verdict == CmapVerdict::BrokenCMap && tainted_span_ratio <= 0.35 {
             notes.push("page_level_broken_cmap".into());
         }
 
@@ -914,8 +939,10 @@ pub fn dedup_faux_bold(spans: Vec<RawTextSpan>) -> Vec<RawTextSpan> {
     kept
 }
 
-/// Detect landscape two-up book spreads (`w/h >= 1.18`) with a clear central ink valley
-/// in `[0.43w, 0.57w]` flanked by visible ink on both halves.
+/// Detect landscape two-up book spreads with a clear illumination-normalized central ink
+/// valley in `[0.43w, 0.57w]`. Near-square/4:3 pages (`1.20 <= w/h < 1.38`) require strict
+/// gutter sharpness, substantial ink on both halves, and symmetric margins so 4:3 slides
+/// never false-split.
 pub fn detect_two_up_spread(img: &DynamicImage) -> Option<SpreadSplit> {
     let gray = img.to_luma8();
     let (w, h) = gray.dimensions();
@@ -923,9 +950,10 @@ pub fn detect_two_up_spread(img: &DynamicImage) -> Option<SpreadSplit> {
         return None;
     }
     let aspect = w as f32 / h as f32;
-    if aspect < 1.18 {
+    if aspect < 1.20 {
         return None;
     }
+    let strict_near_square = aspect < 1.38;
 
     let ink_tol = 28i32;
 
@@ -978,11 +1006,33 @@ pub fn detect_two_up_spread(img: &DynamicImage) -> Option<SpreadSplit> {
         if cnt == 0 { 0.0 } else { sum / cnt as f32 }
     };
 
-    let left_ink = sample_half_ink(0.05, 0.40);
-    let right_ink = sample_half_ink(0.60, 0.95);
-    if left_ink < 0.004 || right_ink < 0.004 {
-        return None;
-    }
+    let (left_ink, right_ink) = if strict_near_square {
+        let li = sample_half_ink(0.08, 0.42);
+        let ri = sample_half_ink(0.58, 0.92);
+        if li < 0.04 || ri < 0.04 {
+            return None;
+        }
+        // Symmetric outer margins check so asymmetric 4:3 PPT slides do not split.
+        let left_margin = (0..w / 2)
+            .find(|&x| col_ink(x) >= 0.01)
+            .map(|x| x as f32 / w as f32)
+            .unwrap_or(0.5);
+        let right_margin = (0..w / 2)
+            .find(|&dx| col_ink(w - 1 - dx) >= 0.01)
+            .map(|dx| dx as f32 / w as f32)
+            .unwrap_or(0.5);
+        if (left_margin - right_margin).abs() > 0.10 {
+            return None;
+        }
+        (li, ri)
+    } else {
+        let li = sample_half_ink(0.05, 0.40);
+        let ri = sample_half_ink(0.60, 0.95);
+        if li < 0.004 || ri < 0.004 {
+            return None;
+        }
+        (li, ri)
+    };
 
     let cx0 = ((w as f32 * 0.43) as u32).max(1);
     let cx1 = ((w as f32 * 0.57) as u32).min(w.saturating_sub(2));
@@ -1008,7 +1058,8 @@ pub fn detect_two_up_spread(img: &DynamicImage) -> Option<SpreadSplit> {
     }
 
     let gutter_ink_ratio = center_vals[best_idx];
-    if gutter_ink_ratio > 0.06 {
+    let max_gutter = if strict_near_square { 0.015 } else { 0.06 };
+    if gutter_ink_ratio >= max_gutter && (strict_near_square || gutter_ink_ratio > 0.06) {
         return None;
     }
 
@@ -1037,7 +1088,7 @@ fn run_pdfinfo(pdf_path: &Path) -> Option<PdfInfoMeta> {
     cmd.arg("-isodates").arg(pdf_path);
     let out = run_command_with_timeout(
         &mut cmd,
-        PDF_TOOL_TIMEOUT,
+        pdfinfo_timeout(),
         MAX_SUBPROCESS_STDOUT_BYTES,
         "pdfinfo",
     )
@@ -1078,7 +1129,7 @@ fn run_pdftotext_bbox_layout(pdf_path: &Path) -> Result<Vec<BboxLayoutPage>, App
         .arg("-");
     let out = run_command_with_timeout(
         &mut cmd,
-        PDF_TOOL_TIMEOUT,
+        pdftotext_timeout(),
         MAX_SUBPROCESS_STDOUT_BYTES,
         "pdftotext",
     )?;
@@ -1099,7 +1150,7 @@ fn run_pdftotext_plain_fallback(pdf_path: &Path) -> Result<Vec<BboxLayoutPage>, 
     cmd.args(["-enc", "UTF-8"]).arg(pdf_path).arg("-");
     let out = run_command_with_timeout(
         &mut cmd,
-        PDF_TOOL_TIMEOUT,
+        pdftotext_timeout(),
         MAX_SUBPROCESS_STDOUT_BYTES,
         "pdftotext fallback",
     )?;
@@ -1153,7 +1204,7 @@ fn run_pdfimages_list(pdf_path: &Path) -> HashMap<u32, Vec<(u32, u32)>> {
     cmd.arg("-list").arg(pdf_path);
     let Ok(out) = run_command_with_timeout(
         &mut cmd,
-        PDF_TOOL_TIMEOUT,
+        pdfinfo_timeout(),
         MAX_SUBPROCESS_STDOUT_BYTES,
         "pdfimages",
     ) else {
@@ -1695,11 +1746,7 @@ fn walk_content_bytes(
                     combined[5] + eff_sz,
                 ];
                 if let Some(bbox) = geom.pdf_rect_to_norm(rect) {
-                    let text_hint = if gs.tr_mode == 3 {
-                        extract_text_op_hint(&op.operands)
-                    } else {
-                        String::new()
-                    };
+                    let text_hint = extract_text_op_hint(&op.operands);
                     text_entries.push(StreamTextEntry {
                         bbox,
                         font_key: gs.font_key.clone(),
@@ -2193,6 +2240,39 @@ fn extract_text_op_hint(operands: &[Object]) -> String {
     decoded.chars().take(256).collect::<String>().to_lowercase()
 }
 
+pub(crate) fn matches_plain_fallback_tr3(
+    word_text: &str,
+    line_text: &str,
+    entries: &[StreamTextEntry],
+) -> bool {
+    let w_low = word_text.trim().to_lowercase();
+    let l_low = line_text.trim().to_lowercase();
+    let norm_ws = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let l_norm = norm_ws(&l_low);
+    let has_visible_word = w_low.chars().count() >= 2
+        && entries
+            .iter()
+            .any(|e| e.tr_mode != 3 && !e.text_hint.is_empty() && e.text_hint.contains(&w_low));
+
+    entries.iter().any(|e| {
+        if e.tr_mode != 3 || e.text_hint.is_empty() {
+            return false;
+        }
+        let h_norm = norm_ws(&e.text_hint);
+        if h_norm.chars().count() >= 4
+            && !l_norm.is_empty()
+            && (h_norm == l_norm || h_norm.contains(&l_norm) || l_norm.contains(&h_norm))
+            && !has_visible_word
+        {
+            return true;
+        }
+        if !has_visible_word && w_low.chars().count() >= 3 && h_norm.contains(&w_low) {
+            return true;
+        }
+        false
+    })
+}
+
 fn matches_tr3_y_band(
     word: &NormBox,
     word_text: &str,
@@ -2310,205 +2390,6 @@ fn is_cjk_vertical_char(ch: char) -> bool {
             | 0xFE10..=0xFE19
             | 0xFE30..=0xFE4F
     )
-}
-
-/// KS X 1001 common 2,350 Hangul syllables bitset indexed by `(cp - 0xAC00)`.
-/// Kept local so `unspine-pdf` compiles cleanly independently of `unspine-core`.
-const KSX1001_HANGUL_BITS: [u64; 175] = [
-    0x1303B0113EFF0793,
-    0x0593000011102801,
-    0x3B019703B0111E7B,
-    0x306B959300A01112,
-    0x113032011102B051,
-    0xB879300A011102B0,
-    0x0080001030011306,
-    0x93000011100B0113,
-    0x0593000000102B03,
-    0x3B011323B051746B,
-    0x7000000000001030,
-    0x111029001303B011,
-    0xB015300000012180,
-    0x020000303001030E,
-    0x1300000010230111,
-    0x0113030010106B81,
-    0x0000010030111013,
-    0x3000000022B85530,
-    0x113AFB079702B011,
-    0x00000021011303B0,
-    0x03B011383B0D1B00,
-    0x1300000111330113,
-    0x00000100111C2B05,
-    0x2A011300B0111000,
-    0x1010000102B01930,
-    0x1030030111000000,
-    0x0011146B07130230,
-    0x8FB8F9742B051300,
-    0x00000000103B0113,
-    0x01134AB0D9700000,
-    0x000011030011103B,
-    0x100001112AB15930,
-    0x00100B0111010000,
-    0x0000102B01130000,
-    0x02A0111020000101,
-    0x0102B05930210111,
-    0x011307B019300000,
-    0x00000003B011383B,
-    0x383B0D1300000000,
-    0x000010000103B011,
-    0x0010102001130000,
-    0x0000011000000100,
-    0x0002181130000000,
-    0x0111000000100000,
-    0x0B01930000000023,
-    0x302B011100301110,
-    0x01303B0113C7B011,
-    0xB011300000000280,
-    0x03B011302B011383,
-    0x1102B011300A0011,
-    0x0111010000002000,
-    0x2B011302A011102B,
-    0x3000000101000010,
-    0x11302B0113029011,
-    0xB0113000000066B0,
-    0x07B0113A6B07D302,
-    0x1300000000200103,
-    0x011303B011386B05,
-    0x2B051B00000010B8,
-    0x1000000003000110,
-    0x79700A011102A011,
-    0x0000100A0111A2B0,
-    0x0090111000011100,
-    0x9300000000090111,
-    0x011322B0F9F2BB05,
-    0x000000002001323B,
-    0x303B019306B05930,
-    0x117000001123A011,
-    0x00001010001102B0,
-    0x0000011003011301,
-    0x01010010162B0793,
-    0x0111020011300000,
-    0x00000000B0113029,
-    0x383B05130EB05130,
-    0x000001000303B011,
-    0x0000103901930000,
-    0x000000003B000302,
-    0x0000000000230113,
-    0x0001000000100000,
-    0x0000000290113020,
-    0x1000000000000000,
-    0x0000030111020000,
-    0xB079B02B01130000,
-    0x02B011303B011323,
-    0x1343B0D9F0210111,
-    0x011103B011303B01,
-    0x20011322B0517020,
-    0x300B011101901110,
-    0x0016AB019302B011,
-    0xB011302101130100,
-    0x02B0313029010302,
-    0x1B42B81930000000,
-    0x0000033011383301,
-    0x3305130000000020,
-    0x0000000000001110,
-    0x0130230593000001,
-    0x3011101000010100,
-    0x0230113000000100,
-    0x1100000010100001,
-    0x8513020000000000,
-    0x2B01130010111003,
-    0x303B011363B87730,
-    0x7B30020111A2B091,
-    0xF0D1702B011357F0,
-    0x0AB971301B0111E3,
-    0x13029001303B0113,
-    0x071302B011302B01,
-    0x230113033011302B,
-    0x30AB011302B01130,
-    0x7130090111FEB411,
-    0xB011307B05D347B8,
-    0x0000111021015303,
-    0x1102B011306B0513,
-    0x0513000000103301,
-    0x30000102A01038EB,
-    0x3020001302B01110,
-    0x001010000102B071,
-    0x1011100B01130000,
-    0x000000002B011300,
-    0x1303B095366B0593,
-    0x0000020001103B01,
-    0x20000103B0113000,
-    0x3000000001000010,
-    0x00101001030AB011,
-    0x0000000301110100,
-    0x0300001023011302,
-    0x0100000010000000,
-    0x0000029000100000,
-    0x7B01538630113000,
-    0x0021015103B01130,
-    0x11303B0113000000,
-    0x00011010001102B0,
-    0x020011102B011302,
-    0x0102B01110000000,
-    0x000102B011300100,
-    0x2B01110000011010,
-    0x002B011302101110,
-    0x11302B0393000000,
-    0x0000303B011302B0,
-    0x03B0193000000002,
-    0x0103B011102B0113,
-    0x011302B011300000,
-    0x0001010200001021,
-    0x102B011300000010,
-    0x1130200001020011,
-    0x30113001011102B0,
-    0x02B0113000000002,
-    0x0103B011303B0313,
-    0x0513000000002000,
-    0x10001102B011303B,
-    0x142B011300000110,
-    0x0110000001000001,
-    0xB011300000010280,
-    0x0000001010000102,
-    0x9302101110230113,
-    0x0113003011100B05,
-    0x3B011323B051702B,
-    0x3000000000000030,
-    0x11102B011303B011,
-    0xB011300A01010330,
-    0x0000000020000102,
-    0x9300A01110000011,
-    0x0000020000102B05,
-    0x2901110090111000,
-    0x3000000000B01110,
-    0x11302B211302B011,
-    0x00000020000103B0,
-    0x02B011302B051300,
-    0x13002011103B0113,
-    0x0013028011322B21,
-    0x0A011102A0113028,
-    0x3021011102921130,
-    0x11302B0113020011,
-    0x3011122B03D30290,
-    0x000000002B011302,
-];
-
-pub(crate) fn compute_ks_x_1001_ratio(s: &str) -> Option<f32> {
-    let mut hangul = 0usize;
-    let mut ksx = 0usize;
-    for ch in s.chars() {
-        let cp = ch as u32;
-        if (0xAC00..=0xD7A3).contains(&cp) {
-            hangul += 1;
-            let idx = (cp - 0xAC00) as usize;
-            let word = idx / 64;
-            let bit = idx % 64;
-            if word < KSX1001_HANGUL_BITS.len() && (KSX1001_HANGUL_BITS[word] & (1u64 << bit)) != 0
-            {
-                ksx += 1;
-            }
-        }
-    }
-    (hangul >= 5).then(|| ksx as f32 / hangul as f32)
 }
 
 fn detect_two_column(spans: &[RawTextSpan]) -> bool {

@@ -246,6 +246,8 @@ pub enum Block {
     Equation {
         id: String,
         latex: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
         fallback_asset_id: Option<String>,
         source_page: u32,
     },

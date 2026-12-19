@@ -559,4 +559,39 @@ mod tests {
         assert!(md.contains("| NES | FN% |"), "{md}");
         assert!(md.contains("| 0.950 | 75.0% |"), "{md}");
     }
+
+    #[test]
+    fn epub_adapter_excludes_table_wrap_from_figures() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("unspine_eval_tblwrap_{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let epub_path = dir.join("tblwrap.epub");
+        {
+            let file = std::fs::File::create(&epub_path)?;
+            let mut zip = ZipWriter::new(file);
+            let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            let deflated =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zip.start_file("mimetype", stored)?;
+            zip.write_all(b"application/epub+zip")?;
+            zip.start_file("META-INF/container.xml", deflated)?;
+            zip.write_all(
+                br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
+            )?;
+            zip.start_file("OEBPS/content.opf", deflated)?;
+            zip.write_all(
+                br#"<?xml version="1.0"?><package version="3.0" xmlns="http://www.idpf.org/opf" unique-identifier="id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">urn:uuid:tw</dc:identifier><dc:title>TW</dc:title><dc:language>en</dc:language></metadata><manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>"#,
+            )?;
+            zip.start_file("OEBPS/ch1.xhtml", deflated)?;
+            zip.write_all(
+                br#"<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml"><body><figure class="table-wrap"><img src="t.png" alt="table"/><figcaption>Table 1</figcaption><table><tr><td>A</td><td>1</td></tr></table></figure><figure class="figure"><img src="f.png" alt="chart"/><figcaption>Fig 1</figcaption></figure></body></html>"#,
+            )?;
+            zip.finish()?;
+        }
+        let doc = parse_epub_to_eval_doc(&epub_path, "tblwrap", LangTag::En)?;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(doc.tables.len(), 1);
+        assert_eq!(doc.figures.len(), 1);
+        assert_eq!(doc.figures[0].src, "OEBPS/f.png");
+        Ok(())
+    }
 }

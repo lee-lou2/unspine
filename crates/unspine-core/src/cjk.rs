@@ -1055,31 +1055,44 @@ pub fn detect_broken_cmap_page(text: &str) -> (bool, Option<f32>, Vec<String>) {
 pub fn detect_dominant_lang(text: &str) -> LangTag {
     let (ko, ja_kana, han, latin, arabic) = count_script_families(text);
     let total = (ko + ja_kana + han + latin + arabic).max(1);
-    if ko * 4 >= total && ko >= arabic {
+    let cjk_total = ko + ja_kana + han + latin;
+    if is_arabic_dominant_counts(ko, ja_kana, han, latin, arabic) {
+        LangTag::Ar
+    } else if ko * 4 >= total && ko >= arabic {
         LangTag::Ko
     } else if ja_kana > 0 && (ja_kana + han) * 4 >= total && (ja_kana + han) >= arabic {
         LangTag::Ja
-    } else if is_arabic_dominant_counts(ko, ja_kana, han, latin, arabic) {
-        // Cycle 1: `LangTag` in `types.rs` stays frozen & `Copy` (no `Other`/`Ar` variant yet).
-        // Callers can refine via `is_arabic_dominant(text)`.
-        LangTag::Mixed
-    } else if han * 4 >= total {
-        let mut trad_hits = 0usize;
-        let mut simp_hits = 0usize;
-        for ch in text.chars() {
-            if TRAD_ONLY_HAN.contains(&ch) {
-                trad_hits += 1;
-            } else if SIMP_ONLY_HAN.contains(&ch) {
-                simp_hits += 1;
-            }
-        }
-        if trad_hits > simp_hits && trad_hits >= 1 {
-            LangTag::ZhHant
-        } else {
-            LangTag::ZhHans
-        }
+    } else if ko >= 15
+        && ko * 4 >= latin
+        && ko * 100 >= cjk_total * 15
+        && ko >= arabic
+        && ko >= ja_kana
+    {
+        // Bilingual KO/EN papers: each Hangul syllable carries ~2.5-3x Latin char density.
+        LangTag::Ko
+    } else if ja_kana >= 10 && (ja_kana + han) * 4 >= latin && (ja_kana + han) >= arabic {
+        LangTag::Ja
+    } else if han * 4 >= total || (han >= 15 && han * 4 >= latin && han >= arabic) {
+        classify_han_script(text)
     } else {
         LangTag::En
+    }
+}
+
+fn classify_han_script(text: &str) -> LangTag {
+    let mut trad_hits = 0usize;
+    let mut simp_hits = 0usize;
+    for ch in text.chars() {
+        if TRAD_ONLY_HAN.contains(&ch) {
+            trad_hits += 1;
+        } else if SIMP_ONLY_HAN.contains(&ch) {
+            simp_hits += 1;
+        }
+    }
+    if trad_hits > simp_hits && trad_hits >= 1 {
+        LangTag::ZhHant
+    } else {
+        LangTag::ZhHans
     }
 }
 
@@ -2004,9 +2017,43 @@ mod tests {
         );
 
         assert!(is_arabic_dominant(ar));
-        assert_eq!(detect_dominant_lang(ar), LangTag::Mixed);
+        assert_eq!(detect_dominant_lang(ar), LangTag::Ar);
         assert!(!is_arabic_dominant(en_with_ar_quote));
         assert_eq!(detect_dominant_lang(en_with_ar_quote), LangTag::En);
+
+        // Bilingual KO+EN academic/gov text (~250 ASCII letters + ~80 Hangul syllables) -> Ko.
+        let bilingual_ko = concat!(
+            "Public Health Weekly Report abstract summarizes epidemiological surveillance trends across metropolitan regions and compares seasonal incidence rates with previous baseline years including vaccination coverage metrics and laboratory confirmation statistics. ",
+            "주간건강과질병 보고서는 국내 감염병 발생 추이와 예방접종률 변화를 분석하고 실험실 확인 결과를 바탕으로 계절별 위험도를 평가한 공중보건 자료입니다. 추가 분석 결과도 함께 수록합니다."
+        );
+        assert_eq!(detect_dominant_lang(bilingual_ko), LangTag::Ko);
+
+        // Pure English paper with 3 CJK author names (< 15 CJK chars) stays En.
+        let en_with_authors = "This benchmark paper evaluates cross-platform document reconstruction quality over multi-column layouts, complex tables, and embedded vector graphics authored by 金철수, 佐藤花子, and 王小明 in 2026.";
+        assert_eq!(detect_dominant_lang(en_with_authors), LangTag::En);
+
+        // Bilingual ZH-Hant + EN and JA + EN stay ZhHant / Ja when density-weighted.
+        let bilingual_tc = format!(
+            "{} {}",
+            "This study compares optical layout fidelity, reading order consistency, font fallback recovery, and digital accessibility standards across archival publications in East Asia. ",
+            "臺灣圖書館與出版機構針對繁體字體與專業軟體進行長期評估結果，確認閱讀體驗與文字檢索準確率皆大幅提升。"
+        );
+        assert_eq!(detect_dominant_lang(&bilingual_tc), LangTag::ZhHant);
+
+        let bilingual_ja = format!(
+            "{} {}",
+            "This technical summary documents vertical typesetting, ruby annotation alignment, glyph normalization, and automated verification checks used across electronic publishing workflows. ",
+            "電子書籍の組版と振仮名の検証を実施した。特に縦書き組版や異体字の保持精度を詳細に確認している。"
+        );
+        assert_eq!(detect_dominant_lang(&bilingual_ja), LangTag::Ja);
+
+        // Chinese paper quoting a short Korean phrase stays ZhHans.
+        let zh_quoting_ko = format!(
+            "{} 한국어인용구절테스트입니다추가문장",
+            "一个人在大山与小河之间行走，心中记录着日、月、水、火、木、石、土的变化与自然规律。"
+                .repeat(4)
+        );
+        assert_eq!(detect_dominant_lang(&zh_quoting_ko), LangTag::ZhHans);
     }
 
     #[test]

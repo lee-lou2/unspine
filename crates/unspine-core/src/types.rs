@@ -225,6 +225,8 @@ pub enum LangTag {
     ZhHans,
     #[serde(alias = "zh-Hant", alias = "zh-hant")]
     ZhHant,
+    #[serde(alias = "ar")]
+    Ar,
     Mixed,
 }
 
@@ -236,6 +238,7 @@ impl LangTag {
             Self::Ja => "ja",
             Self::ZhHans => "zh-Hans",
             Self::ZhHant => "zh-Hant",
+            Self::Ar => "ar",
             Self::Mixed => "en",
         }
     }

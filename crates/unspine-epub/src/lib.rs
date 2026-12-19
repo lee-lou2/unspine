@@ -801,6 +801,241 @@ mod tests {
     }
 
     #[test]
+    fn equation_label_renders_and_passes_epubcheck() {
+        let mut ir = rich_book_ir(LangTag::En, WritingDirection::LtrHorizontal, None);
+        let mut assets = HashMap::new();
+        assets.insert("a-eq".to_string(), make_png(60, 24));
+        ir.assets = vec![make_asset(
+            "a-eq",
+            "eq1.png",
+            "image/png",
+            60,
+            24,
+            DarkModeHint::LineArtInvert,
+        )];
+        ir.chapters[0].blocks = vec![
+            Block::Heading {
+                id: "h1".into(),
+                level: 1,
+                content: vec![Inline::Text {
+                    text: "Equations".into(),
+                }],
+                source_page: 1,
+                origin: OriginTier::VlmPrimary,
+            },
+            Block::Equation {
+                id: "eq-1".into(),
+                latex: r"\frac{1}{N}\sum_{i=1}^{N} x_i".into(),
+                label: Some("(1)".into()),
+                fallback_asset_id: None,
+                source_page: 1,
+            },
+            Block::Equation {
+                id: "eq-2".into(),
+                latex: r"E = mc^2".into(),
+                label: Some("(2)".into()),
+                fallback_asset_id: Some("a-eq".into()),
+                source_page: 1,
+            },
+        ];
+
+        let epub = pack_epub_bytes(
+            &ir,
+            &assets,
+            &PackOptions {
+                profile: ReaderProfile::Universal,
+                emit_page_list: true,
+                emit_ncx: true,
+                reproducible: true,
+            },
+        )
+        .unwrap();
+        let ch1 = read_zip_entry_str(&epub, "OEBPS/text/ch-001.xhtml");
+        let css = read_zip_entry_str(&epub, "OEBPS/styles/unspine.css");
+        assert!(
+            ch1.contains("<span class=\"eq-label\">(1)</span>"),
+            "fallback eq missing label:\n{ch1}"
+        );
+        assert!(
+            ch1.contains("<span class=\"eq-label\">(2)</span>"),
+            "image eq missing label:\n{ch1}"
+        );
+        assert!(css.contains(".eq-label"), "CSS missing .eq-label rule");
+
+        let report = validate_epub_bytes(&epub, ReaderProfile::Universal);
+        assert!(report.valid, "validator issues: {:#?}", report.issues);
+
+        let tmp =
+            std::env::temp_dir().join(format!("unspine-eq-label-{}.epub", std::process::id()));
+        std::fs::write(&tmp, &epub).unwrap();
+        let status = run_epubcheck_cli(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            matches!(
+                status,
+                unspine_core::EpubCheckStatus::Passed
+                    | unspine_core::EpubCheckStatus::SkippedNotInstalled
+            ),
+            "epubcheck failed on equation label EPUB: {status:?}"
+        );
+    }
+
+    #[test]
+    fn arabic_language_emits_rtl_without_vertical_rl() {
+        let mut ir = rich_book_ir(LangTag::Ar, WritingDirection::LtrHorizontal, None);
+        ir.assets.clear();
+        ir.chapters[0].language = None;
+        ir.chapters[0].writing_direction = None;
+        ir.chapters[0].blocks = vec![Block::Heading {
+            id: "h1".into(),
+            level: 1,
+            content: vec![Inline::Text {
+                text: "الفصل الأول".into(),
+            }],
+            source_page: 1,
+            origin: OriginTier::VlmPrimary,
+        }];
+        let epub = pack_epub_bytes(&ir, &HashMap::new(), &PackOptions::default()).unwrap();
+        let opf = read_zip_entry_str(&epub, "OEBPS/content.opf");
+        let ch1 = read_zip_entry_str(&epub, "OEBPS/text/ch-001.xhtml");
+        assert!(
+            opf.contains("page-progression-direction=\"rtl\""),
+            "OPF missing rtl ppd:\n{opf}"
+        );
+        assert!(
+            !opf.contains("vertical-rl"),
+            "Arabic OPF must not emit vertical-rl:\n{opf}"
+        );
+        assert!(
+            ch1.contains("dir=\"rtl\""),
+            "Arabic chapter missing dir=rtl:\n{ch1}"
+        );
+        assert!(
+            !ch1.contains("vertical-rl"),
+            "Arabic chapter must not emit vertical-rl:\n{ch1}"
+        );
+    }
+
+    #[test]
+    fn toc_deduplicates_and_filters_junk_subheadings() {
+        let mut ir = rich_book_ir(LangTag::En, WritingDirection::LtrHorizontal, None);
+        ir.assets.clear();
+        let long_title = "A".repeat(125);
+        ir.chapters[0].title = "Introduction".into();
+        ir.chapters[0].blocks = vec![
+            Block::Heading {
+                id: "h1".into(),
+                level: 1,
+                content: vec![Inline::Text {
+                    text: "Introduction".into(),
+                }],
+                source_page: 1,
+                origin: OriginTier::VlmPrimary,
+            },
+            Block::Heading {
+                id: "h2-a".into(),
+                level: 2,
+                content: vec![Inline::Text {
+                    text: "Related Work".into(),
+                }],
+                source_page: 1,
+                origin: OriginTier::VlmPrimary,
+            },
+            Block::Heading {
+                id: "h2-b".into(),
+                level: 2,
+                content: vec![Inline::Text {
+                    text: "2 Related Work".into(),
+                }],
+                source_page: 1,
+                origin: OriginTier::VlmPrimary,
+            },
+            Block::Heading {
+                id: "h2-c".into(),
+                level: 2,
+                content: vec![Inline::Text {
+                    text: "機器人上街之後".into(),
+                }],
+                source_page: 1,
+                origin: OriginTier::VlmPrimary,
+            },
+            Block::Heading {
+                id: "h2-d".into(),
+                level: 2,
+                content: vec![Inline::Text {
+                    text: "機器人上街之後".into(),
+                }],
+                source_page: 1,
+                origin: OriginTier::VlmPrimary,
+            },
+            Block::Heading {
+                id: "h2-num".into(),
+                level: 2,
+                content: vec![Inline::Text {
+                    text: "2026".into(),
+                }],
+                source_page: 1,
+                origin: OriginTier::VlmPrimary,
+            },
+            Block::Heading {
+                id: "h2-sent".into(),
+                level: 2,
+                content: vec![Inline::Text {
+                    text: "This is a complete sentence.".into(),
+                }],
+                source_page: 1,
+                origin: OriginTier::VlmPrimary,
+            },
+            Block::Heading {
+                id: "h2-pipe".into(),
+                level: 2,
+                content: vec![Inline::Text {
+                    text: "Metric | Value".into(),
+                }],
+                source_page: 1,
+                origin: OriginTier::VlmPrimary,
+            },
+            Block::Heading {
+                id: "h2-short".into(),
+                level: 2,
+                content: vec![Inline::Text { text: "ID".into() }],
+                source_page: 1,
+                origin: OriginTier::VlmPrimary,
+            },
+            Block::Heading {
+                id: "h2-long".into(),
+                level: 2,
+                content: vec![Inline::Text { text: long_title }],
+                source_page: 1,
+                origin: OriginTier::VlmPrimary,
+            },
+            Block::Heading {
+                id: "h2-ok".into(),
+                level: 2,
+                content: vec![Inline::Text {
+                    text: "2.1 배경 및 연구 목적".into(),
+                }],
+                source_page: 1,
+                origin: OriginTier::VlmPrimary,
+            },
+        ];
+        let epub = pack_epub_bytes(&ir, &HashMap::new(), &PackOptions::default()).unwrap();
+        let nav = read_zip_entry_str(&epub, "OEBPS/nav.xhtml");
+        assert_eq!(nav.matches("Related Work").count(), 1, "nav:\n{nav}");
+        assert_eq!(nav.matches("機器人上街之後").count(), 1, "nav:\n{nav}");
+        assert!(nav.contains("2.1 배경 및 연구 목적"), "nav:\n{nav}");
+        for junk in [
+            ">2026<",
+            "This is a complete sentence.",
+            "Metric | Value",
+            ">ID<",
+            "AAAAAAAAAAAA",
+        ] {
+            assert!(!nav.contains(junk), "junk `{junk}` leaked into nav:\n{nav}");
+        }
+    }
+
+    #[test]
     fn epubcheck_cli_validates_rich_multilingual_epub_when_installed() {
         let ir = rich_book_ir(
             LangTag::Ko,

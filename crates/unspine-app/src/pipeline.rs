@@ -571,7 +571,11 @@ impl PipelineEngine {
             .iter()
             .enumerate()
             .map(|(i, sig)| {
-                let spotless_idx = if is_spotless_digital_prose(sig) {
+                let prev_continuation_risk = i > 0
+                    && (page_likely_ends_with_table(&signals_list[i - 1])
+                        || has_unresolved_footnote_hint(&signals_list[i - 1].sanitized_text)
+                        || starts_with_endnotes_heading(&sig.sanitized_text));
+                let spotless_idx = if !prev_continuation_risk && is_spotless_digital_prose(sig) {
                     let idx = spotless_counter;
                     spotless_counter += 1;
                     Some(idx)
@@ -1142,9 +1146,18 @@ impl EngineHandle for PipelineEngine {
                 }
             }
         }
+        let job_ids: Vec<String> = files
+            .iter()
+            .map(|_| {
+                format!(
+                    "job_{}",
+                    ulid::Ulid::generate().to_string().to_ascii_lowercase()
+                )
+            })
+            .collect();
         if !dry_run {
             self.guard
-                .check_admission(&cfg.server, client_ip, files.len())
+                .try_admit_jobs(&cfg.server, client_ip, &job_ids)
                 .await?;
         }
         let batch_id = format!(
@@ -1153,12 +1166,9 @@ impl EngineHandle for PipelineEngine {
         );
         let owner_token = options.owner_token.clone();
         let mut jobs = Vec::with_capacity(files.len());
-        for f in files {
-            let job_id = format!(
-                "job_{}",
-                ulid::Ulid::generate().to_string().to_ascii_lowercase()
-            );
-            let job = self.create_job_with_config(
+        let mut created_jobs = Vec::with_capacity(files.len());
+        for (f, job_id) in files.into_iter().zip(job_ids.iter()) {
+            let job = match self.create_job_with_config(
                 job_id.clone(),
                 Some(batch_id.clone()),
                 f.filename,
@@ -1167,10 +1177,18 @@ impl EngineHandle for PipelineEngine {
                 "live".into(),
                 cfg.clone(),
                 owner_token.clone(),
-            )?;
-            if !dry_run {
-                self.guard.register_active_job(&job_id, client_ip).await;
-            }
+            ) {
+                Ok(j) => j,
+                Err(err) => {
+                    if !dry_run {
+                        self.guard.rollback_admitted_jobs(&job_ids).await;
+                    }
+                    return Err(err);
+                }
+            };
+            created_jobs.push(job);
+        }
+        for job in created_jobs {
             jobs.push(self.register_and_spawn(job).await);
         }
         Ok(BatchSnapshot { batch_id, jobs })
@@ -1301,17 +1319,17 @@ impl EngineHandle for PipelineEngine {
                 "127.0.0.1".to_string()
             }
         };
-        let cfg = self.config.read().await.clone();
-        if run_mode == "live" {
-            self.guard
-                .check_admission(&cfg.server, &client_ip, 1)
-                .await?;
-        }
         let job_id = format!(
             "smp_{}",
             ulid::Ulid::generate().to_string().to_ascii_lowercase()
         );
-        let job = self.create_job_with_config(
+        let cfg = self.config.read().await.clone();
+        if run_mode == "live" {
+            self.guard
+                .try_admit_jobs(&cfg.server, &client_ip, std::slice::from_ref(&job_id))
+                .await?;
+        }
+        let job = match self.create_job_with_config(
             job_id.clone(),
             None,
             format!("{}.pdf", info.id),
@@ -1320,10 +1338,17 @@ impl EngineHandle for PipelineEngine {
             run_mode.into(),
             cfg,
             owner_token,
-        )?;
-        if run_mode == "live" {
-            self.guard.register_active_job(&job_id, &client_ip).await;
-        }
+        ) {
+            Ok(j) => j,
+            Err(err) => {
+                if run_mode == "live" {
+                    self.guard
+                        .rollback_admitted_jobs(std::slice::from_ref(&job_id))
+                        .await;
+                }
+                return Err(err);
+            }
+        };
         Ok(self.register_and_spawn(job).await)
     }
 
@@ -2126,6 +2151,7 @@ fn has_figure_or_table_caption(text: &str) -> bool {
 }
 
 fn is_spotless_digital_prose(sig: &PageSignals) -> bool {
+    let total_vec_ops: usize = sig.vectors.iter().map(|v| v.op_count as usize).sum();
     !sig.is_blank
         && matches!(
             sig.text_health.verdict,
@@ -2135,16 +2161,145 @@ fn is_spotless_digital_prose(sig: &PageSignals) -> bool {
         && !sig.likely_two_column
         && sig.writing_direction == WritingDirection::LtrHorizontal
         && sig.images.is_empty()
+        && total_vec_ops < 25
         && sig
             .vectors
             .iter()
             .all(|v| v.op_count < 15 && !v.looks_like_table_grid)
         && !has_figure_or_table_caption(&sig.sanitized_text)
+        && !looks_like_borderless_table(sig)
+        && !has_display_math_symbols(&sig.sanitized_text)
+        && !has_bottom_footnote_hint(sig)
         && sig.text_health.tr3_invisible_ratio == 0.0
         && sig.text_health.tainted_span_ratio == 0.0
         && sig.text_health.fffd_ratio == 0.0
         && sig.text_health.pua_ratio < 0.005
         && sig.text_health.kangxi_ratio < 0.005
+}
+
+fn page_likely_ends_with_table(sig: &PageSignals) -> bool {
+    sig.vectors.iter().any(|v| v.looks_like_table_grid)
+        || has_figure_or_table_caption(&sig.sanitized_text)
+        || looks_like_borderless_table(sig)
+}
+
+fn starts_with_endnotes_heading(text: &str) -> bool {
+    let Some(first) = text.lines().map(str::trim).find(|l| !l.is_empty()) else {
+        return false;
+    };
+    let lower = first.to_ascii_lowercase();
+    lower == "endnotes"
+        || lower.starts_with("endnotes ")
+        || lower == "notes"
+        || lower.starts_with("notes ")
+        || first.starts_with("참고")
+        || first.starts_with("주석")
+        || first.starts_with('注')
+        || first.starts_with('註')
+}
+
+fn has_unresolved_footnote_hint(text: &str) -> bool {
+    text.chars()
+        .any(|c| matches!(c, '†' | '‡' | '※' | '¹' | '²' | '³'))
+}
+
+fn has_display_math_symbols(text: &str) -> bool {
+    text.chars()
+        .filter(|c| {
+            matches!(
+                c,
+                '∑' | '∫' | '√' | '≤' | '≥' | '±' | '∈' | '⊆' | '∏' | '∂' | '∇'
+            )
+        })
+        .count()
+        >= 2
+}
+
+fn looks_like_borderless_table(sig: &PageSignals) -> bool {
+    if sig.spans.len() < 9 {
+        return false;
+    }
+    let mut sorted: Vec<&unspine_core::RawTextSpan> = sig
+        .spans
+        .iter()
+        .filter(|s| !s.text.trim().is_empty())
+        .collect();
+    sorted.sort_by(|a, b| {
+        a.bbox
+            .top
+            .total_cmp(&b.bbox.top)
+            .then_with(|| a.bbox.left.total_cmp(&b.bbox.left))
+    });
+    let mut rows: Vec<Vec<&unspine_core::RawTextSpan>> = Vec::new();
+    for sp in sorted {
+        let cy = (sp.bbox.top + sp.bbox.bottom) * 0.5;
+        if let Some(last) = rows.last_mut()
+            && let Some(anchor) = last.first()
+        {
+            let acy = (anchor.bbox.top + anchor.bbox.bottom) * 0.5;
+            if (cy - acy).abs() <= 0.008 {
+                last.push(sp);
+                continue;
+            }
+        }
+        rows.push(vec![sp]);
+    }
+    let mut tabular_rows = 0usize;
+    for mut row in rows {
+        if row.len() < 3 {
+            continue;
+        }
+        row.sort_by(|a, b| a.bbox.left.total_cmp(&b.bbox.left));
+        let wide_gaps = row
+            .windows(2)
+            .filter(|w| w[1].bbox.left - w[0].bbox.right >= 0.04)
+            .count();
+        let has_numeric_or_currency = row.iter().any(|s| {
+            s.text
+                .chars()
+                .any(|c| c.is_ascii_digit() || matches!(c, '₩' | '$' | '¥' | '€' | '£' | '%'))
+        });
+        if wide_gaps >= 2 && has_numeric_or_currency {
+            tabular_rows += 1;
+            if tabular_rows >= 3 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn char_weighted_body_pt(items: impl Iterator<Item = (f32, usize)>) -> Option<f32> {
+    let mut buckets: HashMap<i32, usize> = HashMap::new();
+    for (pt, chars) in items {
+        if pt > 1.0 && chars > 0 {
+            let key = (pt * 2.0).round() as i32;
+            *buckets.entry(key).or_insert(0) += chars;
+        }
+    }
+    buckets
+        .into_iter()
+        .max_by_key(|&(k, cnt)| (cnt, k))
+        .map(|(k, _)| k as f32 / 2.0)
+}
+
+fn has_bottom_footnote_hint(sig: &PageSignals) -> bool {
+    let body_pt = char_weighted_body_pt(
+        sig.spans
+            .iter()
+            .map(|s| (s.size_pt, s.text.trim().chars().count())),
+    )
+    .unwrap_or(11.0);
+    sig.spans.iter().any(|s| {
+        let t = s.text.trim();
+        !t.is_empty()
+            && s.bbox.top > 0.78
+            && s.size_pt > 0.5
+            && s.size_pt < body_pt * 0.85
+            && t.chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit() || matches!(c, '*' | '†' | '‡' | '※' | '주'))
+    })
 }
 
 fn should_use_local_fast_path(
@@ -3648,15 +3803,12 @@ fn build_native_fast_draft(
         })
         .map(|r| r.snapped_bbox)
         .collect();
+    // On NativeFastPath no HTML `<table>` / equation image is emitted, so only exclude spans
+    // inside `RegionKind::Figure` boxes (preserving Table/Equation/Callout text!).
     let visual_boxes: Vec<NormBox> = plan
         .regions
         .iter()
-        .filter(|r| {
-            matches!(
-                r.kind,
-                RegionKind::Figure | RegionKind::Chart | RegionKind::Diagram | RegionKind::Table
-            )
-        })
+        .filter(|r| matches!(r.kind, RegionKind::Figure))
         .map(|r| r.snapped_bbox)
         .collect();
 
@@ -3683,7 +3835,11 @@ fn build_native_fast_draft(
     let mut block_seq = 0usize;
 
     if !clean_spans.is_empty() {
-        let grouped = group_spans_into_lines(clean_spans, signals.detected_lang);
+        let grouped = if signals.likely_two_column {
+            order_lines_two_column(&clean_spans, signals.detected_lang)
+        } else {
+            group_spans_into_lines(clean_spans, signals.detected_lang)
+        };
 
         // Strip running header/footer bands (`top < 0.085` or `bottom > 0.905`)
         // when they match standalone page numbers or cross-page repeated margin text.
@@ -3716,18 +3872,14 @@ fn build_native_fast_draft(
             body_lines.push(line);
         }
 
-        // Compute median body font size, line height, baseline step, and left margin.
-        let mut sizes: Vec<f32> = body_lines
-            .iter()
-            .filter(|l| l.dominant_pt > 1.0)
-            .map(|l| l.dominant_pt)
-            .collect();
-        sizes.sort_by(|a, b| a.total_cmp(b));
-        let body_pt = if sizes.is_empty() {
-            11.0
-        } else {
-            sizes[sizes.len() / 2]
-        };
+        // Compute character-weighted mode body font size (rounded to 0.5pt) so small
+        // code/footnote lines do not skew body_pt downward.
+        let body_pt = char_weighted_body_pt(
+            body_lines
+                .iter()
+                .map(|l| (l.dominant_pt, l.text.chars().count())),
+        )
+        .unwrap_or(11.0);
 
         let mut heights: Vec<f32> = body_lines
             .iter()
@@ -3777,7 +3929,9 @@ fn build_native_fast_draft(
         let mut para_prev_line: Option<LineBoundary> = None;
         let mut para_heading_level: Option<u8> = None;
         let mut prev_top = 0.0f32;
+        let mut prev_col_group: Option<u8> = None;
         let mut prev_ended_short_terminal = false;
+        let mut emit_seq = 0usize;
 
         let flush_para = |text: &mut String,
                           top: f32,
@@ -3828,22 +3982,30 @@ fn build_native_fast_draft(
                 is_heading_or_list: is_heading_line,
             };
 
-            let y_step = if prev_top > 0.0 {
+            let col_changed = prev_col_group.is_some_and(|pc| pc != line.col_group);
+            let y_step = if prev_top > 0.0 && !col_changed {
                 line.top - prev_top
             } else {
                 0.0
             };
             let should_break = !para_text.is_empty()
-                && (y_step > para_gap_threshold
+                && (col_changed
+                    || y_step > para_gap_threshold
                     || has_indent
                     || is_heading_line
                     || para_heading_level.is_some()
                     || prev_ended_short_terminal);
 
             if should_break {
+                emit_seq += 1;
+                let sort_key = if signals.likely_two_column {
+                    emit_seq as f32 * 0.0001
+                } else {
+                    para_top
+                };
                 flush_para(
                     &mut para_text,
-                    para_top,
+                    sort_key,
                     para_heading_level,
                     &mut ordered_items,
                     &mut block_seq,
@@ -3875,10 +4037,17 @@ fn build_native_fast_draft(
             prev_ended_short_terminal = line_fill < 0.72 && ends_with_terminal_punct(&line.text);
             para_prev_line = Some(cur_boundary);
             prev_top = line.top;
+            prev_col_group = Some(line.col_group);
         }
+        emit_seq += 1;
+        let final_sort_key = if signals.likely_two_column {
+            emit_seq as f32 * 0.0001
+        } else {
+            para_top
+        };
         flush_para(
             &mut para_text,
-            para_top,
+            final_sort_key,
             para_heading_level,
             &mut ordered_items,
             &mut block_seq,
@@ -3975,7 +4144,7 @@ fn build_native_fast_draft(
     }
 }
 
-const HEADER_BAND_MAX_TOP: f32 = 0.065;
+const HEADER_BAND_MAX_TOP: f32 = 0.085;
 const FOOTER_BAND_MIN_BOTTOM: f32 = 0.905;
 
 struct VisualLine {
@@ -3987,6 +4156,8 @@ struct VisualLine {
     bbox: NormBox,
     dominant_pt: f32,
     is_bold: bool,
+    wide_gap_count: usize,
+    col_group: u8,
 }
 
 fn group_spans_into_lines(
@@ -4038,6 +4209,7 @@ fn group_spans_into_lines(
         let mut pt_weighted = 0.0f32;
         let mut text = String::new();
         let mut prev_right: Option<f32> = None;
+        let mut wide_gap_count = 0usize;
 
         for sp in &g {
             let t = sp.text.trim();
@@ -4054,6 +4226,9 @@ fn group_spans_into_lines(
             }
             if let Some(pr) = prev_right {
                 let x_gap = sp.bbox.left - pr;
+                if x_gap >= 0.04 {
+                    wide_gap_count += 1;
+                }
                 if (!cjk_tight && x_gap >= -0.002) || (cjk_tight && x_gap > 0.015) {
                     text.push(' ');
                 }
@@ -4080,7 +4255,144 @@ fn group_spans_into_lines(
             bbox,
             dominant_pt,
             is_bold: total_chars > 0 && bold_chars * 2 >= total_chars,
+            wide_gap_count,
+            col_group: 0,
         });
+    }
+    out
+}
+
+/// Detect a vertical whitespace gutter in `[0.38, 0.62]` separating two columns.
+fn detect_two_column_gutter(spans: &[&unspine_core::RawTextSpan]) -> Option<f32> {
+    const BINS: usize = 120;
+    const X_MIN: f32 = 0.38;
+    const X_MAX: f32 = 0.62;
+    let step = (X_MAX - X_MIN) / BINS as f32;
+    let mut counts = [0u32; BINS];
+    let mut left_count = 0usize;
+    let mut right_count = 0usize;
+    for sp in spans {
+        // Ignore full-width banners/titles when probing the column gutter.
+        if sp.bbox.width() > 0.55 {
+            continue;
+        }
+        let cx = (sp.bbox.left + sp.bbox.right) * 0.5;
+        if cx < 0.45 {
+            left_count += 1;
+        } else if cx > 0.55 {
+            right_count += 1;
+        }
+        for (i, c) in counts.iter_mut().enumerate() {
+            let x = X_MIN + (i as f32 + 0.5) * step;
+            if sp.bbox.left < x && sp.bbox.right > x {
+                *c += 1;
+            }
+        }
+    }
+    if left_count < 2 || right_count < 2 {
+        return None;
+    }
+    let min_cov = counts.iter().copied().min().unwrap_or(u32::MAX);
+    if min_cov >= 2 {
+        return None;
+    }
+    let mut best_start = 0usize;
+    let mut best_len = 0usize;
+    let mut cur_start = 0usize;
+    let mut cur_len = 0usize;
+    for (i, &c) in counts.iter().enumerate() {
+        if c == min_cov {
+            if cur_len == 0 {
+                cur_start = i;
+            }
+            cur_len += 1;
+            if cur_len > best_len {
+                best_start = cur_start;
+                best_len = cur_len;
+            }
+        } else {
+            cur_len = 0;
+        }
+    }
+    if best_len == 0 {
+        return None;
+    }
+    Some(X_MIN + (best_start as f32 + best_len as f32 * 0.5) * step)
+}
+
+/// Partition 2-column pages into horizontal bands around spanning banners, emitting all
+/// left-column lines top-to-bottom before right-column lines top-to-bottom within each band.
+fn order_lines_two_column(spans: &[&unspine_core::RawTextSpan], lang: LangTag) -> Vec<VisualLine> {
+    let Some(gutter_x) = detect_two_column_gutter(spans) else {
+        return group_spans_into_lines(spans.to_vec(), lang);
+    };
+    let mut spanning: Vec<&unspine_core::RawTextSpan> = Vec::new();
+    let mut left_col: Vec<&unspine_core::RawTextSpan> = Vec::new();
+    let mut right_col: Vec<&unspine_core::RawTextSpan> = Vec::new();
+    for &sp in spans {
+        if sp.bbox.left < gutter_x - 0.04 && sp.bbox.right > gutter_x + 0.04 {
+            spanning.push(sp);
+        } else if sp.bbox.right <= gutter_x + 0.015 {
+            left_col.push(sp);
+        } else if sp.bbox.left >= gutter_x - 0.015 {
+            right_col.push(sp);
+        } else if (sp.bbox.left + sp.bbox.right) * 0.5 < gutter_x {
+            left_col.push(sp);
+        } else {
+            right_col.push(sp);
+        }
+    }
+    let span_lines = group_spans_into_lines(spanning, lang);
+    let mut out = Vec::new();
+    let mut prev_y = f32::NEG_INFINITY;
+    for sline in span_lines {
+        let band_cy = (sline.top + sline.bottom) * 0.5;
+        let l_band: Vec<_> = left_col
+            .iter()
+            .copied()
+            .filter(|s| {
+                let cy = (s.bbox.top + s.bbox.bottom) * 0.5;
+                cy >= prev_y && cy < band_cy
+            })
+            .collect();
+        let r_band: Vec<_> = right_col
+            .iter()
+            .copied()
+            .filter(|s| {
+                let cy = (s.bbox.top + s.bbox.bottom) * 0.5;
+                cy >= prev_y && cy < band_cy
+            })
+            .collect();
+        for mut l in group_spans_into_lines(l_band, lang) {
+            l.col_group = 1;
+            out.push(l);
+        }
+        for mut r in group_spans_into_lines(r_band, lang) {
+            r.col_group = 2;
+            out.push(r);
+        }
+        let mut s_out = sline;
+        s_out.col_group = 0;
+        out.push(s_out);
+        prev_y = band_cy;
+    }
+    let l_tail: Vec<_> = left_col
+        .iter()
+        .copied()
+        .filter(|s| (s.bbox.top + s.bbox.bottom) * 0.5 >= prev_y)
+        .collect();
+    let r_tail: Vec<_> = right_col
+        .iter()
+        .copied()
+        .filter(|s| (s.bbox.top + s.bbox.bottom) * 0.5 >= prev_y)
+        .collect();
+    for mut l in group_spans_into_lines(l_tail, lang) {
+        l.col_group = 1;
+        out.push(l);
+    }
+    for mut r in group_spans_into_lines(r_tail, lang) {
+        r.col_group = 2;
+        out.push(r);
     }
     out
 }
@@ -4419,6 +4731,20 @@ fn classify_heading_level(line: &VisualLine, body_pt: f32, line_fill: f32) -> Op
     if looks_like_caption_label(trimmed) || looks_like_chart_or_numeric_noise(trimmed) {
         return None;
     }
+    // Reject code syntax, trailing Unicode superscripts, and multi-column tabular header rows.
+    if trimmed.contains([';', '{', '}'])
+        || trimmed.contains("=>")
+        || trimmed.contains("::")
+        || trimmed.contains("</")
+        || line.wide_gap_count >= 2
+        || trimmed.matches("  ").count() >= 2
+        || trimmed
+            .chars()
+            .next_back()
+            .is_some_and(|c| matches!(c, '⁰' | '¹' | '²' | '³' | '⁴' | '⁵' | '⁶' | '⁷' | '⁸' | '⁹'))
+    {
+        return None;
+    }
     let ratio = line.dominant_pt / body_pt.max(1.0);
     if ratio >= 1.45 {
         return Some(1);
@@ -4689,11 +5015,35 @@ fn assemble_book_ir_with_map(
         } else {
             None
         };
+        let prev_ended_mid_sentence = cur_blocks
+            .iter()
+            .rev()
+            .find(|b| {
+                !matches!(
+                    b,
+                    Block::PageBreak { .. } | Block::Figure { .. } | Block::Table { .. }
+                )
+            })
+            .is_some_and(|b| {
+                if let Block::Paragraph { .. } = b {
+                    let t = b.plain_text();
+                    let tr = t.trim_end();
+                    !tr.is_empty() && !ends_with_terminal_punct(tr)
+                } else {
+                    false
+                }
+            });
+        let next_starts_with_prose = draft
+            .blocks
+            .iter()
+            .find(|b| !matches!(b, Block::Figure { .. } | Block::Table { .. }))
+            .is_some_and(|b| matches!(b, Block::Paragraph { .. }));
         let should_split = (!cur_blocks.is_empty() || !cur_footnotes.is_empty())
             && if use_pdf_outline {
                 outline_title.is_some()
             } else {
-                draft.is_chapter_break || heading_title.is_some()
+                !(prev_ended_mid_sentence && next_starts_with_prose)
+                    && (draft.is_chapter_break || heading_title.is_some())
             };
 
         if should_split {
@@ -4787,9 +5137,7 @@ fn assemble_book_ir_with_map(
             }
         }
 
-        // Cross-page paragraph stitching: fires on explicit Decisions `continues_prev_page` OR
-        // deterministic mid-sentence continuation across parallel/NativeFast pages (also tolerating
-        // leading floating figures/tables at the top of the new page).
+        // Cross-page table & paragraph stitching (also tolerating leading floating figures/tables).
         let mut stitched_this_page = false;
         let mut saw_non_float = false;
         for blk in draft.blocks.iter().cloned() {
@@ -4797,7 +5145,14 @@ fn assemble_book_ir_with_map(
                 cur_footnotes.push(blk);
                 continue;
             }
-            if matches!(blk, Block::Figure { .. } | Block::Table { .. }) && !saw_non_float {
+            if !saw_non_float && let Block::Table { .. } = &blk {
+                if try_merge_continuation_table(&mut cur_blocks, &blk) {
+                    continue;
+                }
+                cur_blocks.push(blk);
+                continue;
+            }
+            if matches!(blk, Block::Figure { .. }) && !saw_non_float {
                 cur_blocks.push(blk);
                 continue;
             }
@@ -4832,10 +5187,46 @@ fn assemble_book_ir_with_map(
                     .collect::<String>();
                 let prev_trim = prev_txt.trim_end();
                 let next_trim = next_txt.trim_start();
-                let deterministic_stitch = !prev_trim.is_empty()
+
+                // Deduplicate identical or >=40-char overlapping boundary text across page seams.
+                match find_seam_duplicate_prefix_chars(prev_trim, next_trim) {
+                    SeamDupAction::SkipEntire => {
+                        stitched_this_page = true;
+                        continue;
+                    }
+                    SeamDupAction::TrimPrefixChars(drop_chars) => {
+                        let mut trimmed_content = next_content.clone();
+                        trim_leading_inline_chars(&mut trimmed_content, drop_chars);
+                        let rem = trimmed_content
+                            .iter()
+                            .map(Inline::plain_text)
+                            .collect::<String>();
+                        if rem.trim().is_empty() {
+                            stitched_this_page = true;
+                            continue;
+                        }
+                        if !ends_with_terminal_punct(prev_trim) {
+                            prev_content.extend(trimmed_content);
+                        } else {
+                            let mut new_blk = blk.clone();
+                            if let Block::Paragraph { content, .. } = &mut new_blk {
+                                *content = trimmed_content;
+                            }
+                            cur_blocks.push(new_blk);
+                        }
+                        stitched_this_page = true;
+                        continue;
+                    }
+                    SeamDupAction::Keep => {}
+                }
+
+                // NEVER stitch across pages after terminal sentence punctuation (even if
+                // `draft.continues_prev_page` was noisy!).
+                let can_stitch = !prev_trim.is_empty()
                     && !next_trim.is_empty()
+                    && !ends_with_terminal_punct(prev_trim);
+                let deterministic_stitch = can_stitch
                     && prev_trim.chars().count() >= 20
-                    && !ends_with_terminal_punct(prev_trim)
                     && !prev_trim.ends_with([':', '：', '…'])
                     && !looks_like_caption_label(next_trim)
                     && (prev_trim.ends_with(['-', '\u{00AD}', '\u{2010}'])
@@ -4847,7 +5238,7 @@ fn assemble_book_ir_with_map(
                                         '「' | '『' | '（' | '(' | '[' | '【' | '•' | '·' | '※'
                                     ))
                         }));
-                if draft.continues_prev_page || deterministic_stitch {
+                if can_stitch && (draft.continues_prev_page || deterministic_stitch) {
                     if prev_trim.ends_with(['-', '\u{00AD}', '\u{2010}'])
                         && let Some(Inline::Text { text }) = prev_content.last_mut()
                     {
@@ -4881,6 +5272,11 @@ fn assemble_book_ir_with_map(
         cur_end,
         cur_dir,
     );
+
+    // Deduplicate back-to-back identical headings and clamp H1 -> H3 jumps within each chapter.
+    for ch in &mut chapters {
+        normalize_chapter_headings(&mut ch.blocks);
+    }
 
     if chapters.is_empty() {
         chapters.push(Chapter {
@@ -5209,13 +5605,14 @@ fn deterministic_uuid(seed: &str) -> Uuid {
 }
 
 fn detect_book_language(signals: &[PageSignals]) -> LangTag {
-    let mut counts = [0usize; 6];
+    let mut counts = [0usize; 7];
     let order = [
         LangTag::Ko,
         LangTag::En,
         LangTag::Ja,
         LangTag::ZhHans,
         LangTag::ZhHant,
+        LangTag::Ar,
         LangTag::Mixed,
     ];
     for s in signals {
@@ -5225,7 +5622,8 @@ fn detect_book_language(signals: &[PageSignals]) -> LangTag {
             LangTag::Ja => 2,
             LangTag::ZhHans => 3,
             LangTag::ZhHant => 4,
-            LangTag::Mixed => 5,
+            LangTag::Ar => 5,
+            LangTag::Mixed => 6,
         };
         counts[idx] += s.text_health.char_count.max(1);
     }
@@ -5530,6 +5928,217 @@ fn dedup_page_figures(draft: &mut PageDraft) {
             true
         }
     });
+}
+
+fn logical_col_count(headers: &[unspine_core::TableRow], rows: &[unspine_core::TableRow]) -> usize {
+    headers
+        .iter()
+        .chain(rows.iter())
+        .find(|r| !r.cells.is_empty())
+        .map(|r| r.cells.iter().map(|c| c.colspan.max(1) as usize).sum())
+        .unwrap_or(0)
+}
+
+fn row_text_signature(row: &unspine_core::TableRow) -> Vec<String> {
+    row.cells
+        .iter()
+        .map(|c| {
+            c.content
+                .iter()
+                .map(Inline::plain_text)
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase()
+        })
+        .collect()
+}
+
+fn norm_caption_text(cap: &Option<Vec<Inline>>) -> Option<String> {
+    cap.as_ref()
+        .map(|inls| {
+            inls.iter()
+                .map(Inline::plain_text)
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase()
+        })
+        .filter(|s| !s.is_empty())
+}
+
+fn try_merge_continuation_table(cur_blocks: &mut [Block], next_blk: &Block) -> bool {
+    let Block::Table {
+        caption: next_cap,
+        headers: next_headers,
+        rows: next_rows,
+        ..
+    } = next_blk
+    else {
+        return false;
+    };
+    let next_cols = logical_col_count(next_headers, next_rows);
+    if next_cols == 0 {
+        return false;
+    }
+    let Some(prev_idx) = cur_blocks
+        .iter()
+        .rposition(|b| !matches!(b, Block::PageBreak { .. }))
+    else {
+        return false;
+    };
+    let Block::Table {
+        caption: prev_cap,
+        headers: prev_headers,
+        rows: prev_rows,
+        ..
+    } = &mut cur_blocks[prev_idx]
+    else {
+        return false;
+    };
+    let prev_cols = logical_col_count(prev_headers, prev_rows);
+    if prev_cols != next_cols {
+        return false;
+    }
+    let prev_cap_n = norm_caption_text(prev_cap);
+    let next_cap_n = norm_caption_text(next_cap);
+    if next_cap_n.is_some() && next_cap_n != prev_cap_n {
+        return false;
+    }
+    let prev_hdr_sig = prev_headers.first().map(row_text_signature);
+    let prev_first_sig = prev_rows.first().map(row_text_signature);
+    let mut rows_to_add = next_rows.iter().cloned().peekable();
+    if let Some(first_next) = rows_to_add.peek() {
+        let sig = row_text_signature(first_next);
+        if !sig.is_empty()
+            && (prev_hdr_sig.as_ref() == Some(&sig) || prev_first_sig.as_ref() == Some(&sig))
+        {
+            let _ = rows_to_add.next();
+        }
+    }
+    prev_rows.extend(rows_to_add);
+    true
+}
+
+enum SeamDupAction {
+    Keep,
+    SkipEntire,
+    TrimPrefixChars(usize),
+}
+
+fn find_seam_duplicate_prefix_chars(prev_trim: &str, next_trim: &str) -> SeamDupAction {
+    if prev_trim.is_empty() || next_trim.is_empty() {
+        return SeamDupAction::Keep;
+    }
+    if prev_trim == next_trim {
+        return SeamDupAction::SkipEntire;
+    }
+    let next_chars = next_trim.chars().count();
+    if next_chars >= 40 && prev_trim.ends_with(next_trim) {
+        return SeamDupAction::SkipEntire;
+    }
+    // Find longest prefix of `next_trim` (>= 40 chars) matching the tail of `prev_trim`.
+    let prev_len = prev_trim.len();
+    let max_bytes = prev_len.min(next_trim.len());
+    let mut indices: Vec<(usize, char)> = next_trim
+        .char_indices()
+        .take_while(|&(byte_idx, _)| byte_idx < max_bytes)
+        .collect();
+    if indices.len() < 40 {
+        return SeamDupAction::Keep;
+    }
+    // Include end byte of the last char inside max_bytes.
+    let mut end_offsets: Vec<(usize, usize)> = Vec::with_capacity(indices.len());
+    for (ci, (bidx, ch)) in indices.drain(..).enumerate() {
+        let end_b = bidx + ch.len_utf8();
+        if ci + 1 >= 40 && end_b <= prev_len {
+            end_offsets.push((ci + 1, end_b));
+        }
+    }
+    for (char_count, end_byte) in end_offsets.into_iter().rev() {
+        let prefix = &next_trim[..end_byte];
+        if prev_trim.ends_with(prefix) {
+            return SeamDupAction::TrimPrefixChars(char_count);
+        }
+    }
+    SeamDupAction::Keep
+}
+
+fn trim_leading_inline_chars(inlines: &mut Vec<Inline>, mut drop_chars: usize) {
+    let idx = 0usize;
+    while idx < inlines.len() && drop_chars > 0 {
+        match &mut inlines[idx] {
+            Inline::Text { text } => {
+                let len_chars = text.chars().count();
+                if len_chars <= drop_chars {
+                    drop_chars -= len_chars;
+                    inlines.remove(idx);
+                } else {
+                    let cut_byte = text
+                        .char_indices()
+                        .nth(drop_chars)
+                        .map(|(b, _)| b)
+                        .unwrap_or(text.len());
+                    *text = text[cut_byte..].to_string();
+                    drop_chars = 0;
+                }
+            }
+            other => {
+                let len_chars = other.plain_text().chars().count();
+                if len_chars <= drop_chars {
+                    drop_chars -= len_chars;
+                    inlines.remove(idx);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn normalize_chapter_headings(blocks: &mut Vec<Block>) {
+    let mut out = Vec::with_capacity(blocks.len());
+    let mut prev_heading_norm: Option<String> = None;
+    let mut last_level: Option<u8> = None;
+    let mut seen_h2 = false;
+
+    for mut blk in blocks.drain(..) {
+        match &mut blk {
+            Block::Heading { level, content, .. } => {
+                let norm: String = content
+                    .iter()
+                    .map(Inline::plain_text)
+                    .collect::<String>()
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .flat_map(char::to_lowercase)
+                    .collect();
+                if !norm.is_empty() && prev_heading_norm.as_deref() == Some(norm.as_str()) {
+                    continue;
+                }
+                if *level == 3 && !seen_h2 && last_level == Some(1) {
+                    *level = 2;
+                } else if let Some(pl) = last_level
+                    && *level > pl + 1
+                {
+                    *level = pl + 1;
+                }
+                if *level == 2 {
+                    seen_h2 = true;
+                }
+                last_level = Some(*level);
+                prev_heading_norm = Some(norm);
+            }
+            Block::PageBreak { .. } => {}
+            _ => {
+                prev_heading_norm = None;
+            }
+        }
+        out.push(blk);
+    }
+    *blocks = out;
 }
 
 async fn orphaned_job_timestamp_ms(dir: &Path, meta: &std::fs::Metadata) -> i64 {
@@ -6141,6 +6750,7 @@ mod tests {
                 Block::Equation {
                     id: "e1".into(),
                     latex: "E=mc^2".into(),
+                    label: None,
                     fallback_asset_id: Some("keep_eq".into()),
                     source_page: 1,
                 },
@@ -7270,5 +7880,478 @@ mod tests {
             &mut refs_img,
         );
         assert!(refs_img.contains("a_tbl_2"));
+    }
+
+    #[test]
+    fn native_fast_preserves_table_eq_text_excludes_figure_and_strips_header_085() {
+        use unspine_core::RawTextSpan;
+
+        let span = |text: &str, top: f32, bottom: f32, left: f32, right: f32| RawTextSpan {
+            text: text.into(),
+            bbox: NormBox::from([top, bottom, left, right]),
+            font_name: "Helvetica".into(),
+            size_pt: 11.0,
+            weight_est: 400,
+            is_italic: false,
+            is_mono: false,
+            angle_deg: 0.0,
+            tr_mode: 0,
+            fill_alpha: 1.0,
+            is_occluded: false,
+            trust: SpanTrust::Clean,
+        };
+
+        let make_region = |id: &str, kind: RegionKind, bbox: [f32; 4]| RegionBox {
+            id: id.into(),
+            kind,
+            raw_bbox: None,
+            snapped_bbox: NormBox::from(bbox),
+            caption_bbox: None,
+            precision: unspine_core::BboxPrecision::Snapped,
+            reading_order: 0,
+            confidence: 0.9,
+            source: unspine_core::BoxSource::NativeObject,
+            anomalies: Vec::new(),
+        };
+
+        let plan = PagePlan {
+            page_num: 1,
+            route: PageRoute::NativeFastPath,
+            anchor_trust: AnchorTrust::High,
+            writing_direction: WritingDirection::LtrHorizontal,
+            column_layout: unspine_core::ColumnLayout::Single,
+            is_chapter_break: false,
+            chapter_title_hint: None,
+            printed_folio: None,
+            has_figures: true,
+            has_tables: true,
+            has_math: true,
+            has_footnotes: false,
+            needs_human_review: false,
+            review_reason: None,
+            confidence: 0.95,
+            regions: vec![
+                make_region("fig_1", RegionKind::Figure, [0.15, 0.35, 0.1, 0.9]),
+                make_region("tbl_1", RegionKind::Table, [0.40, 0.60, 0.1, 0.9]),
+                make_region("eq_1", RegionKind::Formula, [0.65, 0.78, 0.1, 0.9]),
+            ],
+            seam_hint: unspine_core::SeamHint::default(),
+        };
+
+        let sig = PageSignals {
+            page_num: 1,
+            transform: unspine_core::PageTransform {
+                page_index: 0,
+                source_pdf_page: 1,
+                spread_half: None,
+                width_pt: 595.0,
+                height_pt: 842.0,
+                rotation_deg: 0,
+                deskew_deg: 0.0,
+            },
+            spans: vec![
+                // Running header at top=0.075 (caught by HEADER_BAND_MAX_TOP=0.085, missed by 0.065)
+                span("Journal Header", 0.075, 0.095, 0.1, 0.4),
+                span("Figure internal label", 0.20, 0.22, 0.2, 0.5),
+                span("Table cell value preserved", 0.45, 0.47, 0.2, 0.6),
+                span("Equation text preserved", 0.70, 0.72, 0.2, 0.6),
+            ],
+            sanitized_text: String::new(),
+            text_health: PageTextHealth::default(),
+            images: Vec::new(),
+            vectors: Vec::new(),
+            image_coverage_pct: 0.0,
+            detected_lang: LangTag::En,
+            writing_direction: WritingDirection::LtrHorizontal,
+            likely_two_column: false,
+            is_blank: false,
+        };
+
+        let mut repeated = HashSet::new();
+        repeated.insert(normalize_hf_key("Journal Header"));
+        let draft = build_native_fast_draft(1, &plan, &sig, &HashMap::new(), &repeated);
+        let all_text: String = draft
+            .blocks
+            .iter()
+            .map(Block::plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !all_text.contains("Journal Header"),
+            "0.075 header must be stripped: {all_text}"
+        );
+        assert!(
+            !all_text.contains("Figure internal label"),
+            "Figure span must be excluded: {all_text}"
+        );
+        assert!(
+            all_text.contains("Table cell value preserved"),
+            "Table span must be preserved in NativeFast: {all_text}"
+        );
+        assert!(
+            all_text.contains("Equation text preserved"),
+            "Equation span must be preserved in NativeFast: {all_text}"
+        );
+    }
+
+    #[test]
+    fn cross_page_table_merge_and_duplicate_header_dedup() {
+        use unspine_core::{TableCell, TableRow};
+
+        let make_row = |cells: &[&str], is_header: bool| TableRow {
+            cells: cells
+                .iter()
+                .map(|t| TableCell {
+                    content: vec![Inline::Text {
+                        text: (*t).to_string(),
+                    }],
+                    colspan: 1,
+                    rowspan: 1,
+                    is_header,
+                })
+                .collect(),
+        };
+        let make_draft = |page: u32, rows: Vec<TableRow>, cap: Option<Vec<Inline>>| PageDraft {
+            page_num: page,
+            revision: 1,
+            route: PageRoute::VlmAnchored,
+            anchor_trust: AnchorTrust::High,
+            verify_state: PageVerifyState::Verified,
+            human_locked: false,
+            writing_direction: WritingDirection::LtrHorizontal,
+            printed_folio: None,
+            is_chapter_break: false,
+            continues_prev_page: false,
+            continues_next_page: false,
+            blocks: vec![Block::Table {
+                id: format!("t{page}"),
+                caption: cap,
+                headers: vec![make_row(&["Item", "Value"], true)],
+                rows,
+                render_mode: TableRenderMode::NativeHtml,
+                fallback_asset_id: None,
+                source_page: page,
+            }],
+            slot_accounting: Vec::new(),
+            dropped_elements: Vec::new(),
+            anchor_discrepancies: Vec::new(),
+            degraded: None,
+        };
+
+        let d1 = make_draft(
+            1,
+            vec![make_row(&["Alpha", "10"], false)],
+            Some(vec![Inline::Text {
+                text: "Table 1".into(),
+            }]),
+        );
+        let d2 = make_draft(
+            2,
+            vec![
+                make_row(&["Item", "Value"], false), // repeated continuation header row
+                make_row(&["Beta", "20"], false),
+            ],
+            None,
+        );
+        let ir = assemble_book_ir(
+            "j1",
+            "t.pdf",
+            &unspine_core::PdfMetadata::default(),
+            LangTag::En,
+            &[d1, d2],
+            Vec::new(),
+            &AppConfig::default(),
+        );
+        let tables: Vec<_> = ir.chapters[0]
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Table { rows, .. } => Some(rows),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tables.len(), 1, "continuation table must merge into page 1");
+        assert_eq!(tables[0].len(), 2, "duplicate header row must be dropped");
+    }
+
+    #[test]
+    fn two_column_xy_cut_emits_left_column_before_right_column() {
+        use unspine_core::RawTextSpan;
+
+        let span = |text: &str, top: f32, left: f32, right: f32| RawTextSpan {
+            text: text.into(),
+            bbox: NormBox::from([top, top + 0.02, left, right]),
+            font_name: "Helvetica".into(),
+            size_pt: 11.0,
+            weight_est: 400,
+            is_italic: false,
+            is_mono: false,
+            angle_deg: 0.0,
+            tr_mode: 0,
+            fill_alpha: 1.0,
+            is_occluded: false,
+            trust: SpanTrust::Clean,
+        };
+        let plan = PagePlan {
+            page_num: 1,
+            route: PageRoute::NativeFastPath,
+            anchor_trust: AnchorTrust::High,
+            writing_direction: WritingDirection::LtrHorizontal,
+            column_layout: unspine_core::ColumnLayout::TwoColumn,
+            is_chapter_break: false,
+            chapter_title_hint: None,
+            printed_folio: None,
+            has_figures: false,
+            has_tables: false,
+            has_math: false,
+            has_footnotes: false,
+            needs_human_review: false,
+            review_reason: None,
+            confidence: 0.9,
+            regions: Vec::new(),
+            seam_hint: unspine_core::SeamHint::default(),
+        };
+        let sig = PageSignals {
+            page_num: 1,
+            transform: unspine_core::PageTransform {
+                page_index: 0,
+                source_pdf_page: 1,
+                spread_half: None,
+                width_pt: 595.0,
+                height_pt: 842.0,
+                rotation_deg: 0,
+                deskew_deg: 0.0,
+            },
+            spans: vec![
+                span("Spanning Banner", 0.10, 0.10, 0.90),
+                span("Left One", 0.20, 0.08, 0.44),
+                span("Right One", 0.20, 0.56, 0.92),
+                span("Left Two", 0.24, 0.08, 0.44),
+                span("Right Two", 0.24, 0.56, 0.92),
+            ],
+            sanitized_text: String::new(),
+            text_health: PageTextHealth::default(),
+            images: Vec::new(),
+            vectors: Vec::new(),
+            image_coverage_pct: 0.0,
+            detected_lang: LangTag::En,
+            writing_direction: WritingDirection::LtrHorizontal,
+            likely_two_column: true,
+            is_blank: false,
+        };
+        let draft = build_native_fast_draft(1, &plan, &sig, &HashMap::new(), &HashSet::new());
+        let joined: String = draft
+            .blocks
+            .iter()
+            .map(Block::plain_text)
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let p_left1 = joined.find("Left One").expect("Left One");
+        let p_left2 = joined.find("Left Two").expect("Left Two");
+        let p_right1 = joined.find("Right One").expect("Right One");
+        let p_right2 = joined.find("Right Two").expect("Right Two");
+        assert!(p_left1 < p_left2 && p_left2 < p_right1 && p_right1 < p_right2);
+    }
+
+    #[test]
+    fn cross_page_stitch_respects_terminal_period_dedups_and_clamps_headings() {
+        let make_p = |id: &str, text: &str, page: u32| Block::Paragraph {
+            id: id.into(),
+            content: vec![Inline::Text { text: text.into() }],
+            source_page: page,
+            origin: OriginTier::VlmPrimary,
+            human_locked: false,
+        };
+        let d1 = PageDraft {
+            page_num: 1,
+            revision: 1,
+            route: PageRoute::VlmAnchored,
+            anchor_trust: AnchorTrust::High,
+            verify_state: PageVerifyState::Verified,
+            human_locked: false,
+            writing_direction: WritingDirection::LtrHorizontal,
+            printed_folio: None,
+            is_chapter_break: false,
+            continues_prev_page: false,
+            continues_next_page: false,
+            blocks: vec![
+                Block::Heading {
+                    id: "h1a".into(),
+                    level: 1,
+                    content: vec![Inline::Text {
+                        text: "질병 통계".into(),
+                    }],
+                    source_page: 1,
+                    origin: OriginTier::NativeFast,
+                },
+                Block::Heading {
+                    id: "h1b".into(),
+                    level: 1,
+                    content: vec![Inline::Text {
+                        text: "질병 통계".into(),
+                    }],
+                    source_page: 1,
+                    origin: OriginTier::NativeFast,
+                },
+                Block::Heading {
+                    id: "h3_jump".into(),
+                    level: 3,
+                    content: vec![Inline::Text {
+                        text: "하위 절".into(),
+                    }],
+                    source_page: 1,
+                    origin: OriginTier::NativeFast,
+                },
+                make_p("p1", "This sentence ends cleanly with a period.", 1),
+            ],
+            slot_accounting: Vec::new(),
+            dropped_elements: Vec::new(),
+            anchor_discrepancies: Vec::new(),
+            degraded: None,
+        };
+        // Even with noisy `continues_prev_page: true`, must NOT merge after period!
+        // Also exact duplicate paragraph must be skipped.
+        let d2 = PageDraft {
+            continues_prev_page: true,
+            page_num: 2,
+            blocks: vec![make_p("p2", "This sentence ends cleanly with a period.", 2)],
+            ..d1.clone()
+        };
+        let d3 = PageDraft {
+            continues_prev_page: true,
+            page_num: 3,
+            blocks: vec![make_p(
+                "p3",
+                "Next paragraph starts cleanly on page three.",
+                3,
+            )],
+            ..d1.clone()
+        };
+        let ir = assemble_book_ir(
+            "j2",
+            "s.pdf",
+            &unspine_core::PdfMetadata::default(),
+            LangTag::En,
+            &[d1, d2, d3],
+            Vec::new(),
+            &AppConfig::default(),
+        );
+        let headings: Vec<(u8, String)> = ir.chapters[0]
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Heading { level, .. } => Some((*level, b.plain_text())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            headings.len(),
+            2,
+            "duplicate H1 must collapse: {headings:?}"
+        );
+        assert_eq!(headings[1].0, 2, "H1->H3 jump must clamp to H2");
+
+        let paras: Vec<String> = ir.chapters[0]
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Paragraph { .. } => Some(b.plain_text()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            paras,
+            vec![
+                "This sentence ends cleanly with a period.",
+                "Next paragraph starts cleanly on page three.",
+            ]
+        );
+    }
+
+    #[test]
+    fn spotless_prose_rejects_vector_sum_math_and_borderless_table() {
+        use unspine_core::{CmapVerdict, RawTextSpan, VectorRegionHint};
+
+        let base_sig = PageSignals {
+            page_num: 1,
+            transform: unspine_core::PageTransform {
+                page_index: 0,
+                source_pdf_page: 1,
+                spread_half: None,
+                width_pt: 595.0,
+                height_pt: 842.0,
+                rotation_deg: 0,
+                deskew_deg: 0.0,
+            },
+            spans: Vec::new(),
+            sanitized_text: "a".repeat(200),
+            text_health: PageTextHealth {
+                verdict: Some(CmapVerdict::Clean),
+                char_count: 200,
+                ..Default::default()
+            },
+            images: Vec::new(),
+            vectors: Vec::new(),
+            image_coverage_pct: 0.0,
+            detected_lang: LangTag::En,
+            writing_direction: WritingDirection::LtrHorizontal,
+            likely_two_column: false,
+            is_blank: false,
+        };
+        assert!(is_spotless_digital_prose(&base_sig));
+
+        // Vector sum >= 25 (e.g., two 13-op diagrams) must reject fast-path.
+        let mut vec_sig = base_sig.clone();
+        vec_sig.vectors = vec![
+            VectorRegionHint {
+                id: "v1".into(),
+                bbox: NormBox::from([0.1, 0.2, 0.1, 0.5]),
+                op_count: 13,
+                looks_like_table_grid: false,
+                looks_like_callout: false,
+            },
+            VectorRegionHint {
+                id: "v2".into(),
+                bbox: NormBox::from([0.3, 0.4, 0.1, 0.5]),
+                op_count: 13,
+                looks_like_table_grid: false,
+                looks_like_callout: false,
+            },
+        ];
+        assert!(!is_spotless_digital_prose(&vec_sig));
+
+        // Display math symbols >= 2 must reject fast-path.
+        let mut math_sig = base_sig.clone();
+        math_sig.sanitized_text = format!("{} ∑ x_i ≤ N", "a".repeat(180));
+        assert!(!is_spotless_digital_prose(&math_sig));
+
+        // Borderless table (>= 3 rows x >= 3 wide-gapped spans with digits) must reject fast-path.
+        let mut tbl_sig = base_sig;
+        let mk = |txt: &str, top: f32, left: f32, right: f32| RawTextSpan {
+            text: txt.into(),
+            bbox: NormBox::from([top, top + 0.015, left, right]),
+            font_name: "Helvetica".into(),
+            size_pt: 10.0,
+            weight_est: 400,
+            is_italic: false,
+            is_mono: false,
+            angle_deg: 0.0,
+            tr_mode: 0,
+            fill_alpha: 1.0,
+            is_occluded: false,
+            trust: SpanTrust::Clean,
+        };
+        tbl_sig.spans = vec![
+            mk("Rev", 0.20, 0.10, 0.15),
+            mk("100", 0.20, 0.30, 0.35),
+            mk("$200", 0.20, 0.50, 0.56),
+            mk("Cost", 0.25, 0.10, 0.16),
+            mk("40", 0.25, 0.30, 0.34),
+            mk("$80", 0.25, 0.50, 0.55),
+            mk("Net", 0.30, 0.10, 0.15),
+            mk("60", 0.30, 0.30, 0.34),
+            mk("$120", 0.30, 0.50, 0.56),
+        ];
+        assert!(!is_spotless_digital_prose(&tbl_sig));
     }
 }

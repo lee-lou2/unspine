@@ -24,10 +24,51 @@ pub const DEFAULT_MAX_API_IMAGE_BYTES: usize = 3_000_000;
 const MAX_RENDER_PIXELS: u64 = 100_000_000;
 
 /// Subprocess safety limits shared across `render.rs` and `inspect.rs`.
-pub(crate) const PDF_TOOL_TIMEOUT: Duration = Duration::from_secs(15);
-pub(crate) const PDFTOPPM_TIMEOUT: Duration = Duration::from_secs(25);
 pub(crate) const MAX_SUBPROCESS_STDOUT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SUBPROCESS_STDERR_BYTES: usize = 1024 * 1024;
+
+/// Env-configurable render timeout scaled by DPI (default `60s`, clamped `10..=600s`;
+/// `1.5x` for `dpi >= 240` so high-DPI crops never spuriously time out on slow ARM hosts).
+pub(crate) fn render_timeout_for_dpi(dpi: u32) -> Duration {
+    let base_secs = read_env_secs("UNSPINE_RENDER_TIMEOUT_SECS", 60, 10, 600);
+    compute_render_timeout(base_secs, dpi)
+}
+
+pub(crate) fn compute_render_timeout(base_secs: u64, dpi: u32) -> Duration {
+    let clamped = base_secs.clamp(10, 600);
+    let secs = if dpi >= 240 {
+        ((clamped as f64) * 1.5).round() as u64
+    } else {
+        clamped
+    };
+    Duration::from_secs(secs)
+}
+
+/// Env-configurable `pdftotext` timeout (default `20s`, clamped `5..=300s`).
+pub(crate) fn pdftotext_timeout() -> Duration {
+    Duration::from_secs(read_env_secs("UNSPINE_PDFTOTEXT_TIMEOUT_SECS", 20, 5, 300))
+}
+
+/// Env-configurable `pdfinfo` / `pdfimages` timeout (default `15s`, clamped `5..=180s`).
+pub(crate) fn pdfinfo_timeout() -> Duration {
+    Duration::from_secs(read_env_secs("UNSPINE_PDFINFO_TIMEOUT_SECS", 15, 5, 180))
+}
+
+pub(crate) fn parse_timeout_secs(
+    raw: Option<&str>,
+    default_secs: u64,
+    min_secs: u64,
+    max_secs: u64,
+) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|n| n.clamp(min_secs, max_secs))
+        .unwrap_or(default_secs)
+}
+
+fn read_env_secs(var: &str, default_secs: u64, min_secs: u64, max_secs: u64) -> u64 {
+    let val = std::env::var(var).ok();
+    parse_timeout_secs(val.as_deref(), default_secs, min_secs, max_secs)
+}
 
 /// Execute a subprocess with concurrent bounded stdout/stderr draining and a hard wall timeout.
 /// Kills and reaps the child immediately on timeout or stdout overflow.
@@ -268,13 +309,34 @@ impl PopplerRenderer {
         }
     }
 
-    /// Render a page when displayed `(width_pt, height_pt)` are already known (skips `pdfinfo`).
+    /// Render a page when displayed `(width_pt, height_pt)` are already known.
+    /// Queries `/Rotate` via `pdfinfo` so rotated pages keep exact upright dimensions.
     pub fn render_page_with_dims(
         &self,
         pdf_path: &Path,
         page_num: u32,
         width_pt: f32,
         height_pt: f32,
+        purpose: RenderPurpose,
+    ) -> Result<DynamicImage, AppError> {
+        let rot_deg = self
+            .query_page_info(pdf_path, page_num)
+            .map(|(_, _, r)| r)
+            .unwrap_or(0);
+        self.render_page_with_dims_and_rot(
+            pdf_path, page_num, width_pt, height_pt, rot_deg, purpose,
+        )
+    }
+
+    /// Render a page with known displayed `(width_pt, height_pt)` and `/Rotate` degrees.
+    /// Poppler applies `-scale-to-x/-y` BEFORE `/Rotate 90`/`270`, so those axes are swapped.
+    fn render_page_with_dims_and_rot(
+        &self,
+        pdf_path: &Path,
+        page_num: u32,
+        width_pt: f32,
+        height_pt: f32,
+        rotation_deg: i32,
         purpose: RenderPurpose,
     ) -> Result<DynamicImage, AppError> {
         if page_num == 0 {
@@ -285,6 +347,12 @@ impl PopplerRenderer {
         let (dpi, min_long, max_long, align_32) = purpose.params();
         let (target_w, target_h) =
             quantize_dimensions(width_pt, height_pt, dpi, min_long, max_long, align_32);
+        let (scale_x, scale_y) = if rotation_deg.rem_euclid(180) == 90 {
+            (target_h, target_w)
+        } else {
+            (target_w, target_h)
+        };
+        let timeout = render_timeout_for_dpi(dpi.round() as u32);
 
         let dir = TempDir::new()?;
         let out_prefix = dir.path().join("page");
@@ -298,18 +366,14 @@ impl PopplerRenderer {
             "-l",
             &page_num.to_string(),
             "-scale-to-x",
-            &target_w.to_string(),
+            &scale_x.to_string(),
             "-scale-to-y",
-            &target_h.to_string(),
+            &scale_y.to_string(),
         ])
         .arg(pdf_path)
         .arg(&out_prefix);
-        let status = run_command_with_timeout(
-            &mut cmd,
-            PDFTOPPM_TIMEOUT,
-            MAX_SUBPROCESS_STDOUT_BYTES,
-            "pdftoppm",
-        )?;
+        let status =
+            run_command_with_timeout(&mut cmd, timeout, MAX_SUBPROCESS_STDOUT_BYTES, "pdftoppm")?;
 
         let png_path = dir.path().join("page.png");
         if !status.status.success() {
@@ -334,7 +398,7 @@ impl PopplerRenderer {
                 .arg(&fallback_prefix);
             let fb_out = run_command_with_timeout(
                 &mut fb_cmd,
-                PDFTOPPM_TIMEOUT,
+                timeout,
                 MAX_SUBPROCESS_STDOUT_BYTES,
                 "pdftoppm",
             )?;
@@ -365,7 +429,7 @@ impl PopplerRenderer {
         Ok(img)
     }
 
-    fn query_page_dims_pt(&self, pdf_path: &Path, page_num: u32) -> Result<(f32, f32), AppError> {
+    fn query_page_info(&self, pdf_path: &Path, page_num: u32) -> Result<(f32, f32, i32), AppError> {
         let mut cmd = Command::new(&self.pdfinfo_bin);
         cmd.args([
             "-f",
@@ -377,7 +441,7 @@ impl PopplerRenderer {
         .arg(pdf_path);
         let out = run_command_with_timeout(
             &mut cmd,
-            PDF_TOOL_TIMEOUT,
+            pdfinfo_timeout(),
             MAX_SUBPROCESS_STDOUT_BYTES,
             "pdfinfo",
         )?;
@@ -391,7 +455,7 @@ impl PopplerRenderer {
         }
 
         let stdout = String::from_utf8_lossy(&out.stdout);
-        parse_page_dims_from_pdfinfo(&stdout).ok_or_else(|| {
+        parse_page_info_from_pdfinfo(&stdout).ok_or_else(|| {
             AppError::InvalidPdf(format!(
                 "could not determine page dimensions for page {page_num} from pdfinfo"
             ))
@@ -406,8 +470,8 @@ impl PdfRenderer for PopplerRenderer {
         page_num: u32,
         purpose: RenderPurpose,
     ) -> Result<DynamicImage, AppError> {
-        let (w_pt, h_pt) = self.query_page_dims_pt(pdf_path, page_num)?;
-        self.render_page_with_dims(pdf_path, page_num, w_pt, h_pt, purpose)
+        let (w_pt, h_pt, rot_deg) = self.query_page_info(pdf_path, page_num)?;
+        self.render_page_with_dims_and_rot(pdf_path, page_num, w_pt, h_pt, rot_deg, purpose)
     }
 
     fn render_region_image(
@@ -422,7 +486,7 @@ impl PdfRenderer for PopplerRenderer {
                 "page_num is 1-based and must be >= 1".into(),
             ));
         }
-        let (w_pt, h_pt) = self.query_page_dims_pt(pdf_path, page_num)?;
+        let (w_pt, h_pt, _) = self.query_page_info(pdf_path, page_num)?;
         let safe_dpi = dpi.clamp(72.0, 450.0);
         let full_w = ((w_pt / 72.0) * safe_dpi).round().max(1.0) as u64;
         let full_h = ((h_pt / 72.0) * safe_dpi).round().max(1.0) as u64;
@@ -465,7 +529,7 @@ impl PdfRenderer for PopplerRenderer {
         .arg(&out_prefix);
         let output = run_command_with_timeout(
             &mut cmd,
-            PDFTOPPM_TIMEOUT,
+            render_timeout_for_dpi(eff_dpi.round() as u32),
             MAX_SUBPROCESS_STDOUT_BYTES,
             "pdftoppm region",
         )?;
@@ -715,9 +779,86 @@ pub(crate) fn encode_webp_lossless(img: &DynamicImage) -> Result<Vec<u8>, AppErr
     Ok(cursor.into_inner())
 }
 
-/// Extract upright displayed `(width_pt, height_pt)` from `pdfinfo -box` output,
+/// Illumination-normalized blank-page detector operating on the inner 86% crop so dark
+/// scanner borders, aged/yellowed paper, and smooth creases do not defeat blank detection.
+pub fn is_image_visually_blank(img: &DynamicImage) -> bool {
+    let gray = img.to_luma8();
+    let (w, h) = gray.dimensions();
+    if w < 16 || h < 16 {
+        return true;
+    }
+
+    let x0 = (w as f32 * 0.07) as u32;
+    let x1 = ((w as f32 * 0.93) as u32).max(x0 + 1).min(w);
+    let y0 = (h as f32 * 0.07) as u32;
+    let y1 = ((h as f32 * 0.93) as u32).max(y0 + 1).min(h);
+    let iw = (x1 - x0).max(1);
+    let ih = (y1 - y0).max(1);
+    let step = (iw.min(ih) / 300).max(1);
+
+    // Compute per-cell 85th-percentile paper baseline on an 8x8 illumination grid.
+    const GRID: u32 = 8;
+    let mut cell_paper = [255i32; (GRID * GRID) as usize];
+    for gy in 0..GRID {
+        let cy0 = y0 + (ih * gy) / GRID;
+        let cy1 = (y0 + (ih * (gy + 1)) / GRID).max(cy0 + 1).min(y1);
+        for gx in 0..GRID {
+            let cx0 = x0 + (iw * gx) / GRID;
+            let cx1 = (x0 + (iw * (gx + 1)) / GRID).max(cx0 + 1).min(x1);
+            let mut hist = [0u32; 256];
+            let mut cnt = 0u32;
+            let mut y = cy0;
+            while y < cy1 {
+                let mut x = cx0;
+                while x < cx1 {
+                    hist[gray.get_pixel(x, y)[0] as usize] += 1;
+                    cnt += 1;
+                    x += step;
+                }
+                y += step;
+            }
+            if cnt == 0 {
+                continue;
+            }
+            let target = ((cnt as f32 * 0.85) as u32).min(cnt.saturating_sub(1));
+            let mut cum = 0u32;
+            for (lum, &c) in hist.iter().enumerate() {
+                cum += c;
+                if cum > target {
+                    cell_paper[(gy * GRID + gx) as usize] = lum as i32;
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut ink = 0u64;
+    let mut total = 0u64;
+    let mut y = y0;
+    while y < y1 {
+        let gy = (((y - y0) * GRID) / ih).min(GRID - 1);
+        let mut x = x0;
+        while x < x1 {
+            let gx = (((x - x0) * GRID) / iw).min(GRID - 1);
+            let paper = cell_paper[(gy * GRID + gx) as usize];
+            let lum = gray.get_pixel(x, y)[0] as i32;
+            if paper - lum > 32 {
+                ink += 1;
+            }
+            total += 1;
+            x += step;
+        }
+        y += step;
+    }
+    if total == 0 {
+        return true;
+    }
+    (ink as f32 / total as f32) < 0.0015
+}
+
+/// Extract upright displayed `(width_pt, height_pt, rot_deg)` from `pdfinfo -box` output,
 /// honoring CropBox and `/Rotate` (`Page rot`).
-pub(crate) fn parse_page_dims_from_pdfinfo(stdout: &str) -> Option<(f32, f32)> {
+pub(crate) fn parse_page_info_from_pdfinfo(stdout: &str) -> Option<(f32, f32, i32)> {
     let mut rot_deg = 0i32;
     let mut crop_box: Option<[f32; 4]> = None;
     let mut media_box: Option<[f32; 4]> = None;
@@ -758,11 +899,11 @@ pub(crate) fn parse_page_dims_from_pdfinfo(stdout: &str) -> Option<(f32, f32)> {
             std::mem::swap(&mut w, &mut h);
         }
         if w > 1.0 && h > 1.0 {
-            return Some((w, h));
+            return Some((w, h, rot_deg));
         }
     }
 
-    page_size
+    page_size.map(|(w, h)| (w, h, rot_deg))
 }
 
 fn parse_pdfinfo_box(s: &str) -> Option<[f32; 4]> {

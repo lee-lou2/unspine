@@ -298,12 +298,28 @@ impl Default for ServerConfig {
     }
 }
 
+fn default_render_timeout_secs() -> u64 {
+    60
+}
+fn default_pdftotext_timeout_secs() -> u64 {
+    20
+}
+fn default_pdfinfo_timeout_secs() -> u64 {
+    15
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub preset: Preset,
     pub hitl_mode: HitlMode,
     pub max_cost_usd: f64,
     pub cache_dir: String,
+    #[serde(default = "default_render_timeout_secs")]
+    pub render_timeout_secs: u64,
+    #[serde(default = "default_pdftotext_timeout_secs")]
+    pub pdftotext_timeout_secs: u64,
+    #[serde(default = "default_pdfinfo_timeout_secs")]
+    pub pdfinfo_timeout_secs: u64,
     pub vision: VisionConfig,
     pub decisions: DecisionsConfig,
     pub supervisor: Option<VisionConfig>,
@@ -318,6 +334,9 @@ impl Default for AppConfig {
             hitl_mode: HitlMode::AskOnUncertain,
             max_cost_usd: default_max_cost_usd_cap(),
             cache_dir: default_cache_dir(),
+            render_timeout_secs: default_render_timeout_secs(),
+            pdftotext_timeout_secs: default_pdftotext_timeout_secs(),
+            pdfinfo_timeout_secs: default_pdfinfo_timeout_secs(),
             vision: VisionConfig::default(),
             decisions: DecisionsConfig::default(),
             supervisor: None,
@@ -463,6 +482,21 @@ impl AppConfig {
             && !v.trim().is_empty()
         {
             self.cache_dir = v;
+        }
+        if let Ok(v) = std::env::var("UNSPINE_RENDER_TIMEOUT_SECS")
+            && let Ok(n) = v.parse::<u64>()
+        {
+            self.render_timeout_secs = n.max(1);
+        }
+        if let Ok(v) = std::env::var("UNSPINE_PDFTOTEXT_TIMEOUT_SECS")
+            && let Ok(n) = v.parse::<u64>()
+        {
+            self.pdftotext_timeout_secs = n.max(1);
+        }
+        if let Ok(v) = std::env::var("UNSPINE_PDFINFO_TIMEOUT_SECS")
+            && let Ok(n) = v.parse::<u64>()
+        {
+            self.pdfinfo_timeout_secs = n.max(1);
         }
         if let Ok(v) = std::env::var("UNSPINE_DATA_DIR")
             && !v.trim().is_empty()
@@ -725,6 +759,9 @@ mod tests {
         let keys = [
             "UNSPINE_VISION_TIMEOUT_SECS",
             "UNSPINE_DECISIONS_TIMEOUT_SECS",
+            "UNSPINE_RENDER_TIMEOUT_SECS",
+            "UNSPINE_PDFTOTEXT_TIMEOUT_SECS",
+            "UNSPINE_PDFINFO_TIMEOUT_SECS",
             "UNSPINE_IP_MAX_JOBS_PER_DAY",
             "UNSPINE_MAX_JOBS_PER_IP_PER_DAY",
         ];
@@ -735,13 +772,22 @@ mod tests {
         unsafe {
             std::env::set_var("UNSPINE_VISION_TIMEOUT_SECS", "75");
             std::env::set_var("UNSPINE_DECISIONS_TIMEOUT_SECS", "20");
+            std::env::set_var("UNSPINE_RENDER_TIMEOUT_SECS", "90");
+            std::env::set_var("UNSPINE_PDFTOTEXT_TIMEOUT_SECS", "35");
+            std::env::set_var("UNSPINE_PDFINFO_TIMEOUT_SECS", "25");
             std::env::remove_var("UNSPINE_IP_MAX_JOBS_PER_DAY");
             std::env::set_var("UNSPINE_MAX_JOBS_PER_IP_PER_DAY", "7");
         }
         let mut cfg = AppConfig::default();
+        assert_eq!(cfg.render_timeout_secs, 60);
+        assert_eq!(cfg.pdftotext_timeout_secs, 20);
+        assert_eq!(cfg.pdfinfo_timeout_secs, 15);
         cfg.apply_env();
         assert_eq!(cfg.vision.timeout_secs, 75);
         assert_eq!(cfg.decisions.timeout_secs, 20);
+        assert_eq!(cfg.render_timeout_secs, 90);
+        assert_eq!(cfg.pdftotext_timeout_secs, 35);
+        assert_eq!(cfg.pdfinfo_timeout_secs, 25);
         assert_eq!(cfg.server.ip_max_jobs_per_day, 7);
 
         // Primary env var takes precedence over fallback alias.

@@ -784,9 +784,16 @@ fn build_content_opf(
         ));
     }
 
-    let ppd = match ir.metadata.writing_direction {
-        WritingDirection::RtlHorizontal | WritingDirection::VerticalRl => "rtl",
-        WritingDirection::LtrHorizontal => "ltr",
+    let is_rtl_lang =
+        lang.eq_ignore_ascii_case("ar") || lang.to_ascii_lowercase().starts_with("ar-");
+    let ppd = if is_rtl_lang
+        || matches!(
+            ir.metadata.writing_direction,
+            WritingDirection::RtlHorizontal | WritingDirection::VerticalRl
+        ) {
+        "rtl"
+    } else {
+        "ltr"
     };
     let toc_attr = if emit_ncx { " toc=\"ncx\"" } else { "" };
     let mut spine = String::with_capacity(512);
@@ -812,6 +819,43 @@ fn build_content_opf(
          </package>\n",
         lang_esc = escape_xml_attr(lang),
     )
+}
+
+fn has_leading_numbering(s: &str) -> bool {
+    let t = s.trim_start();
+    t.starts_with(|c: char| c.is_ascii_digit())
+        || t.starts_with('第')
+        || t.to_ascii_lowercase().starts_with("ch")
+}
+
+fn is_valid_toc_subheading(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() {
+        return false;
+    }
+    let char_len = s.chars().count();
+    if char_len > 120 {
+        return false;
+    }
+    // Reject pure numbers/punctuation (require at least one non-digit alphanumeric letter/ideograph).
+    if !s
+        .chars()
+        .any(|c| c.is_alphanumeric() && !c.is_ascii_digit())
+    {
+        return false;
+    }
+    // Reject sentence-like lines ending in terminal punctuation.
+    if s.ends_with(['.', '。', '?', '!', '？', '！']) {
+        return false;
+    }
+    // Reject table-header-like fragments (`<= 3` chars without chapter numbering, or pipe/tab rows).
+    if s.contains(" | ") || s.chars().filter(|&c| c == '|' || c == '\t').count() >= 2 {
+        return false;
+    }
+    if char_len <= 3 && !has_leading_numbering(s) {
+        return false;
+    }
+    true
 }
 
 fn norm_toc_title(s: &str) -> String {
@@ -876,19 +920,27 @@ fn build_nav_xhtml(
             escape_xml_text(label),
         ));
         let mut seen_sub: BTreeSet<String> = BTreeSet::new();
+        let mut last_sub_norm: Option<String> = None;
         let sub_headings: Vec<&TocHeading> = ch
             .rendered
             .headings
             .iter()
             .filter(|h| {
-                if h.level < 2 || h.level > max_sub_level || h.title.is_empty() {
+                if h.level < 2 || h.level > max_sub_level || !is_valid_toc_subheading(&h.title) {
                     return false;
                 }
                 let nh = norm_toc_title(&h.title);
                 if nh.is_empty() || nh == norm_parent {
                     return false;
                 }
-                seen_sub.insert(nh)
+                if last_sub_norm.as_deref() == Some(nh.as_str()) {
+                    return false;
+                }
+                let inserted = seen_sub.insert(nh.clone());
+                if inserted {
+                    last_sub_norm = Some(nh);
+                }
+                inserted
             })
             .collect();
         if !sub_headings.is_empty() {

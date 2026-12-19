@@ -250,9 +250,13 @@ pub(crate) fn render_chapter_internal(
         render_footnotes_section(&mut ctx, &all_notes, &mut body);
     }
 
-    let html_dir = match dir {
-        WritingDirection::RtlHorizontal => " dir=\"rtl\"",
-        WritingDirection::LtrHorizontal | WritingDirection::VerticalRl => "",
+    let is_arabic = lang.eq_ignore_ascii_case("ar") || lang.to_ascii_lowercase().starts_with("ar-");
+    let html_dir = if dir == WritingDirection::RtlHorizontal
+        || (dir != WritingDirection::VerticalRl && is_arabic)
+    {
+        " dir=\"rtl\""
+    } else {
+        ""
     };
     let html_class = if dir == WritingDirection::VerticalRl {
         " class=\"vertical-rl\""
@@ -481,6 +485,7 @@ fn render_block(ctx: &mut RenderCtx<'_>, block: &Block, out: &mut String, inside
         Block::Equation {
             id,
             latex,
+            label,
             fallback_asset_id,
             source_page,
         } => {
@@ -488,6 +493,7 @@ fn render_block(ctx: &mut RenderCtx<'_>, block: &Block, out: &mut String, inside
                 ctx,
                 id,
                 latex,
+                label.as_deref(),
                 fallback_asset_id.as_deref(),
                 *source_page,
                 out,
@@ -740,10 +746,12 @@ fn render_figure(
     out.push_str("</figure>\n");
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_equation(
     ctx: &mut RenderCtx<'_>,
     id: &str,
     latex: &str,
+    label: Option<&str>,
     fallback_asset_id: Option<&str>,
     source_page: u32,
     out: &mut String,
@@ -751,6 +759,16 @@ fn render_equation(
     let dom_id = ctx.alloc_id(id, "eq");
     let pattrs = ctx.preview_attrs(source_page, id);
     let clean_latex = normalize_text_for_epub(latex);
+    let label_html = label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|l| {
+            format!(
+                " <span class=\"eq-label\">{}</span>",
+                escape_xml_text(&normalize_text_for_epub(l))
+            )
+        })
+        .unwrap_or_default();
 
     // Kindle-safe and universal: prefer verified cropped raster asset over unverified MathML.
     // Never emit raw `<menclose>` or unvalidated XML fragments.
@@ -770,13 +788,13 @@ fn render_equation(
             _ => "eq-img dark-invert",
         };
         out.push_str(&format!(
-            "<div id=\"{dom_id}\" class=\"equation\"{pattrs}><img class=\"{cls}\" src=\"{}\" alt=\"{}\"/></div>\n",
+            "<div id=\"{dom_id}\" class=\"equation\"{pattrs}><img class=\"{cls}\" src=\"{}\" alt=\"{}\"/>{label_html}</div>\n",
             escape_xml_attr(&src),
             escape_xml_attr(alt_text),
         ));
     } else {
         out.push_str(&format!(
-            "<div id=\"{dom_id}\" class=\"equation\"{pattrs}><span class=\"math-fallback\">{}</span></div>\n",
+            "<div id=\"{dom_id}\" class=\"equation\"{pattrs}><span class=\"math-fallback\">{}</span>{label_html}</div>\n",
             escape_xml_text(&clean_latex),
         ));
     }

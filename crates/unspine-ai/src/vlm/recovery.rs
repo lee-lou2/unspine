@@ -18,7 +18,10 @@ use unspine_core::{
 };
 
 use super::client::{VlmPageRequest, VlmProvider};
-use super::schema::{lower_to_page_draft_with_origin_and_dir, stitch_tile_transcriptions};
+use super::schema::{
+    lower_to_page_draft_with_origin_and_dir, reconcile_special_cjk_from_anchor,
+    stitch_tile_transcriptions,
+};
 use super::som::{
     DEFAULT_VLM_MAX_LONG_EDGE, MAX_VLM_JPEG_BYTES, draw_som_overlay, encode_clean_page_jpeg,
     project_regions_to_tile, requires_slot_accounting, split_page_tiles,
@@ -85,6 +88,7 @@ pub async fn transcribe_with_recovery(
     let within_budget = |spent: f64| ctx.max_cost_usd <= 0.0 || spent < ctx.max_cost_usd;
 
     // Attempt 0 — Primary VLM call
+    let attempt0_max_tokens = ctx.primary_cfg.max_tokens.max(6144);
     let req0 = VlmPageRequest {
         page_num: input.page_num,
         image_jpeg: som_jpeg.clone(),
@@ -99,13 +103,14 @@ pub async fn transcribe_with_recovery(
         writing_dir: input.plan.writing_direction,
         prev_tail: input.prev_tail.clone(),
         open_thead_hint: input.open_thead_hint.clone(),
-        max_tokens: ctx.primary_cfg.max_tokens.max(1024),
+        max_tokens: attempt0_max_tokens,
         reasoning_effort: ctx.primary_cfg.reasoning_effort.clone(),
         temperature: 0.0,
         tile_label: None,
         is_supervisor: false,
     };
 
+    let mut upstream_down = false;
     match ctx.primary.transcribe_page(req0).await {
         Ok(outcome) => {
             running_spent += outcome.cost.estimated_usd;
@@ -120,7 +125,13 @@ pub async fn transcribe_with_recovery(
                 &input.plan.regions,
                 input.asset_map,
             ) {
-                Ok(draft) => {
+                Ok(mut draft) => {
+                    if anchor_available {
+                        reconcile_special_cjk_from_anchor(
+                            &mut draft,
+                            &input.signals.sanitized_text,
+                        );
+                    }
                     attempts.push("attempt0:ok".into());
                     return Ok(RecoveryOutput {
                         draft,
@@ -133,13 +144,22 @@ pub async fn transcribe_with_recovery(
             }
         }
         Err(e) if is_fatal_auth_or_quota(&e) => return Err(e),
-        Err(e) => attempts.push(format!("attempt0:err({e})")),
+        Err(e) => {
+            if is_upstream_unavailable(&e) {
+                upstream_down = true;
+                attempts.push(format!(
+                    "attempt0:err({e});short_circuit=upstream_unavailable"
+                ));
+            } else {
+                attempts.push(format!("attempt0:err({e})"));
+            }
+        }
     }
 
     let mut budget_hit = !within_budget(running_spent);
 
     // Rung 1 — Budget bump + reasoning_effort stepped down to "low" + Anchored -> ImageOnly flip
-    if !budget_hit {
+    if !budget_hit && !upstream_down {
         let ceiling = ctx
             .primary_cfg
             .max_tokens_ceiling
@@ -149,7 +169,7 @@ pub async fn transcribe_with_recovery(
             .primary_cfg
             .max_tokens
             .saturating_mul(2)
-            .max(12_288)
+            .max(14_336)
             .min(ceiling);
         let stepped_effort = if ctx.primary_cfg.reasoning_effort.is_some() {
             Some("low".to_string())
@@ -193,7 +213,13 @@ pub async fn transcribe_with_recovery(
                     &input.plan.regions,
                     input.asset_map,
                 ) {
-                    Ok(draft) => {
+                    Ok(mut draft) => {
+                        if anchor_available {
+                            reconcile_special_cjk_from_anchor(
+                                &mut draft,
+                                &input.signals.sanitized_text,
+                            );
+                        }
                         attempts.push(format!("rung1:ok(max_tokens={bumped_tokens})"));
                         return Ok(RecoveryOutput {
                             draft,
@@ -206,13 +232,20 @@ pub async fn transcribe_with_recovery(
                 }
             }
             Err(e) if is_fatal_auth_or_quota(&e) => return Err(e),
-            Err(e) => attempts.push(format!("rung1:err({e})")),
+            Err(e) => {
+                if is_upstream_unavailable(&e) {
+                    upstream_down = true;
+                    attempts.push(format!("rung1:err({e});short_circuit=upstream_unavailable"));
+                } else {
+                    attempts.push(format!("rung1:err({e})"));
+                }
+            }
         }
         budget_hit = !within_budget(running_spent);
     }
 
     // Rung 2 — Spatial Split & Stitch (2 overlapping 55%/55% tiles)
-    if !budget_hit {
+    if !budget_hit && !upstream_down {
         let two_col = matches!(input.plan.column_layout, ColumnLayout::TwoColumn);
         let (tile_a_img, tile_b_img) = split_page_tiles(input.page_img, two_col);
         let slots_a = project_regions_to_tile(&input.plan.regions, two_col, false);
@@ -295,7 +328,13 @@ pub async fn transcribe_with_recovery(
                             &input.plan.regions,
                             input.asset_map,
                         ) {
-                            Ok(draft) => {
+                            Ok(mut draft) => {
+                                if anchor_available {
+                                    reconcile_special_cjk_from_anchor(
+                                        &mut draft,
+                                        &input.signals.sanitized_text,
+                                    );
+                                }
                                 attempts.push(format!("rung2:ok(two_col={two_col})"));
                                 return Ok(RecoveryOutput {
                                     draft,
@@ -307,16 +346,29 @@ pub async fn transcribe_with_recovery(
                             Err(e) => attempts.push(format!("rung2:lower_err({e})")),
                         }
                     }
-                    Err(e) => attempts.push(format!("rung2_b:err({e})")),
+                    Err(e) => {
+                        if is_upstream_unavailable(&e) {
+                            upstream_down = true;
+                        }
+                        attempts.push(format!("rung2_b:err({e})"));
+                    }
                 }
             }
-            Err(e) => attempts.push(format!("rung2_a:err({e})")),
+            Err(e) => {
+                if is_upstream_unavailable(&e) {
+                    upstream_down = true;
+                }
+                attempts.push(format!("rung2_a:err({e})"));
+            }
         }
         budget_hit = !within_budget(running_spent);
     }
 
-    // Rung 3a — Optional Supervisor VLM (strictly if configured and under budget cap)
-    if !budget_hit && let (Some(sup), Some(sup_cfg)) = (ctx.supervisor, ctx.supervisor_cfg) {
+    // Rung 3a — Optional Supervisor VLM (strictly if configured, upstream healthy, and under budget cap)
+    if !budget_hit
+        && !upstream_down
+        && let (Some(sup), Some(sup_cfg)) = (ctx.supervisor, ctx.supervisor_cfg)
+    {
         let req_sup = VlmPageRequest {
             page_num: input.page_num,
             image_jpeg: som_jpeg,
@@ -425,6 +477,24 @@ fn is_fatal_auth_or_quota(err: &AppError) -> bool {
             ..
         }
     )
+}
+
+fn is_upstream_unavailable(err: &AppError) -> bool {
+    match err {
+        AppError::RateLimited { status: 503, .. } => true,
+        AppError::Transient(msg) => {
+            let m = msg.to_ascii_lowercase();
+            m.contains("timed out")
+                || m.contains("timeout")
+                || m.contains("http 503")
+                || m.contains("status 503")
+                || m.contains("503 service unavailable")
+                || m.contains("connection refused")
+                || m.contains("error sending request")
+                || m.contains("connect")
+        }
+        _ => false,
+    }
 }
 
 fn build_native_fallback_draft(

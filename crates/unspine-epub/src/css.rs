@@ -317,6 +317,13 @@ div.equation img.eq-img {
   height: auto;
 }
 
+div.equation span.eq-label {
+  margin-inline-start: 0.75em;
+  font-size: 0.92em;
+  opacity: 0.85;
+  white-space: nowrap;
+}
+
 .math-fallback {
   font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   font-size: 0.9em;

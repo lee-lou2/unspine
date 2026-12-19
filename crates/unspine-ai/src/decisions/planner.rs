@@ -530,13 +530,10 @@ fn synthesize_plan(
         )
     });
 
-    let has_visual_content = !signals.images.is_empty()
-        || !signals.vectors.is_empty()
-        || signals.image_coverage_pct > 0.5;
     let is_broken_cmap = matches!(h.verdict, Some(CmapVerdict::BrokenCMap));
     let route = if (layout_type == "blank"
         || (signals.is_blank && h.char_count == 0 && signals.images.is_empty()))
-        && (!is_broken_cmap || (signals.is_blank && !has_visual_content))
+        && (!is_broken_cmap || signals.is_blank)
     {
         PageRoute::SkipBlank
     } else if has_readable_text_p < 0.35
@@ -1441,6 +1438,16 @@ mod tests {
         );
         let plan_t3 = synthesize_plan(&type3, &ans_blank, caps, Preset::Balanced);
         assert_eq!(plan_t3.route, PageRoute::VlmImageOnly);
+
+        // Type3 BrokenCMap with empty images/vectors must STILL never SkipBlank when !is_blank.
+        let mut type3_empty_vecs = clean_signals(4);
+        type3_empty_vecs.spans.clear();
+        type3_empty_vecs.sanitized_text.clear();
+        type3_empty_vecs.text_health.char_count = 0;
+        type3_empty_vecs.is_blank = false;
+        type3_empty_vecs.text_health.verdict = Some(CmapVerdict::BrokenCMap);
+        let plan_t3_empty = synthesize_plan(&type3_empty_vecs, &ans_blank, caps, Preset::Balanced);
+        assert_eq!(plan_t3_empty.route, PageRoute::VlmImageOnly);
 
         // Genuinely blank BrokenCMap page with zero visual content may still SkipBlank.
         let mut blank_broken = clean_signals(3);

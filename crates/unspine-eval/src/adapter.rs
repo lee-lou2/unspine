@@ -923,12 +923,18 @@ fn walk_html_children(el: ElementRef<'_>, ctx: &mut EpubExtractCtx, in_footnote:
                 });
             }
             "figure" => {
+                let is_table_wrap = child_ref
+                    .value()
+                    .attr("class")
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .any(|c| c == "table-wrap");
                 let caption = scraper::Selector::parse("figcaption")
                     .ok()
                     .and_then(|sel| child_ref.select(&sel).next())
                     .map(|cap| extract_clean_text_and_meta(cap, ctx, false, true))
                     .filter(|s| !s.trim().is_empty());
-                if let Ok(img_sel) = scraper::Selector::parse("img") {
+                if !is_table_wrap && let Ok(img_sel) = scraper::Selector::parse("img") {
                     for img in child_ref.select(&img_sel) {
                         record_html_img(img, caption.clone(), ctx);
                     }

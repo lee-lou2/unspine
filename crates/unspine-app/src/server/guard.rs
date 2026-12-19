@@ -173,17 +173,12 @@ impl AdmissionGuard {
         }
     }
 
-    /// Check daily budget, global concurrency, per-IP concurrency, and per-IP daily quota.
-    /// Does not reserve job IDs yet; call `register_active_job` immediately when spawning.
-    pub async fn check_admission(
-        &self,
+    fn check_admission_locked(
+        st: &GuardState,
         cfg: &ServerConfig,
         client_ip: &str,
         requested_jobs: usize,
     ) -> Result<(), AppError> {
-        let mut st = self.state.lock().await;
-        self.rollover_if_needed(&mut st);
-
         if cfg.daily_budget_usd > 0.0
             && st.daily_spent_usd + st.daily_reserved_usd >= cfg.daily_budget_usd
         {
@@ -242,6 +237,68 @@ impl AdmissionGuard {
         Ok(())
     }
 
+    /// Check daily budget, global concurrency, per-IP concurrency, and per-IP daily quota.
+    /// Does not reserve job IDs yet; prefer `try_admit_jobs` for race-free admission.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub async fn check_admission(
+        &self,
+        cfg: &ServerConfig,
+        client_ip: &str,
+        requested_jobs: usize,
+    ) -> Result<(), AppError> {
+        let mut st = self.state.lock().await;
+        self.rollover_if_needed(&mut st);
+        Self::check_admission_locked(&st, cfg, client_ip, requested_jobs)
+    }
+
+    /// Atomically verify admission limits and register all `job_ids` under one mutex lock
+    /// so simultaneous uploads cannot exceed concurrency or daily limits (no TOCTOU race).
+    pub async fn try_admit_jobs(
+        &self,
+        cfg: &ServerConfig,
+        client_ip: &str,
+        job_ids: &[String],
+    ) -> Result<(), AppError> {
+        let mut st = self.state.lock().await;
+        self.rollover_if_needed(&mut st);
+        Self::check_admission_locked(&st, cfg, client_ip, job_ids.len())?;
+        for job_id in job_ids {
+            st.active_by_job
+                .insert(job_id.clone(), client_ip.to_string());
+            st.active_by_ip
+                .entry(client_ip.to_string())
+                .or_default()
+                .insert(job_id.clone());
+            *st.ip_daily_jobs.entry(client_ip.to_string()).or_insert(0) += 1;
+        }
+        self.persist_locked(&st);
+        Ok(())
+    }
+
+    /// Roll back admitted slots and daily counts when job creation fails after `try_admit_jobs`.
+    pub async fn rollback_admitted_jobs(&self, job_ids: &[String]) {
+        let mut st = self.state.lock().await;
+        let mut changed = false;
+        for job_id in job_ids {
+            if let Some(ip) = st.active_by_job.remove(job_id) {
+                if let Some(set) = st.active_by_ip.get_mut(&ip) {
+                    set.remove(job_id);
+                    if set.is_empty() {
+                        st.active_by_ip.remove(&ip);
+                    }
+                }
+                if let Some(cnt) = st.ip_daily_jobs.get_mut(&ip) {
+                    *cnt = cnt.saturating_sub(1);
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            self.persist_locked(&st);
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn register_active_job(&self, job_id: &str, client_ip: &str) {
         let mut st = self.state.lock().await;
         self.rollover_if_needed(&mut st);
@@ -447,6 +504,52 @@ mod tests {
         assert!(guard.try_reserve_budget(0.001, 0.0005).await);
         assert_eq!(format_usd(0.001), "$0.0010");
         assert_eq!(format_usd(10.0), "$10.00");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn try_admit_jobs_is_atomic_under_concurrency() {
+        use std::sync::Arc;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "unspine_admit_race_{}",
+            ulid::Ulid::generate().to_string().to_ascii_lowercase()
+        ));
+        let guard = Arc::new(AdmissionGuard::new(&tmp));
+        let cfg = ServerConfig {
+            max_concurrent_jobs: 2,
+            ip_max_concurrent_jobs: 2,
+            ip_max_jobs_per_day: 5,
+            ..ServerConfig::default()
+        };
+
+        let mut handles = Vec::new();
+        for i in 0..8usize {
+            let g = Arc::clone(&guard);
+            let c = cfg.clone();
+            handles.push(tokio::spawn(async move {
+                g.try_admit_jobs(&c, "127.0.0.1", &[format!("job_{i}")])
+                    .await
+            }));
+        }
+        let mut ok_count = 0usize;
+        let mut err_count = 0usize;
+        for h in handles {
+            match h.await.expect("join") {
+                Ok(()) => ok_count += 1,
+                Err(_) => err_count += 1,
+            }
+        }
+        assert_eq!(ok_count, 2, "strictly 2 concurrent jobs must be admitted");
+        assert_eq!(err_count, 6);
+        let (_, active) = guard.status_snapshot().await;
+        assert_eq!(active, 2);
+
+        // Rollback frees slot and restores daily count.
+        guard.rollback_admitted_jobs(&["job_0".to_string()]).await;
+        let (_, active_after) = guard.status_snapshot().await;
+        assert_eq!(active_after, 1);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
