@@ -1,0 +1,140 @@
+//! Frozen interface between the conversion pipeline (`pipeline.rs`) and Axum Web Studio (`server/`).
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
+use unspine_core::{
+    AppConfig, AppError, BatchSnapshot, DecisionsProviderKind, HitlMode, JobEvent, JobSnapshot,
+    NormBox, Preset, ReaderProfile, ReviewAction, ReviewItem, SafeConfigView, VerifyReport,
+};
+
+#[derive(Debug, Clone)]
+pub struct UploadedPdf {
+    pub filename: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigPatch {
+    pub preset: Option<Preset>,
+    pub hitl_mode: Option<HitlMode>,
+    pub max_cost_usd: Option<f64>,
+    pub vision_base_url: Option<String>,
+    pub vision_model: Option<String>,
+    pub vision_api_key: Option<String>,
+    pub vision_reasoning_effort: Option<String>,
+    pub vision_max_tokens: Option<u32>,
+    pub vision_concurrency: Option<usize>,
+    pub decisions_provider: Option<DecisionsProviderKind>,
+    pub decisions_base_url: Option<String>,
+    pub decisions_model: Option<String>,
+    pub decisions_api_key: Option<String>,
+    pub reader_profile: Option<ReaderProfile>,
+    pub horizontalize_vertical: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectionTestResult {
+    pub vision_ok: bool,
+    pub vision_detail: String,
+    pub vision_ms: u64,
+    pub decisions_ok: bool,
+    pub decisions_detail: String,
+    pub decisions_ms: u64,
+    pub decisions_supports_boxes: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChapterSummary {
+    pub id: String,
+    pub title: String,
+    pub start_page: u32,
+    pub end_page: u32,
+    pub writing_direction: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolveReviewOutcome {
+    pub review: ReviewItem,
+    pub auto_resolved_ids: Vec<String>,
+    pub updated_chapter_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SampleInfo {
+    pub id: String,
+    pub title: String,
+    pub language: String,
+    pub description: String,
+    pub pages: u32,
+}
+
+#[async_trait]
+pub trait EngineHandle: Send + Sync {
+    async fn submit_files(
+        &self,
+        files: Vec<UploadedPdf>,
+        dry_run: bool,
+    ) -> Result<BatchSnapshot, AppError>;
+
+    async fn list_samples(&self) -> Vec<SampleInfo>;
+
+    async fn submit_sample(&self, sample_id: &str, mode: &str) -> Result<JobSnapshot, AppError>;
+
+    async fn list_jobs(&self) -> Vec<JobSnapshot>;
+
+    async fn get_job(&self, job_id: &str) -> Result<JobSnapshot, AppError>;
+
+    async fn get_job_history(&self, job_id: &str, after_seq: u64) -> Result<Vec<JobEvent>, AppError>;
+
+    fn subscribe_job_events(&self, job_id: &str) -> Option<broadcast::Receiver<JobEvent>>;
+
+    fn subscribe_all_events(&self) -> broadcast::Receiver<JobEvent>;
+
+    async fn pause_job(&self, job_id: &str) -> Result<JobSnapshot, AppError>;
+
+    async fn resume_job(&self, job_id: &str) -> Result<JobSnapshot, AppError>;
+
+    async fn cancel_job(&self, job_id: &str) -> Result<JobSnapshot, AppError>;
+
+    async fn list_reviews(&self, job_id: &str, status_filter: Option<&str>) -> Result<Vec<ReviewItem>, AppError>;
+
+    async fn resolve_review(
+        &self,
+        job_id: &str,
+        review_id: &str,
+        action: ReviewAction,
+    ) -> Result<ResolveReviewOutcome, AppError>;
+
+    async fn get_config(&self) -> SafeConfigView;
+
+    async fn update_config(&self, patch: ConfigPatch) -> Result<SafeConfigView, AppError>;
+
+    async fn test_config(&self) -> ConnectionTestResult;
+
+    async fn get_raw_config(&self) -> AppConfig;
+
+    async fn get_page_image(&self, job_id: &str, page_num: u32, hd: bool) -> Result<(Vec<u8>, &'static str), AppError>;
+
+    async fn get_page_crop(
+        &self,
+        job_id: &str,
+        page_num: u32,
+        bbox: NormBox,
+        halo_px: u32,
+    ) -> Result<(Vec<u8>, &'static str), AppError>;
+
+    async fn get_asset(&self, job_id: &str, asset_id: &str) -> Result<(Vec<u8>, String), AppError>;
+
+    async fn list_chapters(&self, job_id: &str) -> Result<Vec<ChapterSummary>, AppError>;
+
+    async fn render_chapter_html(&self, job_id: &str, chapter_id: &str) -> Result<String, AppError>;
+
+    async fn get_epub_css(&self, job_id: &str) -> Result<String, AppError>;
+
+    async fn get_epub_bytes(&self, job_id: &str) -> Result<(String, Vec<u8>), AppError>;
+
+    async fn get_batch_zip(&self, batch_id: &str) -> Result<Vec<u8>, AppError>;
+
+    async fn get_verify_report(&self, job_id: &str) -> Result<VerifyReport, AppError>;
+}

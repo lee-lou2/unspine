@@ -1,0 +1,14 @@
+/target
+**/*.rs.bk
+.env
+.env.local
+.unspine-cache/
+.unspine-jobs/
+.venv*/
+bench/.venv*/
+bench/results/raw-*
+bench/cache/
+*.epub
+!corpus/**/expected/*.epub
+.DS_Store
+Thumbs.db

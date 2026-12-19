@@ -1,0 +1,34 @@
+# unspine configuration example
+# Precedence: CLI flags > Environment (.env) > unspine.toml > defaults
+
+preset = "balanced"             # fast | balanced | max_accuracy
+hitl_mode = "ask_on_uncertain"  # auto | ask_on_uncertain | always_review_complex
+max_cost_usd = 5.0
+cache_dir = ".unspine-cache"
+
+[vision]
+base_url = "https://api.openai.com/v1"
+model = "gpt-4o-mini"
+api_key_env = "UNSPINE_VISION_API_KEY"
+max_tokens = 6144
+max_tokens_ceiling = 24576
+concurrency = 6
+# reasoning_effort = "low"      # enable for reasoning-capable VLMs
+
+[decisions]
+provider = "liquid"             # liquid | openai | openai_compat | none
+base_url = "https://api.liquid.ai/decisions/v1"
+model = "d1.3-ultra"
+api_key_env = "UNSPINE_DECISIONS_API_KEY"
+concurrency = 8
+
+[epub]
+reader_profile = "universal"    # universal | kindle_friendly | strict_epub3
+writing_mode = "preserve"       # preserve | horizontalize
+photo_codec = "jpeg"            # jpeg (universal EPUB 3.2/3.3) | webp (opt-in EPUB 3.3)
+emit_page_list = true
+emit_ncx = true
+
+[server]
+host = "127.0.0.1"
+port = 8787
