@@ -56,8 +56,8 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 use crate::engine_api::{
-    ChapterSummary, ConfigPatch, ConnectionTestResult, EngineHandle, ResolveReviewOutcome,
-    SampleInfo, UploadedPdf,
+    ChapterSummary, ConfigPatch, ConnectionTestResult, EngineHandle, JobUploadOptions,
+    ResolveReviewOutcome, SampleInfo, UploadedPdf,
 };
 use crate::server::guard::{AdmissionGuard, count_pdf_pages_fast};
 
@@ -1044,7 +1044,7 @@ impl EngineHandle for PipelineEngine {
         files: Vec<UploadedPdf>,
         dry_run: bool,
     ) -> Result<BatchSnapshot, AppError> {
-        self.submit_files_for_client(files, dry_run, "127.0.0.1")
+        self.submit_files_for_client(files, dry_run, "127.0.0.1", JobUploadOptions::default())
             .await
     }
 
@@ -1053,11 +1053,24 @@ impl EngineHandle for PipelineEngine {
         files: Vec<UploadedPdf>,
         dry_run: bool,
         client_ip: &str,
+        options: JobUploadOptions,
     ) -> Result<BatchSnapshot, AppError> {
         if files.is_empty() {
             return Err(AppError::InvalidPdf("no PDF files uploaded".into()));
         }
-        let cfg = self.config.read().await.clone();
+        let mut cfg = self.config.read().await.clone();
+        if let Some(p) = options.preset {
+            cfg.preset = p;
+        }
+        if let Some(h) = options.hitl_mode {
+            cfg.hitl_mode = h;
+        }
+        if let Some(rp) = options.reader_profile {
+            cfg.epub.reader_profile = rp;
+        }
+        if let Some(hv) = options.horizontalize_vertical {
+            cfg.epub.horizontalize_vertical = hv;
+        }
         if cfg.server.max_files_per_upload > 0 && files.len() > cfg.server.max_files_per_upload {
             return Err(AppError::InvalidPdf(format!(
                 "too many files uploaded ({}; maximum {} files per upload)",
@@ -1390,30 +1403,33 @@ impl EngineHandle for PipelineEngine {
 
         let mut auto_resolved_ids = Vec::new();
         let action_kind = action_kind_of(&action);
-        let resolved_item = {
+        let (resolved_item, became_completed) = {
             let mut inner = job.inner.lock().await;
-            let draft = inner
-                .drafts
-                .get_mut(&page_num)
-                .ok_or_else(|| AppError::Other(format!("draft missing for page {page_num}")))?;
-            apply_review_action_to_draft(draft, &item, &action)?;
+            let new_rev = {
+                let draft = inner
+                    .drafts
+                    .get_mut(&page_num)
+                    .ok_or_else(|| AppError::Other(format!("draft missing for page {page_num}")))?;
+                apply_review_action_to_draft(draft, &item, &action)?;
 
-            if let Some(ref asset_id) = new_asset_id {
-                let target_slot = item.region_id.clone();
-                for block in &mut draft.blocks {
-                    if let Block::Figure {
-                        slot_id,
-                        asset_id: fig_asset,
-                        original_bbox,
-                        ..
-                    } = block
-                        && target_slot.as_deref().is_none_or(|t| t == slot_id)
-                    {
-                        *fig_asset = asset_id.clone();
-                        *original_bbox = recrop_bbox;
+                if let Some(ref asset_id) = new_asset_id {
+                    let target_slot = item.region_id.clone();
+                    for block in &mut draft.blocks {
+                        if let Block::Figure {
+                            slot_id,
+                            asset_id: fig_asset,
+                            original_bbox,
+                            ..
+                        } = block
+                            && target_slot.as_deref().is_none_or(|t| t == slot_id)
+                        {
+                            *fig_asset = asset_id.clone();
+                            *original_bbox = recrop_bbox;
+                        }
                     }
                 }
-            }
+                draft.revision
+            };
 
             let now = now_ms();
             let mut updated_item = item.clone();
@@ -1425,6 +1441,17 @@ impl EngineHandle for PipelineEngine {
             inner
                 .reviews
                 .insert(updated_item.review_id.clone(), updated_item.clone());
+
+            // Rebase remaining Pending reviews on the same page to `new_rev` so resolving
+            // one review on a page never deadlocks sibling reviews with 409 stale_revision.
+            for r in inner.reviews.values_mut() {
+                if r.page_num == page_num
+                    && r.review_id != updated_item.review_id
+                    && matches!(r.status, ReviewStatus::Pending)
+                {
+                    r.expected_revision = new_rev;
+                }
+            }
 
             if let ReviewAction::AutoApproveRest {
                 ref auto_rule_key,
@@ -1457,9 +1484,17 @@ impl EngineHandle for PipelineEngine {
             }
 
             inner.snapshot.pending_reviews = count_pending_reviews(&inner.reviews);
+            let mut completed_now = false;
+            if inner.snapshot.pending_reviews == 0
+                && inner.snapshot.status == JobStatus::WaitingReview
+                && inner.epub_bytes.is_some()
+            {
+                inner.snapshot.status = JobStatus::Completed;
+                completed_now = true;
+            }
             inner.snapshot.updated_at_ms = now;
             persist_snapshot_raw(&job.job_dir, &inner.snapshot);
-            updated_item
+            (updated_item, completed_now)
         };
 
         let updated_chapter_id = if job.inner.lock().await.epub_bytes.is_some() {
@@ -1487,6 +1522,24 @@ impl EngineHandle for PipelineEngine {
             },
         )
         .await;
+        if became_completed {
+            let report_opt = {
+                let inner = job.inner.lock().await;
+                inner.report.clone()
+            };
+            if let Some(report) = report_opt {
+                self.emit(
+                    &job,
+                    None,
+                    rev,
+                    JobEventKind::JobCompleted {
+                        epub_url: format!("/api/jobs/{}/epub", job.job_id),
+                        report: Box::new(report),
+                    },
+                )
+                .await;
+            }
+        }
 
         Ok(ResolveReviewOutcome {
             review: resolved_item,
@@ -1507,20 +1560,13 @@ impl EngineHandle for PipelineEngine {
 
     async fn update_config(&self, patch: ConfigPatch) -> Result<SafeConfigView, AppError> {
         let mut cfg = self.config.write().await;
-        if cfg.server.public_mode
-            && (patch.vision_base_url.is_some()
-                || patch.vision_model.is_some()
-                || patch.vision_api_key.is_some()
-                || patch.vision_max_tokens.is_some()
-                || patch.vision_concurrency.is_some()
-                || patch.decisions_provider.is_some()
-                || patch.decisions_base_url.is_some()
-                || patch.decisions_model.is_some()
-                || patch.decisions_api_key.is_some())
-        {
-            return Err(AppError::Config(
-                "provider configuration is locked in public deployment mode".into(),
-            ));
+        if cfg.server.public_mode {
+            return Err(AppError::NonRetryable {
+                status: 403,
+                message:
+                    "Server configuration is read-only in public mode; choose per-upload options instead."
+                        .into(),
+            });
         }
         if let Some(p) = patch.preset {
             cfg.preset = p;
@@ -3898,6 +3944,57 @@ fn strip_repeated_book_hf(draft: &mut PageDraft, frequent_hf: &HashSet<String>) 
     if draft.human_locked || draft.blocks.is_empty() {
         return;
     }
+    // Single-page & multi-page guard: if the exact same short running-rubric banner
+    // (e.g. journal header "조사/감시 보고" printed 2-3x across margins/columns) repeats
+    // >= 2 times on the same page as standalone short blocks, strip it cleanly.
+    let mut intra_page_counts: HashMap<String, usize> = HashMap::new();
+    for blk in &draft.blocks {
+        if let Block::Paragraph { content, .. } | Block::Heading { content, .. } = blk {
+            let txt = content.iter().map(Inline::plain_text).collect::<String>();
+            let trimmed = txt.trim();
+            if !trimmed.is_empty()
+                && trimmed.chars().count() <= 36
+                && !trimmed.contains('\n')
+                && !ends_with_terminal_punct(trimmed)
+            {
+                let key = normalize_hf_key(trimmed);
+                if !key.is_empty() {
+                    *intra_page_counts.entry(key).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    let repeated_banner_keys: HashSet<String> = intra_page_counts
+        .into_iter()
+        .filter_map(|(k, c)| (c >= 2).then_some(k))
+        .collect();
+    if !repeated_banner_keys.is_empty() {
+        let mut kept = Vec::with_capacity(draft.blocks.len());
+        for blk in draft.blocks.drain(..) {
+            let is_banner = match &blk {
+                Block::Paragraph { content, .. } | Block::Heading { content, .. } => {
+                    let txt = content.iter().map(Inline::plain_text).collect::<String>();
+                    let key = normalize_hf_key(txt.trim());
+                    repeated_banner_keys.contains(&key)
+                }
+                _ => false,
+            };
+            if is_banner {
+                draft.dropped_elements.push(DroppedElement {
+                    kind: "running_header".into(),
+                    text_preview: blk.plain_text().chars().take(60).collect(),
+                    reason: "intra-page repeated running banner".into(),
+                    bbox: None,
+                });
+            } else {
+                kept.push(blk);
+            }
+        }
+        draft.blocks = kept;
+    }
+    if draft.blocks.is_empty() {
+        return;
+    }
     if let Some(Block::Paragraph { content, .. }) = draft.blocks.first() {
         let txt = content.iter().map(Inline::plain_text).collect::<String>();
         let trimmed = txt.trim();
@@ -6098,7 +6195,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn public_mode_locks_provider_config_and_enforces_server_cost_cap() {
+    async fn public_mode_redacts_config_and_locks_global_updates() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut cfg = AppConfig::default();
         cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
@@ -6106,11 +6203,54 @@ mod tests {
         cfg.server.max_cost_usd_cap = 1.5;
         cfg.server.public_mode = true;
         cfg.max_cost_usd = 1.5;
+        cfg.vision.base_url = "https://private-gateway.example.internal/v1".into();
+        cfg.vision.model = "acct9/muse-ember-1.1".into();
+        cfg.vision.api_key = Some("sk-secret-key-9999".into());
+        cfg.decisions.base_url = "https://private-decisions.example.internal/v1".into();
+        cfg.decisions.api_key = Some("lq-secret-key-8888".into());
 
         let engine = PipelineEngine::new(cfg).expect("engine");
 
-        // Trying to raise max_cost_usd above server cap fails.
+        // GET /api/config in public mode must redact internal URLs, account prefixes, and key hints.
+        let view = engine.get_config().await;
+        assert!(!view.vision.base_url.contains("example.internal"));
+        assert_eq!(view.vision.model, "muse-ember-1.1");
+        assert!(view.vision.key_configured);
+        assert!(view.vision.key_hint.is_none());
+        assert!(!view.decisions.base_url.contains("example.internal"));
+        assert!(view.decisions.key_hint.is_none());
+
+        // PUT /api/config in public mode rejects ALL global mutations with 403.
         let err = engine
+            .update_config(ConfigPatch {
+                preset: Some(Preset::Fast),
+                hitl_mode: None,
+                max_cost_usd: None,
+                vision_base_url: None,
+                vision_model: None,
+                vision_api_key: None,
+                vision_reasoning_effort: None,
+                vision_max_tokens: None,
+                vision_concurrency: None,
+                decisions_provider: None,
+                decisions_base_url: None,
+                decisions_model: None,
+                decisions_api_key: None,
+                reader_profile: None,
+                horizontalize_vertical: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::NonRetryable { status: 403, .. }));
+
+        // Non-public mode still enforces server max_cost_usd_cap.
+        let mut local_cfg = AppConfig::default();
+        local_cfg.server.data_dir = tmp.path().join("jobs2").to_string_lossy().into_owned();
+        local_cfg.cache_dir = tmp.path().join("cache2").to_string_lossy().into_owned();
+        local_cfg.server.max_cost_usd_cap = 1.5;
+        local_cfg.server.public_mode = false;
+        let local_engine = PipelineEngine::new(local_cfg).expect("local engine");
+        let cap_err = local_engine
             .update_config(ConfigPatch {
                 preset: None,
                 hitl_mode: None,
@@ -6130,54 +6270,109 @@ mod tests {
             })
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("cannot exceed the server cap"));
+        assert!(cap_err.to_string().contains("cannot exceed the server cap"));
+    }
 
-        // Trying to overwrite provider URL in public mode fails.
-        let err = engine
-            .update_config(ConfigPatch {
-                preset: None,
-                hitl_mode: None,
-                max_cost_usd: None,
-                vision_base_url: Some("https://evil.example/v1".into()),
-                vision_model: None,
-                vision_api_key: None,
-                vision_reasoning_effort: None,
-                vision_max_tokens: None,
-                vision_concurrency: None,
-                decisions_provider: None,
-                decisions_base_url: None,
-                decisions_model: None,
-                decisions_api_key: None,
-                reader_profile: None,
-                horizontalize_vertical: None,
-            })
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("locked in public deployment mode"));
+    #[tokio::test]
+    async fn multi_review_same_page_rebases_revision_and_completes_job() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = AppConfig::default();
+        cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
+        cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
+        cfg.decisions.provider = DecisionsProviderKind::None;
 
-        // Lowering max_cost_usd within cap succeeds.
-        let saved = engine
-            .update_config(ConfigPatch {
-                preset: Some(Preset::Fast),
-                hitl_mode: None,
-                max_cost_usd: Some(0.75),
-                vision_base_url: None,
-                vision_model: None,
-                vision_api_key: None,
-                vision_reasoning_effort: None,
-                vision_max_tokens: None,
-                vision_concurrency: None,
-                decisions_provider: None,
-                decisions_base_url: None,
-                decisions_model: None,
-                decisions_api_key: None,
-                reader_profile: None,
-                horizontalize_vertical: None,
-            })
+        let engine = PipelineEngine::new(cfg).expect("engine");
+        let snap = engine
+            .submit_sample("ko-novel-essay", "replay")
             .await
-            .expect("safe patch succeeds");
-        assert!((saved.max_cost_usd - 0.75).abs() < 1e-6);
-        assert!(saved.limits.public_mode);
+            .expect("submit sample");
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        while tokio::time::Instant::now() < deadline {
+            let cur = engine.get_job(&snap.job_id).await.expect("get job");
+            if cur.epub_ready {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        // Inject two pending reviews on page 1 both starting at expected_revision = current_rev.
+        let (rev1_id, rev2_id) = {
+            let job = engine.get_job_arc(&snap.job_id).await.expect("job");
+            let mut inner = job.inner.lock().await;
+            inner.reviews.clear();
+            let cur_rev = inner.drafts.get(&1).map(|d| d.revision).unwrap_or(1);
+            let r1 = ReviewItem {
+                review_id: "rev_p0001_01_t0".into(),
+                job_id: snap.job_id.clone(),
+                phase: ReviewPhase::Page,
+                page_num: 1,
+                affected_pages: vec![1],
+                region_id: None,
+                expected_revision: cur_rev,
+                kind: ReviewKind::Tier0Mismatch,
+                severity: ReviewSeverity::Critical,
+                auto_rule_key: "tier0:mismatch".into(),
+                confidence: Some(0.5),
+                reason_short: "tier0 check".into(),
+                bbox: None,
+                context_bbox: None,
+                proposed_text: None,
+                diff_before: None,
+                diff_after: None,
+                recommended_action: ReviewActionKind::Approve,
+                allowed_actions: vec![ReviewActionKind::Approve],
+                tier_evidence: vec![],
+                status: ReviewStatus::Pending,
+            };
+            let r2 = ReviewItem {
+                review_id: "rev_p0001_02_fig".into(),
+                job_id: snap.job_id.clone(),
+                phase: ReviewPhase::Page,
+                page_num: 1,
+                affected_pages: vec![1],
+                region_id: Some("p0001_fig_01".into()),
+                expected_revision: cur_rev,
+                kind: ReviewKind::FigureCrop,
+                severity: ReviewSeverity::Warn,
+                auto_rule_key: "figure_crop:margin".into(),
+                confidence: Some(0.5),
+                reason_short: "crop check".into(),
+                bbox: Some(NormBox::from([0.1, 0.4, 0.1, 0.9])),
+                context_bbox: Some(NormBox::from([0.05, 0.45, 0.05, 0.95])),
+                proposed_text: None,
+                diff_before: None,
+                diff_after: None,
+                recommended_action: ReviewActionKind::Approve,
+                allowed_actions: vec![ReviewActionKind::Approve, ReviewActionKind::CropOverride],
+                tier_evidence: vec![],
+                status: ReviewStatus::Pending,
+            };
+            inner.reviews.insert(r1.review_id.clone(), r1);
+            inner.reviews.insert(r2.review_id.clone(), r2);
+            inner.snapshot.status = JobStatus::WaitingReview;
+            inner.snapshot.pending_reviews = 2;
+            (
+                "rev_p0001_01_t0".to_string(),
+                "rev_p0001_02_fig".to_string(),
+            )
+        };
+
+        // Resolve #1 -> page revision bumps +1 AND #2 must be rebased automatically (no 409!).
+        engine
+            .resolve_review(&snap.job_id, &rev1_id, ReviewAction::Approve)
+            .await
+            .expect("first review resolves cleanly");
+
+        // Resolve #2 -> succeeds without stale_revision 409, and job transitions to Completed!
+        engine
+            .resolve_review(&snap.job_id, &rev2_id, ReviewAction::Approve)
+            .await
+            .expect("second review on same page resolves cleanly after rebase");
+
+        let final_snap = engine.get_job(&snap.job_id).await.expect("final job");
+        assert_eq!(final_snap.pending_reviews, 0);
+        assert_eq!(final_snap.status, JobStatus::Completed);
     }
 
     #[tokio::test]

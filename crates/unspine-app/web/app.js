@@ -300,6 +300,7 @@ function applyServerLimits(cfg) {
   }
 
   const lockedIds = [
+    "cfgMaxCost",
     "cfgVisionBase",
     "cfgVisionModel",
     "cfgVisionKey",
@@ -310,11 +311,14 @@ function applyServerLimits(cfg) {
     "cfgDecBase",
     "cfgDecModel",
     "cfgDecKey",
+    "testConnBtn",
   ];
   for (const id of lockedIds) {
     const el = $(id);
     if (el) el.disabled = !!limits.public_mode;
   }
+  const testBtn = $("testConnBtn");
+  if (testBtn) testBtn.hidden = !!limits.public_mode;
 }
 
 function updateProviderDot(cfg) {
@@ -362,28 +366,42 @@ async function saveConfig(ev) {
   ev.preventDefault();
   const preset = document.querySelector('input[name="preset"]:checked')?.value || "balanced";
   const publicMode = !!state.config?.limits?.public_mode;
+  if (publicMode) {
+    // In public mode, server global config is read-only; keep visitor choices local per upload.
+    state.localJobOpts = {
+      preset,
+      hitl_mode: $("cfgHitlMode").value,
+      reader_profile: $("cfgReaderProfile").value,
+      horizontalize_vertical: $("cfgHorizontalize").checked,
+    };
+    toast(
+      state.lang === "ko"
+        ? "내 브라우저 세션의 변환 옵션으로 저장되었습니다 (서버 전역 설정은 변경되지 않음)"
+        : "Saved for your uploads in this browser session (server config is read-only)",
+      "ok",
+    );
+    return;
+  }
   const patch = {
     preset,
     hitl_mode: $("cfgHitlMode").value,
     max_cost_usd: Number($("cfgMaxCost").value),
     reader_profile: $("cfgReaderProfile").value,
     horizontalize_vertical: $("cfgHorizontalize").checked,
+    vision_base_url: $("cfgVisionBase").value.trim() || null,
+    vision_model: $("cfgVisionModel").value.trim() || null,
+    vision_reasoning_effort: $("cfgVisionEffort").value || null,
+    vision_max_tokens: Number($("cfgVisionMaxTokens").value) || null,
+    vision_concurrency: Number($("cfgVisionConc").value) || null,
+    decisions_provider: $("cfgDecProvider").value,
+    decisions_base_url: $("cfgDecBase").value.trim() || null,
+    decisions_model: $("cfgDecModel").value.trim() || null,
   };
-  if (!publicMode) {
-    patch.vision_base_url = $("cfgVisionBase").value.trim() || null;
-    patch.vision_model = $("cfgVisionModel").value.trim() || null;
-    patch.vision_reasoning_effort = $("cfgVisionEffort").value || null;
-    patch.vision_max_tokens = Number($("cfgVisionMaxTokens").value) || null;
-    patch.vision_concurrency = Number($("cfgVisionConc").value) || null;
-    patch.decisions_provider = $("cfgDecProvider").value;
-    patch.decisions_base_url = $("cfgDecBase").value.trim() || null;
-    patch.decisions_model = $("cfgDecModel").value.trim() || null;
-    // Write-only secret handling: send keys ONLY when user typed a fresh value.
-    const vKey = $("cfgVisionKey").value.trim();
-    const dKey = $("cfgDecKey").value.trim();
-    if (vKey) patch.vision_api_key = vKey;
-    if (dKey) patch.decisions_api_key = dKey;
-  }
+  // Write-only secret handling: send keys ONLY when user typed a fresh value.
+  const vKey = $("cfgVisionKey").value.trim();
+  const dKey = $("cfgDecKey").value.trim();
+  if (vKey) patch.vision_api_key = vKey;
+  if (dKey) patch.decisions_api_key = dKey;
 
   try {
     const saved = await apiFetch("/api/config", {
@@ -423,10 +441,20 @@ async function uploadFiles(fileList) {
 
   const form = new FormData();
   for (const f of pdfs) form.append("files[]", f, f.name);
-  const dryRun = $("dryRunCheckbox").checked;
+  const params = new URLSearchParams();
+  if ($("dryRunCheckbox").checked) params.set("dry_run", "true");
+  if (state.localJobOpts) {
+    if (state.localJobOpts.preset) params.set("preset", state.localJobOpts.preset);
+    if (state.localJobOpts.hitl_mode) params.set("hitl_mode", state.localJobOpts.hitl_mode);
+    if (state.localJobOpts.reader_profile) params.set("reader_profile", state.localJobOpts.reader_profile);
+    if (state.localJobOpts.horizontalize_vertical !== undefined) {
+      params.set("horizontalize_vertical", String(!!state.localJobOpts.horizontalize_vertical));
+    }
+  }
+  const qs = params.toString();
 
   try {
-    const batch = await apiFetch(`/api/jobs${dryRun ? "?dry_run=true" : ""}`, {
+    const batch = await apiFetch(`/api/jobs${qs ? `?${qs}` : ""}`, {
       method: "POST",
       body: form,
     });
@@ -440,6 +468,7 @@ async function uploadFiles(fileList) {
     toast(`Queued ${batch.jobs?.length || 0} PDF(s)`, "ok");
   } catch (err) {
     toast(err.message, "error");
+    if (err.status === 429) loadConfig();
   } finally {
     $("fileInput").value = "";
   }
@@ -1401,6 +1430,19 @@ async function submitReviewAction(actionPayload) {
     );
     const removed = new Set([rev.review_id, ...(out.auto_resolved_ids || [])]);
     state.reviews = state.reviews.filter((r) => !removed.has(r.review_id));
+    // Re-sync pending reviews (picks up server-rebased expected_revision on same-page siblings)
+    // and refresh job status (WaitingReview -> Completed).
+    try {
+      const [freshReviews, freshJob] = await Promise.all([
+        apiFetch(`/api/jobs/${encodeURIComponent(rev.job_id)}/reviews?status=pending`),
+        apiFetch(`/api/jobs/${encodeURIComponent(rev.job_id)}`),
+      ]);
+      if (Array.isArray(freshReviews)) state.reviews = freshReviews;
+      if (freshJob?.job_id) {
+        state.jobs.set(freshJob.job_id, freshJob);
+        renderQueue();
+      }
+    } catch { /* keep optimistic state */ }
     updateReviewTrayBadge();
     renderFilmstrip();
     toast(
@@ -1414,11 +1456,12 @@ async function submitReviewAction(actionPayload) {
   } catch (err) {
     toast(err.message, "error");
     if (err.status === 409) {
-      // Refresh review list cleanly on stale revision / critical lock.
+      // Refresh review list cleanly on stale revision / critical lock and reopen if needed.
       try {
         state.reviews = await apiFetch(`/api/jobs/${encodeURIComponent(rev.job_id)}/reviews?status=pending`);
         updateReviewTrayBadge();
-        renderReviewModal();
+        if (state.reviews.length === 0) closeReviewModal();
+        else openReviewModal(Math.min(state.reviewIndex, state.reviews.length - 1));
       } catch { /* ignore */ }
     }
   }

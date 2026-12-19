@@ -539,33 +539,58 @@ impl AppConfig {
     }
 
     pub fn safe_view(&self) -> SafeConfigView {
+        let public = self.server.public_mode;
         SafeConfigView {
             preset: self.preset,
             hitl_mode: self.hitl_mode,
             max_cost_usd: self.max_cost_usd,
             vision: SafeVisionConfigView {
-                base_url: self.vision.base_url.clone(),
-                model: self.vision.model.clone(),
+                base_url: if public {
+                    "OpenAI-compatible VLM".into()
+                } else {
+                    self.vision.base_url.clone()
+                },
+                model: if public {
+                    strip_account_prefix(&self.vision.model)
+                } else {
+                    self.vision.model.clone()
+                },
                 key_configured: self
                     .vision
                     .api_key
                     .as_deref()
                     .is_some_and(|k| !k.trim().is_empty()),
-                key_hint: mask_key(self.vision.api_key.as_deref()),
+                key_hint: if public {
+                    None
+                } else {
+                    mask_key(self.vision.api_key.as_deref())
+                },
                 reasoning_effort: self.vision.reasoning_effort.clone(),
                 max_tokens: self.vision.max_tokens,
                 concurrency: self.vision.concurrency,
             },
             decisions: SafeDecisionsConfigView {
                 provider: self.decisions.provider,
-                base_url: self.decisions.base_url.clone(),
-                model: self.decisions.model.clone(),
+                base_url: if public {
+                    "managed".into()
+                } else {
+                    self.decisions.base_url.clone()
+                },
+                model: if public {
+                    strip_account_prefix(&self.decisions.model)
+                } else {
+                    self.decisions.model.clone()
+                },
                 key_configured: self
                     .decisions
                     .api_key
                     .as_deref()
                     .is_some_and(|k| !k.trim().is_empty()),
-                key_hint: mask_key(self.decisions.api_key.as_deref()),
+                key_hint: if public {
+                    None
+                } else {
+                    mask_key(self.decisions.api_key.as_deref())
+                },
                 supports_boxes: self.decisions.provider == DecisionsProviderKind::Liquid,
             },
             epub: self.epub.clone(),
@@ -593,6 +618,15 @@ fn parse_bool_env(v: &str) -> bool {
         v.trim().to_ascii_lowercase().as_str(),
         "1" | "true" | "yes" | "on"
     )
+}
+
+fn strip_account_prefix(model: &str) -> String {
+    let trimmed = model.trim();
+    trimmed
+        .rsplit_once('/')
+        .map(|(_, tail)| tail.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| trimmed.to_string())
 }
 
 fn mask_key(key: Option<&str>) -> Option<String> {

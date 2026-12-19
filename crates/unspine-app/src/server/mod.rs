@@ -805,4 +805,56 @@ mod tests {
 
         handle.abort();
     }
+
+    #[tokio::test]
+    async fn public_mode_redacts_config_and_blocks_config_mutation_and_test() {
+        let engine = Arc::new(MockEngine::new("vkey-secret-1111", "dkey-secret-2222"));
+        {
+            let mut cfg = engine.cfg.write().await;
+            cfg.server.public_mode = true;
+            cfg.vision.base_url = "https://private-proxy.example.internal/v1".into();
+            cfg.vision.model = "acct1/muse-ember-1.1".into();
+            cfg.decisions.base_url = "https://private-decisions.example.internal/v1".into();
+        }
+        let (addr, handle) = spawn_test_server(engine).await;
+
+        let cfg = raw_request(
+            addr,
+            "GET /api/config HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(cfg.starts_with("HTTP/1.1 200 OK"), "{cfg}");
+        assert!(cfg.contains("\"public_mode\":true"), "{cfg}");
+        assert!(cfg.contains("\"model\":\"muse-ember-1.1\""), "{cfg}");
+        assert!(!cfg.contains("private-proxy.example.internal"), "{cfg}");
+        assert!(!cfg.contains("private-decisions.example.internal"), "{cfg}");
+        assert!(!cfg.contains("acct1/"), "{cfg}");
+        assert!(!cfg.contains("1111"), "{cfg}");
+        assert!(!cfg.contains("2222"), "{cfg}");
+
+        let test_resp = raw_request(
+            addr,
+            "POST /api/config/test HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            test_resp.starts_with("HTTP/1.1 403 Forbidden"),
+            "{test_resp}"
+        );
+        assert!(
+            test_resp.contains("forbidden_in_public_mode"),
+            "{test_resp}"
+        );
+
+        let put_body = r#"{"preset":"max_accuracy"}"#;
+        let put_req = format!(
+            "PUT /api/config HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{put_body}",
+            put_body.len()
+        );
+        let put_resp = raw_request(addr, &put_req).await;
+        assert!(put_resp.starts_with("HTTP/1.1 403 Forbidden"), "{put_resp}");
+        assert!(put_resp.contains("forbidden_in_public_mode"), "{put_resp}");
+
+        handle.abort();
+    }
 }

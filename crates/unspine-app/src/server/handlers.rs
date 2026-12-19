@@ -17,9 +17,12 @@ use futures::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
-use unspine_core::{AppError, JobEvent, JobEventKind, NormBox, ReviewAction, SafeConfigView};
+use unspine_core::{
+    AppError, HitlMode, JobEvent, JobEventKind, NormBox, Preset, ReaderProfile, ReviewAction,
+    SafeConfigView,
+};
 
-use crate::engine_api::{ConfigPatch, EngineHandle, UploadedPdf};
+use crate::engine_api::{ConfigPatch, EngineHandle, JobUploadOptions, UploadedPdf};
 use crate::server::guard::extract_client_ip;
 
 pub(crate) type AppState = Arc<dyn EngineHandle>;
@@ -159,6 +162,14 @@ pub(crate) async fn submit_sample(
 pub(crate) struct UploadQuery {
     #[serde(default)]
     pub dry_run: bool,
+    #[serde(default)]
+    pub preset: Option<Preset>,
+    #[serde(default)]
+    pub hitl_mode: Option<HitlMode>,
+    #[serde(default)]
+    pub reader_profile: Option<ReaderProfile>,
+    #[serde(default)]
+    pub horizontalize_vertical: Option<bool>,
 }
 
 /// Accepts multipart uploads (`files[]` or any file part), enforces `%PDF-` magic header,
@@ -258,8 +269,15 @@ pub(crate) async fn submit_jobs(
         );
     }
 
+    let job_opts = JobUploadOptions {
+        preset: query.preset,
+        hitl_mode: query.hitl_mode,
+        reader_profile: query.reader_profile,
+        horizontalize_vertical: query.horizontalize_vertical,
+    };
+
     match engine
-        .submit_files_for_client(files, query.dry_run, &client_ip)
+        .submit_files_for_client(files, query.dry_run, &client_ip, job_opts)
         .await
     {
         Ok(batch) => (StatusCode::CREATED, Json(batch)).into_response(),
@@ -513,12 +531,42 @@ pub(crate) async fn get_config(State(engine): State<AppState>) -> Json<SafeConfi
 pub(crate) async fn update_config(
     State(engine): State<AppState>,
     Json(patch): Json<ConfigPatch>,
-) -> Result<Json<SafeConfigView>, ApiError> {
-    Ok(Json(engine.update_config(patch).await?))
+) -> Response {
+    let raw_cfg = engine.get_raw_config().await;
+    if raw_cfg.server.public_mode {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ErrorEnvelope {
+                error: ErrorBody {
+                    code: "forbidden_in_public_mode",
+                    message: "Global server configuration is locked in public deployment mode. Per-job options can be selected when uploading.".into(),
+                },
+            }),
+        )
+            .into_response();
+    }
+    match engine.update_config(patch).await {
+        Ok(view) => Json(view).into_response(),
+        Err(err) => ApiError(err).into_response(),
+    }
 }
 
-pub(crate) async fn test_config(State(engine): State<AppState>) -> impl IntoResponse {
-    Json(engine.test_config().await)
+pub(crate) async fn test_config(State(engine): State<AppState>) -> Response {
+    let raw_cfg = engine.get_raw_config().await;
+    if raw_cfg.server.public_mode {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ErrorEnvelope {
+                error: ErrorBody {
+                    code: "forbidden_in_public_mode",
+                    message: "Provider connection testing is disabled in public deployment mode."
+                        .into(),
+                },
+            }),
+        )
+            .into_response();
+    }
+    Json(engine.test_config().await).into_response()
 }
 
 #[derive(Debug, Deserialize)]

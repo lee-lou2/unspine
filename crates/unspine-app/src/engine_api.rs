@@ -8,6 +8,14 @@ use unspine_core::{
     NormBox, Preset, ReaderProfile, ReviewAction, ReviewItem, SafeConfigView, VerifyReport,
 };
 
+#[derive(Debug, Clone, Default)]
+pub struct JobUploadOptions {
+    pub preset: Option<Preset>,
+    pub hitl_mode: Option<HitlMode>,
+    pub reader_profile: Option<ReaderProfile>,
+    pub horizontalize_vertical: Option<bool>,
+}
+
 #[derive(Debug, Clone)]
 pub struct UploadedPdf {
     pub filename: String,
@@ -82,6 +90,7 @@ pub trait EngineHandle: Send + Sync {
         files: Vec<UploadedPdf>,
         dry_run: bool,
         _client_ip: &str,
+        _options: JobUploadOptions,
     ) -> Result<BatchSnapshot, AppError> {
         self.submit_files(files, dry_run).await
     }
