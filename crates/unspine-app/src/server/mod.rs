@@ -1,5 +1,6 @@
 //! Axum 0.8 visual Web Studio server & embedded static assets.
 
+pub mod guard;
 mod handlers;
 
 use std::net::SocketAddr;
@@ -27,7 +28,15 @@ const MAX_UPLOAD_BYTES: usize = 250 * 1024 * 1024;
 #[folder = "web/"]
 struct WebAssets;
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn build_router(engine: Arc<dyn EngineHandle>) -> Router {
+    build_router_with_body_limit(engine, MAX_UPLOAD_BYTES)
+}
+
+pub fn build_router_with_body_limit(
+    engine: Arc<dyn EngineHandle>,
+    max_body_bytes: usize,
+) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
@@ -79,7 +88,7 @@ pub fn build_router(engine: Arc<dyn EngineHandle>) -> Router {
             get(handlers::download_batch_zip),
         )
         .fallback(serve_static)
-        .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
+        .layer(DefaultBodyLimit::max(max_body_bytes))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .layer(middleware::from_fn(apply_security_headers))
@@ -95,12 +104,49 @@ pub async fn serve(engine: Arc<dyn EngineHandle>, host: &str, port: u16) -> anyh
         );
     }
 
-    let app = build_router(engine);
+    let raw_cfg = engine.get_raw_config().await;
+    let ttl_secs = raw_cfg.server.job_ttl_secs;
+    if ttl_secs > 0 {
+        let reaper_engine = Arc::clone(&engine);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let removed = reaper_engine.cleanup_expired_jobs(ttl_secs).await;
+                if removed > 0 {
+                    tracing::info!(
+                        removed,
+                        ttl_secs,
+                        "reaped expired job artifacts (PDF + EPUB + state)"
+                    );
+                }
+            }
+        });
+    }
+
+    let body_limit = raw_cfg
+        .server
+        .max_upload_mb
+        .saturating_mul(raw_cfg.server.max_files_per_upload.max(1) as u64)
+        .saturating_add(4)
+        .saturating_mul(1024 * 1024)
+        .clamp(4 * 1024 * 1024, MAX_UPLOAD_BYTES as u64) as usize;
+
+    let app = build_router_with_body_limit(engine, body_limit);
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!("unspine Web Studio listening on http://{addr}");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    tracing::info!(
+        "unspine Web Studio listening on http://{addr} (body_limit={}MB, ttl={}s, public_mode={})",
+        body_limit / (1024 * 1024),
+        ttl_secs,
+        raw_cfg.server.public_mode
+    );
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
     Ok(())
 }
 

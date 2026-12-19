@@ -726,6 +726,23 @@ fn build_content_opf(
     )
 }
 
+fn norm_toc_title(s: &str) -> String {
+    let trimmed = s.trim();
+    // Strip leading section numbering such as "1 ", "2.1 ", "1. ", "A. " for duplicate checks.
+    let without_num = trimmed
+        .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ')' || c == ' ')
+        .trim();
+    let base = if without_num.is_empty() {
+        trimmed
+    } else {
+        without_num
+    };
+    base.chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
 fn build_nav_xhtml(
     ir: &BookIr,
     lang: &str,
@@ -742,6 +759,21 @@ fn build_nav_xhtml(
         _ => "Table of Contents",
     };
 
+    // Only include H3 sub-entries in nav.xhtml when top-level chapters + H2s are sparse (< 8),
+    // preventing bold inline sub-labels from bloating long books' TOC.
+    let h12_count: usize = chapters.len()
+        + chapters
+            .iter()
+            .map(|c| {
+                c.rendered
+                    .headings
+                    .iter()
+                    .filter(|h| h.level == 2 && !h.title.is_empty())
+                    .count()
+            })
+            .sum::<usize>();
+    let max_sub_level: u8 = if h12_count >= 8 { 2 } else { 3 };
+
     let mut toc_items = String::with_capacity(1024);
     for ch in chapters {
         let label = if ch.title.trim().is_empty() {
@@ -749,16 +781,27 @@ fn build_nav_xhtml(
         } else {
             ch.title.as_str()
         };
+        let norm_parent = norm_toc_title(label);
         toc_items.push_str(&format!(
             "        <li><a href=\"{}\">{}</a>",
             escape_xml_attr(&ch.href),
             escape_xml_text(label),
         ));
+        let mut seen_sub: BTreeSet<String> = BTreeSet::new();
         let sub_headings: Vec<&TocHeading> = ch
             .rendered
             .headings
             .iter()
-            .filter(|h| h.level >= 2 && h.level <= 3 && !h.title.is_empty())
+            .filter(|h| {
+                if h.level < 2 || h.level > max_sub_level || h.title.is_empty() {
+                    return false;
+                }
+                let nh = norm_toc_title(&h.title);
+                if nh.is_empty() || nh == norm_parent {
+                    return false;
+                }
+                seen_sub.insert(nh)
+            })
             .collect();
         if !sub_headings.is_empty() {
             toc_items.push_str("\n          <ol>\n");

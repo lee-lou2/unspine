@@ -1,0 +1,374 @@
+//! Public-deployment admission guard: Cloudflare/proxy-aware client IP extraction,
+//! per-IP daily & concurrency quotas, global concurrency cap, UTC daily spend budget,
+//! and fast PDF page-count validation.
+
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+
+use axum::http::HeaderMap;
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+use unspine_core::{AppError, ServerConfig};
+
+/// Returns `true` when `ip` belongs to a loopback or private/CGNAT proxy range
+/// (safe to trust reverse-proxy headers from Cloudflare Tunnel / k3s ingress).
+pub fn is_trusted_proxy_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_private_v4(v4),
+        IpAddr::V6(v6) => is_private_v6(v6),
+    }
+}
+
+fn is_private_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        // Carrier-Grade NAT / Tailscale / tunnel proxy CIDR 100.64.0.0/10
+        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64)
+}
+
+fn is_private_v6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_private_v4(v4);
+    }
+    let seg0 = ip.segments()[0];
+    ip.is_loopback()
+        // Unique Local Addresses fc00::/7
+        || (seg0 & 0xfe00) == 0xfc00
+        // Link-local fe80::/10
+        || (seg0 & 0xffc0) == 0xfe80
+}
+
+/// Extract the canonical client IP string.
+///
+/// Only honors `CF-Connecting-IP` (and leftmost `X-Forwarded-For` as secondary fallback) when
+/// `trust_proxy_headers` is explicitly enabled AND the TCP peer is a loopback/private proxy IP.
+pub fn extract_client_ip(
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+    trust_proxy_headers: bool,
+) -> String {
+    let peer_ip = peer.map(|s| s.ip());
+    let peer_trusted = peer_ip.is_some_and(is_trusted_proxy_ip);
+    if trust_proxy_headers && peer_trusted {
+        if let Some(cf) = headers
+            .get("cf-connecting-ip")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        {
+            return cf.to_string();
+        }
+        if let Some(xff) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        {
+            return xff.to_string();
+        }
+    }
+    peer_ip
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "127.0.0.1".to_string())
+}
+
+/// Fast PDF page count check in memory before admitting a job or touching any AI provider.
+pub fn count_pdf_pages_fast(bytes: &[u8]) -> Result<u32, AppError> {
+    unspine_pdf::inspect::count_pdf_pages_mem(bytes)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DailyBudgetFile {
+    utc_day: String,
+    spent_usd: f64,
+    #[serde(default)]
+    ip_jobs: HashMap<String, u32>,
+}
+
+#[derive(Debug)]
+struct GuardState {
+    utc_day: String,
+    daily_spent_usd: f64,
+    ip_daily_jobs: HashMap<String, u32>,
+    active_by_job: HashMap<String, String>,
+    active_by_ip: HashMap<String, HashSet<String>>,
+}
+
+/// Shared admission, daily-budget, and concurrency guard for public server operation.
+pub struct AdmissionGuard {
+    state: Mutex<GuardState>,
+    budget_file: PathBuf,
+}
+
+impl AdmissionGuard {
+    pub fn new(data_dir: &Path) -> Self {
+        let today = current_utc_day();
+        let budget_file = data_dir.join("daily_budget.json");
+        let mut daily_spent_usd = 0.0;
+        let mut ip_daily_jobs = HashMap::new();
+        if let Ok(raw) = std::fs::read_to_string(&budget_file)
+            && let Ok(parsed) = serde_json::from_str::<DailyBudgetFile>(&raw)
+            && parsed.utc_day == today
+        {
+            daily_spent_usd = parsed.spent_usd.max(0.0);
+            ip_daily_jobs = parsed.ip_jobs;
+        }
+        Self {
+            state: Mutex::new(GuardState {
+                utc_day: today,
+                daily_spent_usd,
+                ip_daily_jobs,
+                active_by_job: HashMap::new(),
+                active_by_ip: HashMap::new(),
+            }),
+            budget_file,
+        }
+    }
+
+    fn rollover_if_needed(&self, st: &mut GuardState) {
+        let today = current_utc_day();
+        if st.utc_day != today {
+            st.utc_day = today;
+            st.daily_spent_usd = 0.0;
+            st.ip_daily_jobs.clear();
+            self.persist_locked(st);
+        }
+    }
+
+    fn persist_locked(&self, st: &GuardState) {
+        if let Some(parent) = self.budget_file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let payload = DailyBudgetFile {
+            utc_day: st.utc_day.clone(),
+            spent_usd: st.daily_spent_usd,
+            ip_jobs: st.ip_daily_jobs.clone(),
+        };
+        if let Ok(bytes) = serde_json::to_vec_pretty(&payload) {
+            let tmp = self.budget_file.with_extension("json.tmp");
+            if std::fs::write(&tmp, bytes).is_ok() {
+                let _ = std::fs::rename(&tmp, &self.budget_file);
+            }
+        }
+    }
+
+    /// Check daily budget, global concurrency, per-IP concurrency, and per-IP daily quota.
+    /// Does not reserve job IDs yet; call `register_active_job` immediately when spawning.
+    pub async fn check_admission(
+        &self,
+        cfg: &ServerConfig,
+        client_ip: &str,
+        requested_jobs: usize,
+    ) -> Result<(), AppError> {
+        let mut st = self.state.lock().await;
+        self.rollover_if_needed(&mut st);
+
+        if cfg.daily_budget_usd > 0.0 && st.daily_spent_usd >= cfg.daily_budget_usd {
+            return Err(AppError::RateLimited {
+                status: 429,
+                retry_after_secs: Some(60),
+                message: format!(
+                    "daily_budget_exceeded: Today's server conversion budget (${:.2} USD) has been reached. Resets at 00:00 UTC.",
+                    cfg.daily_budget_usd
+                ),
+            });
+        }
+
+        let active_total = st.active_by_job.len() as u32;
+        if cfg.max_concurrent_jobs > 0
+            && active_total.saturating_add(requested_jobs as u32) > cfg.max_concurrent_jobs
+        {
+            return Err(AppError::RateLimited {
+                status: 429,
+                retry_after_secs: Some(15),
+                message: format!(
+                    "server_busy: Server is currently processing {active_total}/{} concurrent conversion job(s). Please retry shortly.",
+                    cfg.max_concurrent_jobs
+                ),
+            });
+        }
+
+        let ip_active = st
+            .active_by_ip
+            .get(client_ip)
+            .map(|s| s.len() as u32)
+            .unwrap_or(0);
+        if cfg.ip_max_concurrent_jobs > 0
+            && ip_active.saturating_add(requested_jobs as u32) > cfg.ip_max_concurrent_jobs
+        {
+            return Err(AppError::RateLimited {
+                status: 429,
+                retry_after_secs: Some(15),
+                message: format!(
+                    "ip_concurrency_limit: You already have {ip_active} active conversion(s) (limit: {} at a time).",
+                    cfg.ip_max_concurrent_jobs
+                ),
+            });
+        }
+
+        let ip_today = st.ip_daily_jobs.get(client_ip).copied().unwrap_or(0);
+        if cfg.ip_max_jobs_per_day > 0
+            && ip_today.saturating_add(requested_jobs as u32) > cfg.ip_max_jobs_per_day
+        {
+            return Err(AppError::RateLimited {
+                status: 429,
+                retry_after_secs: Some(60),
+                message: format!(
+                    "ip_daily_limit: Daily conversion limit reached ({ip_today}/{} jobs today). Resets at 00:00 UTC.",
+                    cfg.ip_max_jobs_per_day
+                ),
+            });
+        }
+
+        Ok(())
+    }
+
+    pub async fn register_active_job(&self, job_id: &str, client_ip: &str) {
+        let mut st = self.state.lock().await;
+        self.rollover_if_needed(&mut st);
+        st.active_by_job
+            .insert(job_id.to_string(), client_ip.to_string());
+        st.active_by_ip
+            .entry(client_ip.to_string())
+            .or_default()
+            .insert(job_id.to_string());
+        *st.ip_daily_jobs.entry(client_ip.to_string()).or_insert(0) += 1;
+        self.persist_locked(&st);
+    }
+
+    pub async fn finish_active_job(&self, job_id: &str) {
+        let mut st = self.state.lock().await;
+        if let Some(ip) = st.active_by_job.remove(job_id)
+            && let Some(set) = st.active_by_ip.get_mut(&ip)
+        {
+            set.remove(job_id);
+            if set.is_empty() {
+                st.active_by_ip.remove(&ip);
+            }
+        }
+    }
+
+    pub async fn record_spend(&self, usd: f64) {
+        if !usd.is_finite() || usd <= 0.0 {
+            return;
+        }
+        let mut st = self.state.lock().await;
+        self.rollover_if_needed(&mut st);
+        st.daily_spent_usd += usd;
+        self.persist_locked(&st);
+    }
+
+    pub async fn status_snapshot(&self) -> (f64, u32) {
+        let mut st = self.state.lock().await;
+        self.rollover_if_needed(&mut st);
+        (st.daily_spent_usd, st.active_by_job.len() as u32)
+    }
+}
+
+fn current_utc_day() -> String {
+    Utc::now().format("%Y-%m-%d").to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn proxy_headers_trusted_only_when_enabled_and_peer_is_private() {
+        let mut headers = HeaderMap::new();
+        headers.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.42"));
+
+        let public_peer: SocketAddr = "198.51.100.7:54321".parse().unwrap();
+        let private_peer: SocketAddr = "10.42.0.5:54321".parse().unwrap();
+        let loopback_peer: SocketAddr = "127.0.0.1:54321".parse().unwrap();
+
+        // Disabled -> always ignores CF-Connecting-IP even from loopback.
+        assert_eq!(
+            extract_client_ip(&headers, Some(loopback_peer), false),
+            "127.0.0.1"
+        );
+        // Enabled + public peer -> ignores spoofed CF-Connecting-IP!
+        assert_eq!(
+            extract_client_ip(&headers, Some(public_peer), true),
+            "198.51.100.7"
+        );
+        // Enabled + private k3s/Cloudflare Tunnel peer -> uses CF-Connecting-IP.
+        assert_eq!(
+            extract_client_ip(&headers, Some(private_peer), true),
+            "203.0.113.42"
+        );
+        // Malformed header falls back to peer IP.
+        headers.insert(
+            "cf-connecting-ip",
+            HeaderValue::from_static("not-an-ip; drop table"),
+        );
+        assert_eq!(
+            extract_client_ip(&headers, Some(private_peer), true),
+            "10.42.0.5"
+        );
+    }
+
+    #[tokio::test]
+    async fn admission_guard_enforces_daily_budget_ip_and_global_limits() {
+        let tmp = std::env::temp_dir().join(format!(
+            "unspine_guard_test_{}",
+            ulid::Ulid::generate().to_string().to_ascii_lowercase()
+        ));
+        let guard = AdmissionGuard::new(&tmp);
+        let cfg = ServerConfig {
+            daily_budget_usd: 1.0,
+            max_concurrent_jobs: 2,
+            ip_max_concurrent_jobs: 1,
+            ip_max_jobs_per_day: 2,
+            ..ServerConfig::default()
+        };
+
+        // 1st job for IP A admitted.
+        assert!(guard.check_admission(&cfg, "203.0.113.1", 1).await.is_ok());
+        guard.register_active_job("job_1", "203.0.113.1").await;
+
+        // 2nd concurrent job for IP A rejected.
+        let err = guard
+            .check_admission(&cfg, "203.0.113.1", 1)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("ip_concurrency_limit"));
+
+        // IP B admitted (active_total becomes 2).
+        assert!(guard.check_admission(&cfg, "203.0.113.2", 1).await.is_ok());
+        guard.register_active_job("job_2", "203.0.113.2").await;
+
+        // IP C rejected by global concurrency cap (2/2).
+        let err = guard
+            .check_admission(&cfg, "203.0.113.3", 1)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("server_busy"));
+
+        // Finish job_1 -> IP A can run its 2nd daily job, then hits daily quota.
+        guard.finish_active_job("job_1").await;
+        assert!(guard.check_admission(&cfg, "203.0.113.1", 1).await.is_ok());
+        guard.register_active_job("job_3", "203.0.113.1").await;
+        guard.finish_active_job("job_3").await;
+        let err = guard
+            .check_admission(&cfg, "203.0.113.1", 1)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("ip_daily_limit"));
+
+        // Spend >= daily_budget_usd -> rejects fresh IP D too.
+        guard.finish_active_job("job_2").await;
+        guard.record_spend(1.05).await;
+        let err = guard
+            .check_admission(&cfg, "203.0.113.4", 1)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("daily_budget_exceeded"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

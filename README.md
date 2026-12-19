@@ -229,12 +229,28 @@ cargo build --release
 ./target/release/unspine validate output.epub --epubcheck
 ```
 
-### Docker
+### Docker & Public Deployment
 
 ```bash
 docker build -t unspine .
 docker run --rm -p 8787:8787 --env-file .env unspine
 ```
+
+The container builds natively for `linux/arm64` and `linux/amd64`, binds `0.0.0.0:8787`, exposes `GET /api/health`, and supports conservative server-side cost and abuse protections via environment variables (also listed in [`.env.example`](.env.example)):
+
+| Env Var | Default | Public Recommended | Purpose |
+|---|---:|---:|---|
+| `UNSPINE_PUBLIC_MODE` | `false` | `true` | Locks provider URLs/API keys from client `PUT /api/config` edits |
+| `UNSPINE_TRUST_PROXY_HEADERS` | `false` | `true` | Honors `CF-Connecting-IP` only when peer is a private/loopback proxy |
+| `UNSPINE_MAX_COST_USD_CAP` | `2.0` | `1.5`–`2.0` | Hard server ceiling on per-job `max_cost_usd` (cannot be raised by clients) |
+| `UNSPINE_DAILY_BUDGET_USD` | `10.0` | `5.0`–`10.0` | Server-wide UTC daily budget; rejects new jobs (`429`) + shows UI banner |
+| `UNSPINE_MAX_CONCURRENT_JOBS` | `2` | `1`–`2` | Global concurrent job cap (safe for small ARM64 nodes) |
+| `UNSPINE_IP_MAX_JOBS_PER_DAY` | `10` | `5`–`10` | Max jobs per client IP per UTC day |
+| `UNSPINE_IP_MAX_CONCURRENT_JOBS` | `1` | `1` | Max simultaneous active jobs per client IP |
+| `UNSPINE_MAX_UPLOAD_MB` | `25` | `25` | Max size (MiB) per uploaded PDF |
+| `UNSPINE_MAX_PAGES_PER_PDF` | `80` | `60`–`80` | Max page count per uploaded PDF (checked before queueing) |
+| `UNSPINE_MAX_FILES_PER_UPLOAD` | `3` | `3` | Max PDFs per batch upload |
+| `UNSPINE_JOB_TTL_SECS` | `3600` | `3600` | Auto-deletes finished/idle job artifacts (PDF + EPUB + state) after TTL |
 
 ### Reproducing Benchmarks
 

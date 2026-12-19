@@ -10,6 +10,7 @@ bench/.tools/
 bench/results/raw-*
 corpus/v1/test-real/*.pdf
 corpus/v1/test-book/*.pdf
+corpus/v1/dev-book/*.pdf
 bench/cache/
 *.epub
 !corpus/**/expected/*.epub

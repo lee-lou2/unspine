@@ -365,8 +365,20 @@ pub async fn transcribe_with_recovery(
         DegradedReason::VlmLengthExhausted
     };
 
-    // Rung 3b — Clean Native Fallback (ONLY when anchor_trust == High!)
-    if input.plan.anchor_trust == AnchorTrust::High
+    // Rung 3b — Clean Native Fallback (High trust OR genuinely healthy digital text layer)
+    // Prevents crisp digital PDFs (e.g., dense math/tables/2-col papers) from collapsing into
+    // zero-text static raster PNGs when VLM transcription exhausts retries.
+    let native_text_healthy = (matches!(
+        input.signals.text_health.verdict,
+        Some(unspine_core::CmapVerdict::Clean | unspine_core::CmapVerdict::RecoverableNfd)
+    ) || (matches!(
+        input.signals.text_health.verdict,
+        Some(unspine_core::CmapVerdict::PartialTaint)
+    ) && input.signals.text_health.tainted_span_ratio < 0.15))
+        && input.signals.text_health.tr3_invisible_ratio < 0.25
+        && input.signals.text_health.fffd_ratio < 0.02
+        && input.signals.text_health.char_count >= 40;
+    if (input.plan.anchor_trust == AnchorTrust::High || native_text_healthy)
         && !input.signals.sanitized_text.trim().is_empty()
     {
         let draft =

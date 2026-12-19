@@ -1,14 +1,15 @@
 use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::Json;
-use axum::extract::{Multipart, Path, Query, State};
+use axum::extract::{ConnectInfo, Multipart, Path, Query, State};
 use axum::http::header::{
     CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE,
 };
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{Extensions, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
@@ -19,6 +20,7 @@ use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use unspine_core::{AppError, JobEvent, JobEventKind, NormBox, ReviewAction, SafeConfigView};
 
 use crate::engine_api::{ConfigPatch, EngineHandle, UploadedPdf};
+use crate::server::guard::extract_client_ip;
 
 pub(crate) type AppState = Arc<dyn EngineHandle>;
 
@@ -159,12 +161,21 @@ pub(crate) struct UploadQuery {
     pub dry_run: bool,
 }
 
-/// Accepts multipart uploads (`files[]` or any file part), enforces `%PDF-` magic header.
+/// Accepts multipart uploads (`files[]` or any file part), enforces `%PDF-` magic header,
+/// server upload size/count/page limits, per-IP limits, and daily budget guard.
 pub(crate) async fn submit_jobs(
     State(engine): State<AppState>,
+    headers: HeaderMap,
+    extensions: Extensions,
     Query(query): Query<UploadQuery>,
     mut multipart: Multipart,
 ) -> Response {
+    let raw_cfg = engine.get_raw_config().await;
+    let peer = extensions.get::<ConnectInfo<SocketAddr>>().map(|ci| ci.0);
+    let client_ip = extract_client_ip(&headers, peer, raw_cfg.server.trust_proxy_headers);
+    let max_files = raw_cfg.server.max_files_per_upload;
+    let max_file_bytes = raw_cfg.server.max_upload_mb.saturating_mul(1024 * 1024);
+
     let mut files: Vec<UploadedPdf> = Vec::new();
 
     loop {
@@ -188,6 +199,13 @@ pub(crate) async fn submit_jobs(
             continue;
         }
 
+        if max_files > 0 && files.len() >= max_files {
+            return bad_request(
+                "too_many_files",
+                format!("maximum {max_files} PDF files allowed per upload"),
+            );
+        }
+
         let filename = sanitize_upload_filename(raw_name.as_deref().unwrap_or("document.pdf"));
         let bytes = match field.bytes().await {
             Ok(b) => b,
@@ -201,6 +219,23 @@ pub(crate) async fn submit_jobs(
 
         if bytes.is_empty() {
             return bad_request("empty_file", format!("uploaded file '{filename}' is empty"));
+        }
+
+        if max_file_bytes > 0 && bytes.len() as u64 > max_file_bytes {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(ErrorEnvelope {
+                    error: ErrorBody {
+                        code: "file_too_large",
+                        message: format!(
+                            "'{filename}' is {:.1} MB, exceeding the {} MB upload limit",
+                            bytes.len() as f64 / (1024.0 * 1024.0),
+                            raw_cfg.server.max_upload_mb
+                        ),
+                    },
+                }),
+            )
+                .into_response();
         }
 
         if !has_pdf_magic(&bytes) {
@@ -223,7 +258,10 @@ pub(crate) async fn submit_jobs(
         );
     }
 
-    match engine.submit_files(files, query.dry_run).await {
+    match engine
+        .submit_files_for_client(files, query.dry_run, &client_ip)
+        .await
+    {
         Ok(batch) => (StatusCode::CREATED, Json(batch)).into_response(),
         Err(err) => ApiError(err).into_response(),
     }

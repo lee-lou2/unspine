@@ -10,8 +10,8 @@ pub mod types;
 
 pub use config::{
     AppConfig, DecisionsConfig, DecisionsProviderKind, EpubConfig, HitlMode, PhotoCodec, Preset,
-    ReaderProfile, SafeConfigView, SafeDecisionsConfigView, SafeVisionConfigView, ServerConfig,
-    USER_AGENT, VisionConfig,
+    ReaderProfile, SafeConfigView, SafeDecisionsConfigView, SafeLimitsView, SafeVisionConfigView,
+    ServerConfig, USER_AGENT, VisionConfig,
 };
 pub use error::AppError;
 pub use event::{BatchSnapshot, JobEvent, JobEventKind, JobSnapshot, JobStatus};

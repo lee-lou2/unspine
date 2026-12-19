@@ -27,12 +27,15 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 unspine \
     && useradd --system --uid 10001 --gid unspine --home-dir /data --shell /usr/sbin/nologin unspine \
-    && mkdir -p /data \
-    && chown unspine:unspine /data
+    && mkdir -p /data/cache /data/jobs \
+    && chown -R unspine:unspine /data
 
 COPY --from=builder /src/target/release/unspine /usr/local/bin/unspine
 
-ENV UNSPINE_DATA_DIR=/data
+ENV UNSPINE_DATA_DIR=/data/jobs
+ENV UNSPINE_CACHE_DIR=/data/cache
+ENV UNSPINE_HOST=0.0.0.0
+ENV UNSPINE_PORT=8787
 WORKDIR /data
 USER unspine
 

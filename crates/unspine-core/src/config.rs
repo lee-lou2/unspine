@@ -135,11 +135,72 @@ impl Default for EpubConfig {
     }
 }
 
+fn default_max_cost_usd_cap() -> f64 {
+    2.0
+}
+fn default_daily_budget_usd() -> f64 {
+    10.0
+}
+fn default_ip_max_jobs_per_day() -> u32 {
+    10
+}
+fn default_ip_max_concurrent_jobs() -> u32 {
+    1
+}
+fn default_max_concurrent_jobs() -> u32 {
+    2
+}
+fn default_max_upload_mb() -> u64 {
+    25
+}
+fn default_max_pages_per_pdf() -> u32 {
+    80
+}
+fn default_max_files_per_upload() -> usize {
+    3
+}
+fn default_job_ttl_secs() -> u64 {
+    3600
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerConfig {
     pub host: String,
     pub port: u16,
     pub data_dir: String,
+    /// Server-enforced ceiling on per-job `max_cost_usd` (requests cannot exceed this).
+    #[serde(default = "default_max_cost_usd_cap")]
+    pub max_cost_usd_cap: f64,
+    /// Server-wide daily UTC API budget in USD (`0.0` disables daily budget enforcement).
+    #[serde(default = "default_daily_budget_usd")]
+    pub daily_budget_usd: f64,
+    /// Maximum conversion jobs accepted per client IP per UTC day (`0` = unlimited).
+    #[serde(default = "default_ip_max_jobs_per_day")]
+    pub ip_max_jobs_per_day: u32,
+    /// Maximum simultaneous active jobs per client IP (`0` = unlimited).
+    #[serde(default = "default_ip_max_concurrent_jobs")]
+    pub ip_max_concurrent_jobs: u32,
+    /// Maximum simultaneous active jobs across the entire server (`0` = unlimited).
+    #[serde(default = "default_max_concurrent_jobs")]
+    pub max_concurrent_jobs: u32,
+    /// Maximum single uploaded PDF size in MiB.
+    #[serde(default = "default_max_upload_mb")]
+    pub max_upload_mb: u64,
+    /// Maximum page count per uploaded PDF (`0` = unlimited).
+    #[serde(default = "default_max_pages_per_pdf")]
+    pub max_pages_per_pdf: u32,
+    /// Maximum number of PDFs allowed in a single multipart upload batch.
+    #[serde(default = "default_max_files_per_upload")]
+    pub max_files_per_upload: usize,
+    /// Completed/failed job retention in seconds before automatic cleanup (`0` = disabled).
+    #[serde(default = "default_job_ttl_secs")]
+    pub job_ttl_secs: u64,
+    /// Trust `CF-Connecting-IP` / `X-Forwarded-For` ONLY when peer is a private/loopback proxy.
+    #[serde(default)]
+    pub trust_proxy_headers: bool,
+    /// When true, blocks clients from modifying server provider URLs/keys via `PUT /api/config`.
+    #[serde(default)]
+    pub public_mode: bool,
 }
 
 pub fn default_cache_dir() -> String {
@@ -220,6 +281,17 @@ impl Default for ServerConfig {
             host: "127.0.0.1".into(),
             port: 8787,
             data_dir: default_data_dir(),
+            max_cost_usd_cap: default_max_cost_usd_cap(),
+            daily_budget_usd: default_daily_budget_usd(),
+            ip_max_jobs_per_day: default_ip_max_jobs_per_day(),
+            ip_max_concurrent_jobs: default_ip_max_concurrent_jobs(),
+            max_concurrent_jobs: default_max_concurrent_jobs(),
+            max_upload_mb: default_max_upload_mb(),
+            max_pages_per_pdf: default_max_pages_per_pdf(),
+            max_files_per_upload: default_max_files_per_upload(),
+            job_ttl_secs: default_job_ttl_secs(),
+            trust_proxy_headers: false,
+            public_mode: false,
         }
     }
 }
@@ -242,7 +314,7 @@ impl Default for AppConfig {
         Self {
             preset: Preset::Balanced,
             hitl_mode: HitlMode::AskOnUncertain,
-            max_cost_usd: 5.0,
+            max_cost_usd: default_max_cost_usd_cap(),
             cache_dir: default_cache_dir(),
             vision: VisionConfig::default(),
             decisions: DecisionsConfig::default(),
@@ -395,6 +467,63 @@ impl AppConfig {
         {
             self.server.port = n;
         }
+        if let Ok(v) = std::env::var("UNSPINE_MAX_COST_USD_CAP")
+            && let Ok(n) = v.parse::<f64>()
+        {
+            self.server.max_cost_usd_cap = n.max(0.0);
+        }
+        if let Ok(v) = std::env::var("UNSPINE_DAILY_BUDGET_USD")
+            && let Ok(n) = v.parse::<f64>()
+        {
+            self.server.daily_budget_usd = n.max(0.0);
+        }
+        if let Ok(v) = std::env::var("UNSPINE_IP_MAX_JOBS_PER_DAY")
+            && let Ok(n) = v.parse::<u32>()
+        {
+            self.server.ip_max_jobs_per_day = n;
+        }
+        if let Ok(v) = std::env::var("UNSPINE_IP_MAX_CONCURRENT_JOBS")
+            && let Ok(n) = v.parse::<u32>()
+        {
+            self.server.ip_max_concurrent_jobs = n;
+        }
+        if let Ok(v) = std::env::var("UNSPINE_MAX_CONCURRENT_JOBS")
+            && let Ok(n) = v.parse::<u32>()
+        {
+            self.server.max_concurrent_jobs = n;
+        }
+        if let Ok(v) = std::env::var("UNSPINE_MAX_UPLOAD_MB")
+            && let Ok(n) = v.parse::<u64>()
+        {
+            self.server.max_upload_mb = n.max(1);
+        }
+        if let Ok(v) = std::env::var("UNSPINE_MAX_PAGES_PER_PDF")
+            && let Ok(n) = v.parse::<u32>()
+        {
+            self.server.max_pages_per_pdf = n;
+        }
+        if let Ok(v) = std::env::var("UNSPINE_MAX_FILES_PER_UPLOAD")
+            && let Ok(n) = v.parse::<usize>()
+        {
+            self.server.max_files_per_upload = n.max(1);
+        }
+        if let Ok(v) = std::env::var("UNSPINE_JOB_TTL_SECS")
+            && let Ok(n) = v.parse::<u64>()
+        {
+            self.server.job_ttl_secs = n;
+        }
+        if let Ok(v) = std::env::var("UNSPINE_TRUST_PROXY_HEADERS") {
+            self.server.trust_proxy_headers = parse_bool_env(&v);
+        }
+        if let Ok(v) = std::env::var("UNSPINE_PUBLIC_MODE") {
+            self.server.public_mode = parse_bool_env(&v);
+        }
+        // Enforce server-configured per-job cost cap regardless of lower-precedence settings.
+        if self.server.max_cost_usd_cap > 0.0
+            && (self.max_cost_usd <= 0.0 || self.max_cost_usd > self.server.max_cost_usd_cap)
+        {
+            self.max_cost_usd = self.server.max_cost_usd_cap;
+        }
     }
 
     pub fn validate(&self) -> Result<(), AppError> {
@@ -440,8 +569,30 @@ impl AppConfig {
                 supports_boxes: self.decisions.provider == DecisionsProviderKind::Liquid,
             },
             epub: self.epub.clone(),
+            limits: SafeLimitsView {
+                max_cost_usd_cap: self.server.max_cost_usd_cap,
+                daily_budget_usd: self.server.daily_budget_usd,
+                daily_spent_usd: 0.0,
+                daily_budget_exhausted: false,
+                max_concurrent_jobs: self.server.max_concurrent_jobs,
+                active_jobs: 0,
+                ip_max_jobs_per_day: self.server.ip_max_jobs_per_day,
+                ip_max_concurrent_jobs: self.server.ip_max_concurrent_jobs,
+                max_upload_mb: self.server.max_upload_mb,
+                max_pages_per_pdf: self.server.max_pages_per_pdf,
+                max_files_per_upload: self.server.max_files_per_upload,
+                job_ttl_secs: self.server.job_ttl_secs,
+                public_mode: self.server.public_mode,
+            },
         }
     }
+}
+
+fn parse_bool_env(v: &str) -> bool {
+    matches!(
+        v.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
 }
 
 fn mask_key(key: Option<&str>) -> Option<String> {
@@ -473,6 +624,23 @@ pub struct SafeDecisionsConfigView {
     pub supports_boxes: bool,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SafeLimitsView {
+    pub max_cost_usd_cap: f64,
+    pub daily_budget_usd: f64,
+    pub daily_spent_usd: f64,
+    pub daily_budget_exhausted: bool,
+    pub max_concurrent_jobs: u32,
+    pub active_jobs: u32,
+    pub ip_max_jobs_per_day: u32,
+    pub ip_max_concurrent_jobs: u32,
+    pub max_upload_mb: u64,
+    pub max_pages_per_pdf: u32,
+    pub max_files_per_upload: usize,
+    pub job_ttl_secs: u64,
+    pub public_mode: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SafeConfigView {
     pub preset: Preset,
@@ -481,4 +649,6 @@ pub struct SafeConfigView {
     pub vision: SafeVisionConfigView,
     pub decisions: SafeDecisionsConfigView,
     pub epub: EpubConfig,
+    #[serde(default)]
+    pub limits: SafeLimitsView,
 }

@@ -969,7 +969,9 @@ pub fn generate_book_markdown_report(runs: &[BookRunLedger]) -> String {
             }
             let seed = 0x554E_5350_424F_4F4Bu64 ^ ((oi as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
             let (mean_d, lo, hi) = crate::metrics::bootstrap_ci_95(&xs, &ys, 10_000, seed);
-            let verdict = if lo > 0.0 {
+            let verdict = if b.ok_books == 0 && b.books > 0 {
+                "Unmeasured (0 completed — excluded from quality verdict)"
+            } else if lo > 0.0 {
                 "Significantly Higher (95% CI > 0)"
             } else if hi < 0.0 {
                 "Significantly Lower (95% CI < 0)"

@@ -179,6 +179,35 @@ impl PageGeom {
     }
 }
 
+/// Fast in-memory PDF page count (with `pdfinfo` fallback) for admission checks before queuing.
+pub fn count_pdf_pages_mem(bytes: &[u8]) -> Result<u32, AppError> {
+    if let Ok(doc) = Document::load_mem(bytes) {
+        let count = doc.get_pages().len() as u32;
+        if count > 0 {
+            return Ok(count);
+        }
+    }
+    let tmp_path = std::env::temp_dir().join(format!(
+        "unspine_pgchk_{}_{}.pdf",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::write(&tmp_path, bytes)?;
+    let info = run_pdfinfo(&tmp_path);
+    let _ = std::fs::remove_file(&tmp_path);
+    if let Some(meta) = info
+        && meta.page_count > 0
+    {
+        return Ok(meta.page_count);
+    }
+    Err(AppError::InvalidPdf(
+        "could not determine PDF page count; file may be corrupted or encrypted".into(),
+    ))
+}
+
 /// Inspect a PDF combining `pdfinfo`, `lopdf`, and `pdftotext -bbox-layout`.
 pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), AppError> {
     if !pdf_path.exists() {
@@ -215,7 +244,11 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
         }
     }
 
-    let bbox_pages = run_pdftotext_bbox_layout(pdf_path).unwrap_or_default();
+    let mut bbox_pages = run_pdftotext_bbox_layout(pdf_path).unwrap_or_default();
+    if bbox_pages.is_empty() {
+        bbox_pages = run_pdftotext_plain_fallback(pdf_path).unwrap_or_default();
+    }
+    let pdfimages_by_page = run_pdfimages_list(pdf_path);
     if metadata.page_count == 0 {
         metadata.page_count = bbox_pages.len() as u32;
     }
@@ -276,6 +309,22 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
                 &mut vector_op_count,
             );
             vectors = cluster_vector_regions(raw_vec_boxes);
+        }
+
+        // Fallback image detection via `pdfimages -list` when lopdf misses nested/indirect XObjects
+        // or cannot load a PDF 2.0 stream, so figure-bearing pages are never misrouted to NativeFastPath.
+        if images.is_empty()
+            && let Some(ext_imgs) = pdfimages_by_page.get(&page_num)
+        {
+            for (idx, &(pw, ph)) in ext_imgs.iter().enumerate() {
+                images.push(ImageObjectHint {
+                    id: format!("pdfimg_{}", idx + 1),
+                    bbox: NormBox::from([0.12, 0.62, 0.10, 0.90]),
+                    pixel_width: pw,
+                    pixel_height: ph,
+                    has_alpha: false,
+                });
+            }
         }
 
         let bbox_page = bbox_pages.get((page_num - 1) as usize);
@@ -927,6 +976,96 @@ fn run_pdftotext_bbox_layout(pdf_path: &Path) -> Result<Vec<BboxLayoutPage>, App
     parse_bbox_layout_xml(&xml)
 }
 
+fn run_pdftotext_plain_fallback(pdf_path: &Path) -> Result<Vec<BboxLayoutPage>, AppError> {
+    let out = Command::new("pdftotext")
+        .args(["-enc", "UTF-8"])
+        .arg(pdf_path)
+        .arg("-")
+        .output()
+        .map_err(|e| AppError::InvalidPdf(format!("failed to invoke pdftotext fallback: {e}")))?;
+    if !out.status.success() {
+        return Ok(Vec::new());
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let mut pages = Vec::new();
+    for (p_idx, page_txt) in raw.split('\x0c').enumerate() {
+        if page_txt.is_empty() && p_idx > 0 {
+            continue;
+        }
+        let mut words = Vec::new();
+        let lines: Vec<&str> = page_txt.lines().collect();
+        let total_lines = lines.len().max(1) as f32;
+        for (l_idx, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let top = (0.06 + (l_idx as f32 / total_lines) * 0.86).clamp(0.0, 0.98);
+            let bottom = (top + (0.86 / total_lines).min(0.03)).clamp(top + 0.004, 1.0);
+            let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+            let n_tok = tokens.len().max(1) as f32;
+            for (t_idx, tok) in tokens.into_iter().enumerate() {
+                let left = (0.08 + (t_idx as f32 / n_tok) * 0.84).clamp(0.0, 0.98);
+                let right = (left + (0.80 / n_tok)).clamp(left + 0.005, 0.99);
+                if let Ok(bbox) = NormBox::try_new(top, bottom, left, right) {
+                    words.push(BboxWord {
+                        text: tok.to_string(),
+                        bbox,
+                        raw_pt: [left * 595.0, top * 842.0, right * 595.0, bottom * 842.0],
+                        block_idx: l_idx,
+                        line_idx: l_idx,
+                    });
+                }
+            }
+        }
+        pages.push(BboxLayoutPage {
+            width_pt: 595.0,
+            height_pt: 842.0,
+            words,
+        });
+    }
+    Ok(pages)
+}
+
+fn run_pdfimages_list(pdf_path: &Path) -> HashMap<u32, Vec<(u32, u32)>> {
+    let mut out_map: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
+    let Ok(out) = Command::new("pdfimages")
+        .arg("-list")
+        .arg(pdf_path)
+        .output()
+    else {
+        return out_map;
+    };
+    if !out.status.success() {
+        return out_map;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines().skip(2) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 5 {
+            continue;
+        }
+        let Ok(page) = cols[0].parse::<u32>() else {
+            continue;
+        };
+        let kind = cols[2];
+        if kind != "image" {
+            continue;
+        }
+        let Ok(w) = cols[3].parse::<u32>() else {
+            continue;
+        };
+        let Ok(h) = cols[4].parse::<u32>() else {
+            continue;
+        };
+        // Ignore tiny 1-pixel or decorative bullet/icon images.
+        if w >= 48 && h >= 48 {
+            out_map.entry(page).or_default().push((w, h));
+        }
+    }
+    out_map
+}
+
 fn merge_lopdf_metadata(doc: &Document, metadata: &mut PdfMetadata) {
     if let Ok(info_id) = doc.trailer.get(b"Info").and_then(Object::as_reference)
         && let Ok(dict) = doc.get_dictionary(info_id)
@@ -1229,7 +1368,12 @@ fn walk_page_content(
         Ok(b) => b,
         Err(_) => return,
     };
-    let resources = doc.get_page_resources(page_id).ok().and_then(|r| r.0);
+    let resources = doc
+        .get_page_resources(page_id)
+        .ok()
+        .and_then(|(direct, ids)| {
+            direct.or_else(|| ids.first().and_then(|id| doc.get_dictionary(*id).ok()))
+        });
     walk_content_bytes(
         doc,
         &raw_bytes,

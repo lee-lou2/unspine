@@ -48,6 +48,11 @@
       </div>
     </header>
 
+    <!-- Daily Budget / Server Protection Banner -->
+    <div id="budgetBanner" class="budget-banner" role="alert" hidden>
+      <span id="budgetBannerText"></span>
+    </div>
+
     <!-- Full-viewport Drag Overlay -->
     <div id="dragOverlay" class="drag-overlay" hidden aria-hidden="true">
       <div class="drag-overlay-card">
@@ -89,7 +94,7 @@
 
           <div class="dropzone-copy">
             <strong data-i18n="dropTitle">Drop one or multiple PDFs here</strong>
-            <span data-i18n="dropHint">or click to choose files · batch supported · up to 250 MB</span>
+            <span id="dropHintText" data-i18n="dropHint">or click to choose files · batch supported · up to 25 MB · 80 pages</span>
           </div>
 
           <label class="dry-run-toggle" id="dryRunToggleLabel">

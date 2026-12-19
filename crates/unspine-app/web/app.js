@@ -252,8 +252,68 @@ async function loadConfig() {
     state.config = cfg;
     populateConfigForm(cfg);
     updateProviderDot(cfg);
+    applyServerLimits(cfg);
   } catch (err) {
     toast(`Config load failed: ${err.message}`, "error");
+  }
+}
+
+function applyServerLimits(cfg) {
+  const limits = cfg?.limits;
+  if (!limits) return;
+
+  const banner = $("budgetBanner");
+  const bannerText = $("budgetBannerText");
+  if (banner && bannerText) {
+    if (limits.daily_budget_exhausted) {
+      const spent = Number(limits.daily_spent_usd || 0).toFixed(2);
+      const cap = Number(limits.daily_budget_usd || 0).toFixed(2);
+      bannerText.textContent =
+        state.lang === "ko"
+          ? `오늘의 서버 변환 예산($${spent} / $${cap})이 모두 소진되어 새 PDF 변환이 일시 중단되었습니다. 00:00 UTC(한국시간 09:00)에 자동 초기화됩니다. 내장 샘플 리플레이는 계속 체험할 수 있습니다.`
+          : `Today's server conversion budget ($${spent} / $${cap} USD) has been reached. New PDF conversions pause until 00:00 UTC — built-in sample replays remain available.`;
+      banner.hidden = false;
+    } else {
+      banner.hidden = true;
+    }
+  }
+
+  const dropHint = $("dropHintText");
+  if (dropHint && limits.max_upload_mb) {
+    const parts = [];
+    parts.push(state.lang === "ko" ? `파일당 최대 ${limits.max_upload_mb} MB` : `up to ${limits.max_upload_mb} MB/file`);
+    if (limits.max_pages_per_pdf > 0) {
+      parts.push(state.lang === "ko" ? `최대 ${limits.max_pages_per_pdf}쪽` : `max ${limits.max_pages_per_pdf} pages`);
+    }
+    if (limits.max_files_per_upload > 0) {
+      parts.push(state.lang === "ko" ? `한 번에 ${limits.max_files_per_upload}개` : `up to ${limits.max_files_per_upload} files`);
+    }
+    dropHint.textContent =
+      state.lang === "ko"
+        ? `클릭해서 선택하거나 파일을 놓으세요 · ${parts.join(" · ")}`
+        : `or click to choose files · ${parts.join(" · ")}`;
+  }
+
+  const maxCostEl = $("cfgMaxCost");
+  if (maxCostEl && limits.max_cost_usd_cap > 0) {
+    maxCostEl.max = String(limits.max_cost_usd_cap);
+  }
+
+  const lockedIds = [
+    "cfgVisionBase",
+    "cfgVisionModel",
+    "cfgVisionKey",
+    "cfgVisionEffort",
+    "cfgVisionMaxTokens",
+    "cfgVisionConc",
+    "cfgDecProvider",
+    "cfgDecBase",
+    "cfgDecModel",
+    "cfgDecKey",
+  ];
+  for (const id of lockedIds) {
+    const el = $(id);
+    if (el) el.disabled = !!limits.public_mode;
   }
 }
 
@@ -301,26 +361,29 @@ function populateConfigForm(cfg) {
 async function saveConfig(ev) {
   ev.preventDefault();
   const preset = document.querySelector('input[name="preset"]:checked')?.value || "balanced";
+  const publicMode = !!state.config?.limits?.public_mode;
   const patch = {
     preset,
     hitl_mode: $("cfgHitlMode").value,
     max_cost_usd: Number($("cfgMaxCost").value),
-    vision_base_url: $("cfgVisionBase").value.trim() || null,
-    vision_model: $("cfgVisionModel").value.trim() || null,
-    vision_reasoning_effort: $("cfgVisionEffort").value || null,
-    vision_max_tokens: Number($("cfgVisionMaxTokens").value) || null,
-    vision_concurrency: Number($("cfgVisionConc").value) || null,
-    decisions_provider: $("cfgDecProvider").value,
-    decisions_base_url: $("cfgDecBase").value.trim() || null,
-    decisions_model: $("cfgDecModel").value.trim() || null,
     reader_profile: $("cfgReaderProfile").value,
     horizontalize_vertical: $("cfgHorizontalize").checked,
   };
-  // Write-only secret handling: send keys ONLY when user typed a fresh value.
-  const vKey = $("cfgVisionKey").value.trim();
-  const dKey = $("cfgDecKey").value.trim();
-  if (vKey) patch.vision_api_key = vKey;
-  if (dKey) patch.decisions_api_key = dKey;
+  if (!publicMode) {
+    patch.vision_base_url = $("cfgVisionBase").value.trim() || null;
+    patch.vision_model = $("cfgVisionModel").value.trim() || null;
+    patch.vision_reasoning_effort = $("cfgVisionEffort").value || null;
+    patch.vision_max_tokens = Number($("cfgVisionMaxTokens").value) || null;
+    patch.vision_concurrency = Number($("cfgVisionConc").value) || null;
+    patch.decisions_provider = $("cfgDecProvider").value;
+    patch.decisions_base_url = $("cfgDecBase").value.trim() || null;
+    patch.decisions_model = $("cfgDecModel").value.trim() || null;
+    // Write-only secret handling: send keys ONLY when user typed a fresh value.
+    const vKey = $("cfgVisionKey").value.trim();
+    const dKey = $("cfgDecKey").value.trim();
+    if (vKey) patch.vision_api_key = vKey;
+    if (dKey) patch.decisions_api_key = dKey;
+  }
 
   try {
     const saved = await apiFetch("/api/config", {
@@ -331,6 +394,7 @@ async function saveConfig(ev) {
     state.config = saved;
     populateConfigForm(saved);
     updateProviderDot(saved);
+    applyServerLimits(saved);
     toast("Settings saved", "ok");
   } catch (err) {
     toast(err.message, "error");

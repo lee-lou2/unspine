@@ -32,3 +32,14 @@ emit_ncx = true
 [server]
 host = "127.0.0.1"
 port = 8787
+max_cost_usd_cap = 2.0
+daily_budget_usd = 10.0
+max_concurrent_jobs = 2
+ip_max_jobs_per_day = 10
+ip_max_concurrent_jobs = 1
+max_upload_mb = 25
+max_pages_per_pdf = 80
+max_files_per_upload = 3
+job_ttl_secs = 3600
+trust_proxy_headers = false
+public_mode = false

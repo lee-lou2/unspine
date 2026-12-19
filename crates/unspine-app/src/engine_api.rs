@@ -77,6 +77,19 @@ pub trait EngineHandle: Send + Sync {
         dry_run: bool,
     ) -> Result<BatchSnapshot, AppError>;
 
+    async fn submit_files_for_client(
+        &self,
+        files: Vec<UploadedPdf>,
+        dry_run: bool,
+        _client_ip: &str,
+    ) -> Result<BatchSnapshot, AppError> {
+        self.submit_files(files, dry_run).await
+    }
+
+    async fn cleanup_expired_jobs(&self, _ttl_secs: u64) -> usize {
+        0
+    }
+
     async fn list_samples(&self) -> Vec<SampleInfo>;
 
     async fn submit_sample(&self, sample_id: &str, mode: &str) -> Result<JobSnapshot, AppError>;

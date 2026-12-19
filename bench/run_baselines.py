@@ -522,10 +522,12 @@ def wrap_markdown_to_epub(
     if md_path.parent.parent != md_path.parent and (md_path.parent.parent / "images").is_dir():
         res_dirs.append(str(md_path.parent.parent / "images"))
     resource_path = os.pathsep.join(res_dirs)
+    # Disable YAML metadata block parsing so horizontal rules (`---`) inside raw VLM/OCR
+    # Markdown never trigger Pandoc exit 64 YAML parse errors.
     cmd = [
         "pandoc",
         "-f",
-        "markdown",
+        "markdown-yaml_metadata_block",
         "-t",
         "epub3",
         str(md_path),
@@ -540,10 +542,30 @@ def wrap_markdown_to_epub(
         "--toc",
     ]
     rc, to, ms, rss, err = run_timed(cmd, min(timeout_s, 120), os.environ.copy())
+    if rc != 0:
+        # Fallback to strict GFM without YAML metadata or raw HTML if standard markdown fails.
+        cmd_fb = [
+            "pandoc",
+            "-f",
+            "gfm-yaml_metadata_block",
+            "-t",
+            "epub3",
+            str(md_path),
+            "-o",
+            str(out_epub),
+            "--resource-path",
+            resource_path,
+            "--metadata",
+            f"title={doc_id}",
+            "--metadata",
+            f"lang={lang}",
+            "--toc",
+        ]
+        rc, to, ms, rss, err = run_timed(cmd_fb, min(timeout_s, 120), os.environ.copy())
     cli_short = [
         "pandoc",
         "-f",
-        "markdown",
+        "markdown-yaml_metadata_block",
         "-t",
         "epub3",
         "--resource-path",

@@ -59,6 +59,7 @@ use crate::engine_api::{
     ChapterSummary, ConfigPatch, ConnectionTestResult, EngineHandle, ResolveReviewOutcome,
     SampleInfo, UploadedPdf,
 };
+use crate::server::guard::{AdmissionGuard, count_pdf_pages_fast};
 
 const MAX_CROP_CACHE_ENTRIES: usize = 64;
 const DEFAULT_JOB_CHANNEL_CAP: usize = 2048;
@@ -156,6 +157,7 @@ pub struct PipelineEngine {
     data_dir: PathBuf,
     cache: DiskCache,
     renderer: Arc<PopplerRenderer>,
+    guard: Arc<AdmissionGuard>,
     jobs: RwLock<HashMap<String, Arc<JobState>>>,
     batches: RwLock<HashMap<String, Vec<String>>>,
     all_tx: broadcast::Sender<JobEvent>,
@@ -197,6 +199,7 @@ struct JobState {
     paused: AtomicBool,
     cancelled: AtomicBool,
     tx: broadcast::Sender<JobEvent>,
+    guard: Arc<AdmissionGuard>,
     inner: Mutex<JobMutable>,
 }
 
@@ -207,12 +210,14 @@ impl PipelineEngine {
         std::fs::create_dir_all(&data_dir)?;
         std::fs::create_dir_all(&cache_dir)?;
         let (all_tx, _) = broadcast::channel(DEFAULT_ALL_CHANNEL_CAP);
+        let guard = Arc::new(AdmissionGuard::new(&data_dir));
         Ok(Arc::new_cyclic(|weak| Self {
             self_ref: weak.clone(),
             config: RwLock::new(config),
             data_dir,
             cache: DiskCache::new(cache_dir),
             renderer: Arc::new(PopplerRenderer::new()),
+            guard,
             jobs: RwLock::new(HashMap::new()),
             batches: RwLock::new(HashMap::new()),
             all_tx,
@@ -289,6 +294,7 @@ impl PipelineEngine {
             paused: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
             tx,
+            guard: Arc::clone(&self.guard),
             inner: Mutex::new(JobMutable {
                 snapshot,
                 events: Vec::new(),
@@ -338,7 +344,9 @@ impl PipelineEngine {
         };
         let job_clone = Arc::clone(&job);
         tokio::spawn(async move {
-            if let Err(err) = engine.run_job(Arc::clone(&job_clone)).await {
+            let run_res = engine.run_job(Arc::clone(&job_clone)).await;
+            engine.guard.finish_active_job(&job_clone.job_id).await;
+            if let Err(err) = run_res {
                 tracing::error!(job_id = %job_clone.job_id, error = %err, "conversion job failed");
                 let msg = err.to_string();
                 let mut inner = job_clone.inner.lock().await;
@@ -1036,14 +1044,56 @@ impl EngineHandle for PipelineEngine {
         files: Vec<UploadedPdf>,
         dry_run: bool,
     ) -> Result<BatchSnapshot, AppError> {
+        self.submit_files_for_client(files, dry_run, "127.0.0.1")
+            .await
+    }
+
+    async fn submit_files_for_client(
+        &self,
+        files: Vec<UploadedPdf>,
+        dry_run: bool,
+        client_ip: &str,
+    ) -> Result<BatchSnapshot, AppError> {
         if files.is_empty() {
             return Err(AppError::InvalidPdf("no PDF files uploaded".into()));
+        }
+        let cfg = self.config.read().await.clone();
+        if cfg.server.max_files_per_upload > 0 && files.len() > cfg.server.max_files_per_upload {
+            return Err(AppError::InvalidPdf(format!(
+                "too many files uploaded ({}; maximum {} files per upload)",
+                files.len(),
+                cfg.server.max_files_per_upload
+            )));
+        }
+        let max_bytes = cfg.server.max_upload_mb.saturating_mul(1024 * 1024);
+        for f in &files {
+            if max_bytes > 0 && f.bytes.len() as u64 > max_bytes {
+                return Err(AppError::InvalidPdf(format!(
+                    "'{}' is {:.1} MB, exceeding the {} MB upload limit",
+                    f.filename,
+                    f.bytes.len() as f64 / (1024.0 * 1024.0),
+                    cfg.server.max_upload_mb
+                )));
+            }
+            if cfg.server.max_pages_per_pdf > 0 {
+                let pages = count_pdf_pages_fast(&f.bytes)?;
+                if pages > cfg.server.max_pages_per_pdf {
+                    return Err(AppError::InvalidPdf(format!(
+                        "'{}' has {pages} pages, exceeding the {} page limit",
+                        f.filename, cfg.server.max_pages_per_pdf
+                    )));
+                }
+            }
+        }
+        if !dry_run {
+            self.guard
+                .check_admission(&cfg.server, client_ip, files.len())
+                .await?;
         }
         let batch_id = format!(
             "batch_{}",
             ulid::Ulid::generate().to_string().to_ascii_lowercase()
         );
-        let cfg = self.config.read().await.clone();
         let mut jobs = Vec::with_capacity(files.len());
         for f in files {
             let job_id = format!(
@@ -1051,7 +1101,7 @@ impl EngineHandle for PipelineEngine {
                 ulid::Ulid::generate().to_string().to_ascii_lowercase()
             );
             let job = self.create_job_with_config(
-                job_id,
+                job_id.clone(),
                 Some(batch_id.clone()),
                 f.filename,
                 f.bytes,
@@ -1059,9 +1109,64 @@ impl EngineHandle for PipelineEngine {
                 "live".into(),
                 cfg.clone(),
             )?;
+            if !dry_run {
+                self.guard.register_active_job(&job_id, client_ip).await;
+            }
             jobs.push(self.register_and_spawn(job).await);
         }
         Ok(BatchSnapshot { batch_id, jobs })
+    }
+
+    async fn cleanup_expired_jobs(&self, ttl_secs: u64) -> usize {
+        if ttl_secs == 0 {
+            return 0;
+        }
+        let ttl_ms = ttl_secs.saturating_mul(1000).min(i64::MAX as u64) as i64;
+        let cutoff_ms = now_ms().saturating_sub(ttl_ms);
+        let candidates: Vec<(String, PathBuf)> = {
+            let map = self.jobs.read().await;
+            let mut expired = Vec::new();
+            for (id, job) in map.iter() {
+                let inner = job.inner.lock().await;
+                let reapeable = matches!(
+                    inner.snapshot.status,
+                    JobStatus::Completed
+                        | JobStatus::Failed
+                        | JobStatus::Cancelled
+                        | JobStatus::WaitingReview
+                );
+                if reapeable && inner.snapshot.updated_at_ms <= cutoff_ms {
+                    expired.push((id.clone(), job.job_dir.clone()));
+                }
+            }
+            expired
+        };
+        if candidates.is_empty() {
+            return 0;
+        }
+        let expired_ids: HashSet<String> = candidates.iter().map(|(id, _)| id.clone()).collect();
+        {
+            let mut map = self.jobs.write().await;
+            for id in &expired_ids {
+                map.remove(id);
+            }
+        }
+        {
+            let mut batches = self.batches.write().await;
+            batches.retain(|_, ids| {
+                ids.retain(|id| !expired_ids.contains(id));
+                !ids.is_empty()
+            });
+        }
+        let mut removed = 0usize;
+        for (id, dir) in candidates {
+            self.guard.finish_active_job(&id).await;
+            if dir.exists() {
+                let _ = tokio::fs::remove_dir_all(&dir).await;
+            }
+            removed += 1;
+        }
+        removed
     }
 
     async fn list_samples(&self) -> Vec<SampleInfo> {
@@ -1085,12 +1190,15 @@ impl EngineHandle for PipelineEngine {
             "replay"
         };
         let cfg = self.config.read().await.clone();
+        if run_mode == "live" {
+            self.guard.check_admission(&cfg.server, "sample", 1).await?;
+        }
         let job_id = format!(
             "smp_{}",
             ulid::Ulid::generate().to_string().to_ascii_lowercase()
         );
         let job = self.create_job_with_config(
-            job_id,
+            job_id.clone(),
             None,
             format!("{}.pdf", info.id),
             pdf_bytes,
@@ -1098,6 +1206,9 @@ impl EngineHandle for PipelineEngine {
             run_mode.into(),
             cfg,
         )?;
+        if run_mode == "live" {
+            self.guard.register_active_job(&job_id, "sample").await;
+        }
         Ok(self.register_and_spawn(job).await)
     }
 
@@ -1385,11 +1496,32 @@ impl EngineHandle for PipelineEngine {
     }
 
     async fn get_config(&self) -> SafeConfigView {
-        self.config.read().await.safe_view()
+        let mut view = self.config.read().await.safe_view();
+        let (spent, active) = self.guard.status_snapshot().await;
+        view.limits.daily_spent_usd = spent;
+        view.limits.active_jobs = active;
+        view.limits.daily_budget_exhausted =
+            view.limits.daily_budget_usd > 0.0 && spent >= view.limits.daily_budget_usd;
+        view
     }
 
     async fn update_config(&self, patch: ConfigPatch) -> Result<SafeConfigView, AppError> {
         let mut cfg = self.config.write().await;
+        if cfg.server.public_mode
+            && (patch.vision_base_url.is_some()
+                || patch.vision_model.is_some()
+                || patch.vision_api_key.is_some()
+                || patch.vision_max_tokens.is_some()
+                || patch.vision_concurrency.is_some()
+                || patch.decisions_provider.is_some()
+                || patch.decisions_base_url.is_some()
+                || patch.decisions_model.is_some()
+                || patch.decisions_api_key.is_some())
+        {
+            return Err(AppError::Config(
+                "provider configuration is locked in public deployment mode".into(),
+            ));
+        }
         if let Some(p) = patch.preset {
             cfg.preset = p;
         }
@@ -1397,7 +1529,16 @@ impl EngineHandle for PipelineEngine {
             cfg.hitl_mode = h;
         }
         if let Some(cap) = patch.max_cost_usd {
-            cfg.max_cost_usd = cap.max(0.0);
+            let requested = cap.max(0.0);
+            if cfg.server.max_cost_usd_cap > 0.0
+                && (requested == 0.0 || requested > cfg.server.max_cost_usd_cap)
+            {
+                return Err(AppError::Config(format!(
+                    "max_cost_usd (${requested:.2}) cannot exceed the server cap of ${:.2}",
+                    cfg.server.max_cost_usd_cap
+                )));
+            }
+            cfg.max_cost_usd = requested;
         }
         if let Some(u) = patch.vision_base_url
             && !u.trim().is_empty()
@@ -1459,7 +1600,14 @@ impl EngineHandle for PipelineEngine {
             cfg.epub.horizontalize_vertical = hv;
         }
         cfg.validate()?;
-        Ok(cfg.safe_view())
+        let mut view = cfg.safe_view();
+        drop(cfg);
+        let (spent, active) = self.guard.status_snapshot().await;
+        view.limits.daily_spent_usd = spent;
+        view.limits.active_jobs = active;
+        view.limits.daily_budget_exhausted =
+            view.limits.daily_budget_usd > 0.0 && spent >= view.limits.daily_budget_usd;
+        Ok(view)
     }
 
     async fn test_config(&self) -> ConnectionTestResult {
@@ -1755,6 +1903,32 @@ struct ProcessedPhysicalPage {
     logical_pages: Vec<ProcessedLogicalPage>,
 }
 
+fn has_figure_or_table_caption(text: &str) -> bool {
+    for raw_line in text.lines() {
+        let t = raw_line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let lower = t.to_ascii_lowercase();
+        let has_en = (lower.starts_with("figure ")
+            || lower.starts_with("fig. ")
+            || lower.starts_with("fig ")
+            || lower.starts_with("table "))
+            && t.chars().take(16).any(|c| c.is_ascii_digit());
+        let has_cjk = (t.starts_with("그림")
+            || t.starts_with("표")
+            || t.starts_with("図")
+            || t.starts_with("表")
+            || t.starts_with("图")
+            || t.starts_with("圖"))
+            && t.chars().take(8).any(|c| c.is_ascii_digit());
+        if has_en || has_cjk {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_spotless_digital_prose(sig: &PageSignals) -> bool {
     !sig.is_blank
         && matches!(
@@ -1769,6 +1943,7 @@ fn is_spotless_digital_prose(sig: &PageSignals) -> bool {
             .vectors
             .iter()
             .all(|v| v.op_count < 15 && !v.looks_like_table_grid)
+        && !has_figure_or_table_caption(&sig.sanitized_text)
         && sig.text_health.tr3_invisible_ratio == 0.0
         && sig.text_health.tainted_span_ratio == 0.0
         && sig.text_health.fffd_ratio == 0.0
@@ -2545,7 +2720,21 @@ async fn process_physical_page(
                                     }
                                     record_cost(&ctx.job, &ctx.tier_cost_acc, bucket, c).await;
                                 }
-                                out.draft
+                                if out.rung_used == RecoveryRung::Rung3NativeFallback {
+                                    let degraded = out.draft.degraded;
+                                    let mut nat = build_native_fast_draft(
+                                        lp,
+                                        &lp_plan,
+                                        &lp_sig,
+                                        &lp_asset_map,
+                                        ctx.repeated_hf.as_ref(),
+                                    );
+                                    nat.degraded = degraded;
+                                    nat.verify_state = PageVerifyState::Degraded;
+                                    nat
+                                } else {
+                                    out.draft
+                                }
                             }
                             Err(err) => {
                                 tracing::warn!(
@@ -2553,7 +2742,21 @@ async fn process_physical_page(
                                     error = %err,
                                     "VLM transcription failed; applying lossless fallback"
                                 );
-                                if lp_plan.anchor_trust == AnchorTrust::High
+                                let healthy_native =
+                                    (matches!(
+                                        lp_sig.text_health.verdict,
+                                        Some(
+                                            unspine_core::CmapVerdict::Clean
+                                                | unspine_core::CmapVerdict::RecoverableNfd
+                                        )
+                                    ) || (matches!(
+                                        lp_sig.text_health.verdict,
+                                        Some(unspine_core::CmapVerdict::PartialTaint)
+                                    ) && lp_sig.text_health.tainted_span_ratio < 0.15))
+                                        && lp_sig.text_health.tr3_invisible_ratio < 0.25
+                                        && lp_sig.text_health.fffd_ratio < 0.02
+                                        && lp_sig.text_health.char_count >= 40;
+                                if (lp_plan.anchor_trust == AnchorTrust::High || healthy_native)
                                     && !lp_sig.sanitized_text.trim().is_empty()
                                 {
                                     let mut nat = build_native_fast_draft(
@@ -2877,6 +3080,7 @@ async fn record_cost(
     }
     tc.total_usd = tc.planning_usd + tc.transcription_usd + tc.verification_usd + tc.escalation_usd;
     job.inner.lock().await.tier_costs = tc.clone();
+    job.guard.record_spend(usd).await;
 }
 
 struct DecisionsTier1Judge {
@@ -3811,9 +4015,41 @@ fn is_page_number_line(text: &str) -> bool {
             .all(|b| matches!(b.to_ascii_lowercase(), b'i' | b'v' | b'x' | b'l' | b'c'))
 }
 
+fn looks_like_chart_or_numeric_noise(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let dollar_count = trimmed.bytes().filter(|&b| b == b'$').count();
+    if dollar_count >= 2 {
+        return true;
+    }
+    let mut non_ws = 0usize;
+    let mut digits_or_sym = 0usize;
+    for ch in trimmed.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        non_ws += 1;
+        if ch.is_ascii_digit()
+            || matches!(
+                ch,
+                '$' | '%' | ',' | '.' | '+' | '-' | '=' | '<' | '>' | '(' | ')' | '/' | '×' | '±'
+            )
+        {
+            digits_or_sym += 1;
+        }
+    }
+    non_ws > 0 && (digits_or_sym as f32 / non_ws as f32) > 0.45 && non_ws >= 6
+}
+
 fn classify_heading_level(line: &VisualLine, body_pt: f32, line_fill: f32) -> Option<u8> {
-    let char_count = line.text.trim().chars().count();
+    let trimmed = line.text.trim();
+    let char_count = trimmed.chars().count();
     if char_count == 0 || char_count > 100 {
+        return None;
+    }
+    if looks_like_caption_label(trimmed) || looks_like_chart_or_numeric_noise(trimmed) {
         return None;
     }
     let ratio = line.dominant_pt / body_pt.max(1.0);
@@ -3823,15 +4059,14 @@ fn classify_heading_level(line: &VisualLine, body_pt: f32, line_fill: f32) -> Op
     if ratio >= 1.28 && line_fill < 0.85 {
         return Some(2);
     }
-    if ratio >= 1.18 && line_fill < 0.72 && !ends_with_terminal_punct(&line.text) {
+    if ratio >= 1.18 && line_fill < 0.72 && !ends_with_terminal_punct(trimmed) {
         return Some(3);
     }
     if line.is_bold
         && line_fill < 0.65
         && char_count <= 45
-        && !ends_with_terminal_punct(&line.text)
-        && !line.text.trim_end().ends_with([',', '，', '、', ';', '；'])
-        && !looks_like_caption_label(&line.text)
+        && !ends_with_terminal_punct(trimmed)
+        && !trimmed.ends_with([',', '，', '、', ';', '；'])
     {
         return Some(if ratio >= 1.08 { 2 } else { 3 });
     }
@@ -3984,6 +4219,24 @@ fn assemble_book_ir_with_map(
         }
     }
     let use_pdf_outline = outline_starts.len() >= 2;
+    let mut outline_all_by_page: HashMap<u32, Vec<(u8, String)>> = HashMap::new();
+    if use_pdf_outline {
+        for o in &meta.outline {
+            let title = o.title.trim();
+            if title.is_empty() || o.level > 2 {
+                continue;
+            }
+            let mapped = source_to_logical
+                .and_then(|m| m.get(&o.page_num).copied())
+                .unwrap_or(o.page_num);
+            if draft_pages.contains(&mapped) {
+                outline_all_by_page
+                    .entry(mapped)
+                    .or_default()
+                    .push((o.level.clamp(1, 2), title.to_string()));
+            }
+        }
+    }
 
     let has_primary_breaks = drafts.iter().any(|d| {
         d.is_chapter_break
@@ -4119,21 +4372,82 @@ fn assemble_book_ir_with_map(
             });
         }
 
-        for (bi, blk) in draft.blocks.iter().cloned().enumerate() {
+        // Preserve additional PDF outline entries (multiple sections on the same page or level-2
+        // subsections) as clean H2 headings if not already represented by a heading on this page.
+        if let Some(entries) = outline_all_by_page.get(&draft.page_num) {
+            let norm_key = |s: &str| -> String {
+                let stripped = s
+                    .trim()
+                    .trim_start_matches(|c: char| {
+                        c.is_ascii_digit() || c == '.' || c == ')' || c == ' '
+                    })
+                    .trim();
+                let base = if stripped.is_empty() {
+                    s.trim()
+                } else {
+                    stripped
+                };
+                base.chars()
+                    .filter(|c| !c.is_whitespace())
+                    .flat_map(|c| c.to_lowercase())
+                    .collect()
+            };
+            let existing_keys: HashSet<String> = draft
+                .blocks
+                .iter()
+                .filter_map(|b| match b {
+                    Block::Heading { content, .. } => Some(norm_key(
+                        &content.iter().map(Inline::plain_text).collect::<String>(),
+                    )),
+                    _ => None,
+                })
+                .chain(std::iter::once(norm_key(&cur_title)))
+                .collect();
+            for (idx_o, (lvl, o_title)) in entries.iter().enumerate() {
+                let nk = norm_key(o_title);
+                if nk.is_empty() || existing_keys.contains(&nk) {
+                    continue;
+                }
+                cur_blocks.push(Block::Heading {
+                    id: format!("p{:04}_ol_{idx_o}", draft.page_num),
+                    level: (*lvl).max(2),
+                    content: vec![Inline::Text {
+                        text: o_title.clone(),
+                    }],
+                    source_page: draft.page_num,
+                    origin: OriginTier::NativeFast,
+                });
+            }
+        }
+
+        // Cross-page paragraph stitching: fires on explicit Decisions `continues_prev_page` OR
+        // deterministic mid-sentence continuation across parallel/NativeFast pages (also tolerating
+        // leading floating figures/tables at the top of the new page).
+        let mut stitched_this_page = false;
+        let mut saw_non_float = false;
+        for blk in draft.blocks.iter().cloned() {
             if matches!(blk, Block::FootnoteDef { .. }) {
                 cur_footnotes.push(blk);
                 continue;
             }
-            // Cross-page paragraph stitching when flagged and previous block is a paragraph.
-            if bi == 0
-                && draft.continues_prev_page
+            if matches!(blk, Block::Figure { .. } | Block::Table { .. }) && !saw_non_float {
+                cur_blocks.push(blk);
+                continue;
+            }
+            let is_first_prose = !saw_non_float;
+            saw_non_float = true;
+            if is_first_prose
+                && !stitched_this_page
                 && let Block::Paragraph {
                     content: next_content,
                     ..
                 } = &blk
-                && let Some(prev_para_idx) = cur_blocks
-                    .iter()
-                    .rposition(|b| !matches!(b, Block::PageBreak { .. }))
+                && let Some(prev_para_idx) = cur_blocks.iter().rposition(|b| {
+                    !matches!(
+                        b,
+                        Block::PageBreak { .. } | Block::Figure { .. } | Block::Table { .. }
+                    )
+                })
                 && let Block::Paragraph {
                     content: prev_content,
                     human_locked,
@@ -4145,21 +4459,45 @@ fn assemble_book_ir_with_map(
                     .iter()
                     .map(Inline::plain_text)
                     .collect::<String>();
-                if prev_txt.trim_end().ends_with(['-', '\u{00AD}'])
-                    && let Some(Inline::Text { text }) = prev_content.last_mut()
-                {
-                    let trimmed = text.trim_end_matches(['-', '\u{00AD}']).to_string();
-                    *text = trimmed;
-                } else if !matches!(
-                    dominant_lang,
-                    LangTag::Ja | LangTag::ZhHans | LangTag::ZhHant
-                ) {
-                    prev_content.push(Inline::Text {
-                        text: " ".to_string(),
-                    });
+                let next_txt = next_content
+                    .iter()
+                    .map(Inline::plain_text)
+                    .collect::<String>();
+                let prev_trim = prev_txt.trim_end();
+                let next_trim = next_txt.trim_start();
+                let deterministic_stitch = !prev_trim.is_empty()
+                    && !next_trim.is_empty()
+                    && prev_trim.chars().count() >= 20
+                    && !ends_with_terminal_punct(prev_trim)
+                    && !prev_trim.ends_with([':', '：', '…'])
+                    && !looks_like_caption_label(next_trim)
+                    && (prev_trim.ends_with(['-', '\u{00AD}'])
+                        || next_trim.chars().next().is_some_and(|c| {
+                            c.is_ascii_lowercase()
+                                || (!c.is_ascii()
+                                    && !matches!(
+                                        c,
+                                        '「' | '『' | '（' | '(' | '[' | '【' | '•' | '·' | '※'
+                                    ))
+                        }));
+                if draft.continues_prev_page || deterministic_stitch {
+                    if prev_trim.ends_with(['-', '\u{00AD}'])
+                        && let Some(Inline::Text { text }) = prev_content.last_mut()
+                    {
+                        let trimmed = text.trim_end_matches(['-', '\u{00AD}']).to_string();
+                        *text = trimmed;
+                    } else if !matches!(
+                        dominant_lang,
+                        LangTag::Ja | LangTag::ZhHans | LangTag::ZhHant
+                    ) {
+                        prev_content.push(Inline::Text {
+                            text: " ".to_string(),
+                        });
+                    }
+                    prev_content.extend(next_content.clone());
+                    stitched_this_page = true;
+                    continue;
                 }
-                prev_content.extend(next_content.clone());
-                continue;
             }
             cur_blocks.push(blk);
         }
@@ -5757,5 +6095,126 @@ mod tests {
         let val: serde_json::Value = serde_json::from_str(&raw).expect("parse report.json");
         assert!(val.get("telemetry").is_some());
         assert!(val.pointer("/cost_by_tier_usd/total_usd").is_some());
+    }
+
+    #[tokio::test]
+    async fn public_mode_locks_provider_config_and_enforces_server_cost_cap() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = AppConfig::default();
+        cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
+        cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
+        cfg.server.max_cost_usd_cap = 1.5;
+        cfg.server.public_mode = true;
+        cfg.max_cost_usd = 1.5;
+
+        let engine = PipelineEngine::new(cfg).expect("engine");
+
+        // Trying to raise max_cost_usd above server cap fails.
+        let err = engine
+            .update_config(ConfigPatch {
+                preset: None,
+                hitl_mode: None,
+                max_cost_usd: Some(5.0),
+                vision_base_url: None,
+                vision_model: None,
+                vision_api_key: None,
+                vision_reasoning_effort: None,
+                vision_max_tokens: None,
+                vision_concurrency: None,
+                decisions_provider: None,
+                decisions_base_url: None,
+                decisions_model: None,
+                decisions_api_key: None,
+                reader_profile: None,
+                horizontalize_vertical: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("cannot exceed the server cap"));
+
+        // Trying to overwrite provider URL in public mode fails.
+        let err = engine
+            .update_config(ConfigPatch {
+                preset: None,
+                hitl_mode: None,
+                max_cost_usd: None,
+                vision_base_url: Some("https://evil.example/v1".into()),
+                vision_model: None,
+                vision_api_key: None,
+                vision_reasoning_effort: None,
+                vision_max_tokens: None,
+                vision_concurrency: None,
+                decisions_provider: None,
+                decisions_base_url: None,
+                decisions_model: None,
+                decisions_api_key: None,
+                reader_profile: None,
+                horizontalize_vertical: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("locked in public deployment mode"));
+
+        // Lowering max_cost_usd within cap succeeds.
+        let saved = engine
+            .update_config(ConfigPatch {
+                preset: Some(Preset::Fast),
+                hitl_mode: None,
+                max_cost_usd: Some(0.75),
+                vision_base_url: None,
+                vision_model: None,
+                vision_api_key: None,
+                vision_reasoning_effort: None,
+                vision_max_tokens: None,
+                vision_concurrency: None,
+                decisions_provider: None,
+                decisions_base_url: None,
+                decisions_model: None,
+                decisions_api_key: None,
+                reader_profile: None,
+                horizontalize_vertical: None,
+            })
+            .await
+            .expect("safe patch succeeds");
+        assert!((saved.max_cost_usd - 0.75).abs() < 1e-6);
+        assert!(saved.limits.public_mode);
+    }
+
+    #[tokio::test]
+    async fn cleanup_expired_jobs_deletes_finished_job_artifacts() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = AppConfig::default();
+        cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
+        cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
+        cfg.decisions.provider = DecisionsProviderKind::None;
+
+        let engine = PipelineEngine::new(cfg).expect("engine");
+        let snap = engine
+            .submit_sample("ko-novel-essay", "replay")
+            .await
+            .expect("submit sample");
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        while tokio::time::Instant::now() < deadline {
+            let cur = engine.get_job(&snap.job_id).await.expect("get job");
+            if cur.epub_ready {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let job_dir = tmp.path().join("jobs").join(&snap.job_id);
+        assert!(job_dir.join("input.pdf").is_file());
+
+        // Backdate updated_at_ms so TTL reaper removes it immediately.
+        {
+            let map = engine.jobs.read().await;
+            let job = map.get(&snap.job_id).expect("job present");
+            let mut inner = job.inner.lock().await;
+            inner.snapshot.updated_at_ms = 1;
+        }
+        let removed = engine.cleanup_expired_jobs(60).await;
+        assert_eq!(removed, 1);
+        assert!(!job_dir.exists(), "expired job dir must be deleted");
+        assert!(engine.get_job(&snap.job_id).await.is_err());
     }
 }
