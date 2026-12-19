@@ -1,0 +1,109 @@
+{
+  "doc_id": "real_ko_breakfast_digital",
+  "lang": "ko",
+  "split": "test-real",
+  "pages": 1,
+  "has_tables": false,
+  "has_figures": true,
+  "noise_items": [
+    {
+      "kind": "header",
+      "text": "eISSN 2586-0860",
+      "count": 1
+    },
+    {
+      "kind": "footer",
+      "text": "Vol 19, No 2, 2026",
+      "count": 1
+    },
+    {
+      "kind": "pagenum",
+      "regex": "\\b109\\b",
+      "count": 1
+    }
+  ],
+  "blocks": [
+    {
+      "id": "b1",
+      "kind": "heading",
+      "level": 1,
+      "text": "아침식사 결식률 추이, 2015–2024년",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b2",
+      "kind": "paragraph",
+      "text": "아침식사 결식률(1세 이상)은 2015년 26.2%에서 2024년 35.3%로 최근 10년간 약 9%p 증가하였고(그림 1), 2024년 기준, 19–29세가 62.1%로 다른 연령군에 비해 가장 높았다(그림 2).",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b3",
+      "kind": "caption",
+      "text": "그림 1. 아침식사 결식률 추이, 2015–2024년",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b4",
+      "kind": "caption",
+      "text": "그림 2. 연령별 아침식사 결식률 현황, 2024년",
+      "page": 1,
+      "col": 1
+    },
+    {
+      "id": "b5",
+      "kind": "paragraph",
+      "text": "출처: 2024년 국민건강통계, 국민건강영양조사, https://knhanes.kdca.go.kr / 작성자: 질병관리청 만성질환관리국 건강영양조사분석과 윤이나",
+      "page": 1,
+      "col": 0
+    }
+  ],
+  "reading_order": [
+    "b1",
+    "b2",
+    "b3",
+    "b4",
+    "b5"
+  ],
+  "critical_tokens": [
+    "26.2%",
+    "35.3%",
+    "62.1%",
+    "2015",
+    "2024",
+    "https://knhanes.kdca.go.kr"
+  ],
+  "tables": [],
+  "figures": [
+    {
+      "id": "f1",
+      "source_kind": "vector_path",
+      "caption": "그림 1. 아침식사 결식률 추이, 2015–2024년",
+      "anchor_block": "b2"
+    },
+    {
+      "id": "f2",
+      "source_kind": "vector_path",
+      "caption": "그림 2. 연령별 아침식사 결식률 현황, 2024년",
+      "anchor_block": "b2"
+    }
+  ],
+  "footnotes": [
+    {
+      "id": "fn1",
+      "text": "*아침식사 결식률: (2015–2021년) 조사 1일 전 아침식사를 결식한 분율, (2022–2024년) 조사 2일 전 아침식사를 결식한 분율, 1세 이상"
+    },
+    {
+      "id": "fn2",
+      "text": "*2022년 식품섭취조사 준거기간이 변경됨에 따라 지표정의가 변경되었으므로 추이 비교 시 유의 필요"
+    },
+    {
+      "id": "fn3",
+      "text": "†그림 1의 아침식사 결식률은 2005년 추계인구로 연령표준화"
+    }
+  ],
+  "ruby_pairs": [],
+  "assertions": []
+}

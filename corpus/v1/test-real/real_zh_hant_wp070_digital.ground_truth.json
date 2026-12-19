@@ -1,0 +1,111 @@
+{
+  "doc_id": "real_zh_hant_wp070_digital",
+  "lang": "zh_hant",
+  "split": "test-real",
+  "pages": 1,
+  "has_tables": false,
+  "has_figures": false,
+  "noise_items": [
+    {
+      "kind": "header",
+      "text": "WP070 | AI Governance Research Series",
+      "count": 1
+    },
+    {
+      "kind": "pagenum",
+      "regex": "—\\s*1\\s*—",
+      "count": 1
+    }
+  ],
+  "blocks": [
+    {
+      "id": "b1",
+      "kind": "heading",
+      "level": 1,
+      "text": "公共組織中的負面組織行為：框架與判定規則",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b2",
+      "kind": "paragraph",
+      "text": "Negative Organizational Behavior in Public Organizations: Framework and Judgment Rules",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b3",
+      "kind": "paragraph",
+      "text": "Version: V5 | Date: 2026-10-12 / Author: 盧建旭 Lancelot Lu | jslu2020@gmail.com | lancelotlu.org",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b4",
+      "kind": "heading",
+      "level": 2,
+      "text": "摘要",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b5",
+      "kind": "paragraph",
+      "text": "本研究提出公共組織負面組織行為（Negative Organizational Behavior, NOB）的整合分析框架與四條判定規則，作為後續 WP071–075 台日中央官僚比較的方法論基礎。承接 WP059 對治理單位認定的方法論反思與 WP069 對新移民歸化案件「權威鏈留白」的發現，研究焦點由「對象如何進入體系」轉向「體系內部如何運作」。核心問題為：管理學的反生產力工作行為（Counterproductive Work Behavior, CWB）與職場偏差行為理論，套用至台灣與日本中央官僚體制時，其失效、變形或殘餘的差異應如何歸因？",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b6",
+      "kind": "paragraph",
+      "text": "本文整合 Robinson & Bennett（1995）四象限、Spector et al.（2006）五構面與 Szostek（2018）公私部門 CWB 比較，並結合 Bozeman 紅帶理論、日本稟議／根回し決策機制與台灣考績與保障制度，指出公共組織的低流動性、多重委託人與高規則密度，使以個人自利為核心的解釋在結構層面失效或變形。分析上先以「起因—環境—行為表現—偵測與管控—後果與回饋」五層框架描述行為，再以四條判定規則進行主要與次要歸因：(1)兩國皆有且私部門理論失效或變形者，歸為公共組織一般條件；(2)制度不同且行為不同者，歸因制度；(3)制度實質相近但行為仍有差異者，始可暫時標記為文化殘餘，並須提出可否證的文化機制；(4)制度與文化皆不同且無法拆解者，記為「無法區分」。以 WP069 權威鏈留白作示範性試編碼。本文為概念性設計，不進行量化編碼；範圍限於台灣與日本中央官僚，不含地方與公營事業，不處理個人心理動機。",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b7",
+      "kind": "heading",
+      "level": 2,
+      "text": "Abstract",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b8",
+      "kind": "paragraph",
+      "text": "This working paper proposes an integrated analytical framework and four judgment rules for negative organizational behavior (NOB) in public organizations, serving as the methodological base for the subsequent WP071–075 Taiwan–Japan comparisons of central bureaucracies. Building on WP059's reflection on governance-unit identification and WP069's finding of an “authority-chain blank” in naturalization cases, the focus shifts from how actors enter the system to how the system operates internally. The core question is: when private-sector theories of counterproductive work behavior (CWB) and workplace deviance are applied to Taiwanese and Japanese central bureaucracies, how should the resulting failures, transformations, or residual differences be attributed?",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b9",
+      "kind": "paragraph",
+      "text": "The paper integrates Robinson & Bennett's (1995) typology, Spector et al.'s (2006) five-factor model, and Szostek's (2018) public–private comparison, together with red-tape theory, Japanese ringi/nemawashi, and Taiwan's performance-appraisal and grievance systems. Behavior is first described with a five-layer framework (causes, environment, behavioral manifestation, detection and control, consequences and feedback) and then attributed with four judgment rules that distinguish primary and secondary attribution: (1) general public-organization condition, (2) institutional attribution, (3) cultural residual (temporary, with falsifiability conditions), and (4) indistinguishable. The WP069 authority-chain blank serves as an illustrative trial coding. The",
+      "page": 1,
+      "col": 0
+    }
+  ],
+  "reading_order": [
+    "b1",
+    "b2",
+    "b3",
+    "b4",
+    "b5",
+    "b6",
+    "b7",
+    "b8",
+    "b9"
+  ],
+  "critical_tokens": [
+    "2026-10-12",
+    "1995",
+    "2006",
+    "2018",
+    "jslu2020@gmail.com"
+  ],
+  "tables": [],
+  "figures": [],
+  "footnotes": [],
+  "ruby_pairs": [],
+  "assertions": []
+}

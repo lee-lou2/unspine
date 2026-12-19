@@ -9,8 +9,11 @@ bench/.venv*/
 bench/.tools/
 bench/results/raw-*
 corpus/v1/test-real/*.pdf
+corpus/v1/test-book/*.pdf
 bench/cache/
 *.epub
 !corpus/**/expected/*.epub
 .DS_Store
 Thumbs.db
+__pycache__/
+*.pyc

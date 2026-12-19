@@ -1,0 +1,105 @@
+{
+  "doc_id": "real_ja_matcha_digital",
+  "lang": "ja",
+  "split": "test-real",
+  "pages": 1,
+  "has_tables": false,
+  "has_figures": false,
+  "noise_items": [
+    {
+      "kind": "footer",
+      "text": "Licensed under CC BY 4.0",
+      "count": 1
+    }
+  ],
+  "blocks": [
+    {
+      "id": "b1",
+      "kind": "heading",
+      "level": 1,
+      "text": "MATCHA：専門家が平易化した記事を用いたやさしい日本語パラレルコーパス",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b2",
+      "kind": "paragraph",
+      "text": "宮田 莉奈・惟高 日向・山内 洋輝・柳本 大輝・梶原 智之・二宮 崇・西脇 靖紘",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b3",
+      "kind": "paragraph",
+      "text": "本研究では，テキスト平易化のための日本語パラレルコーパスを構築し，公開した．本タスクにおける既存の日本語コーパスとしては，非専門家によって構築されたものが訓練に使用されており，専門家によって構築された高品質かつ大規模なものは存在しない．我々は，専門家により平易化された記事に対して人手で文アライメントを行うことで，大規模な文単位のパラレルコーパスを構築した．人手評価の結果，専門家によって平易化されたパラレルコーパスは，非専門家が平易化したものに比べて多様な平易化操作を含んでいることが明らかになった．また，我々の構築したパラレルコーパスは，流暢かつ意味を保持した平易化が行われていることを確認した．",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b4",
+      "kind": "paragraph",
+      "text": "キーワード：テキスト平易化, パラレルコーパス, 日本語",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b5",
+      "kind": "heading",
+      "level": 2,
+      "text": "MATCHA: Parallel Corpus for Japanese Text Simplification Based on Professionally Simplified Articles",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b6",
+      "kind": "paragraph",
+      "text": "Rina Miyata, Hyuga Koretaka, Hiroki Yamauchi, Daiki Yanamoto, Tomoyuki Kajiwara, Takashi Ninomiya and Yasuhiro Nishiwaki",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b7",
+      "kind": "paragraph",
+      "text": "In this study, we construct and release a Japanese parallel corpus for text simplification. Existing Japanese corpora for this task have been constructed by non-experts, and there is no high-quality, large-scale corpus constructed by experts. We constructed a large-scale parallel corpus at the sentence-level by manually sentence alignment on articles that had been simplified by experts. Our human evaluation revealed that parallel corpora that were simplified by experts contained a more diverse set of simplification operations than those by non-experts. We also found that our parallel corpus is fluently and adequately simplified.",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b8",
+      "kind": "paragraph",
+      "text": "Key Words: Text Simplification, Parallel Corpus, Japanese",
+      "page": 1,
+      "col": 0
+    }
+  ],
+  "reading_order": [
+    "b1",
+    "b2",
+    "b3",
+    "b4",
+    "b5",
+    "b6",
+    "b7",
+    "b8"
+  ],
+  "critical_tokens": [],
+  "tables": [],
+  "figures": [],
+  "footnotes": [
+    {
+      "id": "fn1",
+      "text": "愛媛大学大学院理工学研究科, Graduate School of Science and Engineering, Ehime University"
+    },
+    {
+      "id": "fn2",
+      "text": "株式会社 MATCHA, MATCHA inc."
+    }
+  ],
+  "ruby_pairs": [],
+  "assertions": [
+    {
+      "kind": "present",
+      "text": "Simplification"
+    }
+  ]
+}

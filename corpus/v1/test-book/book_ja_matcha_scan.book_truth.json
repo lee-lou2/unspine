@@ -1,0 +1,74 @@
+{
+  "book_id": "book_ja_matcha_scan",
+  "lang": "ja",
+  "pages": 20,
+  "is_scanned": true,
+  "expected_chapters": [
+    "3 MATCHA コーパスの構築",
+    "4 MATCHA コーパスの分析",
+    "5 評価実験",
+    "6 おわりに",
+    "参考文献"
+  ],
+  "running_hf_patterns": [
+    "自然言語処理\\s+Vol\\.\\s*31",
+    "\\d+",
+    "宮田，惟高，山内，柳本，梶原，二宮，西脇",
+    "自然言語処理",
+    "Vol\\.\\ \\d+\\ No\\.\\ \\d+",
+    "専門家が平易化した記事を用いたやさしい日本語パラレルコーパス"
+  ],
+  "min_expected_figures": 2,
+  "min_expected_tables": 11,
+  "expected_footnotes": 3,
+  "sample_cross_page_seams": [
+    {
+      "page_from": 3,
+      "page_to": 4,
+      "tail": "7 以降，パラレルコーパスのうち，相対的に難しい方を難解な記事や文，相対的に易しい方を平易な記事や文と呼ぶ",
+      "head": "専門家が平易化した記事を用いたやさしい日本語パラレルコーパス"
+    },
+    {
+      "page_from": 5,
+      "page_to": 6,
+      "tail": "日本語教育能力検定試験に合格後，海外で日本語教師として勤務．",
+      "head": "専門家が平易化した記事を用いたやさしい日本語パラレルコーパス"
+    },
+    {
+      "page_from": 6,
+      "page_to": 7,
+      "tail": "12 文単位の平易化を扱う本研究では文外の情報を参照しない．",
+      "head": "ラレルコーパスを構築する．文アライメントの概要については，図 1 に示す．なお，平易な記"
+    },
+    {
+      "page_from": 7,
+      "page_to": 8,
+      "tail": "13 https://github.com/wwwcojp/ja_sentence_segmenter",
+      "head": "専門家が平易化した記事を用いたやさしい日本語パラレルコーパス"
+    },
+    {
+      "page_from": 9,
+      "page_to": 10,
+      "tail": "正確性・平易性の観点から人手評価した．これらのアノテータは，著者ではない日本語母語話",
+      "head": "専門家が平易化した記事を用いたやさしい日本語パラレルコーパス"
+    }
+  ],
+  "reference_text_pages": [
+    {
+      "page": 1,
+      "text": "一般論文\n\nPeer-Reviewed\n\nMATCHA：専門家が平易化した記事を用いた\nやさしい日本語パラレルコーパス\n宮田\n\n莉奈 † ・惟高 日向 † ・山内 洋輝 † ・柳本 大輝 † ・\n梶原 智之 † ・二宮\n崇 † ・西脇 靖紘 ††\n\n本研究では，テキスト平易化のための日本語パラレルコーパスを構築し，公開した．\n本タスクにおける既存の日本語コーパスとしては，非専門家によって構築されたも\nのが訓練に使用されており，専門家によって構築された高品質かつ大規模なものは\n存在しない．我々は，専門家により平易化された記事に対して人手で文アライメン\nトを行うことで，大規模な文単位のパラレルコーパスを構築した．人手評価の結果，\n専門家によって平易化されたパラレルコーパスは，非専門家が平易化したものに比べ\nて多様な平易化操作を含んでいることが明らかになった．また，我々の構築したパ\nラレルコーパスは，流暢かつ意味を保持した平易化が行われていることを確認した．\nキーワード：テキスト平易化, パラレルコーパス, 日本語\n\nMATCHA: Parallel Corpus for Japanese Text\nSimpliﬁcation Based on Professionally Simpliﬁed Articles\nRina Miyata† , Hyuga Koretaka† , Hiroki Yamauchi† , Daiki Yanamoto† ,\nTomoyuki Kajiwara† , Takashi Ninomiya† and Yasuhiro Nishiwaki††\nIn this study, we construct and release a Japanese parallel corpus for text simplification. Existing Japanese corpora for this task have been constructed by non-experts,\nand there is no high-quality, large-scale corpus constructed by experts. We constructed a large-scale parallel corpus at the sentence-level by manually sentence alignment on articles that had been simplified by experts. Our human evaluation revealed\nthat parallel corpora that were simplified by experts contained a more diverse set of\nsimplification operations than those by non-experts. We also found that our parallel\ncorpus is fluently and adequately simplified.\nKey Words: Text Simpliﬁcation, Parallel Corpus, Japanese\n\n† 愛媛大学大学院理工学研究科, Graduate School of Science and Engineering, Ehime University\n\n†† 株式会社 MATCHA, MATCHA inc.\n\n本論文の内容の一部は，人工知能学会第 37 回全国大会 (惟高 他 2023) で報告したものである．\n\n(C) The Association for Natural Language Processing. Licensed under CC BY 4.0\n(https://creativecommons.org/licenses/by/4.0/)."
+    },
+    {
+      "page": 5,
+      "text": "宮田，惟高，山内，柳本，梶原，二宮，西脇\n自然言語処理\nVol. 31 No. 2\n\n自然言語処理\n\nVol. 28 No.\n\n専門家が平易化した記事を用いたやさしい日本語パラレルコーパス\nJune 2024\n\n図2\n図 1 MATCHA コーパスと文アライメントの概要\nコーパスと文アライメントの概要\n図\n\nためであると考えられる\n\n文の平均文字数および\n\nる 4 人の大学生（日本語母語話者）が作業した．\nメントについて，それぞれ説明する．なお，前処理および文アライメントは，本稿の著者であ\nであることがわかる．こ\nる 4 人の大学生（日本語母語話者）が作業した．\n\nて JADES と MATCHA\n\n3.1 やさしい日本語の記事について\nの語彙制限が影響してい\n3.1\nやさしい日本語の記事について\nMATCHA\nは，日本を訪れる旅行者に向けて，観光・グルメ・文化など，日本の情報を紹介す\n腐→水につけた植物で作\n\nる記事を\nWeb 上に掲載している．MATCHA\nの記事は日本語だけでなく，英語や中国語など\n10\nMATCHA\nは，日本を訪れる旅行者に向けて，観光・グルメ・文化など，日本の情報を紹介す\nえが起こり，平易化に伴\n10\n言語で書かれており，専門家\nによって書かれたやさしい日本語の記事も含まれる．\nMATCHA\nる記事を Web\n上に掲載している．MATCHA\nの記事は日本語だけでなく，英語や中国語など\n10\n単語難易度は，内容語\n\n10\nのやさしい日本語記事は，日本語能力試験新\n4 級相当（旧 3 級相当）の文法や単語を用いて，通\n言語で書かれており，専門家\nによって書かれたやさしい日本語の記事も含まれる．\n究 MATCHA\n(Alva-Manchego et al\n\n常の日本語記事を書き換えて作成されている．\nのやさしい日本語記事は，日本語能力試験新\n4 級相当（旧 3 級相当）の文法や単語を用いて，通\n平易な単語を使用してい\n\n常の日本語記事を書き換えて作成されている．\n\nの語彙が頻度順に並んで\n\n3.2 記事の前処理\n難易度が上昇している一\n3.2\n記事の前処理\n本研究では，\n2015 年 4 月から 2023 年 3 月までの 8 年間に公開された MATCHA平易な単語が使われてい\nの記事のう\n\nち，タイトルおよび本文のテキストを用いて，日本語のテキスト平易化のためのパラレルコー\n本研究では，2015 年 4 月から 2023 年 3 月までの\n8 年間に公開された MATCHA なお，\nの記事のう\nSNOW における\nパスを構築する．まず，同じ内容について書かれた（\nURL に含まれる記事 ID が一致する）日\nち，タイトルおよび本文のテキストを用いて，日本語のテキスト平易化のためのパラレルコー\nうかを確認するために，\n\n本語の記事およびやさしい日本語の記事の対を抽出し，以下の前処理を施す．\nパスを構築する．まず，同じ内容について書かれた（\nURL に含まれる記事 ID が一致する）日\n単語頻度順位の中でどの\n\n記号の削除 HTML タグ，空白文字，本文中に含まれる装飾記号（●, ■, □, ・, ／, ※）を削\n本語の記事およびやさしい日本語の記事の対を抽出し，以下の前処理を施す．\n除した．\n\n15 https://fasttext.cc/docs/\n\n10\n10 日本語教育能力検定試験に合格後，海外で日本語教師として勤務\n日本語教育能力検定試験に合格後，海外で日本語教師として勤務．\n\n5\n594"
+    },
+    {
+      "page": 10,
+      "text": "宮田，惟高，山内，柳本，梶原，二宮，西脇\n\n表5\n\n専門家が平易化した記事を用いたやさしい日本語パラレルコーパス\n\n語句の挿入\n\n語句の削除\n\n単語の置換\n\n句の置換\n\n並び替え\n\n文分割\n\n文融合\n\nSNOW\nJADES\nMATCHA\n\n9\n36\n68\n\n10\n105\n48\n\n160\n189\n131\n\n69\n170\n118\n\n5\n21\n22\n\n0\n34\n22\n\n0\n1\n1\n\nSNOW\nJADES\nMATCHA\n\n4\n26\n40\n\n1\n59\n29\n\n117\n177\n117\n\n43\n101\n68\n\n6\n15\n12\n\n0\n9\n0\n\n0\n0\n0\n\n200 文対ごとに含まれる平易化操作の出現回数．上段は各コーパスの全体から，下段は最も短い\nSNOW に合わせて難解文の平均単語数が 11 となるように，それぞれ無作為抽出した文対を対象と\nする．\n\n者の大学生である．人手評価には，機械翻訳の人手評価に用いられる解釈性（5 点満点）および\n正確性（7 点満点）の評価基準 (Sudoh et al. 2021) を用い，さらに以下の平易性（5 点満点）の\n評価基準を追加した．\n文意解釈性（5 点満点）\n\n(1)\n\n何を伝達しようとしているかが理解できない箇所がある\n\n(2)\n\n表記や文法の誤り，表現の問題でしっかり読まないと伝達内容が理解できない\n\n(3)\n\n表記や文法の誤りがあるが，伝達内容の理解は容易\n\n(4)\n\n文法的に正しいが，不自然な表現がある\n\n(5)\n\n文法的に正しく，言葉遣いも自然である\n\n文意正確性（7 点満点）\n\n(1)\n\n文意が理解できず，正確性評価に値しない\n\n(2)\n\n参照文と無関係な内容が伝達されている\n\n(3)\n\n参照文と矛盾する内容が伝達されている\n\n(4)\n\n参照文と矛盾とまではいかないが重要な情報の誤りや過不足があり文意の重大な誤解が\n起こり得る\n\n(5)\n\n参照文と文意に若干の齟齬はあるが，大きな誤解を招くほどではない\n\n(6)\n\n参照文と文意に僅かな違いがあるが，ほぼ誤解の心配はない\n\n(7)\n\n参照文と文意が同一と考えて差し支えない\n\n平易性（5 点満点）\n\n(1)\n\n原文と無関係な内容であり，評価に値しない\n\n(2)\n\n原文よりも理解しにくい\n\n(3)\n\n原文と理解しやすさに変わりがない\n\n(4)\n\n原文よりも僅かに理解しやすい\n\n(5)\n\n原文よりも理解しやすい\n\n599"
+    },
+    {
+      "page": 15,
+      "text": "自然言語処理\n\nVol. 31 No. 2\n\nJune 2024\n\nた．また，MATCHA コーパスを用いて訓練したテキスト平易化モデルは，コーパスの特性を\n反映し，既存のコーパスを用いて訓練したモデルよりも高品質なテキスト平易化を実現できた．\nしかし，より大規模な既存コーパスを用いて訓練したモデルの方が，生成文の平易性に関し\nては高い人手評価を得た．今後の課題として，大規模言語モデル (Brown et al. 2020) の活用や\nデータ拡張 (Kajiwara et al. 2020) の適用などによって，コーパスサイズの問題を克服したい．\nまた，元の記事が多言語で記述されていることを利用し，英語など他言語の文とも文アライメ\nントをとり言語横断のテキスト平易化パラレルコーパス (Marchisio et al. 2019; Agrawal and\n\nCarpuat 2019; Tani et al. 2022) へと拡張したい．\n\n謝\n\n辞\n\n本研究は，愛媛大学と株式会社 MATCHA の共同研究の成果をまとめたものであり，内閣府\n総合科学技術・イノベーション会議の戦略的イノベーション創造プログラム (SIP) 第 3 期「統\n合型ヘルスケアシステムの構築」\n（研究推進法人：JST）の助成を受けて実施されたものです．\n\n参考文献\nAgrawal, S. and Carpuat, M. (2019). “Controlling Text Complexity in Neural Machine Translation.” In Proceedings of the 2019 Conference on Empirical Methods in Natural Language\nProcessing and the 9th International Joint Conference on Natural Language Processing,\npp. 1549–1564.\nAlva-Manchego, F., Martin, L., Bordes, A., Scarton, C., Sagot, B., and Specia, L. (2020). “ASSET: A Dataset for Tuning and Evaluation of Sentence Simplification Models with Multiple\nRewriting Transformations.” In Proceedings of the 58th Annual Meeting of the Association\nfor Computational Linguistics, pp. 4668–4679.\nAlva-Manchego, F., Martin, L., Scarton, C., and Specia, L. (2019). “EASSE: Easier Automatic\nSentence Simplification Evaluation.” In Proceedings of the 2019 Conference on Empirical\nMethods in Natural Language Processing and the 9th International Joint Conference on\nNatural Language Processing : System Demonstrations, pp. 49–54.\nAlva-Manchego, F., Scarton, C., and Specia, L. (2020). “Data-driven Sentence Simplification:\nSurvey and Benchmark.” Computational Linguistics, 46 (1), pp. 135–187.\nBarrault, L., Biesialska, M., Bojar, O., Costa-jussà, M. R., Federmann, C., Graham, Y., Grundkiewicz, R., Haddow, B., Huck, M., Joanis, E., Kocmi, T., Koehn, P., Lo, C.-k., Ljubešić,\nN., Monz, C., Morishita, M., Nagata, M., Nakazawa, T., Pal, S., Post, M., and Zampieri, M.\n604"
+    }
+  ]
+}

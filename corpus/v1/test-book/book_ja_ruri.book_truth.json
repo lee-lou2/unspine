@@ -1,0 +1,72 @@
+{
+  "book_id": "book_ja_ruri",
+  "lang": "ja",
+  "pages": 39,
+  "is_scanned": false,
+  "expected_chapters": [
+    "1 はじめに",
+    "4 まとめ",
+    "参考文献"
+  ],
+  "running_hf_patterns": [
+    "自然言語処理\\s+Vol\\.\\s*33",
+    "\\d+",
+    "自然言語処理",
+    "塚越，笹野",
+    "Vol\\.\\ \\d+\\ No\\.\\ \\d+",
+    "日本語に特化した汎用テキスト埋め込みモデル"
+  ],
+  "min_expected_figures": 0,
+  "min_expected_tables": 24,
+  "expected_footnotes": 4,
+  "sample_cross_page_seams": [
+    {
+      "page_from": 2,
+      "page_to": 3,
+      "tail": "は単語埋め込み層を除く層のパラメータ数を示す．",
+      "head": "セットを構築した．さらに，対照事前学習済みモデルをベースとして，日本語のリランカーを"
+    },
+    {
+      "page_from": 5,
+      "page_to": 6,
+      "tail": "15 https://build.nvidia.com/nvidia/nemotron-4-340b-reward",
+      "head": "事前学習段階では，Wang ら (2022) と同様，モデル性能の向上に有効であるとされるハード"
+    },
+    {
+      "page_from": 7,
+      "page_to": 8,
+      "tail": "，large モデルは tohoku-nlp/bert-large-japanesev2 をそれぞれベースとした．これらはいずれも日本語 BERT (Devlin et al. 2019) モデルであ",
+      "head": "る．これらの日本語 BERT に対し，追加学習として，対照事前学習を行った．対照事前学習と"
+    },
+    {
+      "page_from": 8,
+      "page_to": 9,
+      "tail": "Li et al. 2023; Xiao et al. 2024) に倣い，トークンごとの埋め込み表現の次元ごと単純平均を取",
+      "head": "る平均プーリングを用いた．なお，大規模言語モデルをベースとした指示によって振る舞いを"
+    },
+    {
+      "page_from": 9,
+      "page_to": 10,
+      "tail": "26 https://github.com/himkt/konoha",
+      "head": "対照事前学習におけるハイパーパラメータと設定．"
+    }
+  ],
+  "reference_text_pages": [
+    {
+      "page": 1,
+      "text": "一般論文\n\nPeer-Reviewed\n\nRuri：日本語に特化した汎用テキスト埋め込みモデル\n塚越\n\n駿a ・笹野\n\n遼平a\n\n近年，英語や多言語の汎用的なテキスト埋め込みモデルの開発が盛んに行われてい\nる．しかし，日本語を対象としたモデル開発の取り組みは限定的であり，その理由\nとしてはデータセットの不足やモデル開発のための知見が少ないことが挙げられる．\n本稿では，日本語汎用テキスト埋め込みモデル Ruri を開発し，その過程について述\nべる．具体的には，訓練データの不足を補うための大規模言語モデルによる合成デー\nタセット構築，対照事前学習によるベースモデルの訓練，そして高品質データを用\nいた微調整について説明する．構築したテキスト埋め込みモデル Ruri は，日本語テ\nキスト埋め込みのベンチマークにおいて既存のモデルを上回る性能を達成した．\nキーワード：テキスト埋め込み，文埋め込み，文ベクトル\n\nRuri: Japanese General Text Embeddings\nHayato Tsukagoshia and Ryohei Sasanoa\nIn recent years, there has been active development of general-purpose text embedding\nmodels for English and multilingual settings. However, eﬀorts to develop such models\nfor Japanese remain limited, primarily due to the lack of suitable datasets and limited\npractical know-how for model development. In this paper, we present the development\nof Ruri, a general-purpose Japanese text embedding model, and describe the process\nbehind it. Speciﬁcally, we explain how we construct synthetic datasets using large\nlanguage models to compensate for the scarcity of training data, train a base model\nvia contrastive pre-training, and subsequently ﬁne-tune it on high-quality data. The\nresulting text embedding model, Ruri, achieves performance that surpasses existing\nmodels on benchmarks for Japanese text embeddings.\nKey Words: Text Embedding, Sentence Embedding, Sentence Vector\n\n1\n\nはじめに\nテキスト埋め込みは，検索拡張生成や類似文書検索などのタスクで広く利用されており，特に\n\n近年は多様なデータセットで学習した汎用的なテキスト埋め込みモデルの開発が盛んに行われ\nている (Wang et al. 2022, 2024b; Li et al. 2023; Xiao et al. 2024; Günther et al. 2024; Nussbaum\na 名古屋大学, Nagoya University\n\n本論文の一部は，arXiv で公開済みの論文 (Tsukagoshi and Sasano 2024) および言語処理学会 第 31 回年次大会\nにて発表済みの論文 (塚越，笹野 2025) に基づくものである．\n\n(C) The Association for Natural Language Processing. Licensed under CC BY 4.0\n(https://creativecommons.org/licenses/by/4.0/)."
+    },
+    {
+      "page": 9,
+      "text": "塚越，笹野\n\n日本語に特化した汎用テキスト埋め込みモデル\n\nる平均プーリングを用いた．なお，大規模言語モデルをベースとした指示によって振る舞いを\n変える埋め込みモデルの中には，入力される指示（接頭辞）の部分の埋め込み表現を，プーリン\nグ計算から除外するモデルも存在している (Lee et al. 2024a; de Souza P. Moreira et al. 2024)．\nこれは，実際に埋め込みたいテキスト以外の部分の埋め込み表現を最終的な埋め込み表現の計\n算に含めることが性能に悪影響である可能性を考慮してのものである．一方で，本研究で扱う\n接頭辞は極めて短く，接頭辞部分の埋め込みをプーリングに含めることによる悪影響は小さい\nと考えられることから，接頭辞部分の処理の煩雑さを避けるために，接頭辞部分も含めてプー\nリングを行う．\nミニバッチ構成手法\n\nGTE (Li et al. 2023) および InstructOR (Su et al. 2023a) に倣い，同一\n\nバッチ内には同一データセットに由来する事例のみを含めるようにした．この手法をタスク同\n質バッチング (task-homogeneous batching) と呼ぶ23 ．この手法には，「テキストがどのデータ\nセットに属しているか」に基づいて学習が行われることを防ぎ，\n「どれだけテキストが意味的に\n似ているか，関連しているか」という下流タスクでの目的に正しく適応させる意図がある．ま\nた，副次的な効果として，タスク同質バッチングには異なる系列長をもつデータセットが同一\nバッチ内で混在しづらいという利点もあり，パディングトークンの使用量を削減し，学習時間の\n短縮も見込むことができる．その他の工夫として，訓練データの事前準備として，学習するミ\nニバッチを事前に固定し，そのミニバッチ中から，各バッチ内の重複文を事前に除去した．こ\nれは，同一テキストが同一バッチにあると，本来押し離すべきでないペアまで負例化すること\nになり，学習に悪影響を与える可能性を低減するためである．この除去は単純に文字列の完全\n一致で行った．具体的には，あるミニバッチを順に走査し，重複したテキストが含まれていば，\n同じデータセット中の異なるテキストをランダムに選んでそのテキストを置き換えた．\nハイパーパラメータ GTE (Li et al. 2023) に倣い，バッチサイズは 8,192 に設定した．当該論\n文ではそれ以上のバッチサイズを用いても性能向上がほとんど見られないと報告されているた\nめ，この値を上限とした．E5 と同様，位置埋め込みは固定した24 ．SimLM (Wang et al. 2023)25\nおよび E5 と同様，モデル出力の後段に付加することがあるプーリング層は使用していない．ま\nた，データ拡張として，正例文書の文順をシャッフルした例を追加した．文分割には Konoha26\nを使用した．その他のハイパーパラメータについては，表 4 を参照されたい．\nモデルマージ LLM を中心に，モデルのパラメータに対する算術操作がモデルの性能を向上さ\nせることが知られている (Wortsman et al. 2022; Ilharco et al. 2023)．後述する実験の結果，v1\nデータセットを用いて対照事前学習されたモデルと，v2 データセットを用いて対照事前学習さ\n23 データセット同質バッチング (dataset-homogeneous batching) と呼ぶ場合もある．\n24 https://github.com/microsoft/unilm/issues/1120\n25 https://github.com/microsoft/unilm/blob/9c0f1ff7ca53431fe47d2637dfe253643d94185b/simlm/src/\n\nconfig.py\\#L54\n26 https://github.com/himkt/konoha\n\n599"
+    },
+    {
+      "page": 19,
+      "text": "塚越，笹野\n\n日本語に特化した汎用テキスト埋め込みモデル\n\nModel\n\n#Params.\n\nRet.\n\nSTS\n\nClass.\n\nRerank.\n\nClus.\n\nPair.\n\n平均\n\ncl-nagoya/sup-simcse-ja-base\ncl-nagoya/sup-simcse-ja-large\ncl-nagoya/unsup-simcse-ja-base\ncl-nagoya/unsup-simcse-ja-large\npkshatech/GLuCoSE-base-ja\npkshatech/GLuCoSE-base-ja-v2\n\n111M\n337M\n111M\n337M\n133M\n133M\n\n49.64\n37.62\n40.23\n40.53\n59.02\n73.36\n\n82.05\n83.18\n78.72\n80.56\n78.71\n82.96\n\n73.47\n73.73\n73.07\n74.66\n76.82\n74.21\n\n91.83\n91.48\n91.16\n90.95\n91.90\n93.01\n\n51.79\n50.56\n44.77\n48.41\n49.78\n48.65\n\n62.57\n62.51\n62.44\n62.49\n66.39\n62.37\n\n63.36\n58.88\n58.39\n59.58\n67.29\n72.23\n\nsentence-transformers/LaBSE\nintﬂoat/multilingual-e5-small\nintﬂoat/multilingual-e5-base\nintﬂoat/multilingual-e5-large\n\n472M\n118M\n278M\n560M\n\n40.12\n67.27\n68.21\n70.98\n\n76.56\n80.07\n79.84\n79.70\n\n72.66\n67.62\n69.30\n72.89\n\n91.63\n93.03\n92.85\n92.96\n\n44.88\n46.91\n48.26\n51.24\n\n62.33\n62.19\n62.26\n62.15\n\n58.01\n67.71\n68.61\n70.90\n\n—\n—\n—\n\n64.38\n66.39\n74.48\n\n79.02\n79.46\n82.52\n\n69.75\n73.06\n77.58\n\n93.04\n92.92\n93.58\n\n48.30\n51.06\n53.32\n\n62.40\n62.27\n62.35\n\n67.21\n69.18\n74.05\n\n82.79\n82.87\n83.13\n\n76.22\n75.58\n77.43\n\n93.00\n92.91\n92.99\n\n51.19\n54.16\n51.82\n\n62.11\n62.38\n62.29\n\n71.53\n71.91\n73.31\n\n82.91\n83.03\n83.17\n\n76.17\n75.34\n77.18\n\n93.20\n93.17\n93.21\n\n51.58\n51.38\n52.14\n\n62.32\n62.35\n62.27\n\n73.30\n72.48\n74.55\n\nOpenAI/text-embedding-ada-002\nOpenAI/text-embedding-3-small\nOpenAI/text-embedding-3-large\n\nRuri\ncl-nagoya/ruri-small\ncl-nagoya/ruri-base\ncl-nagoya/ruri-large\n\n68M\n111M\n337M\n\n69.41\n69.82\n73.02\nRuri v2\n\ncl-nagoya/ruri-small-v2\ncl-nagoya/ruri-base-v2\ncl-nagoya/ruri-large-v2\n\n表 12\n\n68M\n111M\n337M\n\n73.94\n72.33\n76.34\n\nJMTEB での評価結果．“#Params” はモデルのパラメータ数を表し，“平均” は 16 タスクのマイ\nクロ平均を表す．それ以外の列は JMTEB に含まれるタスクの種別ごとの平均性能を表す．\n\nし，既存のオープンな埋め込みモデルは 512 トークンと比較的短い系列しか入力できないこと\nによるものと考えられる．\n\n2.3.2\n\nアブレーション実験\n\n本研究で提案する埋め込みモデルと既存の日本語モデルとの主な相違点は，(1) モデル学習に\n合成データセットを用いている点，および (2) 対照事前学習を適用している点，(3) 対照事前学\n習時にモデルマージを行っている点，が挙げられる．そこで，これらの要素の効果を検証する\nためにアブレーション実験を実施した．\n合成検索データセットの有用性 表 14 に，合成検索データセットを用いる場合と用いない場合\nの 2 通りについて，対照事前学習を行った際の Large モデルの性能を評価した結果を示す．結\n果から，合成検索データセットを用いた場合に検索タスクの性能が大幅に向上することが確認\nできた．一方で，合成検索データセットを除外した場合には，STS および分類タスクでわずか\n\n609"
+    },
+    {
+      "page": 29,
+      "text": "塚越，笹野\n\n日本語に特化した汎用テキスト埋め込みモデル\n\nデータセット名\n\n接頭辞種別\n\n事例数\n\nQuiz No Mori\nQuiz Works\nJSQuAD (Kurihara et al. 2022)\nJaQUAD (So et al. 2022)\nAutoWikiQA Nemo\n\n検索・QA\n検索・QA\n検索・QA\n検索・QA\n検索・QA\n\n37,437\n30,631\n61,659\n31,253\n154,956\n\nMKQA (Longpre et al. 2021)\nJQaRA (Tateno 2024b)\nMIRACL (Zhang et al. 2022)\nMr. TyDi (Zhang et al. 2021)\n\n検索・QA\n検索・QA\n検索・QA\n検索・QA\n\n151,550\n97,575\n129,525\n91,000\n\nNU-SNLI\nNU-MNLI\nJaNLI (Yanaka and Mineshima 2021)\n\n意味\n意味\n意味\n\n129,717\n79,192\n13,520\n\n合計\n表 22\n\n1,008,015\n高品質データでの微調整に用いるデータセット．\n\nクラスタリングタスク用の訓練データセットは今回用意できていない．これは，後段のベンチ\nマークタスクでは利用されておらず，かつ埋め込みモデルの訓練に利用できるような日本語の\nデータセットに該当するものの整備ができなかったためである．これは今後の課題としたい．\n訓練設定 v3 モデルの微調整では，v2 モデル同様，リランカーの関連度スコアを用いた蒸留は\n行わず，リランカーは検索・QA データセットのフィルタリングのみに用いた．最大系列長は\n\n8,192，バッチサイズは 512，温度パラメータは 0.01，ハード負例の数は 15 に設定した．\n\n3.5\n\nRuri v3 の評価\n\n2.3.1 節と同様，JMTEB を用いて Ruri v3 モデルの評価を行った．評価の際に，Ruri v3 は訓\n練時の最大入力系列長が 8,192 であることから，評価時も最大系列長 8,192 で行った．また，接\n頭辞に関しても，タスクごとにそれぞれ対応するものを利用した．\n実験結果 実験の結果を表 23 に示す．表から，今回構築した Ruri v3 が全体として高い性能を示\nし，特に Ruri v3 310m は日本語・多言語モデルを合わせても最も高い性能を示した．個別のモデル\nに焦点を当てると，まず Ruri v3 30m が Ruri v2 large や OpenAI 社の OpenAI/text-embedding-\n\n3-large と同等程度の性能を示しており，30M 規模のモデルながら非常に高い性能を示してい\nることがわかる．Ruri v3 30m は単語埋め込み層を除いたパラメータ数が 10M 程度，埋め込み\n表現の次元数が 256 と非常に軽量であり，日本語に特化することで極めて小規模だが高い性能\nを持つモデルを構築できた．30M，70M，130M，310M の順にモデルの平均性能が向上してお\nり，モデルサイズをスケールするほど，埋め込みモデルの性能が高まる傾向も観察された．\n\n619"
+    }
+  ]
+}

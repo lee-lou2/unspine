@@ -1,0 +1,107 @@
+{
+  "doc_id": "real_en_llm_survey_scan",
+  "lang": "en",
+  "split": "test-real",
+  "pages": 1,
+  "has_tables": false,
+  "has_figures": false,
+  "noise_items": [
+    {
+      "kind": "watermark",
+      "text": "arXiv:2402.06196v3",
+      "count": 1
+    }
+  ],
+  "blocks": [
+    {
+      "id": "b1",
+      "kind": "heading",
+      "level": 1,
+      "text": "Large Language Models: A Survey",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b2",
+      "kind": "paragraph",
+      "text": "Shervin Minaee, Tomas Mikolov, Narjes Nikzad, Meysam Chenaghlu, Richard Socher, Xavier Amatriain, Jianfeng Gao",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b3",
+      "kind": "paragraph",
+      "text": "Abstract—Large Language Models (LLMs) have drawn a lot of attention due to their strong performance on a wide range of natural language tasks, since the release of ChatGPT in November 2022. LLMs’ ability of general-purpose language understanding and generation is acquired by training billions of model’s parameters on massive amounts of text data, as predicted by scaling laws [1], [2]. The research area of LLMs, while very recent, is evolving rapidly in many different ways. In this paper, we review some of the most prominent LLMs, including three popular LLM families (GPT, LLaMA, PaLM), and discuss their characteristics, contributions and limitations. We also give an overview of techniques developed to build, and augment LLMs. We then survey popular datasets prepared for LLM training, fine-tuning, and evaluation, review widely used LLM evaluation metrics, and compare the performance of several popular LLMs on a set of representative benchmarks. Finally, we conclude the paper by discussing open challenges and future research directions.",
+      "page": 1,
+      "col": 1
+    },
+    {
+      "id": "b4",
+      "kind": "heading",
+      "level": 2,
+      "text": "I. Introduction",
+      "page": 1,
+      "col": 1
+    },
+    {
+      "id": "b5",
+      "kind": "paragraph",
+      "text": "Language modeling is a long-standing research topic, dating back to the 1950s with Shannon’s application of information theory to human language, where he measured how well simple n-gram language models predict or compress natural language text [3]. Since then, statistical language modeling became fundamental to many natural language understanding and generation tasks, ranging from speech recognition, machine translation, to information retrieval [4], [5], [6].",
+      "page": 1,
+      "col": 1
+    },
+    {
+      "id": "b6",
+      "kind": "paragraph",
+      "text": "The recent advances on transformer-based large language models (LMs), pretrained on Web-scale text corpora, significantly extended the capabilities of language models (LLMs). For example, OpenAI’s ChatGPT and GPT-4 can be used not only for natural language processing, but also as general task solvers to power Microsoft’s Co-Pilot systems, for instance, can follow human instructions of complex new tasks performing multi-step reasoning when needed. LLMs are thus becoming the basic building block for the development of general-purpose AI agents or artificial general intelligence (AGI).",
+      "page": 1,
+      "col": 1
+    },
+    {
+      "id": "b7",
+      "kind": "paragraph",
+      "text": "As the field of LLMs is moving fast, with new findings, models and techniques being published in a matter of months or weeks [7], [8], [9], [10], [11], AI researchers and practitioners often find it challenging to figure out the best recipes to build LLM-powered AI systems for their tasks. This paper gives a timely survey of the recent advances on LLMs. We hope this survey will prove a valuable and accessible resource for students, researchers and developers.",
+      "page": 1,
+      "col": 2
+    },
+    {
+      "id": "b8",
+      "kind": "paragraph",
+      "text": "LLMs are large-scale, pre-trained, statistical language models based on neural networks. The recent success of LLMs is an accumulation of decades of research and development of language models, which can be categorized into four waves that have different starting points and velocity: statistical language models, neural language models, pre-trained language models and LLMs.",
+      "page": 1,
+      "col": 2
+    }
+  ],
+  "reading_order": [
+    "b1",
+    "b2",
+    "b3",
+    "b4",
+    "b5",
+    "b6",
+    "b7",
+    "b8"
+  ],
+  "critical_tokens": [
+    "2022",
+    "[1]",
+    "[2]",
+    "[3]",
+    "[7]"
+  ],
+  "tables": [],
+  "figures": [],
+  "footnotes": [],
+  "ruby_pairs": [],
+  "assertions": [
+    {
+      "kind": "col_before",
+      "a": "b5",
+      "b": "b7"
+    },
+    {
+      "kind": "absent",
+      "text": "arXiv:2402.06196v3"
+    }
+  ]
+}

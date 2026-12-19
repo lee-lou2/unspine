@@ -1,0 +1,110 @@
+{
+  "doc_id": "real_ko_hypertension_scan",
+  "lang": "ko",
+  "split": "test-real",
+  "pages": 1,
+  "has_tables": false,
+  "has_figures": true,
+  "noise_items": [
+    {
+      "kind": "header",
+      "text": "eISSN 3092-491X",
+      "count": 1
+    },
+    {
+      "kind": "footer",
+      "text": "Vol 19, No 17, 2026",
+      "count": 1
+    },
+    {
+      "kind": "pagenum",
+      "regex": "\\b781\\b",
+      "count": 1
+    }
+  ],
+  "blocks": [
+    {
+      "id": "b1",
+      "kind": "heading",
+      "level": 1,
+      "text": "고혈압 유병률 추이, 2015–2024년",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b2",
+      "kind": "paragraph",
+      "text": "성인(19세 이상) 고혈압 유병률은 2024년 남자 26.3%, 여자 17.7%였다(그림 1). 남녀 모두 연령이 증가할수록 고혈압 유병률이 증가하였고, 70세 이상에서 남자는 약 60%, 여자는 약 70% 수준이었다(그림 2).",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b3",
+      "kind": "caption",
+      "text": "그림 1. 고혈압 유병률 추이, 2015–2024년",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b4",
+      "kind": "caption",
+      "text": "그림 2. 연령별 고혈압 유병률, 2024년",
+      "page": 1,
+      "col": 1
+    },
+    {
+      "id": "b5",
+      "kind": "paragraph",
+      "text": "출처: 2024년 국민건강통계, https://knhanes.kdca.go.kr/ / 작성자: 질병관리청 만성질환관리국 건강영양조사분석과 김보람",
+      "page": 1,
+      "col": 0
+    }
+  ],
+  "reading_order": [
+    "b1",
+    "b2",
+    "b3",
+    "b4",
+    "b5"
+  ],
+  "critical_tokens": [
+    "26.3%",
+    "17.7%",
+    "60%",
+    "70%",
+    "140",
+    "90",
+    "2024"
+  ],
+  "tables": [],
+  "figures": [
+    {
+      "id": "f1",
+      "source_kind": "vector_path",
+      "caption": "그림 1. 고혈압 유병률 추이, 2015–2024년",
+      "anchor_block": "b2"
+    },
+    {
+      "id": "f2",
+      "source_kind": "vector_path",
+      "caption": "그림 2. 연령별 고혈압 유병률, 2024년",
+      "anchor_block": "b2"
+    }
+  ],
+  "footnotes": [
+    {
+      "id": "fn1",
+      "text": "*고혈압 유병률: 수축기혈압이 140 mmHg 이상이거나 이완기혈압이 90 mmHg 이상 또는 고혈압 약물을 복용하는 분율, 19세 이상"
+    },
+    {
+      "id": "fn2",
+      "text": "†연도별 지표값은 2005년 추계인구로 연령표준화"
+    },
+    {
+      "id": "fn3",
+      "text": "§혈압계 변경사항: 1998–2019년 수은혈압계, 2020년 비수은 청진형혈압계(Greenlight 300), 2021년∼ 비수은 진동형혈압계(Microlife)로 변경"
+    }
+  ],
+  "ruby_pairs": [],
+  "assertions": []
+}

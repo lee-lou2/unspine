@@ -1,6 +1,7 @@
 //! Deterministic multilingual PDF-to-EPUB evaluation & benchmark suite.
 
 pub mod adapter;
+pub mod book;
 pub mod metrics;
 pub mod report;
 pub mod teds;
@@ -10,11 +11,18 @@ pub use adapter::{
     GtAssertion, GtBlock, GtFigure, GtFootnote, GtTable, NoiseItem, RubyPair, load_ground_truth,
     parse_epub_to_eval_doc, parse_markdown_str_to_eval_doc, parse_markdown_to_eval_doc,
 };
+pub use book::{
+    BookRunLedger, BookScore, BookTruthDoc, CrossPageSeam, ReferenceTextPage,
+    generate_book_markdown_report, load_book_truth, score_book_epub,
+};
 pub use metrics::{
     BinaryAssertions, DocScore, bootstrap_ci_95, canonicalize_cjk_text, compute_cer_and_nes,
     compute_crit_tok_f1, grapheme_levenshtein, kendall_tau_norm, lcs_similarity, score_document,
 };
-pub use report::{RunLedger, generate_markdown_report, generate_pareto_svg, verify_frozen_sha256};
+pub use report::{
+    PairwiseComparison, RunLedger, compare_paired_tools, generate_markdown_report,
+    generate_pareto_svg, verify_frozen_manifest, verify_frozen_sha256,
+};
 pub use teds::{cell_matrix_f1, teds_score, teds_struct_score};
 
 #[cfg(test)]

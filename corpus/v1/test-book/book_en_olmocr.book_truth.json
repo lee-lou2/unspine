@@ -1,0 +1,88 @@
+{
+  "book_id": "book_en_olmocr",
+  "lang": "en",
+  "pages": 33,
+  "is_scanned": false,
+  "expected_chapters": [
+    "Introduction",
+    "Creating and Training on olmOCR mix",
+    "Crawling PDFs",
+    "Generating Linearized Plain Text",
+    "Model Training",
+    "Building olmOCR-Bench",
+    "Unit Test Categories",
+    "Sourcing Documents and Creating Tests",
+    "Scoring",
+    "Evaluating olmOCR",
+    "olmOCR-Bench Results",
+    "Downstream Evaluation",
+    "Cost Evaluation",
+    "Related Work",
+    "Conclusion",
+    "Methodology",
+    "Cost Estimates of PDF Extraction Systems",
+    "Evaluation of Trained Models",
+    "Alignment with Teacher Model",
+    "Intrinsic Human Evaluation",
+    "ELO Evaluation Instructions",
+    "Deploying olmOCR",
+    "Inference Pipeline",
+    "Increasing Robustness"
+  ],
+  "running_hf_patterns": [
+    "arXiv:2502\\.18443v3"
+  ],
+  "min_expected_figures": 12,
+  "min_expected_tables": 10,
+  "expected_footnotes": 2,
+  "sample_cross_page_seams": [
+    {
+      "page_from": 2,
+      "page_to": 3,
+      "tail": "igh-quality, open-source OCR toolkit (Smith, 2013). The current landscape of PDF extraction toolkits",
+      "head": "Transform Matrix: (1.02, 0.0, 0, 1, 70.866, 709.481)"
+    },
+    {
+      "page_from": 7,
+      "page_to": 8,
+      "tail": "https://crowd.loc.gov",
+      "head": "captures the difficulty we faced at times of finding and validating enough cases from each source, b"
+    },
+    {
+      "page_from": 8,
+      "page_to": 9,
+      "tail": "olmOCR. For these two versions of peS2o, we train the 7B checkpoint for another 50B tokens. As shown",
+      "head": "in Table 5, replacing the original peS2o tokens extracted via Grobid + rules with those processed us"
+    },
+    {
+      "page_from": 9,
+      "page_to": 10,
+      "tail": "derstanding and content extraction. Established datasets such as FUNSD (Guillaume Jaume, 2019) focus",
+      "head": "on form understanding with typewritten content, SROIE (Huang et al., 2019) concentrates on informati"
+    },
+    {
+      "page_from": 11,
+      "page_to": 12,
+      "tail": "ngye Wan, Shruti Bhosale, Shun Zhang, Simon Vandenhende, Soumya Batra, Spencer Whitman, Sten Sootla,",
+      "head": "Stephane Collot, Suchin Gururangan, Sydney Borodinsky, Tamar Herman, Tara Fowler, Tarek Sheasha, Tho"
+    }
+  ],
+  "reference_text_pages": [
+    {
+      "page": 1,
+      "text": "olmOCR: Unlocking Trillions of Tokens\nin PDFs with Vision Language Models\nJake Poznanski\n\nAman Rangapur\n\nJon Borchardt\n\nJason Dunkelberger\n\nKyle Lo\n\nDaniel Lin\n\nChristopher Wilhelm\n\nLuca Soldaini\n\nAllen Institute for AI, Seattle, USA\n\narXiv:2502.18443v3 [cs.CL] 2 Jul 2025\n\nRegan Huff\n\n[150x220]√3x−1+(1+x)²\n[150x180]Section 6\n[150x50]Lorem ipsum dolor sit amet,\n[150x70]consectetur adipiscing elit, sed do\n[150x90]eiusmod tempor incididunt ut\nSection 6\n[150x110]labore et dolore magna aliqua.\nLorem ipsum dolor sit amet,\n[100x280]Table 1\nconsectetur adipiscing elit, sed do\n[50x320]A\neiusmod tempor incididunt ut labore\n[150x320]B\net dolore magna aliqua.\n[250x320]B\n[50x350]AA\n[150x350]BB\nA\nB\nC\n[250x350]CC\n[50x380]AAA\n[150x380]BBB\nAA\nBB\nCC\n[250x380]CCC\n[100x420]Table 1. Ut enim ad minim veniam, quis\nBBB\nCCC\n[100x440]nostrud exercitation ullamco laboris AAA\nnisi\n[100x460]ut aliquip ex ea commodo consequat.\n\nPrompt with\ndocument anchoring\n\nindicates core contributors.\n\n{jakep|kylel|lucas}@allenai.org\n\nTable 1. Ut enim ad minim veniam, quis\nnostrud exercitation ullamco laboris nisi\nut aliquip ex ea commodo consequat.\n\nProceedings of the 20XX Conference on...\n\nOriginal PDF file\n\n11\n\n[ \\sqrt{3x - 1} + (1 + x)^2 ]\n## Section 6\nLorem ipsum dolor sit amet,\nconsectetur adipiscing elit, sed do\neiusmod tempor incididunt ut labore\net dolore magna aliqua.\n| A\n| B\n| C\n|\n|:---:|:---:|:---:|\n| AA | BB | CC |\n| AAA | BBB | CCC |\n**Table 1**. Ut enim ad minim\nveniam, quis nostrud exercitation\nullamco laboris nisi ut aliquip ex\nea commodo consequat.\n\nGenerated Markdown file\n\nAbstract\nPDF documents have the potential to provide trillions of novel, high-quality tokens for training\nlanguage models. However, these documents come in a diversity of types with differing formats and\nvisual layouts that pose a challenge when attempting to extract and faithfully represent the underlying\ncontent for language model use. Traditional open source tools often produce lower quality extractions\ncompared to vision language models (VLMs), but reliance on the best VLMs can be prohibitively\ncostly (e.g., over $6,240 USD per million PDF pages for GPT-4o) or infeasible if the PDFs cannot\nbe sent to proprietary APIs. We present olmOCR, an open-source toolkit for processing PDFs\ninto clean, linearized plain text in natural reading order while preserving structured content like\nsections, tables, lists, equations, and more. Our toolkit runs a fine-tuned 7B vision language model\n(VLM) trained on olmOCR-mix-0225, a sample of 260,000 pages from over 100,000 crawled PDFs\nwith diverse properties, including graphics, handwritten text and poor quality scans. olmOCR is\noptimized for large-scale batch processing, able to scale flexibly to different hardware setups and\ncan convert a million PDF pages for only $176 USD. To aid comparison with existing systems, we\nalso introduce olmOCR-Bench, a curated set of 1,400 PDFs capturing many content types that\nremain challenging even for the best tools and VLMs, including formulas, tables, tiny fonts, old\nscans, and more. We find olmOCR outperforms even top VLMs including GPT-4o, Gemini Flash\n2 and Qwen-2.5-VL. We openly release all components of olmOCR: our fine-tuned VLM model,\ntraining code and data, an efficient inference pipeline that supports vLLM and SGLang backends, and\nbenchmark olmOCR-Bench.\n\nCode\n\nallenai/olmocr\n\nWeights & Data\n\nallenai/olmocr\n\n1\n\nDemo\n\nolmocr.allenai.org"
+    },
+    {
+      "page": 8,
+      "text": "captures the difficulty we faced at times of finding and validating enough cases from each source, but we\nroughly feel that each source represents an important capability for an OCR system to have.\nOverall score =\n\n4\n\n1\nN\n\nScore(s)\n\n∑\ns∈Document sources\n\nEvaluating olmOCR\n\nFirst, we evaluate olmOCR on olmOCR-Bench against a range of linearization tools and VLMs (Section §4.1).\nWe then quantify the usefulness olmOCR for language modeling by continued pretraining on an OLMo 2\ncheckpoint (OLMo et al., 2024) on content extracted and linearized with our toolkit (Section §4.2).\nAdditional evaluations, studying how faithful olmOCR is to its teacher model (Section §C.1), and pairwise\nELO comparison (Section §C.2) are available in the appendix.\n\n4.1\n\nolmOCR-Bench Results\n\nFrom Table 4, we see that olmOCR significantly outperforms both the best commercial dedicated OCR tool\n(Mistral) as well as both GPT-4o, its teacher model, and Qwen 2.5 VL, which is an update to Qwen 2 VL,\nwhich was the base model for olmOCR-7B-0225-preview. We note that we developed olmOCR-Bench after\ntraining olmOCR-7B-0225-preview to prevent unfairly iterating on the benchmark before comparing with\nother methods. Qualitatively, olmOCR produces significantly cleaner plain text than specialized open-source\ntools (visualized in Appendix G).\nModel\n\nAR\n\nOSM\n\nTA\n\nOS\n\nHF\n\nMC\n\nLTT\n\nBase\n\nOverall\n\nGOT OCR\n\n52.7\n\n52.0\n\n0.2\n\n22.1\n\n93.6\n\n42.0\n\n29.9\n\n94.0\n\n48.3 ± 1.1\n\nMarker v1.7.5\n\n76.0\n\n57.9\n\n57.6\n\n27.8\n\n84.9\n\n72.9\n\n84.6\n\n99.1\n\n70.1 ± 1.1\n\nMinerU v1.3.10\n\n75.4\n\n47.4\n\n60.9\n\n17.3\n\n96.6\n\n59.0\n\n39.1\n\n96.6\n\n61.5 ± 1.1\n\nMistral OCR API\n\n77.2\n\n67.5\n\n60.6\n\n29.3\n\n93.6\n\n71.3\n\n77.1\n\n99.4\n\n72.0 ± 1.1\n\nGPT-4o (No Anchor)\n\n51.5\n\n75.5\n\n69.1\n\n40.9\n\n94.2\n\n68.9\n\n54.1\n\n96.7\n\n68.9 ± 1.1\n\nGPT-4o (Anchored)\n\n53.5\n\n74.5\n\n70.0\n\n40.7\n\n93.8\n\n69.3\n\n60.6\n\n96.8\n\n69.9 ± 1.1\n\nGemini Flash 2 (No Anchor)\n\n32.1\n\n56.3\n\n61.4\n\n27.8\n\n48.0\n\n58.7\n\n84.4\n\n94.0\n\n57.8 ± 1.1\n\nGemini Flash 2 (Anchored)\n\n54.5\n\n56.1\n\n72.1\n\n34.2\n\n64.7\n\n61.5\n\n71.5\n\n95.6\n\n63.8 ± 1.2\n\nQwen 2 VL (No Anchor)\n\n19.7\n\n31.7\n\n24.2\n\n17.1\n\n88.9\n\n8.3\n\n6.8\n\n55.5\n\n31.5 ± 0.9\n\nQwen 2.5 VL (No Anchor)\n\n63.1\n\n65.7\n\n67.3\n\n38.6\n\n73.6\n\n68.3\n\n49.1\n\n98.3\n\n65.5 ± 1.2\n\nOurs (v0.1.75 No Anchor)\n\n71.5\n\n71.4\n\n71.4\n\n42.8\n\n94.1\n\n77.7\n\n71.0\n\n97.8\n\n74.7 ± 1.1\n\nOurs (v0.1.75 Anchored)\n\n74.9\n\n71.2\n\n71.0\n\n42.2\n\n94.5\n\n78.3\n\n73.3\n\n98.3\n\n75.5 ± 1.0\n\nTable 4 Evaluation results on olmOCR-Bench grouped by document types. Best unit test pass rate in each column\nis bold. 95% CI calculated by bootstrapping with 10k samples.\n\n4.2\n\nDownstream Evaluation\n\nTo assess the impact of improved PDF linearization, we experiment using an intermediate checkpoint of\nOLMo-2-1124-7B and continued pretraining using content extracted from a fixed collection of PDFs but with\ndifferent linearization tools. This ablation procedure has been used to assess data quality in (Blakeney et al.,\n2024; Grattafiori et al., 2024; OLMo et al., 2024).\nFor our baseline, we use PDF extracted tokens from peS2o (Soldaini and Lo, 2023), 58B tokens from academic\npapers derived using Grobid (gro, 2008–2025) from the S2ORC (Lo et al., 2020) paper collection and further\ncleaned with heuristics for language modeling. To represent olmOCR, we identify the same documents\nused in peS2o, acquire their source PDFs from the upstream S2ORC pipeline, and reprocess them using\nolmOCR. For these two versions of peS2o, we train the 7B checkpoint for another 50B tokens. As shown\n8"
+    },
+    {
+      "page": 16,
+      "text": "Lianmin Zheng, Liangsheng Yin, Zhiqiang Xie, Chuyue Sun, Jeff Huang, Cody Hao Yu, Shiyi Cao, Christos Kozyrakis,\nIon Stoica, Joseph E. Gonzalez, Clark Barrett, and Ying Sheng. Sglang: Efficient execution of structured language\nmodel programs, 2024. https://arxiv.org/abs/2312.07104.\nXu Zhong, Elaheh ShafieiBavani, and Antonio Jimeno Yepes. Image-based table recognition: data, model, and\nevaluation. In European conference on computer vision, pages 564–580. Springer, 2020.\nYuxiang Zhong, Xianbiao Qi, Shanjun Li, Dengyi Gu, Yihao Chen, Peiyang Ning, and Rong Xiao. 1st place solution\nfor icdar 2021 competition on mathematical formula detection, 2021. https://arxiv.org/abs/2107.05534.\n\n16"
+    },
+    {
+      "page": 24,
+      "text": "\" natural_text \" ,\n],\n},\n\" strict \": True ,\n},\n\nE.2\n\nolmOCR-7B-0225-preview prompt\n\nThe prompt below is used to draw responses from our fine-tuned model during inference. As before, the\nplaceholder {base_text} is replaced with the output of the document-anchoring pipeline i.e., layout-aware\ntextual features extracted from the PDF page.\nBelow is the image of one page of a document , as well as some raw textual content that was\npreviously extracted for it .\nJust return the plain text r eprese ntatio n of this document as if you were reading it\nnaturally .\nDo not hallucinate .\nRAW _TEXT_ START\n{ base_text }\nRAW_TEXT_END\n\nE.3\n\nolmOCR-mix-0225 Classification Prompt\n\nThe prompt and structured schema below was used to classify a sample of documents from olmOCR-mix-0225\nas reported in Table 2.\nThis is an image of a document page , please classify it into one of the following categories\nthat best overall summarizes its nature : academic , legal , brochure , slideshow , table ,\ndiagram , or other . Also determine the primary language of the document and your\nconfidence in the c lassif icatio n (0 -1) .\nclass D o c u m e n t C a t e g o r y ( str , Enum ) :\nACADEMIC = \" academic \"\nLEGAL = \" legal \"\nBROCHURE = \" brochure \"\nSLIDESHOW = \" slideshow \"\nTABLE = \" table \"\nDIAGRAM = \" diagram \"\nOTHER = \" other \"\nclass D o c u m e n t C l a s s i f i c a t i o n ( BaseModel ) :\ncategory : D o c u m e n t C a t e g o r y\nlanguage : str\nconfidence : float\n\nE.4\n\nolmOCR-mix-0225 PII Prompt\n\nWe implemented comprehensive prompting for detecting personally identifiable information (PII) in the\ndocuments while cleaning the olmOCR-mix-0225:\nYou are a document analyzer that identifies Personally Identifiable Information\n( PII ) in documents .\nYour task is to analyze the provided document image and determine :\n1. Whether the document is intended for public release or dissemination\n( e . g . , research paper , public report , etc .)\n2. If the document contains any PII\nFor PII identification , follow these specific guidelines :\nIDENTIFIERS FOR PII :\nThe following are considered identifiers that can make information PII :\n- Names ( full names , first names , last names , nicknames )\n- Email addresses\n- Phone numbers\n\n24"
+    }
+  ]
+}

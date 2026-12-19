@@ -142,12 +142,84 @@ pub struct ServerConfig {
     pub data_dir: String,
 }
 
+pub fn default_cache_dir() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return format!("{home}/Library/Caches/unspine");
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA")
+            && !local.trim().is_empty()
+        {
+            return format!("{local}\\unspine\\cache");
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+            && !xdg.trim().is_empty()
+        {
+            return format!("{xdg}/unspine");
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return format!("{home}/.cache/unspine");
+        }
+    }
+    std::env::temp_dir()
+        .join("unspine-cache")
+        .to_string_lossy()
+        .into_owned()
+}
+
+pub fn default_data_dir() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return format!("{home}/Library/Application Support/unspine/jobs");
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA")
+            && !local.trim().is_empty()
+        {
+            return format!("{local}\\unspine\\jobs");
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+            && !xdg.trim().is_empty()
+        {
+            return format!("{xdg}/unspine/jobs");
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return format!("{home}/.local/share/unspine/jobs");
+        }
+    }
+    std::env::temp_dir()
+        .join("unspine-jobs")
+        .to_string_lossy()
+        .into_owned()
+}
+
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             host: "127.0.0.1".into(),
             port: 8787,
-            data_dir: ".unspine-jobs".into(),
+            data_dir: default_data_dir(),
         }
     }
 }
@@ -171,7 +243,7 @@ impl Default for AppConfig {
             preset: Preset::Balanced,
             hitl_mode: HitlMode::AskOnUncertain,
             max_cost_usd: 5.0,
-            cache_dir: ".unspine-cache".into(),
+            cache_dir: default_cache_dir(),
             vision: VisionConfig::default(),
             decisions: DecisionsConfig::default(),
             supervisor: None,
@@ -302,6 +374,16 @@ impl AppConfig {
             && let Ok(n) = v.parse::<f64>()
         {
             self.max_cost_usd = n.max(0.0);
+        }
+        if let Ok(v) = std::env::var("UNSPINE_CACHE_DIR")
+            && !v.trim().is_empty()
+        {
+            self.cache_dir = v;
+        }
+        if let Ok(v) = std::env::var("UNSPINE_DATA_DIR")
+            && !v.trim().is_empty()
+        {
+            self.server.data_dir = v;
         }
         if let Ok(v) = std::env::var("UNSPINE_HOST")
             && !v.trim().is_empty()

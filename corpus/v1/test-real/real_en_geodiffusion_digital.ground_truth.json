@@ -1,0 +1,111 @@
+{
+  "doc_id": "real_en_geodiffusion_digital",
+  "lang": "en",
+  "split": "test-real",
+  "pages": 1,
+  "has_tables": false,
+  "has_figures": true,
+  "noise_items": [
+    {
+      "kind": "header",
+      "text": "Published as a conference paper at ICLR 2024",
+      "count": 1
+    },
+    {
+      "kind": "watermark",
+      "text": "arXiv:2306.04607v8",
+      "count": 1
+    }
+  ],
+  "blocks": [
+    {
+      "id": "b1",
+      "kind": "heading",
+      "level": 1,
+      "text": "GeoDiffusion: Text-Prompted Geometric Control for Object Detection Data Generation",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b2",
+      "kind": "paragraph",
+      "text": "Kai Chen, Enze Xie, Zhe Chen, Yibo Wang, Lanqing Hong, Zhenguo Li, Dit-Yan Yeung / Hong Kong University of Science and Technology; Huawei Noah’s Ark Lab; Nanjing University; Tsinghua University",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b3",
+      "kind": "caption",
+      "text": "Figure 1: (a) GeoDiffusion can generate object detection data by encoding different geometric conditions (e.g., bounding boxes (bottom left) and camera views (bottom middle & right)) with a unified architecture. (b) For the first time, we demonstrate that L2I-generated images can benefit the training of object detectors (Ren et al., 2015), especially under annotation-scarce circumstances.",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b4",
+      "kind": "heading",
+      "level": 2,
+      "text": "Abstract",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b5",
+      "kind": "paragraph",
+      "text": "Diffusion models have attracted significant attention due to the remarkable ability to create content and generate data for tasks like image classification. However, the usage of diffusion models to generate the high-quality object detection data remains an underexplored area, where not only image-level perceptual quality but also geometric conditions such as bounding boxes and camera views are essential. Previous studies have utilized either copy-paste synthesis or layout-to-image (L2I) generation with specifically designed modules to encode the semantic layouts. In this paper, we propose the GeoDiffusion, a simple framework that can flexibly translate various geometric conditions into text prompts and empower pre-trained text-to-image (T2I) diffusion models for high-quality detection data generation. Unlike previous L2I methods, our GeoDiffusion is able to encode not only the bounding boxes but also extra geometric conditions such as camera views in self-driving scenes. Extensive experiments demonstrate GeoDiffusion outperforms previous L2I methods while maintaining 4× training time faster. To the best of our knowledge, this is the first work to adopt diffusion models for layout-to-image generation with geometric conditions and demonstrate that L2I-generated images can be beneficial for improving the performance of object detectors.",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b6",
+      "kind": "heading",
+      "level": 2,
+      "text": "1 Introduction",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b7",
+      "kind": "paragraph",
+      "text": "The cost of real data collection and annotation has been a longstanding problem in the field of deep learning. As a more cost-effective alternative, data generation techniques have been investigated for potential performance improvement (Perez & Wang, 2017; Bowles et al., 2018). However, effectiveness of such techniques has not met the expectation, mainly limited by the quality of generated data.",
+      "page": 1,
+      "col": 0
+    }
+  ],
+  "reading_order": [
+    "b1",
+    "b2",
+    "b3",
+    "b4",
+    "b5",
+    "b6",
+    "b7"
+  ],
+  "critical_tokens": [
+    "2024",
+    "2015",
+    "2017",
+    "2018"
+  ],
+  "tables": [],
+  "figures": [
+    {
+      "id": "f1",
+      "source_kind": "mixed",
+      "caption": "Figure 1: (a) GeoDiffusion can generate object detection data by encoding different geometric conditions (e.g., bounding boxes (bottom left) and camera views (bottom middle & right)) with a unified architecture. (b) For the first time, we demonstrate that L2I-generated images can benefit the training of object detectors (Ren et al., 2015), especially under annotation-scarce circumstances.",
+      "anchor_block": "b2"
+    }
+  ],
+  "footnotes": [
+    {
+      "id": "fn1",
+      "text": "Equal contribution. Corresponding author. Project Page: https://kaichen1998.github.io/projects/geodiffusion/."
+    }
+  ],
+  "ruby_pairs": [],
+  "assertions": [
+    {
+      "kind": "absent",
+      "text": "arXiv:2306.04607v8"
+    }
+  ]
+}

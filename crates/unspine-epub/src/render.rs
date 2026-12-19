@@ -562,14 +562,14 @@ fn render_table(
             render_inlines(ctx, cap, out);
             out.push_str("</figcaption>\n");
         }
+        out.push_str("</figure>\n");
         if !headers.is_empty() || !rows.is_empty() {
             out.push_str(
-                "  <details class=\"table-fallback-text\">\n    <summary>Table text</summary>\n",
+                "<details class=\"table-fallback-text\">\n  <summary>Table text</summary>\n",
             );
             render_html_table_inner(ctx, None, headers, rows, true, out);
-            out.push_str("  </details>\n");
+            out.push_str("</details>\n");
         }
-        out.push_str("</figure>\n");
         return;
     }
 

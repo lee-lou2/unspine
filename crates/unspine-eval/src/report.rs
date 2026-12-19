@@ -1,6 +1,6 @@
 //! Run ledger persistence, frozen corpus SHA-256 verification, Markdown tables, and Pareto SVG.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Component, Path};
 
@@ -8,7 +8,26 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use unspine_core::AppError;
 
-use crate::metrics::DocScore;
+use crate::metrics::{DocScore, bootstrap_ci_95};
+
+pub const BOOTSTRAP_ITERS: usize = 10_000;
+pub const TIE_BAND_CORE_90: f64 = 0.5;
+const DEFAULT_BOOTSTRAP_SEED: u64 = 0x554E_5350_494E_4501;
+
+/// Paired statistical comparison between two tools on shared `doc_id`s (Core/90).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairwiseComparison {
+    pub tool_a: String,
+    pub tool_b: String,
+    pub paired_docs: usize,
+    pub mean_diff: f64,
+    pub ci_low: f64,
+    pub ci_high: f64,
+    pub wins: usize,
+    pub ties: usize,
+    pub losses: usize,
+    pub verdict: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunLedger {
@@ -32,7 +51,26 @@ pub struct RunLedger {
 /// Verify every file listed in `<corpus_dir>/FROZEN.sha256` AND ensure no unhashed files
 /// were quietly added under `<corpus_dir>/test/`.
 pub fn verify_frozen_sha256(corpus_dir: &Path) -> Result<(), AppError> {
-    let manifest_path = corpus_dir.join("FROZEN.sha256");
+    verify_frozen_manifest(corpus_dir, "FROZEN.sha256")
+}
+
+/// Verify every file listed in `<corpus_dir>/<filename>` (e.g., `FROZEN.sha256`,
+/// `FROZEN_REAL.sha256`, `FROZEN_BOOK.sha256`) and reject unhashed extra files inside every
+/// top-level split directory referenced by the manifest.
+pub fn verify_frozen_manifest(corpus_dir: &Path, filename: &str) -> Result<(), AppError> {
+    let fname = Path::new(filename);
+    if filename.trim().is_empty()
+        || fname.is_absolute()
+        || fname
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(AppError::Eval(format!(
+            "invalid manifest filename `{filename}`"
+        )));
+    }
+
+    let manifest_path = corpus_dir.join(fname);
     let content = fs::read_to_string(&manifest_path).map_err(|e| {
         AppError::Eval(format!(
             "missing or unreadable frozen lockfile {}: {e}",
@@ -41,7 +79,8 @@ pub fn verify_frozen_sha256(corpus_dir: &Path) -> Result<(), AppError> {
     })?;
 
     let mut errors = Vec::new();
-    let mut listed_test_files: HashSet<String> = HashSet::new();
+    let mut listed_files: HashSet<String> = HashSet::new();
+    let mut watched_subdirs: BTreeSet<String> = BTreeSet::new();
     let mut entries_checked = 0usize;
 
     for (line_no, raw_line) in content.lines().enumerate() {
@@ -73,35 +112,45 @@ pub fn verify_frozen_sha256(corpus_dir: &Path) -> Result<(), AppError> {
             errors.push(format!("line {}: unsafe path `{rel_raw}`", line_no + 1));
             continue;
         }
-        if rel_raw.starts_with("test/") {
-            listed_test_files.insert(rel_raw.to_string());
+        let posix_rel = rel_raw.replace('\\', "/");
+        if let Some((top, _)) = posix_rel.split_once('/')
+            && !top.is_empty()
+        {
+            watched_subdirs.insert(top.to_string());
         }
+        listed_files.insert(posix_rel.clone());
         let full = corpus_dir.join(rel_path);
         match fs::read(&full) {
             Ok(bytes) => {
                 let actual = hex::encode(Sha256::digest(&bytes));
                 if !actual.eq_ignore_ascii_case(expected_hex) {
                     errors.push(format!(
-                        "hash mismatch `{rel_raw}`: expected {expected_hex}, got {actual}"
+                        "hash mismatch `{posix_rel}`: expected {expected_hex}, got {actual}"
                     ));
                 }
                 entries_checked += 1;
             }
-            Err(e) => errors.push(format!("missing frozen file `{rel_raw}`: {e}")),
+            Err(e) => errors.push(format!("missing frozen file `{posix_rel}`: {e}")),
         }
     }
 
     if entries_checked == 0 {
-        return Err(AppError::Eval("FROZEN.sha256 contains zero entries".into()));
+        return Err(AppError::Eval(format!("{filename} contains zero entries")));
     }
 
-    let test_dir = corpus_dir.join("test");
-    if test_dir.is_dir() {
-        let mut disk_test_files = Vec::new();
-        collect_relative_files(corpus_dir, &test_dir, &mut disk_test_files)?;
-        for f in disk_test_files {
-            if !listed_test_files.contains(&f) {
-                errors.push(format!("unhashed file inside frozen test/: `{f}`"));
+    if filename == "FROZEN.sha256" && corpus_dir.join("test").is_dir() {
+        watched_subdirs.insert("test".into());
+    }
+
+    for sub in watched_subdirs {
+        let sub_dir = corpus_dir.join(&sub);
+        if sub_dir.is_dir() {
+            let mut disk_files = Vec::new();
+            collect_relative_files(corpus_dir, &sub_dir, &mut disk_files)?;
+            for f in disk_files {
+                if !listed_files.contains(&f) {
+                    errors.push(format!("unhashed file inside frozen {sub}/: `{f}`"));
+                }
             }
         }
     }
@@ -110,7 +159,7 @@ pub fn verify_frozen_sha256(corpus_dir: &Path) -> Result<(), AppError> {
         Ok(())
     } else {
         Err(AppError::Eval(format!(
-            "frozen corpus integrity check failed:\n- {}",
+            "frozen corpus integrity check failed ({filename}):\n- {}",
             errors.join("\n- ")
         )))
     }
@@ -158,10 +207,12 @@ impl ToolKey {
     }
 
     fn display_label(&self) -> String {
+        let ver = self.version.replace('|', "/");
+        let model = self.model.replace('|', "/");
         if self.model == "none" {
-            format!("{} ({})", self.tool, self.version)
+            format!("{} ({ver})", self.tool)
         } else {
-            format!("{} [{}]", self.tool, self.model)
+            format!("{} [{model}]", self.tool)
         }
     }
 }
@@ -186,6 +237,130 @@ struct ToolAgg {
     tokens: u64,
     assertions_pass: usize,
     has_epub_score: bool,
+    doc_scores: BTreeMap<String, f64>,
+}
+
+fn is_wrapped_tool_name(tool: &str) -> bool {
+    let t = tool.to_ascii_lowercase();
+    t.ends_with("_epub_wrap")
+        || t.contains("pandoc")
+        || matches!(
+            t.as_str(),
+            "mineru"
+                | "mineru_standard"
+                | "mineru_flash"
+                | "mineru_vlm"
+                | "marker"
+                | "docling"
+                | "raw_vlm"
+                | "pymupdf4llm"
+        )
+}
+
+fn is_explicit_epub_wrapper(tool: &str) -> bool {
+    let t = tool.to_ascii_lowercase();
+    t.ends_with("_epub_wrap") || t.contains("pandoc")
+}
+
+fn is_native_epub_tool_name(tool: &str) -> bool {
+    let t = tool.to_ascii_lowercase();
+    t == "unspine"
+        || t.starts_with("unspine-")
+        || matches!(t.as_str(), "pdf_craft" | "pdf-craft" | "calibre")
+}
+
+fn epub_display_name(tool: &str, wrapped: bool) -> String {
+    if let Some(base) = tool.strip_suffix("_epub_wrap") {
+        format!("{base} (+pandoc wrap)")
+    } else if wrapped && !tool.to_ascii_lowercase().contains("pandoc") {
+        format!("{tool} (+pandoc wrap)")
+    } else {
+        tool.to_string()
+    }
+}
+
+fn filter_core_aggs(aggs: &[ToolAgg]) -> Vec<&ToolAgg> {
+    let present: HashSet<&str> = aggs.iter().map(|a| a.key.tool.as_str()).collect();
+    aggs.iter()
+        .filter(|a| {
+            if let Some(base) = a.key.tool.strip_suffix("_epub_wrap") {
+                !present.contains(base)
+            } else {
+                true
+            }
+        })
+        .collect()
+}
+
+fn verdict_from_ci(ci_low: f64, ci_high: f64) -> &'static str {
+    if ci_low > 0.0 {
+        "Significantly Higher (95% CI > 0)"
+    } else if ci_high < 0.0 {
+        "Significantly Lower (95% CI < 0)"
+    } else {
+        "Statistically Tied (동급)"
+    }
+}
+
+fn compare_aggs(a: &ToolAgg, b: &ToolAgg, seed: u64) -> Option<PairwiseComparison> {
+    let mut xs = Vec::new();
+    let mut ys = Vec::new();
+    let mut wins = 0usize;
+    let mut ties = 0usize;
+    let mut losses = 0usize;
+
+    for (doc_id, &sa) in &a.doc_scores {
+        if let Some(&sb) = b.doc_scores.get(doc_id) {
+            xs.push(sa);
+            ys.push(sb);
+            let diff = sa - sb;
+            if diff >= TIE_BAND_CORE_90 {
+                wins += 1;
+            } else if diff <= -TIE_BAND_CORE_90 {
+                losses += 1;
+            } else {
+                ties += 1;
+            }
+        }
+    }
+
+    if xs.is_empty() {
+        return None;
+    }
+
+    let (mean_diff, ci_low, ci_high) = bootstrap_ci_95(&xs, &ys, BOOTSTRAP_ITERS, seed);
+    let verdict = verdict_from_ci(ci_low, ci_high).to_string();
+
+    Some(PairwiseComparison {
+        tool_a: a.key.display_label(),
+        tool_b: b.key.display_label(),
+        paired_docs: xs.len(),
+        mean_diff,
+        ci_low,
+        ci_high,
+        wins,
+        ties,
+        losses,
+        verdict,
+    })
+}
+
+/// Compute a deterministic paired bootstrap 95% CI (10,000 resamples) and Win-Tie-Loss
+/// (`|Δ| < 0.5`) comparing `tool_a` against `tool_b` on matched `doc_id`s (Core/90).
+pub fn compare_paired_tools(
+    ledgers: &[RunLedger],
+    tool_a: &str,
+    tool_b: &str,
+    seed: u64,
+) -> Option<PairwiseComparison> {
+    let aggs = aggregate_tools(ledgers);
+    let a = aggs
+        .iter()
+        .find(|x| x.key.tool == tool_a || x.key.display_label() == tool_a)?;
+    let b = aggs
+        .iter()
+        .find(|x| x.key.tool == tool_b || x.key.display_label() == tool_b)?;
+    compare_aggs(a, b, seed)
 }
 
 fn aggregate_tools(ledgers: &[RunLedger]) -> Vec<ToolAgg> {
@@ -213,10 +388,11 @@ fn aggregate_tools(ledgers: &[RunLedger]) -> Vec<ToolAgg> {
         let mut comp = 0.0;
         let mut asserts = 0usize;
         let mut has_epub = false;
+        let mut doc_scores = BTreeMap::new();
 
         // Failed/missing docs stay in denominator as 0.0 (no silent exclusion!).
         for r in &rows {
-            if r.exit_code == 0
+            let doc_core = if r.exit_code == 0
                 && let Some(sc) = &r.score
             {
                 ok += 1;
@@ -236,7 +412,11 @@ fn aggregate_tools(ledgers: &[RunLedger]) -> Vec<ToolAgg> {
                 if sc.binary_assertions.all_pass() {
                     asserts += 1;
                 }
-            }
+                sc.core_score_90
+            } else {
+                0.0
+            };
+            doc_scores.insert(r.doc_id.clone(), doc_core);
         }
         let cost_usd: f64 = rows.iter().map(|r| r.api_usd).sum();
         let cold_ms_avg: f64 = rows.iter().map(|r| r.cold_ms as f64).sum::<f64>() / total;
@@ -268,6 +448,7 @@ fn aggregate_tools(ledgers: &[RunLedger]) -> Vec<ToolAgg> {
             tokens,
             assertions_pass: asserts,
             has_epub_score: has_epub,
+            doc_scores,
         });
     }
     aggs.sort_by(|a, b| {
@@ -294,23 +475,44 @@ pub fn generate_markdown_report(ledgers: &[RunLedger]) -> String {
         "> Markdown-only parsers are scored fairly in the **Core Extraction (M1–M5 / 90)** table and are never penalized for lacking native EPUB3 packaging.\n\n",
     );
 
-    // Table 1: End-to-End EPUB3 (M1–M6 / 100)
-    let epub_aggs: Vec<_> = aggs.iter().filter(|a| a.has_epub_score).collect();
+    // Table 1: End-to-End EPUB 3.3 (M1–M6 / 100) — native + thin-wrapped baselines transparently labeled
+    let mut epub_aggs: Vec<_> = aggs
+        .iter()
+        .filter(|a| {
+            a.has_epub_score
+                || is_native_epub_tool_name(&a.key.tool)
+                || is_explicit_epub_wrapper(&a.key.tool)
+        })
+        .collect();
+    epub_aggs.sort_by(|a, b| {
+        b.comp_100
+            .total_cmp(&a.comp_100)
+            .then_with(|| a.key.sort_key().cmp(&b.key.sort_key()))
+    });
     if !epub_aggs.is_empty() {
         out.push_str("## 1. End-to-End PDF → EPUB3 (M1–M6 / 100)\n\n");
         out.push_str(
-            "| Tool | Version | Model / Provider | Docs | M1 Text | CER | CritTok | M2 Order | M3 Struct | M4 Table | M5 Fig | M6 EPUB | Core/90 | **Comp/100** | API $ | Cold/Warm ms | Tokens | Assert |\n",
+            "> Clearly distinguishes **Native EPUB3** converters from Markdown converters packaged via **`(+pandoc wrap)`**.\n\n",
         );
         out.push_str(
-            "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
+            "| Tool | Packaging | Version | Model / Provider | Docs | M1 Text | CER | CritTok | M2 Order | M3 Struct | M4 Table | M5 Fig | M6 EPUB | Core/90 | **Comp/100** | API $ | Cold/Warm ms | Tokens | Assert |\n",
+        );
+        out.push_str(
+            "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
         );
         for a in epub_aggs {
+            let wrapped = is_wrapped_tool_name(&a.key.tool);
+            let pkg_badge = if wrapped {
+                "`(+pandoc wrap)`"
+            } else {
+                "`Native EPUB3`"
+            };
+            let display_tool = epub_display_name(&a.key.tool, wrapped);
             out.push_str(&format!(
-                "| {} | `{}` | `{}` / `{}` | {}/{} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.2} | **{:.2}** | ${:.4} | {:.0}/{:.0} | {} | {}/{} |\n",
-                a.key.tool,
-                a.key.version,
-                a.key.model,
-                a.key.provider,
+                "| {display_tool} | {pkg_badge} | `{}` | `{}` / `{}` | {}/{} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.2} | **{:.2}** | ${:.4} | {:.0}/{:.0} | {} | {}/{} |\n",
+                a.key.version.replace('|', "/"),
+                a.key.model.replace('|', "/"),
+                a.key.provider.replace('|', "/"),
                 a.ok_docs,
                 a.total_docs,
                 a.m1,
@@ -334,19 +536,21 @@ pub fn generate_markdown_report(ledgers: &[RunLedger]) -> String {
         out.push('\n');
     }
 
-    // Table 2: Core Extraction (M1–M5 / 90) — all tools
+    // Table 2: Core Extraction (M1–M5 / 90) — deduplicate redundant *_epub_wrap rows when base exists
+    let core_aggs = filter_core_aggs(&aggs);
+    let core_tool_names: HashSet<&str> = core_aggs.iter().map(|a| a.key.tool.as_str()).collect();
     out.push_str("## 2. Core Extraction Comparison (M1–M5 / 90, EPUB-agnostic)\n\n");
     out.push_str(
         "| Tool | Version | Model / Provider | Docs | M1 Text | CER | CritTok | M2 Order | M3 Struct | M4 Table | M5 Fig | **Core/90** | API $ | Cold/Warm ms | Tokens |\n",
     );
     out.push_str("|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
-    for a in &aggs {
+    for a in &core_aggs {
         out.push_str(&format!(
             "| {} | `{}` | `{}` / `{}` | {}/{} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | **{:.2}** | ${:.4} | {:.0}/{:.0} | {} |\n",
             a.key.tool,
-            a.key.version,
-            a.key.model,
-            a.key.provider,
+            a.key.version.replace('|', "/"),
+            a.key.model.replace('|', "/"),
+            a.key.provider.replace('|', "/"),
             a.ok_docs,
             a.total_docs,
             a.m1,
@@ -365,9 +569,74 @@ pub fn generate_markdown_report(ledgers: &[RunLedger]) -> String {
     }
     out.push('\n');
 
-    // Table 3: Per-Language Breakdown (Core/90)
+    // Section 3: Statistical Significance & Honest Verdict Table
+    if core_aggs.len() >= 2 {
+        out.push_str("## 3. Statistical Significance & Honest Verdict Table\n\n");
+        out.push_str(&format!(
+            "> Paired bootstrap 95% CI ({BOOTSTRAP_ITERS} deterministic seeded resamples) over matched `doc_id`s (Core/90). Tie band: `|Δ| < {TIE_BAND_CORE_90:.1}`. Whenever the 95% CI crosses 0, the verdict is **`Statistically Tied (동급)`**.\n\n"
+        ));
+        out.push_str(
+            "| Comparison | Paired Docs | Mean Δ (Core/90) | 95% Bootstrap CI | W-T-L | Verdict |\n",
+        );
+        out.push_str("|---|---:|---:|---:|---:|---|\n");
+
+        let mut seen_pairs: HashSet<(usize, usize)> = HashSet::new();
+        let mut focus_indices: Vec<usize> = vec![0];
+        if let Some(u_idx) = core_aggs
+            .iter()
+            .position(|a| a.key.tool == "unspine" || a.key.tool.starts_with("unspine-"))
+            && u_idx != 0
+        {
+            focus_indices.push(u_idx);
+        }
+
+        let mut pair_seq = 0u64;
+        let mut low_power_warning = false;
+        for fi in focus_indices {
+            for oi in 0..core_aggs.len() {
+                if fi == oi {
+                    continue;
+                }
+                if seen_pairs.contains(&(fi, oi)) || seen_pairs.contains(&(oi, fi)) {
+                    continue;
+                }
+                seen_pairs.insert((fi, oi));
+                let seed = DEFAULT_BOOTSTRAP_SEED ^ pair_seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                pair_seq += 1;
+                if let Some(cmp) = compare_aggs(core_aggs[fi], core_aggs[oi], seed) {
+                    if cmp.paired_docs < 3 {
+                        low_power_warning = true;
+                    }
+                    out.push_str(&format!(
+                        "| `{}` vs `{}` | {} | {:+.2} | [{:+.2}, {:+.2}] | {}-{}-{} | **{}** |\n",
+                        cmp.tool_a,
+                        cmp.tool_b,
+                        cmp.paired_docs,
+                        cmp.mean_diff,
+                        cmp.ci_low,
+                        cmp.ci_high,
+                        cmp.wins,
+                        cmp.ties,
+                        cmp.losses,
+                        cmp.verdict
+                    ));
+                }
+            }
+        }
+        if low_power_warning {
+            out.push_str(
+                "\n*Note: Comparisons with `Paired Docs < 3` have very low statistical power; treat narrow bootstrap CIs as descriptive only.*\n",
+            );
+        }
+        out.push('\n');
+    }
+
+    // Table 4: Per-Language Breakdown (Core/90)
     let mut by_lang: BTreeMap<(String, String), Vec<f64>> = BTreeMap::new();
     for l in ledgers {
+        if !core_tool_names.contains(l.tool.as_str()) {
+            continue;
+        }
         let lang_str = l
             .score
             .as_ref()
@@ -384,7 +653,7 @@ pub fn generate_markdown_report(ledgers: &[RunLedger]) -> String {
             .push(val);
     }
     if !by_lang.is_empty() {
-        out.push_str("## 3. Per-Language Core/90 Breakdown\n\n");
+        out.push_str("## 4. Per-Language Core/90 Breakdown\n\n");
         out.push_str("| Tool | Lang | Docs | Mean Core/90 |\n|---|---|---:|---:|\n");
         for ((tool, lang), vals) in by_lang {
             let mean = vals.iter().sum::<f64>() / vals.len().max(1) as f64;
@@ -397,8 +666,8 @@ pub fn generate_markdown_report(ledgers: &[RunLedger]) -> String {
         out.push('\n');
     }
 
-    // Section 4: Honest Failures, Assertion Misses & Losses
-    out.push_str("## 4. Failures, Assertion Misses & Losses\n\n");
+    // Section 5: Honest Failures, Assertion Misses & Losses
+    out.push_str("## 5. Failures, Assertion Misses & Losses\n\n");
     let mut flagged = 0usize;
     for l in ledgers {
         if l.exit_code != 0 || l.score.is_none() {
@@ -519,7 +788,32 @@ pub fn generate_pareto_svg(ledgers: &[RunLedger]) -> String {
     const PALETTE: &[&str] = &[
         "#1f6feb", "#d9480f", "#2b8a3e", "#6741d9", "#0b7285", "#c2255c", "#5c7cfa", "#e67700",
     ];
-    let aggs = aggregate_tools(ledgers);
+    let all_aggs = aggregate_tools(ledgers);
+    let aggs: Vec<ToolAgg> = filter_core_aggs(&all_aggs)
+        .into_iter()
+        .map(|a| ToolAgg {
+            key: a.key.clone(),
+            total_docs: a.total_docs,
+            ok_docs: a.ok_docs,
+            m1: a.m1,
+            cer: a.cer,
+            crit: a.crit,
+            m2: a.m2,
+            m3: a.m3,
+            m4: a.m4,
+            m5: a.m5,
+            m6: a.m6,
+            core_90: a.core_90,
+            comp_100: a.comp_100,
+            cost_usd: a.cost_usd,
+            cold_ms_avg: a.cold_ms_avg,
+            warm_ms_avg: a.warm_ms_avg,
+            tokens: a.tokens,
+            assertions_pass: a.assertions_pass,
+            has_epub_score: a.has_epub_score,
+            doc_scores: a.doc_scores.clone(),
+        })
+        .collect();
 
     let mut svg = format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {W} {H}\" width=\"{W}\" height=\"{H}\" font-family=\"ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif\">\n"
@@ -694,5 +988,132 @@ fn render_panel(
             sy - 5.0,
             a.core_90
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metrics::BinaryAssertions;
+    use unspine_core::LangTag;
+
+    fn make_ledger(tool: &str, doc_id: &str, core: f64, m6: f64) -> RunLedger {
+        RunLedger {
+            tool: tool.into(),
+            tool_version: "1.0.0".into(),
+            model_id: None,
+            provider: Some("local".into()),
+            split: "test".into(),
+            doc_id: doc_id.into(),
+            cold_ms: 500,
+            warm_ms: 300,
+            api_usd: 0.01,
+            tokens: 1000,
+            exit_code: 0,
+            score: Some(DocScore {
+                doc_id: doc_id.into(),
+                lang: LangTag::Ko,
+                m1_text: 0.9,
+                cer: 0.05,
+                crit_tok_f1: 0.95,
+                m2_reading_order: 0.9,
+                m3_structure: 0.9,
+                m4_tables: 0.9,
+                m5_figures: 0.9,
+                m6_epub_valid: m6,
+                core_score_90: core,
+                composite_100: core + 10.0 * m6,
+                binary_assertions: BinaryAssertions {
+                    zero_nfd_jamo: true,
+                    zero_pua_fffd: true,
+                    zero_kangxi: true,
+                    noteref_bijection: true,
+                    zero_dot_leaders: true,
+                    zero_raw_figure_placeholders: true,
+                },
+                notes: vec![],
+            }),
+        }
+    }
+
+    #[test]
+    fn paired_bootstrap_distinguishes_significant_vs_tied_and_labels_wrappers() {
+        let mut ledgers = Vec::new();
+        // Clearly superior vs pdftotext_pandoc (+15 on every doc)
+        let u_scores = [84.0, 82.0, 80.2, 79.0, 83.0, 81.5];
+        // Statistically tied vs mineru_standard (mixed +/- noise crossing 0, plus 1 exact tie within 0.5)
+        let m_scores = [81.0, 85.0, 80.0, 82.0, 79.5, 83.0];
+        let p_scores = [69.0, 67.0, 65.2, 64.0, 68.0, 66.5];
+
+        for i in 0..u_scores.len() {
+            let doc = format!("doc_{i}");
+            ledgers.push(make_ledger("unspine", &doc, u_scores[i], 1.0));
+            ledgers.push(make_ledger("mineru_standard", &doc, m_scores[i], 0.9));
+            ledgers.push(make_ledger("pdftotext_pandoc", &doc, p_scores[i], 0.5));
+        }
+
+        let sig = compare_paired_tools(&ledgers, "unspine", "pdftotext_pandoc", 42)
+            .expect("paired comparison present");
+        assert_eq!(sig.paired_docs, 6);
+        assert_eq!((sig.wins, sig.ties, sig.losses), (6, 0, 0));
+        assert!(sig.ci_low > 0.0);
+        assert_eq!(sig.verdict, "Significantly Higher (95% CI > 0)");
+
+        let rev = compare_paired_tools(&ledgers, "pdftotext_pandoc", "unspine", 42)
+            .expect("reverse comparison present");
+        assert!(rev.ci_high < 0.0);
+        assert_eq!(rev.verdict, "Significantly Lower (95% CI < 0)");
+
+        let tied = compare_paired_tools(&ledgers, "unspine", "mineru_standard", 42)
+            .expect("tied comparison present");
+        assert_eq!(tied.paired_docs, 6);
+        assert!(tied.ci_low <= 0.0 && tied.ci_high >= 0.0);
+        assert_eq!(tied.ties, 1); // 80.2 vs 80.0 -> |Δ| = 0.2 < 0.5
+        assert_eq!(tied.verdict, "Statistically Tied (동급)");
+
+        let md = generate_markdown_report(&ledgers);
+        assert!(md.contains("Statistical Significance & Honest Verdict Table"));
+        assert!(md.contains("Statistically Tied (동급)"));
+        assert!(md.contains("mineru_standard (+pandoc wrap)"));
+        assert!(md.contains("`Native EPUB3`"));
+        assert!(md.contains("`(+pandoc wrap)`"));
+        assert!(md.contains("pdftotext_pandoc"));
+    }
+
+    #[test]
+    fn verify_frozen_manifest_handles_real_and_book_splits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root =
+            std::env::temp_dir().join(format!("unspine_manifest_test_{}", std::process::id()));
+        let real_dir = root.join("test-real");
+        let book_dir = root.join("test-book");
+        fs::create_dir_all(&real_dir)?;
+        fs::create_dir_all(&book_dir)?;
+
+        let r_bytes = b"real-doc-content";
+        fs::write(real_dir.join("r1.pdf"), r_bytes)?;
+        let r_hash = hex::encode(Sha256::digest(r_bytes));
+        fs::write(
+            root.join("FROZEN_REAL.sha256"),
+            format!("{r_hash}  test-real/r1.pdf\n"),
+        )?;
+
+        let b_bytes = b"book-doc-content";
+        fs::write(book_dir.join("b1.pdf"), b_bytes)?;
+        let b_hash = hex::encode(Sha256::digest(b_bytes));
+        fs::write(
+            root.join("FROZEN_BOOK.sha256"),
+            format!("{b_hash}  test-book/b1.pdf\n"),
+        )?;
+
+        assert!(verify_frozen_manifest(&root, "FROZEN_REAL.sha256").is_ok());
+        assert!(verify_frozen_manifest(&root, "FROZEN_BOOK.sha256").is_ok());
+        assert!(verify_frozen_manifest(&root, "../escape.sha256").is_err());
+
+        // Adding an unhashed file to test-book fails FROZEN_BOOK.sha256.
+        fs::write(book_dir.join("sneaky.pdf"), b"extra")?;
+        assert!(verify_frozen_manifest(&root, "FROZEN_BOOK.sha256").is_err());
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
     }
 }

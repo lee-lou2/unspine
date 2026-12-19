@@ -1,0 +1,104 @@
+{
+  "doc_id": "real_ja_diachronic_scan",
+  "lang": "ja",
+  "split": "test-real",
+  "pages": 1,
+  "has_tables": false,
+  "has_figures": false,
+  "noise_items": [
+    {
+      "kind": "footer",
+      "text": "Licensed under CC BY 4.0",
+      "count": 1
+    }
+  ],
+  "blocks": [
+    {
+      "id": "b1",
+      "kind": "heading",
+      "level": 1,
+      "text": "通時的な類似度行列に基づく単語の意味変化の分析",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b2",
+      "kind": "paragraph",
+      "text": "木山 朔・相田 太一・小町 守・小木曽 智信・高村 大也・持橋 大地",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b3",
+      "kind": "paragraph",
+      "text": "単語の意味や関係性は時間とともに変化する．この現象を単語の通時的な意味変化という．複数時期にわたってどのように意味が変化するのかの理解を目的とした研究は，意味変化の詳細な分析にとって重要である．しかし，隣接する時点間の変化点のみを検出する方法では，詳細な意味変化の分析には不十分である．また，BERTに基づく手法を用いて語義の割合を解析する方法には，計算コストが高くなるという問題が生じる．これらの課題に対処するために，本研究では軽量かつ高速な単語埋め込みを使用し，単語埋め込みに基づく単語の通時的な類似度行列を利用することで，複数の時系列にわたって意味変化のパターンを捉えるフレームワークを提案する．任意の単語に対して，時系列の各時点間で埋め込み間の類似度を算出することで，その類似度の変化パターンを意味変化のパターンとみなし，分析を行うことが可能となる．また，得られた複数の単語の類似度行列をクラスタリングすることにより，教師なしで類似度行列のパターンが似ている単語を算出できる．分析結果より，意味変化している単語と同じパターンである単語や，社会的な要因によって変化したと考えられる単語と同じパターンである単語をグループ化できることを示した．また，英語と日本語のデータセットに対して，複数の時期間隔において実験を行い，フレームワークの有効性とその限界について議論した．",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b4",
+      "kind": "paragraph",
+      "text": "キーワード：意味変化，単語埋め込み，類似度行列，クラスタリング",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b5",
+      "kind": "heading",
+      "level": 2,
+      "text": "Analyzing Word Semantic Shifts with Diachronic Similarity Matrices",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b6",
+      "kind": "paragraph",
+      "text": "Hajime Kiyama, Taichi Aida, Mamoru Komachi, Toshinobu Ogiso, Hiroya Takamura and Daichi Mochihashi",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b7",
+      "kind": "paragraph",
+      "text": "The meanings and relationships of words shift over time. This phenomenon is referred to as semantic shift. Research focused on understanding how semantic shifts occur",
+      "page": 1,
+      "col": 0
+    }
+  ],
+  "reading_order": [
+    "b1",
+    "b2",
+    "b3",
+    "b4",
+    "b5",
+    "b6",
+    "b7"
+  ],
+  "critical_tokens": [],
+  "tables": [],
+  "figures": [],
+  "footnotes": [
+    {
+      "id": "fn1",
+      "text": "一橋大学, Hitotsubashi University"
+    },
+    {
+      "id": "fn2",
+      "text": "東京都立大学, Tokyo Metropolitan University"
+    },
+    {
+      "id": "fn3",
+      "text": "国立国語研究所, National Institute for Japanese Language and Linguistics"
+    },
+    {
+      "id": "fn4",
+      "text": "産業技術総合研究所, National Institute of Advanced Industrial Science and Technology"
+    },
+    {
+      "id": "fn5",
+      "text": "統計数理研究所, The Institute of Statistical Mathematics"
+    }
+  ],
+  "ruby_pairs": [],
+  "assertions": []
+}

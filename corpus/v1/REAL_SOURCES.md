@@ -1,44 +1,59 @@
 # Real-World Test Corpus Sources (`corpus/v1/test-real/`)
 
-All 8 documents below are real-world, open-access publications explicitly licensed **CC BY 4.0** (`https://creativecommons.org/licenses/by/4.0/`), verified directly from each publisher's landing page (and printed inside the PDFs where noted) on `2026-12-19`.
+All **16** documents below are real-world, open-access publications explicitly licensed **CC BY 4.0** (`https://creativecommons.org/licenses/by/4.0/`), verified directly from each publisher's landing page (and printed inside PDFs where noted) on `2026-12-19`.
 
-- **Hygiene**: Do **NOT** commit `corpus/v1/test-real/*.pdf` to git (add `corpus/v1/test-real/*.pdf` to `.gitignore`). Reproduce them anytime with:
+- **Balanced Split**: **4 `ko` · 4 `en` · 4 `ja` · 4 `zh`** (`2 zh_hans + 2 zh_hant`) — **8 digital-native + 8 skewed 190-DPI image-only scans** (`0` embedded native chars via `pdftotext`).
+- **Hygiene**: Do **NOT** commit `corpus/v1/test-real/*.pdf` to git (gitignore `corpus/v1/test-real/*.pdf`). Reproduce anytime with:
   ```bash
   python3 corpus/v1/fetch_real_corpus.py
   cd corpus/v1 && shasum -a 256 -c FROZEN_REAL.sha256
   ```
-- **Freeze Lockfile**: `corpus/v1/FROZEN_REAL.sha256` pins all 16 files (`8 PDFs + 8 ground_truth.json`).
+- **Freeze Lockfile**: `corpus/v1/FROZEN_REAL.sha256` pins all **32** files (`16 PDFs + 16 ground_truth.json`).
 - **Provenance & Honesty Note**:
-  - Four documents (`*_scan`) are **real-layout documents rasterized at 190 DPI** with subtle warm paper tint, Gaussian grain, and deterministic skew (`1.0°–1.3°`), verified to have **`0` embedded native text chars** via `pdftotext`. They test OCR/VLM layout recovery on genuine publisher typography with exact verified text ground truth from the original digital PDFs (note: they are *not* aged flatbed book scans with bleed-through or gutter curvature).
-  - Ground-truth `blocks` are manually verified against visually rendered page PNGs in natural human reading order (not raw `pdftotext` dumps, which scramble 2-column layouts, leak running headers/footers/rotated arXiv margin stamps, and leave ligatures like `ﬁ`/`ﬀ`).
-  - Page 1 excerpts occasionally end mid-sentence at the natural page break (matching OmniDocBench / olmOCR-Bench single-page protocol).
+  - The 8 `*_scan` PDFs are **real-layout documents rasterized at 190 DPI** with subtle paper tint, Gaussian grain, and deterministic skew (`1.0°–1.3°`), verified to contain `0` native text chars. They test OCR/VLM layout recovery on genuine publisher typography (not aged flatbed scans with bleed-through or gutter curvature).
+  - Ground-truth `blocks` are curated against visually rendered page PNGs in natural human reading order (not raw `pdftotext` dumps, which scramble 2-column Korean/English text and Chinese `"间："` wraps, leak headers/footers/arXiv stamps, and keep `ﬁ`/`ﬀ` ligatures).
+  - Note: Pillow writes `/CreationDate`/`/ModDate` timestamps inside newly generated scan PDFs, so freshly regenerated `*_scan.pdf` hashes differ from the frozen lockfile while source PDFs and `*.ground_truth.json` are byte-identical.
 
-## Document Manifest (2 KO · 2 EN · 2 JA · 2 ZH)
+## Document Manifest (16 Real CC BY 4.0 Docs)
 
-| `doc_id` | Lang | Mode | Page | Title / Publisher | Verified License | Landing URL | Download URL |
-|---|---|---|---|---|---|---|---|
-| `real_ko_phwr_digital` | `ko` | digital-native (`2,002` chars; 2-col gov journal, fake heading spacing, footnotes, CC badge) | p.1 | *2023년 국제 결핵 발생 현황* — KDCA 질병관리청 (*주간 건강과 질병 / PHWR*, Vol.18 No.11 Suppl.5, 2025) | **CC BY 4.0** *(page + PDF)* | https://www.phwr.org/journal/view.html?doi=10.56786/PHWR.2025.18.11suppl.5 | https://www.phwr.org/journal/download_pdf.php?doi=10.56786/PHWR.2025.18.11suppl.5 |
-| `real_ko_rrf_scan` | `ko` | scan (`190 DPI`, `1.2°` skew, `0` native chars) | p.1 | *프로토콜에 결속된 관계반응지문과 보류 가능한 비교* — 이현승 (Zenodo technical preprint v1.0, 2026) | **CC BY 4.0** *(Zenodo)* | https://doi.org/10.5281/zenodo.22795712 | https://zenodo.org/records/22795713/files/03_KR_RRF.pdf |
-| `real_en_omnidocbench_digital` | `en` | digital-native (`2,436` chars; rotated arXiv stamp, footnote URL) | p.1 | *Real5-OmniDocBench* — Cui et al. (arXiv:2603.04205v2, 2026) | **CC BY 4.0** *(arXiv)* | https://arxiv.org/abs/2603.04205 | https://arxiv.org/pdf/2603.04205 |
-| `real_en_olmocr_scan` | `en` | scan (`190 DPI`, `1.1°` skew, `0` native chars; diagram fig, shaded abstract, rotated arXiv stamp) | p.1 | *olmOCR: Unlocking Trillions of Tokens in PDFs with Vision Language Models* — Poznanski et al., AllenAI (arXiv:2502.18443v3, 2025) | **CC BY 4.0** *(arXiv)* | https://arxiv.org/abs/2502.18443 | https://arxiv.org/pdf/2502.18443 |
-| `real_ja_ruri_digital` | `ja` | digital-native (`1,809` chars; bilingual JA+EN, ligatures `ﬁ`/`ﬀ`, NFD `Günther`, footnotes) | p.1 | *Ruri：日本語に特化した汎用テキスト埋め込みモデル* — 塚越 駿・笹野 遼平 (*自然言語処理* Vol.33 No.2, J-STAGE, 2026) | **CC BY 4.0** *(J-STAGE + PDF)* | https://www.jstage.jst.go.jp/article/jnlp/33/2/33_591/_article/-char/ja | https://www.jstage.jst.go.jp/article/jnlp/33/2/33_591/_pdf |
-| `real_ja_nlp2024_scan` | `ja` | scan (`190 DPI`, `1.3°` skew, `0` native chars) | p.1 | *言語処理学会第30回年次大会 (NLP2024) にむけて* — (*自然言語処理* Vol.30 No.4, J-STAGE, 2023) | **CC BY 4.0** *(J-STAGE)* | https://www.jstage.jst.go.jp/article/jnlp/30/4/30_1128/_article/-char/ja | https://www.jstage.jst.go.jp/article/jnlp/30/4/30_1128/_pdf |
-| `real_zh_hans_book_digital` | `zh_hans` | digital-native (`726` chars; callout box `第零号命题`, math `n→∞`) | p.16 | *遗忘的边界* (*有限系统的取舍*) — 李毅芃 (Zenodo monograph, 2026) | **CC BY 4.0** *(Zenodo + PDF)* | https://doi.org/10.5281/zenodo.23323276 | https://zenodo.org/records/24227371/files/capacity-cascade-ereader.pdf |
-| `real_zh_hant_gov_scan` | `zh_hant` | scan (`190 DPI`, `1.0°` skew, `0` native chars; TC+EN bilingual heading & terms) | p.1 | *重新概念化人工智慧治理* (Working Paper 002) — 盧建旭 Lancelot Lu (Zenodo, 2026) | **CC BY 4.0** *(Zenodo)* | https://doi.org/10.5281/zenodo.23104146 | https://zenodo.org/records/23104147/files/WP002_zh.pdf |
+| `doc_id` | Lang | Mode | Page | Title / Publisher | Verified License | Landing URL |
+|---|---|---|---|---|---|---|
+| `real_ko_phwr_digital` | `ko` | digital-native (`2,002` chars; 2-col gov journal) | p.1 | *2023년 국제 결핵 발생 현황* — KDCA (`PHWR.2025.18.11suppl.5`) | **CC BY 4.0** *(page+PDF)* | https://www.phwr.org/journal/view.html?doi=10.56786/PHWR.2025.18.11suppl.5 |
+| `real_ko_rrf_scan` | `ko` | scan (`190 DPI`, `1.2°`, `0` chars) | p.1 | *프로토콜에 결속된 관계반응지문과 보류 가능한 비교* — 이현승 (Zenodo, 2026) | **CC BY 4.0** | https://doi.org/10.5281/zenodo.22795712 |
+| `real_ko_breakfast_digital` | `ko` | digital-native (`1,263` chars; dual charts + footnotes) | p.1 | *아침식사 결식률 추이, 2015–2024년* — KDCA (`PHWR.2026.19.2.5`) | **CC BY 4.0** *(page+PDF)* | https://www.phwr.org/journal/view.html?doi=10.56786/PHWR.2026.19.2.5 |
+| `real_ko_hypertension_scan` | `ko` | scan (`190 DPI`, `1.2°`, `0` chars; dual charts + footnotes) | p.1 | *고혈압 유병률 추이, 2015–2024년* — KDCA (`PHWR.2026.19.17.3`) | **CC BY 4.0** *(page+PDF)* | https://www.phwr.org/journal/view.html?doi=10.56786/PHWR.2026.19.17.3 |
+| `real_en_omnidocbench_digital` | `en` | digital-native (`2,436` chars; rotated arXiv stamp) | p.1 | *Real5-OmniDocBench* — Cui et al. (`arXiv:2603.04205v2`, 2026) | **CC BY 4.0** | https://arxiv.org/abs/2603.04205 |
+| `real_en_olmocr_scan` | `en` | scan (`190 DPI`, `1.1°`, `0` chars; diagram + abstract box) | p.1 | *olmOCR* — Poznanski et al., AllenAI (`arXiv:2502.18443v3`, 2025) | **CC BY 4.0** | https://arxiv.org/abs/2502.18443 |
+| `real_en_geodiffusion_digital` | `en` | digital-native (`3,442` chars; ICLR 2024, 2-panel Fig.1) | p.1 | *GeoDiffusion* — Chen et al. (`arXiv:2306.04607v8`, 2024) | **CC BY 4.0** | https://arxiv.org/abs/2306.04607 |
+| `real_en_llm_survey_scan` | `en` | scan (`190 DPI`, `1.1°`, `0` chars; IEEE 2-col) | p.1 | *Large Language Models: A Survey* — Minaee et al. (`arXiv:2402.06196v3`, 2025) | **CC BY 4.0** | https://arxiv.org/abs/2402.06196 |
+| `real_ja_ruri_digital` | `ja` | digital-native (`1,809` chars; bilingual, ligatures, NFD `Günther`) | p.1 | *Ruri：日本語に特化した汎用テキスト埋め込みモデル* — J-STAGE `jnlp/33/2/33_591` | **CC BY 4.0** *(page+PDF)* | https://www.jstage.jst.go.jp/article/jnlp/33/2/33_591/_article/-char/ja |
+| `real_ja_nlp2024_scan` | `ja` | scan (`190 DPI`, `1.3°`, `0` chars) | p.1 | *言語処理学会第30回年次大会 (NLP2024) にむけて* — J-STAGE `jnlp/30/4/30_1128` | **CC BY 4.0** | https://www.jstage.jst.go.jp/article/jnlp/30/4/30_1128/_article/-char/ja |
+| `real_ja_matcha_digital` | `ja` | digital-native (`1,677` chars; bilingual, ligatures) | p.1 | *MATCHA：やさしい日本語パラレルコーパス* — J-STAGE `jnlp/31/2/31_590` | **CC BY 4.0** *(page+PDF)* | https://www.jstage.jst.go.jp/article/jnlp/31/2/31_590/_article/-char/ja |
+| `real_ja_diachronic_scan` | `ja` | scan (`190 DPI`, `1.1°`, `0` chars; bilingual, 5 footnotes) | p.1 | *通時的な類似度行列に基づく単語の意味変化の分析* — J-STAGE `jnlp/32/4/32_1189` | **CC BY 4.0** *(page+PDF)* | https://www.jstage.jst.go.jp/article/jnlp/32/4/32_1189/_article/-char/ja |
+| `real_zh_hans_book_digital` | `zh_hans` | digital-native (`726` chars; callout box, math `n→∞`) | p.16 | *遗忘的边界* — 李毅芃 (Zenodo, 2026) | **CC BY 4.0** *(page+PDF)* | https://doi.org/10.5281/zenodo.23323276 |
+| `real_zh_hant_gov_scan` | `zh_hant` | scan (`190 DPI`, `1.0°`, `0` chars; TC+EN bilingual) | p.1 | *重新概念化人工智慧治理* (WP002) — 盧建旭 (Zenodo, 2026) | **CC BY 4.0** | https://doi.org/10.5281/zenodo.23104146 |
+| `real_zh_hant_wp070_digital` | `zh_hant` | digital-native (`2,674` chars; TC+JA `稟議／根回し`+EN) | p.1 | *公共組織中的負面組織行為* (WP070) — 盧建旭 (Zenodo, 2026) | **CC BY 4.0** | https://doi.org/10.5281/zenodo.23321203 |
+| `real_zh_hans_optbound_scan` | `zh_hans` | scan (`190 DPI`, `1.0°`, `0` chars; header/folio + callout) | p.1 | *优化的边界* — 李毅芃 (Zenodo, 2026) | **CC BY 4.0** | https://doi.org/10.5281/zenodo.23611781 |
 
-## Exact SHA-256 Checksums
+## Frozen SHA-256 Checksums (`FROZEN_REAL.sha256`, 32 entries)
 
-| `doc_id` | Full Source PDF SHA-256 | Sliced Output PDF SHA-256 | Ground-Truth JSON SHA-256 |
-|---|---|---|---|
-| `real_ko_phwr_digital` | `463115aa458088e94c94c63a39b4fd59c633c12fab68a30f4089a2b92aeef603` | `d2ae64dce27c225ad465f52eaf285cca283d96146b1ef3eee2903dd0a3b0ae5a` | `8f187dd48b5c999fedf41b03198e2e0564baaf8d3782f6910e64fae7b1579dbd` |
-| `real_ko_rrf_scan` | `ff3217a0b8b0eda784b572da3950116ea35bf5cb6386f12ca15c088cb2bdaf1f` | `a3353fed7a9c9c7c045df7ede26be093a6dceb5982e976a43775200ed86e3fe5` | `842d33c56ae5d6f47f452d94c20fcc24bda046ecb9629b8bb97e8417a380b0c7` |
-| `real_en_omnidocbench_digital` | `ea3a656329d2e6ea1094ae690c709a52ab5edb639d4a4bb0c6819c5e4c964c22` | `b236827bd902ce594ad3e84fbcdbf55aabd18b3e36edd12dc2586501fe8f418a` | `26b48185cb99d716c8fecabc54558b066e279b7b8c8cf03630da854200c3124d` |
-| `real_en_olmocr_scan` | `630a0fe6a3914d81be6fef76cada7748b2d4ccaf35fcf1443e8df11a89d57b0c` | `dd0d59b9d5dda7d611cc0a2fb775c4e6f6a546dc2003f6a6e698521d61f61f0a` | `99ca7bd6e660d76af6142ba9f3faf624a96f3a03559dc0a68abbdb77241e6ac4` |
-| `real_ja_ruri_digital` | `beda5fae76983c77b0025df2960c09c6dbddb93e1f873add454f8e043b2d6dc8` | `9fb5a3626245dfb398b7ccf6fbb8e2885044a8d92de61d1f60cd9880e184f2c0` | `ef1f90db0a3e8fbfd08b548b5d2e6647d194b7b6fe384dc681da856e581935ca` |
-| `real_ja_nlp2024_scan` | `89471088ab7428e2fcdbdccf512465faa3232cfefd4197d0843c23358b777d5a` | `0cff86e4637552dcaf0ab58828a98a0249e65b92025b606a26b52705f3abb171` | `8c24aa3b6fbc546e1dbad11b465c815208166792995af561b9728a1d0e4f0164` |
-| `real_zh_hans_book_digital` | `e26059a5e6abd449a96b065af052ed9cb66e608df82f5400d36ebce53a1395b6` | `c287a93bc1671e2318551779c99ad35f3a8abeab9d8f86545063890280b20a75` | `1d370b628f5041fccb0a23cf6564be768d1b2f72ee79e8c7b0ab2532a23cd8ac` |
-| `real_zh_hant_gov_scan` | `610fcfd140e88965c3faeb65896b3d81e6b0fc42a76435a5f229d5276c6bf8de` | `93e53b7d2656f6db3dbfb0c72efcffa40bd57872b70eda0beccb06259be5264b` | `9a14649b4750d3e4e6ae5fdde0af6fb3939574c2f94786c639d0d7987db97c3c` |
+| `doc_id` | Frozen PDF SHA-256 | Ground-Truth JSON SHA-256 |
+|---|---|---|
+| `real_ko_phwr_digital` | `d2ae64dce27c225ad465f52eaf285cca283d96146b1ef3eee2903dd0a3b0ae5a` | `8f187dd48b5c999fedf41b03198e2e0564baaf8d3782f6910e64fae7b1579dbd` |
+| `real_ko_rrf_scan` | `dab20db2c0ee7fb07e6fbafd05f6c24e6ba8b709fd1d8032dc89bd9afe0da15b` | `842d33c56ae5d6f47f452d94c20fcc24bda046ecb9629b8bb97e8417a380b0c7` |
+| `real_ko_breakfast_digital` | `e2879dfebf5bb773e3603aca315225dc5d8a3ad3e95d015dc8dd78eb9df0ff01` | `10dbdd14919378c2b290184fedabbb41a9e54ae52cc5c7f2a00f2b5ea8fac77f` |
+| `real_ko_hypertension_scan` | `a29ebf7baa00e59ab8671503d8919f2afdd75ed51cbb63911b555d64bd428a86` | `410df9e96cc4b595c9d7a2066c0a5520644e2b1ef3ebd6f2fe49dfdca00afe1b` |
+| `real_en_omnidocbench_digital` | `b236827bd902ce594ad3e84fbcdbf55aabd18b3e36edd12dc2586501fe8f418a` | `26b48185cb99d716c8fecabc54558b066e279b7b8c8cf03630da854200c3124d` |
+| `real_en_olmocr_scan` | `ba41e5f39e13a8df5be61a0ad8c723563e35d2de174d59c08ef05ba54843513d` | `99ca7bd6e660d76af6142ba9f3faf624a96f3a03559dc0a68abbdb77241e6ac4` |
+| `real_en_geodiffusion_digital` | `addf57717eca9764c9f4ed79c29c065f196dc2e4cdf7dff84ea05b618550857f` | `a2700142aa2debe0837c194b8f1ae1272a0b2530b8a9d4ac473f3bcb245fca33` |
+| `real_en_llm_survey_scan` | `cd40dfedae69710e85ccedf9ed9e0197eeced4c6050df20cc92090dd06876b92` | `7b0d06bf316f63bb9c27075902e6a759395fffbb8962e2ff722e99df44fa1f31` |
+| `real_ja_ruri_digital` | `9fb5a3626245dfb398b7ccf6fbb8e2885044a8d92de61d1f60cd9880e184f2c0` | `ef1f90db0a3e8fbfd08b548b5d2e6647d194b7b6fe384dc681da856e581935ca` |
+| `real_ja_nlp2024_scan` | `7d1b53d043cff64ef51a48006dc81097cec323d3ff18e2781cc5f62a2e1ece8d` | `8c24aa3b6fbc546e1dbad11b465c815208166792995af561b9728a1d0e4f0164` |
+| `real_ja_matcha_digital` | `23b8c4094efb6a835ff1155a23b224af46f96c945561aeb84ca2c65b7976f35f` | `e60729588d4572b236c86a6f684c2064596c221346cecebbe32c16991d8d486c` |
+| `real_ja_diachronic_scan` | `59bcb34a6061287c67d5b1861c58cf8c1a61ac91c6279ce6016330b40f57b43c` | `9b27ce6e6b401d8235ea337622aae779c36b315a0d97abd16a63340bdee2f223` |
+| `real_zh_hans_book_digital` | `c287a93bc1671e2318551779c99ad35f3a8abeab9d8f86545063890280b20a75` | `1d370b628f5041fccb0a23cf6564be768d1b2f72ee79e8c7b0ab2532a23cd8ac` |
+| `real_zh_hant_gov_scan` | `21dc778355774bb5c3245e51b74132a7b85ada45928971f805bbb26e826ec69b` | `9a14649b4750d3e4e6ae5fdde0af6fb3939574c2f94786c639d0d7987db97c3c` |
+| `real_zh_hant_wp070_digital` | `1751c4cd88e56198e2d35d52034be5382a358d98d828a3a9ea5bad96984aebb3` | `2dcd32ad54a5b7ba3ac5dc82f128ef72b30e9474e16cc9a7b2733bd3f1ba9361` |
+| `real_zh_hans_optbound_scan` | `84f377f6d6c74c8a18eb0cb9947c7169b6fcc029bfbb6ad47e6064d258dd7e70` | `8f1305efc91a87e12e3fba152bfc4226c03a99fd0661c8ff47081420429221ee` |
 
-## Attribution Note
-
-Each source retains its original author attribution under **CC BY 4.0**. Because this repository distributes only the downloader script, metadata manifest, and short canonical evaluation ground truths (not the third-party PDFs themselves), users running `fetch_real_corpus.py` download the originals directly from the authoritative host.
+Each source retains its original author attribution under **CC BY 4.0**. Only the fetcher script, metadata manifest, and short canonical ground truths are kept in git.

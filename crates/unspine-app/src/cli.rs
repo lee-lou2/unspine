@@ -10,13 +10,15 @@ use unspine_ai::vlm::{OpenAiVlmClient, VlmProvider};
 use unspine_core::{AppConfig, DecisionsProviderKind, EpubCheckStatus, Preset, ReaderProfile};
 use unspine_epub::validate::{IssueSeverity, run_epubcheck_cli, validate_epub_bytes};
 use unspine_eval::{
-    RunLedger, generate_markdown_report, generate_pareto_svg, load_ground_truth,
-    parse_epub_to_eval_doc, parse_markdown_to_eval_doc, score_document, verify_frozen_sha256,
+    BookRunLedger, RunLedger, generate_book_markdown_report, generate_markdown_report,
+    generate_pareto_svg, load_book_truth, load_ground_truth, parse_epub_to_eval_doc,
+    parse_markdown_to_eval_doc, score_book_epub, score_document, verify_frozen_manifest,
+    verify_frozen_sha256,
 };
 use unspine_pdf::inspect::inspect_pdf;
 use unspine_pdf::render::check_poppler_available;
 
-use crate::pipeline::{PipelineEngine, convert_pdf_to_epub};
+use crate::pipeline::{PipelineEngine, convert_pdf_to_epub_with_telemetry};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -120,6 +122,22 @@ pub enum Commands {
         #[arg(long)]
         out_svg: Option<PathBuf>,
     },
+
+    /// Score book-scale EPUB outputs against a frozen book evaluation split.
+    EvalBook {
+        /// Corpus root directory (e.g. `corpus/v1`).
+        #[arg(long)]
+        corpus: PathBuf,
+        /// Results directory containing `runs.jsonl` or `<tool>/<doc_id>.epub`.
+        #[arg(long)]
+        results: PathBuf,
+        /// Book corpus split to evaluate (default: `test-book`).
+        #[arg(long, default_value = "test-book")]
+        split: String,
+        /// Optional path to write the Markdown comparison report.
+        #[arg(long)]
+        out_md: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -221,14 +239,19 @@ pub async fn run() -> anyhow::Result<()> {
             }
             config.validate()?;
 
-            let verify_report = convert_pdf_to_epub(&input, &output, &config, replay).await?;
+            let (verify_report, telemetry) =
+                convert_pdf_to_epub_with_telemetry(&input, &output, &config, replay).await?;
             if let Some(report_path) = report {
                 if let Some(parent) = report_path.parent()
                     && !parent.as_os_str().is_empty()
                 {
                     std::fs::create_dir_all(parent)?;
                 }
-                let json = serde_json::to_vec_pretty(&verify_report)?;
+                let mut report_val = serde_json::to_value(&verify_report)?;
+                if let Some(obj) = report_val.as_object_mut() {
+                    obj.insert("telemetry".into(), serde_json::to_value(&telemetry)?);
+                }
+                let json = serde_json::to_vec_pretty(&report_val)?;
                 std::fs::write(&report_path, json)?;
             }
 
@@ -242,6 +265,15 @@ pub async fn run() -> anyhow::Result<()> {
                 verify_report.epubcheck_status,
                 verify_report.degraded_pages.len(),
                 verify_report.cost_by_tier_usd.total_usd,
+            );
+            println!(
+                "NativeFast: {} | VLM: {} | Tokens: {}/{} | Cost: ${:.4} | Elapsed: {}ms",
+                telemetry.native_fast_pages,
+                telemetry.vlm_pages,
+                telemetry.tokens_in,
+                telemetry.tokens_out,
+                telemetry.total_cost_usd,
+                telemetry.elapsed_ms,
             );
             for caveat in &verify_report.caveats {
                 println!("  note: {caveat}");
@@ -373,6 +405,13 @@ pub async fn run() -> anyhow::Result<()> {
             out_md.as_deref(),
             out_svg.as_deref(),
         ),
+
+        Commands::EvalBook {
+            corpus,
+            results,
+            split,
+            out_md,
+        } => run_eval_book(&corpus, &results, &split, out_md.as_deref()),
     }
 }
 
@@ -537,6 +576,222 @@ fn score_output_file(
     }
 }
 
+fn verify_split_integrity(corpus: &Path, split_str: &str) -> anyhow::Result<()> {
+    match split_str {
+        "test" => {
+            verify_frozen_sha256(corpus)?;
+            println!("Verified FROZEN.sha256 integrity for split '{split_str}'.");
+        }
+        "test-real" => {
+            verify_frozen_manifest(corpus, "FROZEN_REAL.sha256")?;
+            println!("Verified FROZEN_REAL.sha256 integrity for split '{split_str}'.");
+        }
+        "test-book" => {
+            verify_frozen_manifest(corpus, "FROZEN_BOOK.sha256")?;
+            println!("Verified FROZEN_BOOK.sha256 integrity for split '{split_str}'.");
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn run_eval_book(
+    corpus: &Path,
+    results: &Path,
+    split_str: &str,
+    out_md: Option<&Path>,
+) -> anyhow::Result<()> {
+    verify_split_integrity(corpus, split_str)?;
+
+    let split_dir = corpus.join(split_str);
+    if !split_dir.is_dir() {
+        bail!("corpus split directory not found: {}", split_dir.display());
+    }
+
+    let mut truths = Vec::new();
+    for entry in std::fs::read_dir(&split_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".book_truth.json"))
+        {
+            truths.push(load_book_truth(&path)?);
+        }
+    }
+    truths.sort_by(|a, b| a.book_id.cmp(&b.book_id));
+    if truths.is_empty() {
+        bail!(
+            "no *.book_truth.json files found in {}",
+            split_dir.display()
+        );
+    }
+
+    let truth_map: std::collections::HashMap<String, &unspine_eval::BookTruthDoc> =
+        truths.iter().map(|t| (t.book_id.clone(), t)).collect();
+
+    let mut runs = Vec::new();
+    let jsonl_path = results.join("runs.jsonl");
+    if jsonl_path.is_file() {
+        let raw = std::fs::read_to_string(&jsonl_path)?;
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let row: RunnerJsonlRow = serde_json::from_str(trimmed)
+                .with_context(|| format!("failed to parse runs.jsonl row: {trimmed}"))?;
+            if row.split != split_str {
+                continue;
+            }
+            let Some(&truth) = truth_map.get(&row.doc_id) else {
+                continue;
+            };
+            let out_path = row.output_path.as_deref().map(|rel| {
+                let p = PathBuf::from(rel);
+                if p.is_absolute() { p } else { results.join(p) }
+            });
+            // `eval-book` evaluates EPUB3 book outputs; skip companion raw `.md` rows when `_epub_wrap` exists.
+            if out_path
+                .as_deref()
+                .and_then(|p| p.extension())
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+            {
+                continue;
+            }
+
+            let mut api_usd = row.api_usd.unwrap_or(0.0);
+            let mut native_fast_pages = None;
+            if let Some(ref p) = out_path
+                && let Some(parent) = p.parent()
+            {
+                let report_json = parent.join("report.json");
+                if report_json.is_file()
+                    && let Ok(txt) = std::fs::read_to_string(&report_json)
+                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt)
+                {
+                    if api_usd == 0.0
+                        && let Some(cost) = val
+                            .pointer("/cost_by_tier_usd/total_usd")
+                            .and_then(|v| v.as_f64())
+                    {
+                        api_usd = cost;
+                    }
+                    native_fast_pages = val
+                        .pointer("/telemetry/native_fast_pages")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as u32);
+                }
+            }
+
+            let score = if row.exit_code == 0 {
+                if let Some(ref p) = out_path
+                    && p.is_file()
+                {
+                    let ec = run_epubcheck_cli(p);
+                    Some(score_book_epub(truth, p, ec)?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let elapsed = row.elapsed_ms.or(row.warm_ms).or(row.cold_ms).unwrap_or(0);
+            runs.push(BookRunLedger {
+                tool: row.tool,
+                tool_version: row
+                    .tool_version
+                    .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string()),
+                model_id: row.model_id,
+                provider: row.provider,
+                book_id: row.doc_id,
+                pages: truth.pages,
+                total_ms: elapsed,
+                api_usd,
+                native_fast_pages,
+                tokens: row.tokens_in + row.tokens_out,
+                exit_code: row.exit_code,
+                score,
+            });
+        }
+    } else {
+        let mut tool_dirs: Vec<(String, PathBuf)> = Vec::new();
+        for entry in std::fs::read_dir(results)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_dir() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                tool_dirs.push((name, path));
+            }
+        }
+        tool_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+        if tool_dirs.is_empty() {
+            let fallback_name = results
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("unspine")
+                .to_string();
+            tool_dirs.push((fallback_name, results.to_path_buf()));
+        }
+
+        for (tool_name, dir) in tool_dirs {
+            for truth in &truths {
+                let candidates = [
+                    dir.join(format!("{}.epub", truth.book_id)),
+                    dir.join(split_str).join(&truth.book_id).join("out.epub"),
+                    dir.join(split_str)
+                        .join(&truth.book_id)
+                        .join(format!("{}.epub", truth.book_id)),
+                ];
+                let Some(epub_path) = candidates.iter().find(|p| p.is_file()) else {
+                    continue;
+                };
+                let ec = run_epubcheck_cli(epub_path);
+                let score = score_book_epub(truth, epub_path, ec)?;
+                runs.push(BookRunLedger {
+                    tool: tool_name.clone(),
+                    tool_version: env!("CARGO_PKG_VERSION").to_string(),
+                    model_id: None,
+                    provider: Some("local".to_string()),
+                    book_id: truth.book_id.clone(),
+                    pages: truth.pages,
+                    total_ms: 0,
+                    api_usd: 0.0,
+                    native_fast_pages: None,
+                    tokens: 0,
+                    exit_code: 0,
+                    score: Some(score),
+                });
+            }
+        }
+    }
+
+    if runs.is_empty() {
+        bail!(
+            "no matching <book_id>.epub results found in {} for split '{split_str}'",
+            results.display()
+        );
+    }
+
+    let md = generate_book_markdown_report(&runs);
+    if let Some(md_out) = out_md {
+        if let Some(parent) = md_out.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(md_out, &md)?;
+        println!("Wrote book Markdown report -> {}", md_out.display());
+    } else {
+        println!("{md}");
+    }
+
+    Ok(())
+}
+
 fn run_eval(
     corpus: &Path,
     results: &Path,
@@ -544,10 +799,7 @@ fn run_eval(
     out_md: Option<&Path>,
     out_svg: Option<&Path>,
 ) -> anyhow::Result<()> {
-    if split_str == "test" {
-        verify_frozen_sha256(corpus)?;
-        println!("Verified FROZEN.sha256 integrity for split '{split_str}'.");
-    }
+    verify_split_integrity(corpus, split_str)?;
 
     let split_dir = corpus.join(split_str);
     if !split_dir.is_dir() {

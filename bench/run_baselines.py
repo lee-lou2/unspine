@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import concurrent.futures
 import datetime as dt
 import hashlib
 import json
@@ -57,6 +58,15 @@ DEFAULT_TOOLS = [
     "raw_vlm",
 ]
 
+WRAPPABLE_MD_TOOLS = {
+    "pymupdf4llm",
+    "marker",
+    "docling",
+    "mineru_flash",
+    "mineru_standard",
+    "raw_vlm",
+}
+
 RAW_VLM_PROMPT = (
     "Convert this PDF page image into clean semantic Markdown (use HTML <table> only if "
     "rowspan/colspan is needed). Preserve reading order, headings, lists, footnotes, "
@@ -98,7 +108,34 @@ def sanitize_provider(base_url: str) -> str:
     host = (urllib.parse.urlparse(base_url).hostname or "").lower()
     if host in PUBLIC_HOSTS:
         return host
-    return "custom-openai-compat"
+    return "openai-compat"
+
+
+def clean_model_id(model_id: str) -> str:
+    """Strip proxy/account namespace prefixes (e.g. 'org/model' -> 'model')."""
+    s = model_id.strip()
+    if "/" in s:
+        return s.rsplit("/", 1)[-1]
+    return s
+
+
+def get_pdf_page_count(pdf_path: pathlib.Path) -> int | None:
+    if not shutil.which("pdfinfo"):
+        return None
+    try:
+        r = subprocess.run(
+            ["pdfinfo", str(pdf_path)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if r.returncode != 0:
+            return None
+        m = re.search(r"^Pages:\s*(\d+)", r.stdout, re.MULTILINE)
+        return int(m.group(1)) if m else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
 
 
 def redact_text(text: str, secrets: list[str]) -> str:
@@ -180,7 +217,7 @@ def detect_tool_versions(
     )
     vlm_base = get_cfg("UNSPINE_VISION_API_BASE", env_vals)
     vlm_key = get_cfg("UNSPINE_VISION_API_KEY", env_vals)
-    vlm_model = get_cfg("UNSPINE_VISION_MODEL", env_vals, "muse-ember-1.1")
+    vlm_model = clean_model_id(get_cfg("UNSPINE_VISION_MODEL", env_vals, "muse-ember-1.1"))
     return {
         "pdftotext_pandoc": {
             "installed": bool(shutil.which("pdftotext") and shutil.which("pandoc")),
@@ -267,32 +304,55 @@ def detect_tool_versions(
     }
 
 
-def discover_docs(corpus_dir: pathlib.Path, splits: list[str]) -> list[tuple[str, str, pathlib.Path, str]]:
-    """Returns list of (split, doc_id, pdf_path, lang)."""
-    docs: list[tuple[str, str, pathlib.Path, str]] = []
+def read_lang_from_json(path: pathlib.Path) -> tuple[str | None, int | None]:
+    if not path.is_file():
+        return None, None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        lang = data.get("lang")
+        if isinstance(lang, str) and lang.strip():
+            lang = lang.strip().split("-")[0].lower()
+        else:
+            lang = None
+        pages = data.get("pages")
+        if isinstance(pages, list):
+            pages = len(pages)
+        elif not isinstance(pages, int):
+            pages = None
+        return lang, pages
+    except (OSError, json.JSONDecodeError):
+        return None, None
+
+
+def discover_docs(corpus_dir: pathlib.Path, splits: list[str]) -> list[tuple[str, str, pathlib.Path, str, int | None]]:
+    """Returns list of (split, doc_id, pdf_path, lang, declared_pages)."""
+    docs: list[tuple[str, str, pathlib.Path, str, int | None]] = []
     for split in splits:
         sdir = corpus_dir / split
         if not sdir.is_dir():
             continue
         for entry in sorted(sdir.iterdir()):
             if entry.is_file() and entry.suffix.lower() == ".pdf":
-                docs.append((split, entry.stem, entry, infer_lang(entry.stem)))
+                lang: str | None = None
+                pages: int | None = None
+                for suffix in (".book_truth.json", ".ground_truth.json"):
+                    l2, p2 = read_lang_from_json(sdir / f"{entry.stem}{suffix}")
+                    lang = lang or l2
+                    pages = pages or p2
+                docs.append((split, entry.stem, entry, lang or infer_lang(entry.stem), pages))
             elif entry.is_dir():
-                meta = entry / "meta.json"
-                lang = infer_lang(entry.name)
-                if meta.is_file():
-                    try:
-                        m = json.loads(meta.read_text(encoding="utf-8"))
-                        if isinstance(m.get("lang"), str) and m["lang"]:
-                            lang = m["lang"].split("-")[0]
-                    except (OSError, json.JSONDecodeError):
-                        pass
+                lang = None
+                pages = None
+                for name in ("book_truth.json", "ground_truth.json", "meta.json"):
+                    l2, p2 = read_lang_from_json(entry / name)
+                    lang = lang or l2
+                    pages = pages or p2
                 cand = entry / "source.pdf"
                 if not cand.is_file():
                     pdfs = sorted(entry.glob("*.pdf"))
                     cand = pdfs[0] if pdfs else cand
                 if cand.is_file():
-                    docs.append((split, entry.name, cand, lang))
+                    docs.append((split, entry.name, cand, lang or infer_lang(entry.name), pages))
     return docs
 
 
@@ -374,6 +434,129 @@ def run_epubcheck(epub_path: pathlib.Path) -> dict[str, int] | None:
         jpath.unlink(missing_ok=True)
 
 
+def parse_unspine_report(report_path: pathlib.Path, stdout_tail: str) -> dict[str, Any]:
+    """Extract exact cost, pages, fast-path, degraded, and token counts from unspine report.json."""
+    out: dict[str, Any] = {
+        "api_usd": None,
+        "cost_by_tier_usd": None,
+        "pages_total": None,
+        "pages_native_fast": None,
+        "pages_native_basis": None,
+        "degraded_pages": None,
+        "tokens_in": 0,
+        "tokens_out": 0,
+        "reasoning_tokens": 0,
+    }
+    if report_path.is_file():
+        try:
+            rep = json.loads(report_path.read_text(encoding="utf-8"))
+            cost = rep.get("cost_by_tier_usd")
+            if isinstance(cost, dict):
+                out["cost_by_tier_usd"] = cost
+                if isinstance(cost.get("total_usd"), (int, float)):
+                    out["api_usd"] = float(cost["total_usd"])
+            pages = rep.get("pages")
+            if isinstance(pages, list):
+                out["pages_total"] = len(pages)
+                native_basis = 0
+                explicit_fast = 0
+                has_explicit_route = False
+                for p in pages:
+                    if not isinstance(p, dict):
+                        continue
+                    basis = str(p.get("char_check_basis") or "")
+                    route = str(p.get("route") or "")
+                    if basis.startswith("native"):
+                        native_basis += 1
+                    if route or "native_fast" in basis:
+                        has_explicit_route = True
+                        if "native_fast" in route.lower() or "native_fast" in basis.lower():
+                            explicit_fast += 1
+                out["pages_native_basis"] = native_basis
+                if has_explicit_route:
+                    out["pages_native_fast"] = explicit_fast
+                elif isinstance(cost, dict) and float(cost.get("transcription_usd") or 0.0) == 0.0:
+                    out["pages_native_fast"] = len(pages)
+            degraded = rep.get("degraded_pages")
+            if isinstance(degraded, list):
+                out["degraded_pages"] = len(degraded)
+            for k in ("tokens_in", "tokens_out", "reasoning_tokens"):
+                if isinstance(rep.get(k), int):
+                    out[k] = rep[k]
+            usage = rep.get("usage")
+            if isinstance(usage, dict):
+                out["tokens_in"] = out["tokens_in"] or int(usage.get("tokens_in") or usage.get("prompt_tokens") or 0)
+                out["tokens_out"] = out["tokens_out"] or int(usage.get("tokens_out") or usage.get("completion_tokens") or 0)
+                out["reasoning_tokens"] = out["reasoning_tokens"] or int(usage.get("reasoning_tokens") or 0)
+        except (OSError, json.JSONDecodeError):
+            pass
+    # Regex fallback for stdout token telemetry if not embedded in report.json
+    if out["tokens_in"] == 0:
+        m = re.search(r"(?:tokens_in|prompt_tokens)[=:]\s*(\d+)", stdout_tail)
+        if m:
+            out["tokens_in"] = int(m.group(1))
+    if out["tokens_out"] == 0:
+        m = re.search(r"(?:tokens_out|completion_tokens)[=:]\s*(\d+)", stdout_tail)
+        if m:
+            out["tokens_out"] = int(m.group(1))
+    if out["reasoning_tokens"] == 0:
+        m = re.search(r"reasoning_tokens[=:]\s*(\d+)", stdout_tail)
+        if m:
+            out["reasoning_tokens"] = int(m.group(1))
+    return out
+
+
+def wrap_markdown_to_epub(
+    md_path: pathlib.Path,
+    out_epub: pathlib.Path,
+    doc_id: str,
+    lang: str,
+    timeout_s: int,
+) -> tuple[int, bool, int, float | None, list[str], str]:
+    """Thin fair Pandoc EPUB 3.3 wrapper leaving out.md untouched for Core M1-M5."""
+    res_dirs = [str(md_path.parent)]
+    for sub in ("images", "img", "assets"):
+        cand = md_path.parent / sub
+        if cand.is_dir():
+            res_dirs.append(str(cand))
+    if md_path.parent.parent != md_path.parent and (md_path.parent.parent / "images").is_dir():
+        res_dirs.append(str(md_path.parent.parent / "images"))
+    resource_path = os.pathsep.join(res_dirs)
+    cmd = [
+        "pandoc",
+        "-f",
+        "markdown",
+        "-t",
+        "epub3",
+        str(md_path),
+        "-o",
+        str(out_epub),
+        "--resource-path",
+        resource_path,
+        "--metadata",
+        f"title={doc_id}",
+        "--metadata",
+        f"lang={lang}",
+        "--toc",
+    ]
+    rc, to, ms, rss, err = run_timed(cmd, min(timeout_s, 120), os.environ.copy())
+    cli_short = [
+        "pandoc",
+        "-f",
+        "markdown",
+        "-t",
+        "epub3",
+        "--resource-path",
+        "<md_dir:images>",
+        "--metadata",
+        f"title={doc_id}",
+        "--metadata",
+        f"lang={lang}",
+        "--toc",
+    ]
+    return rc, to, ms, rss, cli_short, err
+
+
 def run_raw_vlm(
     pdf_path: pathlib.Path,
     out_dir: pathlib.Path,
@@ -382,12 +565,12 @@ def run_raw_vlm(
 ) -> tuple[int, bool, int, dict[str, Any], str]:
     base_url = get_cfg("UNSPINE_VISION_API_BASE", env_vals).rstrip("/")
     api_key = get_cfg("UNSPINE_VISION_API_KEY", env_vals)
-    model = get_cfg("UNSPINE_VISION_MODEL", env_vals, "muse-ember-1.1")
+    raw_model = get_cfg("UNSPINE_VISION_MODEL", env_vals, "muse-ember-1.1")
     effort = get_cfg("UNSPINE_VISION_REASONING_EFFORT", env_vals)
     max_tokens = int(get_cfg("UNSPINE_VISION_MAX_TOKENS", env_vals, "6144"))
     t0 = time.perf_counter()
     stats: dict[str, Any] = {
-        "model_id": model,
+        "model_id": clean_model_id(raw_model),
         "provider": sanitize_provider(base_url),
         "tokens_in": 0,
         "tokens_out": 0,
@@ -408,15 +591,16 @@ def run_raw_vlm(
     if r.returncode != 0:
         return r.returncode, False, int((time.perf_counter() - t0) * 1000), stats, r.stderr[-400:]
     pages = sorted(img_dir.glob("page-*.png"))
-    parts: list[str] = []
     endpoint = f"{base_url}/chat/completions"
-    for idx, page_png in enumerate(pages, start=1):
+
+    def _call_page(idx_and_path: tuple[int, pathlib.Path]) -> tuple[int, str, dict[str, Any], int, str]:
+        idx, page_png = idx_and_path
         remaining = timeout_s - (time.perf_counter() - t0)
-        if remaining <= 1:
-            return -1, True, int((time.perf_counter() - t0) * 1000), stats, f"timeout before page {idx}"
+        if remaining <= 2:
+            return idx, "", {}, -1, f"timeout before page {idx}"
         b64 = base64.b64encode(page_png.read_bytes()).decode("ascii")
         payload: dict[str, Any] = {
-            "model": model,
+            "model": raw_model,
             "max_tokens": max_tokens,
             "temperature": 0.0,
             "messages": [
@@ -442,23 +626,42 @@ def run_raw_vlm(
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=max(5, int(remaining))) as resp:
+            with urllib.request.urlopen(req, timeout=max(10, min(120, int(remaining)))) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             msg = redact_text(exc.read().decode("utf-8", errors="ignore")[:300], [api_key, base_url])
-            return exc.code, False, int((time.perf_counter() - t0) * 1000), stats, f"HTTP {exc.code}: {msg}"
+            return idx, "", {}, exc.code, f"HTTP {exc.code}: {msg}"
         except Exception as exc:  # noqa: BLE001
             msg = redact_text(str(exc), [api_key, base_url])
-            return 1, False, int((time.perf_counter() - t0) * 1000), stats, msg
+            return idx, "", {}, 1, msg
         usage = body.get("usage") or {}
-        stats["tokens_in"] += int(usage.get("prompt_tokens") or 0)
-        stats["tokens_out"] += int(usage.get("completion_tokens") or 0)
-        details = usage.get("completion_tokens_details") or {}
-        stats["reasoning_tokens"] += int(details.get("reasoning_tokens") or 0)
         choice = (body.get("choices") or [{}])[0]
-        stats["finish_reasons"].append(choice.get("finish_reason"))
         content = (choice.get("message") or {}).get("content") or ""
-        parts.append(content.strip())
+        return idx, content.strip(), {"usage": usage, "finish_reason": choice.get("finish_reason")}, 0, ""
+
+    results: dict[int, str] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, max(1, len(pages)))) as pool:
+        futs = [pool.submit(_call_page, (i, p)) for i, p in enumerate(pages, start=1)]
+        for fut in concurrent.futures.as_completed(futs):
+            idx, text, meta, code, err_msg = fut.result()
+            if code != 0:
+                return code, (code == -1), int((time.perf_counter() - t0) * 1000), stats, err_msg
+            usage = meta.get("usage") or {}
+            stats["tokens_in"] += int(usage.get("prompt_tokens") or 0)
+            stats["tokens_out"] += int(usage.get("completion_tokens") or 0)
+            details = usage.get("completion_tokens_details") or {}
+            stats["reasoning_tokens"] += int(details.get("reasoning_tokens") or 0)
+            stats["finish_reasons"].append(meta.get("finish_reason"))
+            results[idx] = text
+
+    in_rate = float(get_cfg("UNSPINE_VISION_INPUT_USD_PER_1M", env_vals, "0.15"))
+    out_rate = float(get_cfg("UNSPINE_VISION_OUTPUT_USD_PER_1M", env_vals, "0.60"))
+    stats["api_usd"] = round(
+        (stats["tokens_in"] / 1_000_000.0) * in_rate
+        + (stats["tokens_out"] / 1_000_000.0) * out_rate,
+        6,
+    )
+    parts = [results[i] for i in sorted(results)]
     md_out = out_dir / "out.md"
     md_out.write_text("\n\n".join(parts), encoding="utf-8")
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
@@ -580,13 +783,25 @@ def run_one(
     if tool == "unspine":
         assert unspine_bin is not None
         out_epub = out_dir / "out.epub"
+        report_path = out_dir / "report.json"
         for k, v in env_vals.items():
             base_env.setdefault(k, v)
-        cmd = [str(unspine_bin), "convert", str(pdf_path), "-o", str(out_epub)]
+        cmd = [
+            str(unspine_bin),
+            "convert",
+            str(pdf_path),
+            "-o",
+            str(out_epub),
+            "--report",
+            str(report_path),
+        ]
         rc, to, ms, rss, err = run_timed(cmd, timeout_s, base_env)
         extra["provider"] = sanitize_provider(get_cfg("UNSPINE_VISION_API_BASE", env_vals))
-        extra["model_id"] = get_cfg("UNSPINE_VISION_MODEL", env_vals, "muse-ember-1.1")
-        return rc, to, ms, rss, (out_epub if out_epub.is_file() else None), ["unspine", "convert"], extra, err
+        extra["model_id"] = clean_model_id(get_cfg("UNSPINE_VISION_MODEL", env_vals, "muse-ember-1.1"))
+        extra.update(parse_unspine_report(report_path, err))
+        if report_path.is_file():
+            extra["report_path"] = str(report_path)
+        return rc, to, ms, rss, (out_epub if out_epub.is_file() else None), ["unspine", "convert", "--report", "report.json"], extra, err
 
     if tool == "raw_vlm":
         rc, to, ms, vstats, err = run_raw_vlm(pdf_path, out_dir, env_vals, timeout_s)
@@ -610,14 +825,16 @@ def find_unspine_bin(explicit: str | None) -> pathlib.Path | None:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Run unspine benchmark baselines.")
     ap.add_argument("--corpus", default=str(REPO_ROOT / "corpus" / "v1"))
-    ap.add_argument("--splits", default="dev,test")
+    ap.add_argument("--splits", default="dev,test", help="Comma-separated splits (e.g. dev,test,test-real,test-book).")
     ap.add_argument("--tools", default="all")
     ap.add_argument("--smoke", default=None, help="Run against a single PDF path instead of corpus.")
     ap.add_argument("--run-id", default=dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%SZ"))
     ap.add_argument("--out", default=None)
-    ap.add_argument("--timeout", type=int, default=300)
+    ap.add_argument("--timeout", type=int, default=300, help="Per-doc timeout seconds (use 600+ for test-book).")
     ap.add_argument("--unspine-bin", default=None)
     ap.add_argument("--env-file", default=str(REPO_ROOT / ".env"))
+    ap.add_argument("--wrap-epub", dest="wrap_epub", action="store_true", default=True, help="Wrap Markdown baseline outputs into EPUB 3.3 via Pandoc (default: ON).")
+    ap.add_argument("--no-wrap-epub", dest="wrap_epub", action="store_false", help="Disable thin Pandoc EPUB wrapping for Markdown baselines.")
     args = ap.parse_args()
 
     env_vals = load_env_file(pathlib.Path(args.env_file))
@@ -638,7 +855,13 @@ def main() -> int:
     splits = [s.strip() for s in args.splits.split(",") if s.strip()]
     if args.smoke:
         p = pathlib.Path(args.smoke).resolve()
-        docs = [("smoke", p.stem, p, infer_lang(p.stem))]
+        lang_hint: str | None = None
+        pages_hint: int | None = None
+        for suffix in (".book_truth.json", ".ground_truth.json"):
+            l2, p2 = read_lang_from_json(p.parent / f"{p.stem}{suffix}")
+            lang_hint = lang_hint or l2
+            pages_hint = pages_hint or p2
+        docs = [("smoke", p.stem, p, lang_hint or infer_lang(p.stem), pages_hint)]
     else:
         docs = discover_docs(pathlib.Path(args.corpus), splits)
 
@@ -664,6 +887,7 @@ def main() -> int:
         "corpus": str(args.smoke or args.corpus),
         "splits": ["smoke"] if args.smoke else splits,
         "doc_count": len(docs),
+        "wrap_epub": bool(args.wrap_epub),
         "active_tools": active_tools,
         "skipped_tools": skipped_tools,
         "tools": tool_meta,
@@ -675,10 +899,12 @@ def main() -> int:
     with runs_path.open("w", encoding="utf-8") as jf:
         for tool in active_tools:
             info = tool_meta[tool]
-            for split, doc_id, pdf_path, lang in docs:
+            for split, doc_id, pdf_path, lang, declared_pages in docs:
                 is_cold = tool not in first_seen
                 first_seen.add(tool)
                 doc_out = out_root / "outputs" / tool / split / doc_id
+                pages_count = declared_pages or get_pdf_page_count(pdf_path)
+                pdf_sha = sha256_file(pdf_path)
                 rc, timed_out, elapsed_ms, peak_rss_mb, out_file, cli_args, extra, err = run_one(
                     tool, info, pdf_path, lang, doc_out, args.timeout, unspine_bin, env_vals
                 )
@@ -691,6 +917,12 @@ def main() -> int:
                 elif out_bytes == 0:
                     status = "empty"
 
+                pages_total = extra.get("pages_total") or pages_count
+                sec_per_page = (
+                    round((elapsed_ms / 1000.0) / pages_total, 3)
+                    if pages_total and pages_total > 0
+                    else None
+                )
                 epubcheck = (
                     run_epubcheck(out_file)
                     if out_file and out_file.suffix.lower() == ".epub" and status == "ok"
@@ -708,7 +940,12 @@ def main() -> int:
                     "cli_args": cli_args,
                     "split": split,
                     "doc_id": doc_id,
-                    "pdf_sha256": sha256_file(pdf_path),
+                    "pages": pages_total,
+                    "pages_total": extra.get("pages_total", pages_total),
+                    "pages_native_fast": extra.get("pages_native_fast"),
+                    "pages_native_basis": extra.get("pages_native_basis"),
+                    "degraded_pages": extra.get("degraded_pages"),
+                    "pdf_sha256": pdf_sha,
                     "output_path": str(out_file.relative_to(out_root)) if out_file and out_file.is_file() else None,
                     "output_sha256": sha256_file(out_file) if out_file and out_file.is_file() and out_bytes > 0 else None,
                     "output_bytes": out_bytes,
@@ -719,8 +956,11 @@ def main() -> int:
                     "cold_ms": elapsed_ms if is_cold else None,
                     "warm_ms": None if is_cold else elapsed_ms,
                     "elapsed_ms": elapsed_ms,
+                    "sec_per_page": sec_per_page,
                     "peak_rss_mb": peak_rss_mb,
                     "epubcheck": epubcheck,
+                    "api_usd": extra.get("api_usd"),
+                    "cost_by_tier_usd": extra.get("cost_by_tier_usd"),
                     "tokens_in": extra.get("tokens_in", 0),
                     "tokens_out": extra.get("tokens_out", 0),
                     "reasoning_tokens": extra.get("reasoning_tokens", 0),
@@ -729,10 +969,92 @@ def main() -> int:
                 }
                 jf.write(json.dumps(rec, ensure_ascii=False) + "\n")
                 jf.flush()
+                cost_str = f" api=${rec['api_usd']:.4f}" if isinstance(rec.get("api_usd"), (int, float)) else ""
                 print(
-                    f"[{tool:16s}] {split}/{doc_id:24s} status={status:7s} "
-                    f"{'cold' if is_cold else 'warm'}={elapsed_ms:6d}ms rss={peak_rss_mb}MB bytes={out_bytes}"
+                    f"[{tool:18s}] {split}/{doc_id:24s} status={status:7s} "
+                    f"{'cold' if is_cold else 'warm'}={elapsed_ms:6d}ms "
+                    f"pg={pages_total} rss={peak_rss_mb}MB bytes={out_bytes}{cost_str}"
                 )
+
+                # Fair thin Pandoc EPUB 3.3 wrap for Markdown baselines (leaves out.md untouched)
+                if args.wrap_epub and tool in WRAPPABLE_MD_TOOLS and shutil.which("pandoc"):
+                    wrap_tool = f"{tool}_epub_wrap"
+                    wrapped_epub = doc_out / "out_wrapped.epub"
+                    if status == "ok" and out_file and out_file.is_file():
+                        w_rc, w_to, w_ms, w_rss, w_cli, w_err = wrap_markdown_to_epub(
+                            out_file, wrapped_epub, doc_id, lang, args.timeout
+                        )
+                        w_bytes = wrapped_epub.stat().st_size if wrapped_epub.is_file() else 0
+                        w_status = "ok"
+                        if w_to:
+                            w_status = "timeout"
+                        elif w_rc != 0:
+                            w_status = "error"
+                        elif w_bytes == 0:
+                            w_status = "empty"
+                        w_ec = run_epubcheck(wrapped_epub) if w_status == "ok" else None
+                        total_w_ms = elapsed_ms + w_ms
+                        w_rss_peak = (
+                            max(x for x in (peak_rss_mb, w_rss) if x is not None)
+                            if (peak_rss_mb is not None or w_rss is not None)
+                            else None
+                        )
+                    else:
+                        w_rc, w_to, w_ms, w_cli, w_err = rc, timed_out, 0, ["pandoc_skipped_upstream_failed"], err
+                        w_bytes, w_status, w_ec = 0, status, None
+                        total_w_ms, w_rss_peak = elapsed_ms, peak_rss_mb
+                    w_sec_per_page = (
+                        round((total_w_ms / 1000.0) / pages_total, 3)
+                        if pages_total and pages_total > 0
+                        else None
+                    )
+                    w_rec = {
+                        "run_id": args.run_id,
+                        "tool": wrap_tool,
+                        "tool_version": f"{info.get('version')} + {cmd_version(['pandoc', '--version']) or 'pandoc'}",
+                        "model_id": extra.get("model_id", info.get("model_id", info.get("version"))),
+                        "provider": extra.get("provider", info.get("provider", "local")),
+                        "device": info.get("device"),
+                        "output_kind": "epub3",
+                        "pandoc_wrapped": True,
+                        "cli_args": w_cli,
+                        "split": split,
+                        "doc_id": doc_id,
+                        "pages": pages_total,
+                        "pages_total": pages_total,
+                        "pages_native_fast": extra.get("pages_native_fast"),
+                        "pages_native_basis": extra.get("pages_native_basis"),
+                        "degraded_pages": extra.get("degraded_pages"),
+                        "pdf_sha256": pdf_sha,
+                        "output_path": str(wrapped_epub.relative_to(out_root)) if wrapped_epub.is_file() else None,
+                        "output_sha256": sha256_file(wrapped_epub) if wrapped_epub.is_file() and w_bytes > 0 else None,
+                        "output_bytes": w_bytes,
+                        "status": w_status,
+                        "exit_code": w_rc,
+                        "timed_out": w_to,
+                        "is_cold": is_cold,
+                        "cold_ms": total_w_ms if is_cold else None,
+                        "warm_ms": None if is_cold else total_w_ms,
+                        "elapsed_ms": total_w_ms,
+                        "wrap_ms": w_ms,
+                        "sec_per_page": w_sec_per_page,
+                        "peak_rss_mb": w_rss_peak,
+                        "epubcheck": w_ec,
+                        "api_usd": extra.get("api_usd"),
+                        "cost_by_tier_usd": extra.get("cost_by_tier_usd"),
+                        "tokens_in": extra.get("tokens_in", 0),
+                        "tokens_out": extra.get("tokens_out", 0),
+                        "reasoning_tokens": extra.get("reasoning_tokens", 0),
+                        "finish_reasons": extra.get("finish_reasons"),
+                        "error": redact_text(w_err, secrets)[:500] if w_status != "ok" and w_err else None,
+                    }
+                    jf.write(json.dumps(w_rec, ensure_ascii=False) + "\n")
+                    jf.flush()
+                    ec_str = f" ec={w_ec['fatal']}/{w_ec['error']}/{w_ec['warning']}" if w_ec else ""
+                    print(
+                        f"[{wrap_tool:18s}] {split}/{doc_id:24s} status={w_status:7s} "
+                        f"wrap={w_ms:4d}ms total={total_w_ms:6d}ms bytes={w_bytes}{ec_str}"
+                    )
     print(f"wrote {out_root / 'manifest.json'} and {runs_path}")
     return 0
 

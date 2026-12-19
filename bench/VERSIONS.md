@@ -73,12 +73,20 @@ Because `pdf-craft[local]` requires CUDA, all 8 frozen `corpus/v1/test/*.pdf` do
   --tools pdftotext_pandoc,pymupdf4llm,marker,docling,mineru_flash,mineru_standard
 
 # Full corpus run (reads optional .env at runtime; never logs secrets or private endpoints)
+# --wrap-epub is ON by default: wraps Markdown baselines into out_wrapped.epub via Pandoc
+# (emitting "<tool>_epub_wrap" rows with EPUBCheck 5.4.0 counts alongside untouched out.md).
 ./bench/run_baselines.py --corpus corpus/v1 --splits dev,test --tools all
+
+# Multi-page book split (.book_truth.json supported; increase per-doc timeout)
+./bench/run_baselines.py --corpus corpus/v1 --splits test-book --timeout 600 --tools all
 ```
 
 ## Notes & License Hygiene
 
+- **Fair E2E EPUB wrapping (`--wrap-epub`, default ON):** For `pymupdf4llm`, `marker`, `docling`, `mineru_flash`, `mineru_standard`, and `raw_vlm`, `run_baselines.py` keeps native `out.md` untouched for Core M1–M5 scoring and additionally runs `pandoc -f markdown -t epub3 --resource-path ... --metadata title=... --metadata lang=... --toc` into `out_wrapped.epub`, validating with W3C EPUBCheck `v5.4.0` and appending a `<tool>_epub_wrap` row (`output_kind: "epub3"`, `pandoc_wrapped: true`, `wrap_ms`). Pass `--no-wrap-epub` to skip wrapping.
+- **Exact `unspine` cost & fast-path capture:** `run_baselines.py` passes `--report <out_dir>/report.json` to `unspine convert` and parses `cost_by_tier_usd.total_usd`, `pages_total`, `degraded_pages`, `pages_native_basis`, `pages_native_fast` (honestly reported as `null` when `report.json` only carries `"native_match"` without an explicit per-page route and `transcription_usd > 0`), and any JSON/stdout token counts. Non-public endpoint hosts serialize as `"openai-compat"` and proxy account prefixes (e.g., `org/`) are stripped from `model_id`.
+- **Multi-page telemetry:** `discover_docs` recognizes both `.ground_truth.json` and `.book_truth.json` (plus `meta.json`) across any split including `test-book`, and every row records `pages` (from truth metadata or `pdfinfo`) and `sec_per_page`.
 - **Never bundle `pymupdf4llm` (AGPL-3.0)** inside `unspine` crates; subprocess benchmark comparison only.
 - **`pdf-craft[local]`** pins `transformers>=4.46,<4.48` vs `mineru` pinning `transformers>=5.10.1` — keep separate `uv` venvs.
 - **EPUBCheck localization**: `run_baselines.py` passes `-Duser.language=en` so JSON/CLI diagnostics stay locale-independent.
-- **Secret redaction**: `manifest.json` and `runs.jsonl` sanitize non-public API hosts to `"custom-openai-compat"` and strip API keys/base URLs from error tails.
+- **Secret redaction**: `manifest.json` and `runs.jsonl` sanitize non-public API hosts to `"openai-compat"` and strip API keys/base URLs from error tails.
