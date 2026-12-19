@@ -12,6 +12,21 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use unspine_core::{AppError, ServerConfig};
 
+tokio::task_local! {
+    /// Per-request canonical client IP passed into `PipelineEngine::submit_sample_with_owner`
+    /// without altering the frozen `EngineHandle` trait signature.
+    pub(crate) static REQUEST_CLIENT_IP: String;
+}
+
+/// Format USD amounts with 4 decimals for small budgets (`< $0.10`) so `$0.001` never prints as `$0.00`.
+pub(crate) fn format_usd(amount: f64) -> String {
+    if amount > 0.0 && amount < 0.10 {
+        format!("${amount:.4}")
+    } else {
+        format!("${amount:.2}")
+    }
+}
+
 /// Returns `true` when `ip` belongs to a loopback or private/CGNAT proxy range
 /// (safe to trust reverse-proxy headers from Cloudflare Tunnel / k3s ingress).
 pub fn is_trusted_proxy_ip(ip: IpAddr) -> bool {
@@ -92,6 +107,7 @@ struct DailyBudgetFile {
 struct GuardState {
     utc_day: String,
     daily_spent_usd: f64,
+    daily_reserved_usd: f64,
     ip_daily_jobs: HashMap<String, u32>,
     active_by_job: HashMap<String, String>,
     active_by_ip: HashMap<String, HashSet<String>>,
@@ -120,6 +136,7 @@ impl AdmissionGuard {
             state: Mutex::new(GuardState {
                 utc_day: today,
                 daily_spent_usd,
+                daily_reserved_usd: 0.0,
                 ip_daily_jobs,
                 active_by_job: HashMap::new(),
                 active_by_ip: HashMap::new(),
@@ -133,6 +150,7 @@ impl AdmissionGuard {
         if st.utc_day != today {
             st.utc_day = today;
             st.daily_spent_usd = 0.0;
+            st.daily_reserved_usd = 0.0;
             st.ip_daily_jobs.clear();
             self.persist_locked(st);
         }
@@ -166,14 +184,12 @@ impl AdmissionGuard {
         let mut st = self.state.lock().await;
         self.rollover_if_needed(&mut st);
 
-        if cfg.daily_budget_usd > 0.0 && st.daily_spent_usd >= cfg.daily_budget_usd {
-            return Err(AppError::RateLimited {
-                status: 429,
-                retry_after_secs: Some(60),
-                message: format!(
-                    "daily_budget_exceeded: Today's server conversion budget (${:.2} USD) has been reached. Resets at 00:00 UTC.",
-                    cfg.daily_budget_usd
-                ),
+        if cfg.daily_budget_usd > 0.0
+            && st.daily_spent_usd + st.daily_reserved_usd >= cfg.daily_budget_usd
+        {
+            return Err(AppError::BudgetCapHit {
+                spent_usd: st.daily_spent_usd,
+                cap_usd: cfg.daily_budget_usd,
             });
         }
 
@@ -248,6 +264,42 @@ impl AdmissionGuard {
             if set.is_empty() {
                 st.active_by_ip.remove(&ip);
             }
+        }
+    }
+
+    /// Atomically reserve estimated spend against the daily UTC budget before dispatching
+    /// concurrent provider calls. Returns `false` if the cap would be exceeded.
+    pub async fn try_reserve_budget(&self, daily_budget_usd: f64, estimated_usd: f64) -> bool {
+        let est = if estimated_usd.is_finite() {
+            estimated_usd.max(0.0)
+        } else {
+            0.0
+        };
+        let mut st = self.state.lock().await;
+        self.rollover_if_needed(&mut st);
+        if daily_budget_usd > 0.0 {
+            let committed = st.daily_spent_usd + st.daily_reserved_usd;
+            if committed >= daily_budget_usd {
+                return false;
+            }
+            if st.daily_reserved_usd > 0.0 && committed + est > daily_budget_usd {
+                return false;
+            }
+        }
+        st.daily_reserved_usd += est;
+        true
+    }
+
+    /// Release a prior budget reservation and optionally add actual incurred spend.
+    pub async fn reconcile_budget(&self, reserved_usd: f64, actual_usd: f64) {
+        let mut st = self.state.lock().await;
+        self.rollover_if_needed(&mut st);
+        if reserved_usd.is_finite() && reserved_usd > 0.0 {
+            st.daily_reserved_usd = (st.daily_reserved_usd - reserved_usd).max(0.0);
+        }
+        if actual_usd.is_finite() && actual_usd > 0.0 {
+            st.daily_spent_usd += actual_usd;
+            self.persist_locked(&st);
         }
     }
 
@@ -360,14 +412,41 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("ip_daily_limit"));
 
-        // Spend >= daily_budget_usd -> rejects fresh IP D too.
+        // Spend >= daily_budget_usd -> rejects fresh IP D too with BudgetCapHit (402).
         guard.finish_active_job("job_2").await;
         guard.record_spend(1.05).await;
         let err = guard
             .check_admission(&cfg, "203.0.113.4", 1)
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("daily_budget_exceeded"));
+        assert!(matches!(err, AppError::BudgetCapHit { .. }));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn atomic_budget_reservation_prevents_concurrent_overshoot() {
+        let tmp = std::env::temp_dir().join(format!(
+            "unspine_reserve_test_{}",
+            ulid::Ulid::generate().to_string().to_ascii_lowercase()
+        ));
+        let guard = AdmissionGuard::new(&tmp);
+
+        // Cap = $0.001, reserve = $0.0005 per page.
+        assert!(guard.try_reserve_budget(0.001, 0.0005).await);
+        assert!(guard.try_reserve_budget(0.001, 0.0005).await);
+        // Third concurrent call must be denied while $0.001 is already reserved.
+        assert!(!guard.try_reserve_budget(0.001, 0.0005).await);
+
+        // Reconciling first reservation with $0.0006 actual leaves $0.0006 spent + $0.0005 reserved = $0.0011 >= $0.001.
+        guard.reconcile_budget(0.0005, 0.0006).await;
+        assert!(!guard.try_reserve_budget(0.001, 0.0005).await);
+
+        // Releasing second reservation with $0.0001 actual leaves $0.0007 spent -> room for 1 more call.
+        guard.reconcile_budget(0.0005, 0.0001).await;
+        assert!(guard.try_reserve_budget(0.001, 0.0005).await);
+        assert_eq!(format_usd(0.001), "$0.0010");
+        assert_eq!(format_usd(10.0), "$10.00");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -298,6 +298,7 @@ pub async fn run() -> anyhow::Result<()> {
         Commands::Inspect { input, json } => {
             let (meta, pages) = inspect_pdf(&input)?;
             if json {
+                let clip_map = detect_cropbox_clips_mediabox(&input, meta.page_count);
                 let payload = serde_json::json!({
                     "metadata": meta,
                     "pages": pages.iter().map(|p| {
@@ -307,6 +308,8 @@ pub async fn run() -> anyhow::Result<()> {
                             "writing_direction": p.writing_direction,
                             "likely_two_column": p.likely_two_column,
                             "is_blank": p.is_blank,
+                            "rotation_deg": p.transform.rotation_deg,
+                            "cropbox_clips_mediabox": clip_map.get(&p.page_num).copied().unwrap_or(false),
                             "image_coverage_pct": p.image_coverage_pct,
                             "image_count": p.images.len(),
                             "vector_count": p.vectors.len(),
@@ -497,6 +500,90 @@ async fn run_doctor(config: &AppConfig) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn detect_cropbox_clips_mediabox(
+    pdf_path: &Path,
+    page_count: u32,
+) -> std::collections::HashMap<u32, bool> {
+    let mut out = std::collections::HashMap::new();
+    let max_pages = page_count.min(200);
+    if max_pages == 0 {
+        return out;
+    }
+    let Ok(output) = Command::new("pdfinfo")
+        .arg("-box")
+        .arg("-f")
+        .arg("1")
+        .arg("-l")
+        .arg(max_pages.to_string())
+        .arg(pdf_path)
+        .output()
+    else {
+        return out;
+    };
+    if !output.status.success() {
+        return out;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut current_page: Option<u32> = None;
+    let mut media_box: Option<[f32; 4]> = None;
+    let mut crop_box: Option<[f32; 4]> = None;
+
+    let flush = |page: Option<u32>,
+                 mb: Option<[f32; 4]>,
+                 cb: Option<[f32; 4]>,
+                 map: &mut std::collections::HashMap<u32, bool>| {
+        if let (Some(p), Some(m), Some(c)) = (page, mb, cb) {
+            let clips =
+                c[0] > m[0] + 0.5 || c[1] > m[1] + 0.5 || c[2] < m[2] - 0.5 || c[3] < m[3] - 0.5;
+            map.insert(p, clips);
+        }
+    };
+
+    for line in stdout.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if let Some(rest) = key.strip_prefix("Page ")
+            && let Some(num_str) = rest.split_whitespace().next()
+            && let Ok(pnum) = num_str.parse::<u32>()
+        {
+            if current_page != Some(pnum) {
+                flush(current_page, media_box, crop_box, &mut out);
+                current_page = Some(pnum);
+                media_box = None;
+                crop_box = None;
+            }
+            if key.ends_with("MediaBox") {
+                media_box = parse_pdfinfo_box_vals(val);
+            } else if key.ends_with("CropBox") {
+                crop_box = parse_pdfinfo_box_vals(val);
+            }
+        } else if key == "MediaBox" {
+            current_page.get_or_insert(1);
+            media_box = parse_pdfinfo_box_vals(val);
+        } else if key == "CropBox" {
+            current_page.get_or_insert(1);
+            crop_box = parse_pdfinfo_box_vals(val);
+        }
+    }
+    flush(current_page, media_box, crop_box, &mut out);
+    out
+}
+
+fn parse_pdfinfo_box_vals(val: &str) -> Option<[f32; 4]> {
+    let nums: Vec<f32> = val
+        .split_whitespace()
+        .filter_map(|t| t.parse::<f32>().ok())
+        .collect();
+    if nums.len() == 4 {
+        Some([nums[0], nums[1], nums[2], nums[3]])
+    } else {
+        None
+    }
+}
+
 fn find_epubcheck_jar() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("EPUBCHECK_JAR") {
         let pb = PathBuf::from(p);
@@ -504,8 +591,29 @@ fn find_epubcheck_jar() -> Option<PathBuf> {
             return Some(pb);
         }
     }
+    let manifest_tools = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bench/.tools");
+    for base in [
+        PathBuf::from("bench/.tools"),
+        PathBuf::from("../../bench/.tools"),
+        manifest_tools,
+    ] {
+        let direct = base.join("epubcheck/epubcheck.jar");
+        if direct.is_file() {
+            return Some(direct);
+        }
+        if let Ok(entries) = std::fs::read_dir(&base) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with("epubcheck") {
+                    let candidate = entry.path().join("epubcheck.jar");
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+    }
     for candidate in [
-        "bench/.tools/epubcheck/epubcheck.jar",
         "/opt/epubcheck/epubcheck.jar",
         "/usr/share/java/epubcheck.jar",
     ] {

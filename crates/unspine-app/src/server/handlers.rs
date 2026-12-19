@@ -23,7 +23,7 @@ use unspine_core::{
 };
 
 use crate::engine_api::{ConfigPatch, EngineHandle, JobUploadOptions, UploadedPdf};
-use crate::server::guard::extract_client_ip;
+use crate::server::guard::{REQUEST_CLIENT_IP, extract_client_ip, format_usd};
 
 pub(crate) type AppState = Arc<dyn EngineHandle>;
 
@@ -50,11 +50,16 @@ impl From<AppError> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, code) = map_app_error(&self.0);
+        let message = match &self.0 {
+            AppError::BudgetCapHit { spent_usd, cap_usd } => format!(
+                "daily_budget_exceeded: cost budget cap exceeded (spent {} / cap {} USD). Resets at 00:00 UTC.",
+                format_usd(*spent_usd),
+                format_usd(*cap_usd),
+            ),
+            other => other.to_string(),
+        };
         let body = Json(ErrorEnvelope {
-            error: ErrorBody {
-                code,
-                message: self.0.to_string(),
-            },
+            error: ErrorBody { code, message },
         });
         (status, body).into_response()
     }
@@ -91,7 +96,14 @@ fn map_app_error(err: &AppError) -> (StatusCode, &'static str) {
         AppError::Io(_) => (StatusCode::INTERNAL_SERVER_ERROR, "io_error"),
         AppError::Other(msg) => {
             let lower = msg.to_ascii_lowercase();
-            if lower.contains("not found")
+            if lower.contains("invalid asset id")
+                || lower.contains("invalid chapter id")
+                || lower.contains("invalid batch id")
+            {
+                (StatusCode::BAD_REQUEST, "invalid_parameter")
+            } else if lower.contains("epub not ready") {
+                (StatusCode::CONFLICT, "epub_not_ready")
+            } else if lower.contains("not found")
                 || lower.contains("unknown sample")
                 || lower.contains("no such")
             {
@@ -270,6 +282,7 @@ fn resolve_or_mint_owner(
 pub(crate) async fn submit_sample(
     State(engine): State<AppState>,
     headers: HeaderMap,
+    extensions: Extensions,
     Json(req): Json<SubmitSampleRequest>,
 ) -> Response {
     if req.sample_id.trim().is_empty() {
@@ -280,9 +293,14 @@ pub(crate) async fn submit_sample(
         _ => "replay",
     };
     let raw_cfg = engine.get_raw_config().await;
+    let peer = extensions.get::<ConnectInfo<SocketAddr>>().map(|ci| ci.0);
+    let client_ip = extract_client_ip(&headers, peer, raw_cfg.server.trust_proxy_headers);
     let (owner_token, set_cookie) = resolve_or_mint_owner(raw_cfg.server.public_mode, &headers);
-    match engine
-        .submit_sample_with_owner(req.sample_id.trim(), mode, owner_token)
+    match REQUEST_CLIENT_IP
+        .scope(
+            client_ip,
+            engine.submit_sample_with_owner(req.sample_id.trim(), mode, owner_token),
+        )
         .await
     {
         Ok(snapshot) => {
@@ -359,9 +377,27 @@ pub(crate) async fn submit_jobs(
         let bytes = match field.bytes().await {
             Ok(b) => b,
             Err(err) => {
+                let msg = err.to_string();
+                let lower = msg.to_ascii_lowercase();
+                if lower.contains("length limit")
+                    || lower.contains("size limit")
+                    || lower.contains("body limit")
+                    || lower.contains("too large")
+                {
+                    return (
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        Json(ErrorEnvelope {
+                            error: ErrorBody {
+                                code: "file_too_large",
+                                message: format!("'{filename}' exceeded upload body size limit"),
+                            },
+                        }),
+                    )
+                        .into_response();
+                }
                 return bad_request(
                     "invalid_upload",
-                    format!("failed to buffer '{filename}': {err}"),
+                    format!("failed to buffer '{filename}': {msg}"),
                 );
             }
         };
@@ -431,8 +467,23 @@ pub(crate) async fn submit_jobs(
     }
 }
 
+const MAX_FILENAME_BYTES: usize = 120;
+
+/// ISO 32000 permits `%PDF-` anywhere within the first 1,024 bytes of a PDF file.
 pub(crate) fn has_pdf_magic(bytes: &[u8]) -> bool {
-    bytes.len() >= 5 && bytes.starts_with(b"%PDF-")
+    let head = &bytes[..bytes.len().min(1024)];
+    head.windows(5).any(|w| w == b"%PDF-")
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 fn sanitize_upload_filename(raw: &str) -> String {
@@ -446,11 +497,19 @@ fn sanitize_upload_filename(raw: &str) -> String {
         .filter(|c| !c.is_control() && *c != '"' && *c != '\'')
         .collect();
     if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
-        "document.pdf".to_string()
-    } else if cleaned.to_ascii_lowercase().ends_with(".pdf") {
-        cleaned
+        return "document.pdf".to_string();
+    }
+    let has_pdf_ext = cleaned.to_ascii_lowercase().ends_with(".pdf");
+    let stem = if has_pdf_ext {
+        &cleaned[..cleaned.len() - 4]
     } else {
-        format!("{cleaned}.pdf")
+        cleaned.as_str()
+    };
+    let stem_clean = truncate_utf8_bytes(stem, MAX_FILENAME_BYTES - 4);
+    if stem_clean.is_empty() || stem_clean == "." || stem_clean == ".." {
+        "document.pdf".to_string()
+    } else {
+        format!("{stem_clean}.pdf")
     }
 }
 
@@ -879,7 +938,7 @@ pub(crate) async fn get_asset(
         return resp;
     }
     if !is_safe_segment(&asset_id) {
-        return ApiError(AppError::Other("invalid asset id".into())).into_response();
+        return bad_request("invalid_parameter", "invalid asset id");
     }
     match engine.get_asset(&id, &asset_id).await {
         Ok((bytes, mime)) => {
@@ -912,7 +971,7 @@ pub(crate) async fn get_chapter_html(
         return resp;
     }
     if !is_safe_segment(&chapter_id) {
-        return ApiError(AppError::Other("invalid chapter id".into())).into_response();
+        return bad_request("invalid_parameter", "invalid chapter id");
     }
     let html = match engine.render_chapter_html(&id, &chapter_id).await {
         Ok(h) => h,
@@ -983,7 +1042,7 @@ pub(crate) async fn download_batch_zip(
         return resp;
     }
     if !is_safe_segment(&batch_id) {
-        return ApiError(AppError::Other("invalid batch id".into())).into_response();
+        return bad_request("invalid_parameter", "invalid batch id");
     }
     match engine.get_batch_zip(&batch_id).await {
         Ok(bytes) => {

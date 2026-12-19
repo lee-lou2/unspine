@@ -21,8 +21,8 @@ use unspine_ai::decisions::{
 use unspine_ai::ratelimit::{AimdLimiter, RetryPolicy, with_retry};
 use unspine_ai::replay::ReplayVlmProvider;
 use unspine_ai::vlm::{
-    OpenAiVlmClient, RecoveryContext, RecoveryInput, RecoveryRung, VlmProvider,
-    transcribe_with_recovery,
+    OpenAiVlmClient, PageTranscriptionV1, RecoveryContext, RecoveryInput, RecoveryRung,
+    VlmPageOutcome, VlmPageRequest, VlmProvider, transcribe_with_recovery,
 };
 use unspine_core::cjk::{
     JoinDecision, LineBoundary, StitchScore, detect_dominant_lang, join_lines, score_cross_page,
@@ -35,7 +35,7 @@ use unspine_core::{
     PageRoute, PageSignals, PageTextHealth, PageVerifyState, PageVerifySummary, Preset, RegionBox,
     RegionKind, ReviewAction, ReviewActionKind, ReviewItem, ReviewKind, ReviewPhase,
     ReviewSeverity, ReviewStatus, SafeConfigView, SlotDisposition, SlotLedgerEntry, SpanTrust,
-    SpreadHalf, TierCostBreakdown, VerifyCheck, VerifyReport, WritingDirection,
+    SpreadHalf, TableRenderMode, TierCostBreakdown, VerifyCheck, VerifyReport, WritingDirection,
 };
 use unspine_epub::css::build_css_bundle;
 use unspine_epub::pack::{PackOptions, pack_epub_bytes};
@@ -183,6 +183,7 @@ struct JobMutable {
     telemetry: Option<ConvertTelemetry>,
     source_to_logical: HashMap<u32, u32>,
     ledger: CostLedger,
+    reserved_usd: f64,
     tier_costs: TierCostBreakdown,
     degraded: Vec<DegradedPage>,
     crop_cache: HashMap<String, Vec<u8>>,
@@ -200,6 +201,7 @@ struct JobState {
     config: AppConfig,
     paused: AtomicBool,
     cancelled: AtomicBool,
+    decisions_auth_failed: AtomicBool,
     tx: broadcast::Sender<JobEvent>,
     guard: Arc<AdmissionGuard>,
     inner: Mutex<JobMutable>,
@@ -258,9 +260,9 @@ impl PipelineEngine {
         config: AppConfig,
         owner_token: Option<String>,
     ) -> Result<Arc<JobState>, AppError> {
-        if !pdf_bytes.starts_with(b"%PDF-") {
+        if !has_pdf_magic_in_head(&pdf_bytes) {
             return Err(AppError::InvalidPdf(format!(
-                "file '{filename}' does not begin with %PDF- header"
+                "file '{filename}' does not contain a %PDF- header in the first 1024 bytes"
             )));
         }
         let job_dir = self.data_dir.join(&job_id);
@@ -300,6 +302,7 @@ impl PipelineEngine {
             config,
             paused: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            decisions_auth_failed: AtomicBool::new(false),
             tx,
             guard: Arc::clone(&self.guard),
             inner: Mutex::new(JobMutable {
@@ -321,6 +324,7 @@ impl PipelineEngine {
                 telemetry: None,
                 source_to_logical: HashMap::new(),
                 ledger: CostLedger::default(),
+                reserved_usd: 0.0,
                 tier_costs: TierCostBreakdown::default(),
                 degraded: Vec::new(),
                 crop_cache: HashMap::new(),
@@ -359,25 +363,34 @@ impl PipelineEngine {
             let run_res = engine.run_job(Arc::clone(&job_clone)).await;
             engine.guard.finish_active_job(&job_clone.job_id).await;
             if let Err(err) = run_res {
-                tracing::error!(job_id = %job_clone.job_id, error = %err, "conversion job failed");
+                let is_cancelled = job_clone.cancelled.load(Ordering::SeqCst);
                 let msg = err.to_string();
                 let mut inner = job_clone.inner.lock().await;
-                if inner.snapshot.status != JobStatus::Cancelled {
+                let cancelled_state = is_cancelled || inner.snapshot.status == JobStatus::Cancelled;
+                if cancelled_state {
+                    inner.snapshot.status = JobStatus::Cancelled;
+                    inner.snapshot.updated_at_ms = now_ms();
+                    let snap = inner.snapshot.clone();
+                    drop(inner);
+                    persist_snapshot_raw(&job_clone.job_dir, &snap);
+                    tracing::info!(job_id = %job_clone.job_id, "conversion job cancelled");
+                } else {
+                    tracing::error!(job_id = %job_clone.job_id, error = %err, "conversion job failed");
                     inner.snapshot.status = JobStatus::Failed;
                     inner.snapshot.error = Some(msg.clone());
                     inner.snapshot.updated_at_ms = now_ms();
+                    let snap = inner.snapshot.clone();
+                    drop(inner);
+                    persist_snapshot_raw(&job_clone.job_dir, &snap);
+                    engine
+                        .emit(
+                            &job_clone,
+                            None,
+                            0,
+                            JobEventKind::JobFailed { message: msg },
+                        )
+                        .await;
                 }
-                let snap = inner.snapshot.clone();
-                drop(inner);
-                persist_snapshot_raw(&job_clone.job_dir, &snap);
-                engine
-                    .emit(
-                        &job_clone,
-                        None,
-                        0,
-                        JobEventKind::JobFailed { message: msg },
-                    )
-                    .await;
             }
         });
 
@@ -718,6 +731,7 @@ impl PipelineEngine {
                     if !is_replay
                         && cfg.preset != Preset::Fast
                         && decisions_provider.id() != "heuristic"
+                        && !job.decisions_auth_failed.load(Ordering::SeqCst)
                     {
                         match planner
                             .probe_cross_page_seam_with_cost(
@@ -870,7 +884,6 @@ impl PipelineEngine {
         {
             let mut inner = job.inner.lock().await;
             inner.ir = Some(ir);
-            inner.epub_bytes = Some(epub_bytes);
             inner.report = Some(report.clone());
             inner.telemetry = Some(telemetry);
             inner.snapshot.epub_ready = true;
@@ -883,6 +896,13 @@ impl PipelineEngine {
                 } else {
                     JobStatus::Completed
                 };
+            // Evict heavy binary buffers once persisted to disk; reads load lazily from disk.
+            if inner.snapshot.status == JobStatus::Completed {
+                inner.epub_bytes = None;
+                inner.asset_bytes.clear();
+            } else {
+                inner.epub_bytes = Some(epub_bytes);
+            }
             inner.snapshot.updated_at_ms = now_ms();
             persist_snapshot_raw(&job.job_dir, &inner.snapshot);
         }
@@ -959,10 +979,14 @@ impl PipelineEngine {
         changed_page: u32,
     ) -> Result<Option<String>, AppError> {
         let cfg = job.config.clone();
-        let (ir, asset_bytes, summaries, degraded, tier_costs) = {
+        let (ir, mut asset_bytes, asset_paths, summaries, degraded, tier_costs) = {
             let inner = job.inner.lock().await;
             let drafts: Vec<PageDraft> = inner.drafts.values().cloned().collect();
             let assets: Vec<AssetEntry> = inner.assets.values().cloned().collect();
+            let paths: Vec<(String, String)> = assets
+                .iter()
+                .map(|a| (a.id.clone(), a.storage_path.clone()))
+                .collect();
             let dominant_lang = detect_book_language(&inner.signals);
             let src_map = (!inner.source_to_logical.is_empty()).then_some(&inner.source_to_logical);
             let ir = assemble_book_ir_with_map(
@@ -978,11 +1002,19 @@ impl PipelineEngine {
             (
                 ir,
                 inner.asset_bytes.clone(),
+                paths,
                 inner.summaries.values().cloned().collect::<Vec<_>>(),
                 inner.degraded.clone(),
                 inner.tier_costs.clone(),
             )
         };
+        for (aid, rel_path) in asset_paths {
+            if !asset_bytes.contains_key(&aid)
+                && let Ok(bytes) = tokio::fs::read(job.job_dir.join(rel_path)).await
+            {
+                asset_bytes.insert(aid, bytes);
+            }
+        }
 
         let updated_chapter_id = ir
             .chapters
@@ -1168,35 +1200,62 @@ impl EngineHandle for PipelineEngine {
             }
             expired
         };
-        if candidates.is_empty() {
-            return 0;
-        }
-        let expired_ids: HashSet<String> = candidates.iter().map(|(id, _)| id.clone()).collect();
-        {
-            let mut map = self.jobs.write().await;
-            for id in &expired_ids {
-                map.remove(id);
-            }
-        }
-        {
-            let mut batches = self.batches.write().await;
-            batches.retain(|_, ids| {
-                ids.retain(|id| !expired_ids.contains(id));
-                !ids.is_empty()
-            });
-            let live_batches: HashSet<String> = batches.keys().cloned().collect();
-            self.batch_owners
-                .write()
-                .await
-                .retain(|bid, _| live_batches.contains(bid));
-        }
         let mut removed = 0usize;
-        for (id, dir) in candidates {
-            self.guard.finish_active_job(&id).await;
-            if dir.exists() {
-                let _ = tokio::fs::remove_dir_all(&dir).await;
+        if !candidates.is_empty() {
+            let expired_ids: HashSet<String> =
+                candidates.iter().map(|(id, _)| id.clone()).collect();
+            {
+                let mut map = self.jobs.write().await;
+                for id in &expired_ids {
+                    map.remove(id);
+                }
             }
-            removed += 1;
+            {
+                let mut batches = self.batches.write().await;
+                batches.retain(|_, ids| {
+                    ids.retain(|id| !expired_ids.contains(id));
+                    !ids.is_empty()
+                });
+                let live_batches: HashSet<String> = batches.keys().cloned().collect();
+                self.batch_owners
+                    .write()
+                    .await
+                    .retain(|bid, _| live_batches.contains(bid));
+            }
+            for (id, dir) in candidates {
+                self.guard.finish_active_job(&id).await;
+                if dir.exists() {
+                    let _ = tokio::fs::remove_dir_all(&dir).await;
+                }
+                removed += 1;
+            }
+        }
+
+        // Also reap orphaned pre-restart `job_*` / `smp_*` directories on disk that are not
+        // tracked in `self.jobs` and whose state.json `updated_at_ms` (or mtime) is expired.
+        let live_ids: HashSet<String> = self.jobs.read().await.keys().cloned().collect();
+        if let Ok(mut rd) = tokio::fs::read_dir(&self.data_dir).await {
+            while let Ok(Some(entry)) = rd.next_entry().await {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !(name.starts_with("job_") || name.starts_with("smp_")) {
+                    continue;
+                }
+                if live_ids.contains(&name) {
+                    continue;
+                }
+                let path = entry.path();
+                let Ok(meta) = entry.metadata().await else {
+                    continue;
+                };
+                if !meta.is_dir() {
+                    continue;
+                }
+                let dir_ts_ms = orphaned_job_timestamp_ms(&path, &meta).await;
+                if dir_ts_ms <= cutoff_ms {
+                    let _ = tokio::fs::remove_dir_all(&path).await;
+                    removed += 1;
+                }
+            }
         }
         removed
     }
@@ -1230,9 +1289,23 @@ impl EngineHandle for PipelineEngine {
         } else {
             "replay"
         };
+        let client_ip = {
+            #[cfg(feature = "web")]
+            {
+                crate::server::guard::REQUEST_CLIENT_IP
+                    .try_with(Clone::clone)
+                    .unwrap_or_else(|_| "127.0.0.1".to_string())
+            }
+            #[cfg(not(feature = "web"))]
+            {
+                "127.0.0.1".to_string()
+            }
+        };
         let cfg = self.config.read().await.clone();
         if run_mode == "live" {
-            self.guard.check_admission(&cfg.server, "sample", 1).await?;
+            self.guard
+                .check_admission(&cfg.server, &client_ip, 1)
+                .await?;
         }
         let job_id = format!(
             "smp_{}",
@@ -1249,7 +1322,7 @@ impl EngineHandle for PipelineEngine {
             owner_token,
         )?;
         if run_mode == "live" {
-            self.guard.register_active_job(&job_id, "sample").await;
+            self.guard.register_active_job(&job_id, &client_ip).await;
         }
         Ok(self.register_and_spawn(job).await)
     }
@@ -1546,7 +1619,7 @@ impl EngineHandle for PipelineEngine {
             let mut completed_now = false;
             if inner.snapshot.pending_reviews == 0
                 && inner.snapshot.status == JobStatus::WaitingReview
-                && inner.epub_bytes.is_some()
+                && inner.snapshot.epub_ready
             {
                 inner.snapshot.status = JobStatus::Completed;
                 completed_now = true;
@@ -1556,7 +1629,7 @@ impl EngineHandle for PipelineEngine {
             (updated_item, completed_now)
         };
 
-        let updated_chapter_id = if job.inner.lock().await.epub_bytes.is_some() {
+        let updated_chapter_id = if job.inner.lock().await.snapshot.epub_ready {
             self.rebuild_epub_after_edit(&job, page_num).await?
         } else {
             None
@@ -1815,17 +1888,26 @@ impl EngineHandle for PipelineEngine {
 
     async fn get_asset(&self, job_id: &str, asset_id: &str) -> Result<(Vec<u8>, String), AppError> {
         let job = self.get_job_arc(job_id).await?;
-        let inner = job.inner.lock().await;
-        let entry = inner
-            .assets
-            .get(asset_id)
-            .ok_or_else(|| AppError::Other(format!("asset not found: {asset_id}")))?;
-        let bytes = inner
-            .asset_bytes
-            .get(asset_id)
-            .cloned()
-            .ok_or_else(|| AppError::Other(format!("asset bytes missing: {asset_id}")))?;
-        Ok((bytes, entry.media_type.clone()))
+        let (media_type, storage_path, cached_bytes) = {
+            let inner = job.inner.lock().await;
+            let entry = inner
+                .assets
+                .get(asset_id)
+                .ok_or_else(|| AppError::Other(format!("asset not found: {asset_id}")))?;
+            (
+                entry.media_type.clone(),
+                entry.storage_path.clone(),
+                inner.asset_bytes.get(asset_id).cloned(),
+            )
+        };
+        if let Some(bytes) = cached_bytes {
+            return Ok((bytes, media_type));
+        }
+        let disk_path = job.job_dir.join(storage_path);
+        let bytes = tokio::fs::read(&disk_path)
+            .await
+            .map_err(|_| AppError::Other(format!("asset bytes missing: {asset_id}")))?;
+        Ok((bytes, media_type))
     }
 
     async fn list_chapters(&self, job_id: &str) -> Result<Vec<ChapterSummary>, AppError> {
@@ -1906,12 +1988,21 @@ impl EngineHandle for PipelineEngine {
 
     async fn get_epub_bytes(&self, job_id: &str) -> Result<(String, Vec<u8>), AppError> {
         let job = self.get_job_arc(job_id).await?;
-        let inner = job.inner.lock().await;
-        let bytes = inner
-            .epub_bytes
-            .clone()
-            .ok_or_else(|| AppError::Other("EPUB not ready yet".into()))?;
-        Ok((epub_output_filename(&job.filename), bytes))
+        let epub_filename = epub_output_filename(&job.filename);
+        let (epub_ready, cached) = {
+            let inner = job.inner.lock().await;
+            (inner.snapshot.epub_ready, inner.epub_bytes.clone())
+        };
+        if let Some(bytes) = cached {
+            return Ok((epub_filename, bytes));
+        }
+        if epub_ready {
+            let epub_path = job.job_dir.join("output").join(&epub_filename);
+            if let Ok(bytes) = tokio::fs::read(&epub_path).await {
+                return Ok((epub_filename, bytes));
+            }
+        }
+        Err(AppError::Other("EPUB not ready yet".into()))
     }
 
     async fn get_batch_zip(&self, batch_id: &str) -> Result<Vec<u8>, AppError> {
@@ -2267,6 +2358,7 @@ async fn process_physical_page(
         .await;
 
     // 2b. Zero-API local fast-triage OR Stage 1 Decisions planning (with AIMD + retry).
+    wait_while_paused_or_cancelled(&ctx.job).await?;
     let (mut plan, plan_cost) = if use_local_fast_path {
         (
             PagePlan {
@@ -2321,6 +2413,15 @@ async fn process_physical_page(
         {
             Ok(res) => res,
             Err(err) => {
+                if matches!(
+                    err,
+                    AppError::NonRetryable {
+                        status: 401 | 403,
+                        ..
+                    }
+                ) {
+                    ctx.job.decisions_auth_failed.store(true, Ordering::SeqCst);
+                }
                 tracing::warn!(
                     page_num,
                     error = %err,
@@ -2742,9 +2843,29 @@ async fn process_physical_page(
                 PageRoute::VlmAnchored
                 | PageRoute::VlmImageOnly
                 | PageRoute::NativePlusVlmRegion => {
-                    let over_budget =
-                        ctx.cfg.max_cost_usd > 0.0 && spent_usd >= ctx.cfg.max_cost_usd;
-                    if over_budget {
+                    wait_while_paused_or_cancelled(&ctx.job).await?;
+                    let mut reserve_usd = COST_VLM_FALLBACK_RATE_PER_PAGE;
+                    if ctx.cfg.max_cost_usd > 0.0 {
+                        reserve_usd = reserve_usd.min(ctx.cfg.max_cost_usd);
+                    }
+                    if ctx.cfg.server.daily_budget_usd > 0.0 {
+                        reserve_usd = reserve_usd.min(ctx.cfg.server.daily_budget_usd);
+                    }
+                    let reservation = if ctx.vlm_provider.is_some() {
+                        PageBudgetReservation::try_acquire(
+                            &ctx.job,
+                            ctx.cfg.max_cost_usd,
+                            ctx.cfg.server.daily_budget_usd,
+                            reserve_usd,
+                        )
+                        .await
+                    } else {
+                        None
+                    };
+                    if let Some(ref vlm) = ctx.vlm_provider
+                        && reservation.is_none()
+                    {
+                        let _ = vlm;
                         if lp_plan.anchor_trust == AnchorTrust::High
                             && !lp_sig.sanitized_text.trim().is_empty()
                         {
@@ -2767,11 +2888,38 @@ async fn process_physical_page(
                             )
                         }
                     } else if let Some(ref vlm) = ctx.vlm_provider {
-                        let _permit = ctx.vlm_limiter.acquire().await;
+                        let route_label = format!("{:?}", lp_plan.route);
+                        let wrapped_primary: Arc<dyn VlmProvider> =
+                            Arc::new(RetryingCachedVlmProvider {
+                                inner: Arc::clone(vlm),
+                                limiter: Arc::clone(&ctx.vlm_limiter),
+                                retry_policy: vlm_retry_policy(),
+                                cache: (!ctx.is_replay).then(|| ctx.engine.cache.clone()),
+                                base_url: ctx.cfg.vision.base_url.clone(),
+                                model: ctx.cfg.vision.model.clone(),
+                                route_label,
+                                is_replay: ctx.is_replay,
+                            });
+                        let wrapped_supervisor: Option<Arc<dyn VlmProvider>> =
+                            ctx.supervisor_provider.as_ref().map(|sup| {
+                                let sup_cfg = ctx.cfg.supervisor.as_ref();
+                                Arc::new(RetryingCachedVlmProvider {
+                                    inner: Arc::clone(sup),
+                                    limiter: Arc::clone(&ctx.vlm_limiter),
+                                    retry_policy: vlm_retry_policy(),
+                                    cache: None,
+                                    base_url: sup_cfg
+                                        .map(|c| c.base_url.clone())
+                                        .unwrap_or_default(),
+                                    model: sup_cfg.map(|c| c.model.clone()).unwrap_or_default(),
+                                    route_label: "supervisor".into(),
+                                    is_replay: ctx.is_replay,
+                                }) as Arc<dyn VlmProvider>
+                            });
                         let rec = transcribe_with_recovery(
                             RecoveryContext {
-                                primary: vlm.as_ref(),
-                                supervisor: ctx.supervisor_provider.as_deref(),
+                                primary: wrapped_primary.as_ref(),
+                                supervisor: wrapped_supervisor.as_deref(),
                                 primary_cfg: &ctx.cfg.vision,
                                 supervisor_cfg: ctx.cfg.supervisor.as_ref(),
                                 max_cost_usd: ctx.cfg.max_cost_usd,
@@ -2789,7 +2937,9 @@ async fn process_physical_page(
                             },
                         )
                         .await;
-                        drop(_permit);
+                        if let Some(resv) = reservation {
+                            resv.release().await;
+                        }
 
                         match rec {
                             Ok(out) => {
@@ -2820,9 +2970,6 @@ async fn process_physical_page(
                                     CostBucket::Transcription
                                 };
                                 for c in out.costs {
-                                    if bucket == CostBucket::Transcription {
-                                        ctx.vlm_limiter.record_success();
-                                    }
                                     record_cost(&ctx.job, &ctx.tier_cost_acc, bucket, c).await;
                                 }
                                 if out.rung_used == RecoveryRung::Rung3NativeFallback {
@@ -2909,6 +3056,8 @@ async fn process_physical_page(
             }
         };
 
+        dedup_page_figures(&mut draft);
+
         if let Some(reason) = draft.degraded.clone() {
             ctx.job.inner.lock().await.degraded.push(DegradedPage {
                 page_num: lp,
@@ -2985,10 +3134,12 @@ async fn process_physical_page(
             .await;
 
         // 2f. Tier 0 deterministic checks + optional Tier 1 Decisions audit (halo checks in parallel!).
+        wait_while_paused_or_cancelled(&ctx.job).await?;
         let mut checks = run_tier0_checks(&draft, &lp_sig, &lp_plan.regions);
         let mut tiers_run = vec![0u8];
         let run_tier1 = !ctx.is_replay
             && ctx.decisions_provider.id() != "heuristic"
+            && !ctx.job.decisions_auth_failed.load(Ordering::SeqCst)
             && match ctx.cfg.preset {
                 Preset::Fast => false,
                 Preset::Balanced => !matches!(
@@ -3025,6 +3176,15 @@ async fn process_physical_page(
                     tiers_run.push(1);
                 }
                 Err(err) => {
+                    if matches!(
+                        err,
+                        AppError::NonRetryable {
+                            status: 401 | 403,
+                            ..
+                        }
+                    ) {
+                        ctx.job.decisions_auth_failed.store(true, Ordering::SeqCst);
+                    }
                     tracing::warn!(page_num = lp, error = %err, "Tier 1 verify failed");
                 }
             }
@@ -3032,6 +3192,15 @@ async fn process_physical_page(
                 match res {
                     Ok(crop_j) => checks.extend(crop_halo_to_checks(slot_id, &crop_j)),
                     Err(err) => {
+                        if matches!(
+                            err,
+                            AppError::NonRetryable {
+                                status: 401 | 403,
+                                ..
+                            }
+                        ) {
+                            ctx.job.decisions_auth_failed.store(true, Ordering::SeqCst);
+                        }
                         tracing::warn!(
                             page_num = lp,
                             slot_id,
@@ -3503,7 +3672,9 @@ fn build_native_fast_draft(
                     SpanTrust::LegacyOcrTr3 | SpanTrust::Occluded | SpanTrust::TaintedCMap
                 )
                 && !excluded_boxes.iter().any(|eb| eb.iou(&s.bbox) > 0.35)
-                && !visual_boxes.iter().any(|vb| vb.iou(&s.bbox) > 0.65)
+                && !visual_boxes
+                    .iter()
+                    .any(|vb| containment_ratio(&s.bbox, vb) > 0.80)
         })
         .collect();
 
@@ -3689,7 +3860,9 @@ fn build_native_fast_draft(
                 match join_lines(prev_b, &cur_boundary, signals.detected_lang) {
                     JoinDecision::NoSpace => para_text.push_str(&line.text),
                     JoinDecision::StripHyphen => {
-                        let trimmed = para_text.trim_end_matches(['-', '\u{00AD}']).to_string();
+                        let trimmed = para_text
+                            .trim_end_matches(['-', '\u{00AD}', '\u{2010}'])
+                            .to_string();
                         para_text = format!("{trimmed}{}", line.text);
                     }
                     JoinDecision::KeepHyphen => para_text.push_str(&line.text),
@@ -3802,7 +3975,7 @@ fn build_native_fast_draft(
     }
 }
 
-const HEADER_BAND_MAX_TOP: f32 = 0.085;
+const HEADER_BAND_MAX_TOP: f32 = 0.065;
 const FOOTER_BAND_MIN_BOTTOM: f32 = 0.905;
 
 struct VisualLine {
@@ -4003,12 +4176,17 @@ fn strip_repeated_book_hf(draft: &mut PageDraft, frequent_hf: &HashSet<String>) 
     if draft.human_locked || draft.blocks.is_empty() {
         return;
     }
+    let orig_blocks = draft.blocks.clone();
+    let orig_dropped_len = draft.dropped_elements.len();
+
     // Single-page & multi-page guard: if the exact same short running-rubric banner
     // (e.g. journal header "조사/감시 보고" printed 2-3x across margins/columns) repeats
-    // >= 2 times on the same page as standalone short blocks, strip it cleanly.
+    // >= 2 times on the same page as standalone short paragraphs, strip it cleanly.
+    // Never strip `Block::Heading` (protects 1-page `<h1>` matching a table caption) and
+    // require at least 3 remaining blocks on the page.
     let mut intra_page_counts: HashMap<String, usize> = HashMap::new();
     for blk in &draft.blocks {
-        if let Block::Paragraph { content, .. } | Block::Heading { content, .. } = blk {
+        if let Block::Paragraph { content, .. } = blk {
             let txt = content.iter().map(Inline::plain_text).collect::<String>();
             let trimmed = txt.trim();
             if !trimmed.is_empty()
@@ -4029,39 +4207,42 @@ fn strip_repeated_book_hf(draft: &mut PageDraft, frequent_hf: &HashSet<String>) 
         .collect();
     if !repeated_banner_keys.is_empty() {
         let mut kept = Vec::with_capacity(draft.blocks.len());
-        for blk in draft.blocks.drain(..) {
-            let is_banner = match &blk {
-                Block::Paragraph { content, .. } | Block::Heading { content, .. } => {
+        let mut dropped_now = Vec::new();
+        for blk in &draft.blocks {
+            let is_banner = match blk {
+                Block::Paragraph { content, .. } => {
                     let txt = content.iter().map(Inline::plain_text).collect::<String>();
                     let key = normalize_hf_key(txt.trim());
-                    repeated_banner_keys.contains(&key)
+                    !key.is_empty() && repeated_banner_keys.contains(&key)
                 }
                 _ => false,
             };
             if is_banner {
-                draft.dropped_elements.push(DroppedElement {
+                dropped_now.push(DroppedElement {
                     kind: "running_header".into(),
                     text_preview: blk.plain_text().chars().take(60).collect(),
                     reason: "intra-page repeated running banner".into(),
                     bbox: None,
                 });
             } else {
-                kept.push(blk);
+                kept.push(blk.clone());
             }
         }
-        draft.blocks = kept;
+        if kept.len() >= 3 {
+            draft.blocks = kept;
+            draft.dropped_elements.extend(dropped_now);
+        }
     }
-    if draft.blocks.is_empty() {
-        return;
-    }
-    if let Some(Block::Paragraph { content, .. }) = draft.blocks.first() {
+    if draft.blocks.len() > 1
+        && let Some(Block::Paragraph { content, .. }) = draft.blocks.first()
+    {
         let txt = content.iter().map(Inline::plain_text).collect::<String>();
         let trimmed = txt.trim();
         let key = normalize_hf_key(trimmed);
         if !trimmed.is_empty()
             && trimmed.chars().count() <= 100
             && !trimmed.contains('\n')
-            && (frequent_hf.contains(&key) || is_page_number_line(trimmed))
+            && ((!key.is_empty() && frequent_hf.contains(&key)) || is_page_number_line(trimmed))
         {
             draft.dropped_elements.push(DroppedElement {
                 kind: "running_header".into(),
@@ -4072,14 +4253,16 @@ fn strip_repeated_book_hf(draft: &mut PageDraft, frequent_hf: &HashSet<String>) 
             draft.blocks.remove(0);
         }
     }
-    if let Some(Block::Paragraph { content, .. }) = draft.blocks.last() {
+    if draft.blocks.len() > 1
+        && let Some(Block::Paragraph { content, .. }) = draft.blocks.last()
+    {
         let txt = content.iter().map(Inline::plain_text).collect::<String>();
         let trimmed = txt.trim();
         let key = normalize_hf_key(trimmed);
         if !trimmed.is_empty()
             && trimmed.chars().count() <= 100
             && !trimmed.contains('\n')
-            && (frequent_hf.contains(&key) || is_page_number_line(trimmed))
+            && ((!key.is_empty() && frequent_hf.contains(&key)) || is_page_number_line(trimmed))
         {
             draft.dropped_elements.push(DroppedElement {
                 kind: "running_footer".into(),
@@ -4090,13 +4273,41 @@ fn strip_repeated_book_hf(draft: &mut PageDraft, frequent_hf: &HashSet<String>) 
             draft.blocks.pop();
         }
     }
+    // Non-empty page guard: never wipe all blocks on a non-blank page.
+    if draft.blocks.is_empty() && !orig_blocks.is_empty() {
+        draft.blocks = orig_blocks;
+        draft.dropped_elements.truncate(orig_dropped_len);
+    }
 }
 
 fn normalize_hf_key(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // Protect financial / table continuation rows containing currency symbols or >= 3 numeric tokens.
+    if trimmed
+        .chars()
+        .any(|c| matches!(c, '₩' | '$' | '¥' | '€' | '£'))
+    {
+        return String::new();
+    }
+    let numeric_tokens = trimmed
+        .split_whitespace()
+        .filter(|tok| {
+            tok.chars().any(|c| c.is_ascii_digit())
+                && tok.chars().all(|c| {
+                    c.is_ascii_digit() || matches!(c, ',' | '.' | '%' | '+' | '-' | '(' | ')' | '/')
+                })
+        })
+        .count();
+    if numeric_tokens >= 3 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(trimmed.len());
     let mut prev_digit = false;
     let mut prev_space = false;
-    for ch in text.trim().chars() {
+    for ch in trimmed.chars() {
         if ch.is_ascii_digit() {
             if !prev_digit {
                 out.push('#');
@@ -4627,7 +4838,7 @@ fn assemble_book_ir_with_map(
                     && !ends_with_terminal_punct(prev_trim)
                     && !prev_trim.ends_with([':', '：', '…'])
                     && !looks_like_caption_label(next_trim)
-                    && (prev_trim.ends_with(['-', '\u{00AD}'])
+                    && (prev_trim.ends_with(['-', '\u{00AD}', '\u{2010}'])
                         || next_trim.chars().next().is_some_and(|c| {
                             c.is_ascii_lowercase()
                                 || (!c.is_ascii()
@@ -4637,10 +4848,12 @@ fn assemble_book_ir_with_map(
                                     ))
                         }));
                 if draft.continues_prev_page || deterministic_stitch {
-                    if prev_trim.ends_with(['-', '\u{00AD}'])
+                    if prev_trim.ends_with(['-', '\u{00AD}', '\u{2010}'])
                         && let Some(Inline::Text { text }) = prev_content.last_mut()
                     {
-                        let trimmed = text.trim_end_matches(['-', '\u{00AD}']).to_string();
+                        let trimmed = text
+                            .trim_end_matches(['-', '\u{00AD}', '\u{2010}'])
+                            .to_string();
                         *text = trimmed;
                     } else if !matches!(
                         dominant_lang,
@@ -4865,10 +5078,13 @@ fn collect_block_asset_refs(block: &Block, out: &mut HashSet<String>) {
             caption,
             headers,
             rows,
+            render_mode,
             fallback_asset_id,
             ..
         } => {
-            if let Some(id) = fallback_asset_id {
+            if *render_mode == TableRenderMode::ImageWithAccessibleFallback
+                && let Some(id) = fallback_asset_id
+            {
                 out.insert(id.clone());
             }
             if let Some(cap) = caption {
@@ -4958,7 +5174,7 @@ struct LogicalPageUnit {
 fn is_rtl_spread(plan_dir: WritingDirection, signals: &PageSignals) -> bool {
     plan_dir == WritingDirection::VerticalRl
         || signals.writing_direction == WritingDirection::VerticalRl
-        || signals.detected_lang == LangTag::Ja
+        || matches!(signals.detected_lang, LangTag::Ja | LangTag::ZhHant)
 }
 
 fn split_spread_halves(
@@ -5254,12 +5470,14 @@ fn count_pending_reviews(reviews: &BTreeMap<String, ReviewItem>) -> usize {
         .count()
 }
 
+const MAX_OUTPUT_FILENAME_BYTES: usize = 120;
+
 fn epub_output_filename(pdf_name: &str) -> String {
     let stem = Path::new(pdf_name)
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("book");
-    let clean: String = stem
+    let mut clean: String = stem
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
@@ -5269,7 +5487,254 @@ fn epub_output_filename(pdf_name: &str) -> String {
             }
         })
         .collect();
-    format!("{clean}.epub")
+    let max_stem = MAX_OUTPUT_FILENAME_BYTES.saturating_sub(5); // reserve ".epub"
+    if clean.len() > max_stem {
+        let mut end = max_stem;
+        while end > 0 && !clean.is_char_boundary(end) {
+            end -= 1;
+        }
+        clean.truncate(end);
+    }
+    if clean.is_empty() {
+        "book.epub".to_string()
+    } else {
+        format!("{clean}.epub")
+    }
+}
+
+/// ISO 32000 permits `%PDF-` anywhere within the first 1,024 bytes.
+pub(crate) fn has_pdf_magic_in_head(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(1024)];
+    head.windows(5).any(|w| w == b"%PDF-")
+}
+
+/// Compute fraction of `inner` bounding box covered by `outer`.
+fn containment_ratio(inner: &NormBox, outer: &NormBox) -> f32 {
+    let inner_area = inner.area();
+    if inner_area <= 0.0 {
+        return 0.0;
+    }
+    let inter_w = (inner.right.min(outer.right) - inner.left.max(outer.left)).max(0.0);
+    let inter_h = (inner.bottom.min(outer.bottom) - inner.top.max(outer.top)).max(0.0);
+    (inter_w * inter_h) / inner_area
+}
+
+/// Remove duplicate `Block::Figure` entries on the same page referencing the same `asset_id`
+/// (prevents duplicate full-page raster `<img>` emissions on scanned OCR pages).
+fn dedup_page_figures(draft: &mut PageDraft) {
+    let mut seen_assets: HashSet<String> = HashSet::new();
+    draft.blocks.retain(|blk| {
+        if let Block::Figure { asset_id, .. } = blk {
+            seen_assets.insert(asset_id.clone())
+        } else {
+            true
+        }
+    });
+}
+
+async fn orphaned_job_timestamp_ms(dir: &Path, meta: &std::fs::Metadata) -> i64 {
+    let state_path = dir.join("state.json");
+    if let Ok(raw) = tokio::fs::read_to_string(&state_path).await
+        && let Ok(snap) = serde_json::from_str::<JobSnapshot>(&raw)
+    {
+        return snap.updated_at_ms;
+    }
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+fn vlm_retry_policy() -> RetryPolicy {
+    RetryPolicy {
+        max_attempts: 3,
+        ..RetryPolicy::default()
+    }
+}
+
+struct PageBudgetReservation {
+    job: Arc<JobState>,
+    reserved_usd: f64,
+}
+
+impl PageBudgetReservation {
+    async fn try_acquire(
+        job: &Arc<JobState>,
+        max_cost_usd: f64,
+        daily_budget_usd: f64,
+        est_usd: f64,
+    ) -> Option<Self> {
+        let est = if est_usd.is_finite() {
+            est_usd.max(0.0)
+        } else {
+            0.0
+        };
+        {
+            let mut inner = job.inner.lock().await;
+            if max_cost_usd > 0.0 {
+                let committed = inner.ledger.total_usd + inner.reserved_usd;
+                if committed >= max_cost_usd {
+                    return None;
+                }
+                if inner.reserved_usd > 0.0 && committed + est > max_cost_usd {
+                    return None;
+                }
+            }
+            inner.reserved_usd += est;
+        }
+        if !job.guard.try_reserve_budget(daily_budget_usd, est).await {
+            let mut inner = job.inner.lock().await;
+            inner.reserved_usd = (inner.reserved_usd - est).max(0.0);
+            return None;
+        }
+        Some(Self {
+            job: Arc::clone(job),
+            reserved_usd: est,
+        })
+    }
+
+    async fn release(self) {
+        let mut inner = self.job.inner.lock().await;
+        inner.reserved_usd = (inner.reserved_usd - self.reserved_usd).max(0.0);
+        drop(inner);
+        self.job
+            .guard
+            .reconcile_budget(self.reserved_usd, 0.0)
+            .await;
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedVlmOutcome {
+    raw_content: String,
+    transcription: PageTranscriptionV1,
+    finish_reason: String,
+    used_model: String,
+    used_reasoning_effort: Option<String>,
+    downgraded_params: Vec<String>,
+    input_tokens: u64,
+    output_tokens: u64,
+    reasoning_tokens: u64,
+}
+
+struct RetryingCachedVlmProvider {
+    inner: Arc<dyn VlmProvider>,
+    limiter: Arc<AimdLimiter>,
+    retry_policy: RetryPolicy,
+    cache: Option<DiskCache>,
+    base_url: String,
+    model: String,
+    route_label: String,
+    is_replay: bool,
+}
+
+impl RetryingCachedVlmProvider {
+    fn cache_key(&self, req: &VlmPageRequest) -> String {
+        let img_sha = DiskCache::compute_key(&[&req.image_jpeg]);
+        let anchor_sha = req
+            .anchor_text
+            .as_deref()
+            .map(|t| DiskCache::compute_key(&[t.as_bytes()]))
+            .unwrap_or_default();
+        let slots_json = serde_json::to_vec(&req.expected_slots).unwrap_or_default();
+        let thead_json = serde_json::to_vec(&req.open_thead_hint).unwrap_or_default();
+        let max_tok_str = req.max_tokens.to_string();
+        let writing_dir = format!("{:?}", req.writing_dir);
+        let anchor_trust = format!("{:?}", req.anchor_trust);
+        let page_bytes = req.page_num.to_be_bytes();
+        let temp_bytes = req.temperature.to_bits().to_be_bytes();
+        DiskCache::compute_key(&[
+            b"vlm_v1",
+            self.base_url.as_bytes(),
+            self.model.as_bytes(),
+            self.route_label.as_bytes(),
+            req.tile_label.as_deref().unwrap_or("").as_bytes(),
+            img_sha.as_bytes(),
+            anchor_sha.as_bytes(),
+            max_tok_str.as_bytes(),
+            req.reasoning_effort.as_deref().unwrap_or("").as_bytes(),
+            writing_dir.as_bytes(),
+            anchor_trust.as_bytes(),
+            &slots_json,
+            &page_bytes,
+            req.lang_hint
+                .map(LangTag::as_bcp47)
+                .unwrap_or("")
+                .as_bytes(),
+            &temp_bytes,
+            req.prev_tail.as_deref().unwrap_or("").as_bytes(),
+            &thead_json,
+        ])
+    }
+}
+
+#[async_trait]
+impl VlmProvider for RetryingCachedVlmProvider {
+    async fn transcribe_page(&self, req: VlmPageRequest) -> Result<VlmPageOutcome, AppError> {
+        let cache_key = if !self.is_replay && !req.is_supervisor && self.cache.is_some() {
+            Some(self.cache_key(&req))
+        } else {
+            None
+        };
+        if let (Some(cache), Some(key)) = (&self.cache, &cache_key)
+            && let Ok(Some(hit)) = cache.get::<CachedVlmOutcome>(key)
+        {
+            let stage = if req.tile_label.is_some() {
+                "vlm_tile"
+            } else {
+                "vlm_primary"
+            };
+            return Ok(VlmPageOutcome {
+                raw_content: hit.raw_content,
+                transcription: hit.transcription,
+                finish_reason: hit.finish_reason,
+                cost: CostEntry {
+                    provider: "openai_compat_vlm".into(),
+                    model: hit.used_model.clone(),
+                    stage: stage.into(),
+                    calls: 0,
+                    input_tokens: hit.input_tokens,
+                    output_tokens: 0,
+                    reasoning_tokens: 0,
+                    cached_tokens: hit.input_tokens,
+                    estimated_usd: 0.0,
+                },
+                used_model: hit.used_model,
+                used_reasoning_effort: hit.used_reasoning_effort,
+                downgraded_params: hit.downgraded_params,
+            });
+        }
+
+        let outcome = with_retry(&self.limiter, &self.retry_policy, |_| {
+            let inner = Arc::clone(&self.inner);
+            let req_c = req.clone();
+            async move { inner.transcribe_page(req_c).await }
+        })
+        .await?;
+
+        if let (Some(cache), Some(key)) = (&self.cache, &cache_key) {
+            let entry = CachedVlmOutcome {
+                raw_content: outcome.raw_content.clone(),
+                transcription: outcome.transcription.clone(),
+                finish_reason: outcome.finish_reason.clone(),
+                used_model: outcome.used_model.clone(),
+                used_reasoning_effort: outcome.used_reasoning_effort.clone(),
+                downgraded_params: outcome.downgraded_params.clone(),
+                input_tokens: outcome.cost.input_tokens,
+                output_tokens: outcome.cost.output_tokens,
+                reasoning_tokens: outcome.cost.reasoning_tokens,
+            };
+            if let Err(err) = cache.put(key, &entry) {
+                tracing::warn!(error = %err, "failed to persist VLM cache entry");
+            }
+        }
+        Ok(outcome)
+    }
+
+    async fn probe(&self) -> Result<String, AppError> {
+        self.inner.probe().await
+    }
 }
 
 fn constant_time_token_eq(a: &str, b: &str) -> bool {
@@ -6483,5 +6948,327 @@ mod tests {
         assert_eq!(removed, 1);
         assert!(!job_dir.exists(), "expired job dir must be deleted");
         assert!(engine.get_job(&snap.job_id).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn cleanup_expired_jobs_reaps_orphaned_prerestart_dirs() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let jobs_dir = tmp.path().join("jobs");
+        let orphan_dir = jobs_dir.join("job_orphan_old");
+        std::fs::create_dir_all(&orphan_dir).expect("mkdir orphan");
+        std::fs::write(orphan_dir.join("input.pdf"), b"%PDF-1.4\n%%EOF").expect("write pdf");
+        std::fs::write(
+            orphan_dir.join("state.json"),
+            serde_json::json!({
+                "job_id": "job_orphan_old",
+                "filename": "old.pdf",
+                "status": "running",
+                "total_pages": 1,
+                "completed_pages": 0,
+                "current_page": 0,
+                "pending_reviews": 0,
+                "cost_usd": 0.0,
+                "epub_ready": false,
+                "created_at_ms": 1000,
+                "updated_at_ms": 1000
+            })
+            .to_string(),
+        )
+        .expect("write state");
+
+        let mut cfg = AppConfig::default();
+        cfg.server.data_dir = jobs_dir.to_string_lossy().into_owned();
+        cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
+        let engine = PipelineEngine::new(cfg).expect("engine");
+
+        let removed = engine.cleanup_expired_jobs(60).await;
+        assert_eq!(removed, 1);
+        assert!(!orphan_dir.exists(), "orphaned expired dir must be reaped");
+    }
+
+    #[test]
+    fn hf_guards_protect_headings_single_block_pages_and_financial_rows() {
+        // Financial / multi-number table rows must never collapse into repeated headers.
+        assert_eq!(normalize_hf_key("매출액 ₩1,234,000 전년비 +12%"), "");
+        assert_eq!(normalize_hf_key("Revenue $500 $600"), "");
+        assert_eq!(normalize_hf_key("2024 1,230 14.5% 99.1"), "");
+        assert!(!normalize_hf_key("Chapter 3 Notes").is_empty());
+
+        // Single-page <h1> matching a repeated caption must NOT be stripped, and page never empties.
+        let mut draft_h1 = PageDraft {
+            page_num: 1,
+            revision: 1,
+            route: PageRoute::NativeFastPath,
+            anchor_trust: AnchorTrust::High,
+            verify_state: PageVerifyState::Verified,
+            human_locked: false,
+            writing_direction: WritingDirection::LtrHorizontal,
+            printed_folio: None,
+            is_chapter_break: false,
+            continues_prev_page: false,
+            continues_next_page: false,
+            blocks: vec![
+                Block::Heading {
+                    id: "h1".into(),
+                    level: 1,
+                    content: vec![Inline::Text {
+                        text: "분기 실적 보고".into(),
+                    }],
+                    source_page: 1,
+                    origin: OriginTier::NativeFast,
+                },
+                Block::Paragraph {
+                    id: "p1".into(),
+                    content: vec![Inline::Text {
+                        text: "분기 실적 보고".into(),
+                    }],
+                    source_page: 1,
+                    origin: OriginTier::NativeFast,
+                    human_locked: false,
+                },
+            ],
+            slot_accounting: Vec::new(),
+            dropped_elements: Vec::new(),
+            anchor_discrepancies: Vec::new(),
+            degraded: None,
+        };
+        strip_repeated_book_hf(&mut draft_h1, &HashSet::new());
+        assert_eq!(draft_h1.blocks.len(), 2);
+
+        // Even when frequent_hf matches every paragraph on a 1-block page, page must not empty.
+        let key = normalize_hf_key("Running Header");
+        let mut frequent = HashSet::new();
+        frequent.insert(key);
+        let mut draft_one = PageDraft {
+            blocks: vec![Block::Paragraph {
+                id: "only".into(),
+                content: vec![Inline::Text {
+                    text: "Running Header".into(),
+                }],
+                source_page: 1,
+                origin: OriginTier::NativeFast,
+                human_locked: false,
+            }],
+            ..draft_h1
+        };
+        strip_repeated_book_hf(&mut draft_one, &frequent);
+        assert_eq!(draft_one.blocks.len(), 1);
+        assert!(draft_one.dropped_elements.is_empty());
+    }
+
+    #[test]
+    fn filename_truncation_pdf_magic_containment_rtl_spread_and_dedup() {
+        let long_pdf = format!("{}.pdf", "한".repeat(400));
+        let out_epub = epub_output_filename(&long_pdf);
+        assert!(out_epub.len() <= 120 && out_epub.ends_with(".epub"));
+
+        let mut leading = vec![b'z'; 200];
+        leading.extend_from_slice(b"%PDF-1.7");
+        assert!(has_pdf_magic_in_head(&leading));
+        let mut too_late = vec![b'z'; 1025];
+        too_late.extend_from_slice(b"%PDF-1.7");
+        assert!(!has_pdf_magic_in_head(&too_late));
+        assert!(!has_pdf_magic_in_head(b"\x89PNG\r\n\x1a\n"));
+
+        let outer = NormBox::from([0.1, 0.8, 0.1, 0.9]);
+        let inner = NormBox::from([0.2, 0.3, 0.2, 0.5]);
+        assert!((containment_ratio(&inner, &outer) - 1.0).abs() < 1e-5);
+        assert!(inner.iou(&outer) < 0.2);
+
+        let sig_zh = PageSignals {
+            page_num: 1,
+            transform: unspine_core::PageTransform {
+                page_index: 0,
+                source_pdf_page: 1,
+                spread_half: None,
+                width_pt: 800.0,
+                height_pt: 600.0,
+                rotation_deg: 0,
+                deskew_deg: 0.0,
+            },
+            spans: Vec::new(),
+            sanitized_text: String::new(),
+            text_health: PageTextHealth::default(),
+            images: Vec::new(),
+            vectors: Vec::new(),
+            image_coverage_pct: 0.0,
+            detected_lang: LangTag::ZhHant,
+            writing_direction: WritingDirection::LtrHorizontal,
+            likely_two_column: false,
+            is_blank: false,
+        };
+        assert!(is_rtl_spread(WritingDirection::LtrHorizontal, &sig_zh));
+
+        let mut draft = PageDraft {
+            page_num: 1,
+            revision: 1,
+            route: PageRoute::FixedLayoutRaster,
+            anchor_trust: AnchorTrust::None,
+            verify_state: PageVerifyState::Verified,
+            human_locked: false,
+            writing_direction: WritingDirection::LtrHorizontal,
+            printed_folio: None,
+            is_chapter_break: false,
+            continues_prev_page: false,
+            continues_next_page: false,
+            blocks: vec![
+                Block::Figure {
+                    id: "f1".into(),
+                    slot_id: "s1".into(),
+                    asset_id: "same_asset".into(),
+                    alt: "a".into(),
+                    caption: None,
+                    placement: FigurePlacement::FullWidth,
+                    original_bbox: Some(NormBox::from([0.0, 1.0, 0.0, 1.0])),
+                    source_page: 1,
+                },
+                Block::Figure {
+                    id: "f2".into(),
+                    slot_id: "s2".into(),
+                    asset_id: "same_asset".into(),
+                    alt: "b".into(),
+                    caption: None,
+                    placement: FigurePlacement::Block,
+                    original_bbox: Some(NormBox::from([0.0, 1.0, 0.0, 1.0])),
+                    source_page: 1,
+                },
+            ],
+            slot_accounting: Vec::new(),
+            dropped_elements: Vec::new(),
+            anchor_discrepancies: Vec::new(),
+            degraded: None,
+        };
+        dedup_page_figures(&mut draft);
+        assert_eq!(draft.blocks.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn vlm_wrapper_caches_responses_and_isolates_by_model() {
+        struct CountingVlm {
+            calls: AtomicU32,
+            model: String,
+        }
+        #[async_trait]
+        impl VlmProvider for CountingVlm {
+            async fn transcribe_page(
+                &self,
+                _req: VlmPageRequest,
+            ) -> Result<VlmPageOutcome, AppError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let raw = r#"{"schema_version":"1.0","blocks":[{"type":"paragraph","content":["hello"]}]}"#;
+                let tx: PageTranscriptionV1 = serde_json::from_str(raw).expect("tx");
+                Ok(VlmPageOutcome {
+                    raw_content: raw.into(),
+                    transcription: tx,
+                    finish_reason: "stop".into(),
+                    cost: CostEntry {
+                        provider: "openai_compat_vlm".into(),
+                        model: self.model.clone(),
+                        stage: "vlm_primary".into(),
+                        calls: 1,
+                        input_tokens: 100,
+                        output_tokens: 20,
+                        reasoning_tokens: 0,
+                        cached_tokens: 0,
+                        estimated_usd: 0.0001,
+                    },
+                    used_model: self.model.clone(),
+                    used_reasoning_effort: None,
+                    downgraded_params: Vec::new(),
+                })
+            }
+            async fn probe(&self) -> Result<String, AppError> {
+                Ok("ok".into())
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cache = DiskCache::new(tmp.path());
+        let counter_a = Arc::new(CountingVlm {
+            calls: AtomicU32::new(0),
+            model: "model-a".into(),
+        });
+        let counter_b = Arc::new(CountingVlm {
+            calls: AtomicU32::new(0),
+            model: "model-b".into(),
+        });
+        let limiter = Arc::new(AimdLimiter::new("vlm", 2, 1, 2, 4));
+        let wrap_a = RetryingCachedVlmProvider {
+            inner: counter_a.clone(),
+            limiter: limiter.clone(),
+            retry_policy: vlm_retry_policy(),
+            cache: Some(cache.clone()),
+            base_url: "http://127.0.0.1:18801/v1".into(),
+            model: "model-a".into(),
+            route_label: "VlmImageOnly".into(),
+            is_replay: false,
+        };
+        let wrap_b = RetryingCachedVlmProvider {
+            inner: counter_b.clone(),
+            limiter,
+            retry_policy: vlm_retry_policy(),
+            cache: Some(cache),
+            base_url: "http://127.0.0.1:18801/v1".into(),
+            model: "model-b".into(),
+            route_label: "VlmImageOnly".into(),
+            is_replay: false,
+        };
+        let req = VlmPageRequest {
+            page_num: 1,
+            image_jpeg: vec![0xFF, 0xD8, 0xFF, 0xE0],
+            anchor_text: None,
+            anchor_trust: AnchorTrust::None,
+            expected_slots: Vec::new(),
+            lang_hint: Some(LangTag::En),
+            writing_dir: WritingDirection::LtrHorizontal,
+            prev_tail: None,
+            open_thead_hint: None,
+            max_tokens: 4096,
+            reasoning_effort: None,
+            temperature: 0.0,
+            tile_label: None,
+            is_supervisor: false,
+        };
+        let o1 = wrap_a.transcribe_page(req.clone()).await.expect("a1");
+        let o2 = wrap_a.transcribe_page(req.clone()).await.expect("a2");
+        let o3 = wrap_b.transcribe_page(req).await.expect("b1");
+        assert_eq!(counter_a.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(o1.cost.calls, 1);
+        assert_eq!(o2.cost.calls, 0);
+        assert_eq!(counter_b.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(o3.used_model, "model-b");
+    }
+
+    #[test]
+    fn table_fallback_asset_pruned_unless_image_fallback_mode() {
+        let mut refs_html = HashSet::new();
+        collect_block_asset_refs(
+            &Block::Table {
+                id: "t1".into(),
+                caption: None,
+                headers: Vec::new(),
+                rows: Vec::new(),
+                render_mode: TableRenderMode::NativeHtml,
+                fallback_asset_id: Some("a_tbl_1".into()),
+                source_page: 1,
+            },
+            &mut refs_html,
+        );
+        assert!(refs_html.is_empty());
+
+        let mut refs_img = HashSet::new();
+        collect_block_asset_refs(
+            &Block::Table {
+                id: "t2".into(),
+                caption: None,
+                headers: Vec::new(),
+                rows: Vec::new(),
+                render_mode: TableRenderMode::ImageWithAccessibleFallback,
+                fallback_asset_id: Some("a_tbl_2".into()),
+                source_page: 1,
+            },
+            &mut refs_img,
+        );
+        assert!(refs_img.contains("a_tbl_2"));
     }
 }

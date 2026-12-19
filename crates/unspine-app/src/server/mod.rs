@@ -10,14 +10,15 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Request};
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
+    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderName, REFERRER_POLICY,
+    X_CONTENT_TYPE_OPTIONS,
 };
-use axum::http::{HeaderValue, StatusCode, Uri};
+use axum::http::{HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use rust_embed::RustEmbed;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 
 use crate::engine_api::EngineHandle;
@@ -33,14 +34,32 @@ pub fn build_router(engine: Arc<dyn EngineHandle>) -> Router {
     build_router_with_body_limit(engine, MAX_UPLOAD_BYTES)
 }
 
+fn is_loopback_origin(origin: &HeaderValue) -> bool {
+    let Ok(s) = origin.to_str() else {
+        return false;
+    };
+    let Ok(uri) = s.parse::<Uri>() else {
+        return false;
+    };
+    if uri.scheme_str() != Some("http") {
+        return false;
+    }
+    let Some(host) = uri.host() else {
+        return false;
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]")
+}
+
 pub fn build_router_with_body_limit(
     engine: Arc<dyn EngineHandle>,
     max_body_bytes: usize,
 ) -> Router {
     let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+        .allow_origin(AllowOrigin::predicate(|origin, _req| {
+            is_loopback_origin(origin)
+        }))
+        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::OPTIONS])
+        .allow_headers([CONTENT_TYPE, HeaderName::from_static("last-event-id")]);
 
     Router::new()
         .route("/api/health", get(handlers::health))
@@ -108,8 +127,9 @@ pub async fn serve(engine: Arc<dyn EngineHandle>, host: &str, port: u16) -> anyh
     let ttl_secs = raw_cfg.server.job_ttl_secs;
     if ttl_secs > 0 {
         let reaper_engine = Arc::clone(&engine);
+        let tick_secs = ttl_secs.clamp(5, 60);
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(tick_secs));
             interval.tick().await;
             loop {
                 interval.tick().await;
@@ -156,7 +176,6 @@ async fn shutdown_signal() {
 }
 
 async fn apply_security_headers(req: Request<Body>, next: Next) -> Response {
-    let is_chapter_html = req.uri().path().ends_with("/html");
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
     headers
@@ -165,7 +184,9 @@ async fn apply_security_headers(req: Request<Body>, next: Next) -> Response {
     headers
         .entry(REFERRER_POLICY)
         .or_insert(HeaderValue::from_static("no-referrer"));
-    if !is_chapter_html && !headers.contains_key(CONTENT_SECURITY_POLICY) {
+    // Chapter HTML 200 responses already set a stricter script-blocking CSP before reaching here;
+    // error responses (400/404) on `/html` still receive the default CSP.
+    if !headers.contains_key(CONTENT_SECURITY_POLICY) {
         headers.insert(
             CONTENT_SECURITY_POLICY,
             HeaderValue::from_static(
@@ -1048,6 +1069,138 @@ mod tests {
         )
         .await;
         assert!(img_a.starts_with("HTTP/1.1 200 OK"), "{img_a}");
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn cors_rejects_evil_origin_and_allows_loopback() {
+        let engine = Arc::new(MockEngine::new("vkey-1234", "dkey-5678"));
+        let (addr, handle) = spawn_test_server(engine).await;
+
+        let evil = raw_request(
+            addr,
+            "GET /api/config HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            !evil
+                .to_ascii_lowercase()
+                .contains("access-control-allow-origin"),
+            "evil origin must not receive ACAO header: {evil}"
+        );
+
+        let evil_sub = raw_request(
+            addr,
+            "GET /api/config HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://localhost.evil.example\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            !evil_sub
+                .to_ascii_lowercase()
+                .contains("access-control-allow-origin"),
+            "spoofed subdomain must not receive ACAO header: {evil_sub}"
+        );
+
+        let good = raw_request(
+            addr,
+            "GET /api/config HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1:8787\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            good.to_ascii_lowercase()
+                .contains("access-control-allow-origin: http://127.0.0.1:8787"),
+            "loopback origin should be allowed: {good}"
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn security_status_codes_leading_junk_pdf_and_error_csp() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = AppConfig::default();
+        cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
+        cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
+        cfg.decisions.provider = DecisionsProviderKind::None;
+        let engine = crate::pipeline::PipelineEngine::new(cfg).expect("engine");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let router = build_router(engine);
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        // %2F traversal segment -> 400 Bad Request (not 500)
+        for path in [
+            "/api/jobs/job_1/assets/foo%2Fbar",
+            "/api/jobs/job_1/chapters/foo%2Fbar/html",
+            "/api/batches/foo%2Fbar/download",
+        ] {
+            let resp = raw_request(
+                addr,
+                &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+            )
+            .await;
+            assert!(
+                resp.starts_with("HTTP/1.1 400 Bad Request"),
+                "expected 400 for {path}, got: {resp}"
+            );
+            if path.ends_with("/html") {
+                assert!(
+                    resp.to_ascii_lowercase()
+                        .contains("content-security-policy:"),
+                    "error response on /html must include CSP: {resp}"
+                );
+            }
+        }
+
+        // Leading-junk PDF (<1024 bytes before %PDF-) + 1,004-char filename + dry_run=true -> 201 Created!
+        let boundary = "----unspineBoundary2";
+        let long_name = format!("{}.pdf", "a".repeat(1000));
+        assert_eq!(long_name.len(), 1004);
+        let mut pdf_bytes = vec![b'x'; 128];
+        pdf_bytes.extend_from_slice(&crate::pipeline::build_minimal_fallback_pdf("Junk Lead"));
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"files[]\"; filename=\"{long_name}\"\r\nContent-Type: application/pdf\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(&pdf_bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let req_head = format!(
+            "POST /api/jobs?dry_run=true HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let mut full_req = req_head.into_bytes();
+        full_req.extend_from_slice(&body);
+        let upload_resp = raw_request_bytes(addr, &full_req).await;
+        assert!(
+            upload_resp.starts_with("HTTP/1.1 201 Created"),
+            "expected 201 for leading-junk PDF with 1004-char name, got: {upload_resp}"
+        );
+        let json_start = upload_resp.find("\r\n\r\n").expect("http sep") + 4;
+        let parsed: serde_json::Value =
+            serde_json::from_str(&upload_resp[json_start..]).expect("batch json");
+        let saved_name = parsed["jobs"][0]["filename"].as_str().expect("filename");
+        assert!(saved_name.len() <= 120 && saved_name.ends_with(".pdf"));
+        let job_id = parsed["jobs"][0]["job_id"].as_str().expect("job_id");
+
+        // Wait briefly for dry_run completion, then GET /epub must return 409 Conflict (epub_not_ready).
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let epub_resp = raw_request(
+            addr,
+            &format!(
+                "GET /api/jobs/{job_id}/epub HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(
+            epub_resp.starts_with("HTTP/1.1 409 Conflict") && epub_resp.contains("epub_not_ready"),
+            "expected 409 epub_not_ready for dry_run job, got: {epub_resp}"
+        );
 
         handle.abort();
     }

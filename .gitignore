@@ -11,6 +11,11 @@ bench/results/raw-*
 corpus/v1/test-real/*.pdf
 corpus/v1/test-book/*.pdf
 corpus/v1/dev-book/*.pdf
+corpus/campaign/data/
+corpus/campaign/**/*.pdf
+bench/campaign/raw/
+bench/campaign/outputs/
+bench/campaign/cache/
 bench/cache/
 *.epub
 !corpus/**/expected/*.epub
