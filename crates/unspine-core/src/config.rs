@@ -72,10 +72,10 @@ pub struct VisionConfig {
 impl Default for VisionConfig {
     fn default() -> Self {
         Self {
-            base_url: "https://api.openai.com/v1".into(),
-            model: "gpt-4o-mini".into(),
+            base_url: "https://api.meta.ai/v1".into(),
+            model: "muse-ember-1.1".into(),
             api_key: None,
-            reasoning_effort: None,
+            reasoning_effort: Some("low".into()),
             max_tokens: 6144,
             max_tokens_ceiling: 24576,
             concurrency: 6,
