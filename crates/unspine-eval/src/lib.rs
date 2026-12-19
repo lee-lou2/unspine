@@ -383,4 +383,180 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn epub_adapter_scopes_toc_strictly_to_toc_nav() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("unspine_eval_nav_{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let epub_path = dir.join("nav_scope.epub");
+        {
+            let file = std::fs::File::create(&epub_path)?;
+            let mut zip = ZipWriter::new(file);
+            let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            let deflated =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zip.start_file("mimetype", stored)?;
+            zip.write_all(b"application/epub+zip")?;
+            zip.start_file("META-INF/container.xml", deflated)?;
+            zip.write_all(
+                br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
+            )?;
+            zip.start_file("OEBPS/content.opf", deflated)?;
+            zip.write_all(
+                br#"<?xml version="1.0"?><package version="3.0" xmlns="http://www.idpf.org/opf" unique-identifier="id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">urn:uuid:nav</dc:identifier><dc:title>Nav</dc:title><dc:language>en</dc:language></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>"#,
+            )?;
+            zip.start_file("OEBPS/nav.xhtml", deflated)?;
+            zip.write_all(
+                br#"<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body><nav epub:type="toc"><ol><li><a href="ch1.xhtml">Chapter 1</a></li><li><a href="ch1.xhtml#s2">Chapter 2</a></li></ol></nav><nav epub:type="page-list"><ol><li><a href="ch1.xhtml#p1">1</a></li><li><a href="ch1.xhtml#p2">2</a></li></ol></nav><nav epub:type="landmarks"><ol><li><a href="ch1.xhtml">Start</a></li></ol></nav></body></html>"#,
+            )?;
+            zip.start_file("OEBPS/ch1.xhtml", deflated)?;
+            zip.write_all(
+                br#"<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Chapter 1</h1><p>Body.</p></body></html>"#,
+            )?;
+            zip.finish()?;
+        }
+        let doc = parse_epub_to_eval_doc(&epub_path, "nav_scope", LangTag::En)?;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(doc.toc_entries, vec!["Chapter 1", "Chapter 2"]);
+        Ok(())
+    }
+
+    #[test]
+    fn crit_tok_preserves_negative_signs_and_noteref_bijection_is_non_vacuous() {
+        let f1_ok = compute_crit_tok_f1(
+            &[],
+            "delta -0.05% loss -1,234 range 10-20",
+            "delta −0.05% loss -1,234 range 10-20",
+            LangTag::En,
+        );
+        let f1_flip = compute_crit_tok_f1(
+            &[],
+            "delta -0.05% loss -1,234 range 10-20",
+            "delta 0.05% loss 1,234 range 10-20",
+            LangTag::En,
+        );
+        assert!((f1_ok - 1.0).abs() < 1e-9, "f1_ok={f1_ok}");
+        assert!(f1_flip < 0.6, "sign flip should drop f1, got {f1_flip}");
+
+        let gt = GroundTruthDoc {
+            doc_id: "fn_req".into(),
+            lang: LangTag::En,
+            split: "dev".into(),
+            pages: 1,
+            has_tables: true,
+            has_figures: false,
+            noise_items: Vec::new(),
+            blocks: vec![GtBlock {
+                id: "b1".into(),
+                kind: EvalBlockKind::Paragraph,
+                level: None,
+                text: "Summary sentence.".into(),
+                caption: None,
+                page: Some(1),
+                col: Some(0),
+            }],
+            reading_order: vec!["b1".into()],
+            critical_tokens: Vec::new(),
+            tables: vec![GtTable {
+                id: "t1".into(),
+                html: "<table><tr><td>Change</td><td>-42%</td></tr></table>".into(),
+                cross_page: false,
+            }],
+            figures: Vec::new(),
+            footnotes: vec![GtFootnote {
+                id: "fn1".into(),
+                text: "Required note".into(),
+            }],
+            ruby_pairs: Vec::new(),
+            assertions: Vec::new(),
+        };
+        let pred_missing_fn = EvalDoc {
+            doc_id: "fn_req".into(),
+            lang: LangTag::En,
+            source_format: "epub".into(),
+            blocks: vec![EvalBlock {
+                id: "b1".into(),
+                kind: EvalBlockKind::Paragraph,
+                level: None,
+                text: "Summary sentence.".into(),
+                page: Some(1),
+                col: Some(0),
+                raw_has_nfd: false,
+                raw_has_kangxi: false,
+                raw_has_pua: false,
+            }],
+            tables: vec![EvalTable {
+                id: "t1".into(),
+                html: "<table><tr><td>Change</td><td>42%</td></tr></table>".into(),
+                from_markdown: false,
+                cross_page: false,
+            }],
+            figures: Vec::new(),
+            footnotes: Vec::new(),
+            ruby_pairs: Vec::new(),
+            pagebreaks: Vec::new(),
+            raw_nfd_jamo_count: 0,
+            raw_pua_count: 0,
+            raw_fffd_count: 0,
+            raw_kangxi_count: 0,
+            raw_dot_leader_hits: 0,
+            raw_figure_placeholder_hits: 0,
+            toc_entries: Vec::new(),
+        };
+        let sc = score_document(&gt, &pred_missing_fn, 1.0);
+        assert!(
+            !sc.binary_assertions.noteref_bijection,
+            "empty pred.footnotes must FAIL when gt.footnotes is non-empty"
+        );
+        assert!(
+            sc.crit_tok_f1 < 0.5,
+            "table sign flip -42% -> 42% must penalize crit_tok_f1, got {}",
+            sc.crit_tok_f1
+        );
+    }
+
+    #[test]
+    fn book_report_labels_unspine_underscore_native_and_skips_empty_truth() {
+        let md = generate_book_markdown_report(&[BookRunLedger {
+            tool: "unspine_live".into(),
+            tool_version: "0.1.0".into(),
+            model_id: Some("m".into()),
+            provider: Some("p".into()),
+            book_id: "b1".into(),
+            pages: 10,
+            total_ms: 1000,
+            api_usd: 0.01,
+            native_fast_pages: Some(5),
+            tokens: 1000,
+            exit_code: 0,
+            score: Some(book::BookScore {
+                book_id: "b1".into(),
+                lang: LangTag::En,
+                pages: 10,
+                toc_chapter_f1: 0.9,
+                cross_page_stitch_rate: 1.0,
+                hf_leak_rate: 0.0,
+                hf_leak_hits: 0,
+                footnote_bijection_rate: 0.75,
+                figure_preservation_rate: 1.0,
+                caption_or_alt_rate: 1.0,
+                actual_figures: 1,
+                actual_tables: 0,
+                table_preservation_rate: 1.0,
+                sampled_text_nes: 0.95,
+                epubcheck_passed: true,
+                epubcheck_status: unspine_core::EpubCheckStatus::Passed,
+                tier_a_valid: true,
+                book_composite_100: 92.0,
+                notes: Vec::new(),
+            }),
+        }]);
+        assert!(
+            md.contains("| unspine_live [`m`] | `Native EPUB3` |"),
+            "{md}"
+        );
+        assert!(!md.contains("(+pandoc wrap)"), "{md}");
+        assert!(md.contains("| NES | FN% |"), "{md}");
+        assert!(md.contains("| 0.950 | 75.0% |"), "{md}");
+    }
 }

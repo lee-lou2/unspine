@@ -600,11 +600,204 @@ mod tests {
         assert!(r_webp_univ.issues.iter().any(|i| i.code == "MEDIA-004"));
     }
 
+    fn read_zip_entry_str(epub: &[u8], name: &str) -> String {
+        use std::io::Read;
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(epub)).unwrap();
+        let mut f = archive.by_name(name).unwrap();
+        let mut s = String::new();
+        f.read_to_string(&mut s).unwrap();
+        s
+    }
+
     #[test]
     fn normalizer_fixes_nfd_hangul_while_preserving_ivs() {
         let raw = "\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF} 葛\u{E0101}\u{0007}";
         let out = normalize_text_for_epub(raw);
         assert_eq!(out, "한글 葛\u{E0101}");
+    }
+
+    #[test]
+    fn normalizer_preserves_jis_compat_old_hangul_and_vs() {
+        // JIS-protected compatibility ideographs MUST survive untouched (never folded by NFC).
+        let raw = "\u{FA2D}\u{FA20}\u{FA0E}\u{FA6B}\u{FA6D} \u{1112}\u{1161}\u{11F0} \u{110B}\u{119E}\u{11AB} \u{FA20}\u{FE00} 葛\u{E0101} \u{1112}\u{1161}\u{11AB}";
+        let out = normalize_text_for_epub(raw);
+        assert_eq!(
+            out,
+            "\u{FA2D}\u{FA20}\u{FA0E}\u{FA6B}\u{FA6D} \u{1112}\u{1161}\u{11F0} \u{110B}\u{119E}\u{11AB} \u{FA20}\u{FE00} 葛\u{E0101} 한"
+        );
+
+        let mut ir = rich_book_ir(LangTag::Ja, WritingDirection::LtrHorizontal, None);
+        ir.chapters[0].blocks = vec![Block::Paragraph {
+            id: "p-jis".into(),
+            content: vec![Inline::Text {
+                text: "鶴:\u{FA2D} 蘒:\u{FA20}".into(),
+            }],
+            source_page: 1,
+            origin: OriginTier::VlmPrimary,
+            human_locked: false,
+        }];
+        let xhtml = render_chapter_xhtml(
+            &ir,
+            &ir.chapters[0],
+            RenderTarget::Epub,
+            ReaderProfile::Universal,
+            "../images",
+        );
+        assert!(xhtml.contains('\u{FA2D}'), "U+FA2D was corrupted: {xhtml}");
+        assert!(xhtml.contains('\u{FA20}'), "U+FA20 was corrupted: {xhtml}");
+    }
+
+    #[test]
+    fn cross_chapter_endnote_dangling_ref_xss_and_sup_dedup() {
+        let mut ir = rich_book_ir(LangTag::En, WritingDirection::LtrHorizontal, None);
+        ir.assets.clear();
+        ir.chapters = vec![
+            Chapter {
+                id: "ch-001".into(),
+                title: "Main".into(),
+                language: Some("en".into()),
+                writing_direction: Some(WritingDirection::LtrHorizontal),
+                start_page: 1,
+                end_page: 1,
+                blocks: vec![
+                    Block::Heading {
+                        id: "h1".into(),
+                        level: 1,
+                        content: vec![Inline::Text {
+                            text: "Main Chapter".into(),
+                        }],
+                        source_page: 1,
+                        origin: OriginTier::VlmPrimary,
+                    },
+                    Block::Paragraph {
+                        id: "p1".into(),
+                        content: vec![
+                            Inline::Text {
+                                text: "Claim".into(),
+                            },
+                            // Duplicate adjacent <sup>1</sup> before NoteRef "1)" must deduplicate.
+                            Inline::Sup {
+                                children: vec![Inline::Text { text: "1".into() }],
+                            },
+                            Inline::NoteRef {
+                                note_id: "p0001_fn_1".into(),
+                                label: "1)".into(),
+                                target_href: None,
+                            },
+                            Inline::Text {
+                                text: " Missing".into(),
+                            },
+                            Inline::NoteRef {
+                                note_id: "p0001_fn_missing".into(),
+                                label: "2".into(),
+                                target_href: None,
+                            },
+                            Inline::Text {
+                                text: " Bad".into(),
+                            },
+                            Inline::NoteRef {
+                                note_id: "p0001_fn_xss".into(),
+                                label: "3".into(),
+                                target_href: Some("javascript:alert(1)".into()),
+                            },
+                        ],
+                        source_page: 1,
+                        origin: OriginTier::VlmPrimary,
+                        human_locked: false,
+                    },
+                ],
+                footnotes: Vec::new(),
+            },
+            Chapter {
+                id: "ch-002".into(),
+                title: "Endnotes".into(),
+                language: Some("en".into()),
+                writing_direction: Some(WritingDirection::LtrHorizontal),
+                start_page: 2,
+                end_page: 2,
+                blocks: vec![Block::Heading {
+                    id: "h2".into(),
+                    level: 1,
+                    content: vec![Inline::Text {
+                        text: "Endnotes".into(),
+                    }],
+                    source_page: 2,
+                    origin: OriginTier::VlmPrimary,
+                }],
+                footnotes: vec![Block::FootnoteDef {
+                    id: "fd-1".into(),
+                    note_id: "p0001_fn_1".into(),
+                    label: "1)".into(),
+                    note_kind: NoteKind::Endnote,
+                    content: vec![Inline::Text {
+                        text: "Cross-chapter endnote body.".into(),
+                    }],
+                    source_page: 2,
+                }],
+            },
+        ];
+
+        let epub = pack_epub_bytes(
+            &ir,
+            &HashMap::new(),
+            &PackOptions {
+                profile: ReaderProfile::Universal,
+                emit_page_list: true,
+                emit_ncx: true,
+                reproducible: true,
+            },
+        )
+        .unwrap();
+
+        let ch1 = read_zip_entry_str(&epub, "OEBPS/text/ch-001.xhtml");
+        let ch2 = read_zip_entry_str(&epub, "OEBPS/text/ch-002.xhtml");
+        assert!(
+            ch1.contains("href=\"ch-002.xhtml#fn-p0001_fn_1\""),
+            "ch1 missing cross-chapter href:\n{ch1}"
+        );
+        assert!(
+            !ch1.contains("<sup>1</sup><a"),
+            "duplicate <sup>1</sup> was not deduplicated:\n{ch1}"
+        );
+        assert!(
+            ch1.contains("<sup class=\"noteref-unresolved\">2</sup>"),
+            "dangling NoteRef was not downgraded:\n{ch1}"
+        );
+        assert!(
+            !ch1.contains("javascript:")
+                && ch1.contains("<sup class=\"noteref-unresolved\">3</sup>"),
+            "unsafe NoteRef href was not blocked:\n{ch1}"
+        );
+        assert!(
+            ch2.contains("href=\"ch-001.xhtml#ref-fn-p0001_fn_1\""),
+            "ch2 missing cross-chapter backlink:\n{ch2}"
+        );
+
+        let report = validate_epub_bytes(&epub, ReaderProfile::Universal);
+        assert!(report.valid, "validator issues: {:#?}", report.issues);
+
+        let tmp =
+            std::env::temp_dir().join(format!("unspine-cross-fn-{}.epub", std::process::id()));
+        std::fs::write(&tmp, &epub).unwrap();
+        let status = run_epubcheck_cli(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            matches!(
+                status,
+                unspine_core::EpubCheckStatus::Passed
+                    | unspine_core::EpubCheckStatus::SkippedNotInstalled
+            ),
+            "epubcheck failed on cross-chapter endnote: {status:?}"
+        );
+    }
+
+    #[test]
+    fn strip_page_prefix_removes_prefixes_and_total_suffix() {
+        assert_eq!(render::strip_page_prefix("3 / 3", 3), "3");
+        assert_eq!(render::strip_page_prefix("page 3 / 12", 3), "3");
+        assert_eq!(render::strip_page_prefix("p. 2/5", 2), "2");
+        assert_eq!(render::strip_page_prefix("page iv", 4), "iv");
+        assert_eq!(render::strip_page_prefix("12", 12), "12");
     }
 
     #[test]

@@ -13,8 +13,9 @@ use zip::{CompressionMethod, ZipWriter};
 
 use crate::css::build_css_bundle;
 use crate::render::{
-    PageBreakAnchor, RenderTarget, RenderedChapter, TocHeading, escape_xml_attr, escape_xml_text,
-    normalize_text_for_epub, render_chapter_internal, render_cover_xhtml, sanitize_id,
+    FootnoteIndex, PageBreakAnchor, RenderTarget, RenderedChapter, TocHeading, escape_xml_attr,
+    escape_xml_text, normalize_text_for_epub, render_chapter_internal, render_cover_xhtml,
+    sanitize_id,
 };
 
 #[derive(Debug, Clone)]
@@ -73,7 +74,21 @@ pub fn pack_epub_bytes(
     let modified_utc = resolve_modified_utc(&pkg_ir, opts.reproducible);
     let lang = pkg_ir.metadata.language.as_bcp47().to_string();
 
-    // Render all chapters using the exact same single renderer as the Axum preview.
+    // Build book-wide footnote definition index BEFORE rendering so cross-chapter
+    // footnotes/endnotes emit `ch-NNN.xhtml#fn-...` and dangling refs degrade cleanly.
+    let mut footnote_index = FootnoteIndex::default();
+    for (idx, chapter) in pkg_ir.chapters.iter().enumerate() {
+        let ch_file = format!("ch-{:03}.xhtml", idx + 1);
+        let mut used_ids = BTreeSet::new();
+        for fn_block in &chapter.footnotes {
+            register_footnote_target(fn_block, &ch_file, &mut used_ids, &mut footnote_index);
+        }
+        for b in &chapter.blocks {
+            register_footnote_target(b, &ch_file, &mut used_ids, &mut footnote_index);
+        }
+    }
+
+    // Pass 1: render all chapters using the exact same single renderer as the Axum preview.
     let mut chapters = Vec::with_capacity(pkg_ir.chapters.len());
     let mut all_page_breaks: Vec<(String, PageBreakAnchor)> = Vec::new();
     let mut used_page_ids = BTreeSet::new();
@@ -81,7 +96,8 @@ pub fn pack_epub_bytes(
     for (idx, chapter) in pkg_ir.chapters.iter().enumerate() {
         let num = idx + 1;
         let manifest_id = format!("ch-{num:03}");
-        let href = format!("text/ch-{num:03}.xhtml");
+        let ch_file = format!("ch-{num:03}.xhtml");
+        let href = format!("text/{ch_file}");
         let rendered = render_chapter_internal(
             &pkg_ir,
             chapter,
@@ -89,11 +105,14 @@ pub fn pack_epub_bytes(
             opts.profile,
             "../images",
             true,
+            Some(&ch_file),
+            Some(&footnote_index),
         );
-        for pb in &rendered.page_breaks {
-            if used_page_ids.insert((href.clone(), pb.id.clone())) {
-                all_page_breaks.push((href.clone(), pb.clone()));
-            }
+        for (note_id, ref_id) in &rendered.noteref_first_ids {
+            footnote_index
+                .backlinks
+                .entry(note_id.clone())
+                .or_insert_with(|| (ch_file.clone(), ref_id.clone()));
         }
         chapters.push(PreparedChapter {
             manifest_id,
@@ -101,6 +120,36 @@ pub fn pack_epub_bytes(
             title: normalize_text_for_epub(&chapter.title),
             rendered,
         });
+    }
+
+    // Pass 2: re-render any chapter hosting a footnote/endnote referenced from another chapter
+    // so its doc-backlink points to `ch-NNN.xhtml#ref-fn-...` with guaranteed ID parity.
+    for (idx, chapter) in pkg_ir.chapters.iter().enumerate() {
+        let ch_file = format!("ch-{:03}.xhtml", idx + 1);
+        let needs_cross_backlink = chapters[idx].rendered.local_note_ids.iter().any(|nid| {
+            footnote_index
+                .backlinks
+                .get(nid)
+                .is_some_and(|(ref_ch, _)| ref_ch != &ch_file)
+        });
+        if needs_cross_backlink {
+            chapters[idx].rendered = render_chapter_internal(
+                &pkg_ir,
+                chapter,
+                RenderTarget::Epub,
+                opts.profile,
+                "../images",
+                true,
+                Some(&ch_file),
+                Some(&footnote_index),
+            );
+        }
+        let href = chapters[idx].href.clone();
+        for pb in &chapters[idx].rendered.page_breaks {
+            if used_page_ids.insert((href.clone(), pb.id.clone())) {
+                all_page_breaks.push((href.clone(), pb.clone()));
+            }
+        }
     }
 
     let cover_asset = pkg_ir
@@ -262,6 +311,45 @@ fn assert_ocf_mimetype_header(buf: &[u8]) -> Result<(), AppError> {
         ));
     }
     Ok(())
+}
+
+fn alloc_unique_id(used: &mut BTreeSet<String>, raw: &str, fallback: &str) -> String {
+    let base = sanitize_id(raw, fallback);
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{base}-{n}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn register_footnote_target(
+    block: &Block,
+    ch_file: &str,
+    used_ids: &mut BTreeSet<String>,
+    index: &mut FootnoteIndex,
+) {
+    match block {
+        Block::FootnoteDef { note_id, .. } => {
+            if !index.targets.contains_key(note_id) {
+                let dom_id = alloc_unique_id(used_ids, &format!("fn-{note_id}"), "fn-note");
+                index
+                    .targets
+                    .insert(note_id.clone(), (ch_file.to_string(), dom_id));
+            }
+        }
+        Block::Blockquote { blocks, .. } | Block::Callout { blocks, .. } => {
+            for b in blocks {
+                register_footnote_target(b, ch_file, used_ids, index);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn collect_referenced_asset_ids(ir: &BookIr) -> BTreeSet<String> {

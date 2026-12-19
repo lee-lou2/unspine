@@ -1631,6 +1631,16 @@ fn is_han_ideograph(c: char) -> bool {
 #[derive(Deserialize)]
 struct EpubCheckJson {
     checker: Option<EpubCheckChecker>,
+    #[serde(default)]
+    messages: Vec<EpubCheckMessage>,
+}
+
+#[derive(Deserialize)]
+struct EpubCheckMessage {
+    #[serde(default)]
+    severity: String,
+    #[serde(default)]
+    locations: Vec<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -1698,14 +1708,24 @@ fn parse_epubcheck_output(stdout: &[u8], ok: bool) -> EpubCheckStatus {
     if let Ok(parsed) = serde_json::from_slice::<EpubCheckJson>(stdout)
         && let Some(c) = parsed.checker
     {
-        let errors = c.n_fatal + c.n_error;
+        let mut msg_errors = 0usize;
+        let mut msg_warnings = 0usize;
+        for msg in &parsed.messages {
+            let occ = msg.locations.len().max(1);
+            if msg.severity.eq_ignore_ascii_case("ERROR")
+                || msg.severity.eq_ignore_ascii_case("FATAL")
+            {
+                msg_errors += occ;
+            } else if msg.severity.eq_ignore_ascii_case("WARNING") {
+                msg_warnings += occ;
+            }
+        }
+        let errors = msg_errors.max(c.n_fatal + c.n_error);
+        let warnings = msg_warnings.max(c.n_warning);
         if errors == 0 {
             return EpubCheckStatus::Passed;
         }
-        return EpubCheckStatus::Failed {
-            errors,
-            warnings: c.n_warning,
-        };
+        return EpubCheckStatus::Failed { errors, warnings };
     }
     if ok {
         EpubCheckStatus::Passed
@@ -1807,5 +1827,36 @@ fn hex_val(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_epubcheck_output_counts_grouped_locations() {
+        let json = br#"{
+            "checker": {"nFatal": 0, "nError": 1, "nWarning": 1},
+            "messages": [
+                {
+                    "ID": "RSC-012",
+                    "severity": "ERROR",
+                    "locations": [{"path":"a.xhtml"},{"path":"b.xhtml"},{"path":"c.xhtml"},{"path":"d.xhtml"}]
+                },
+                {
+                    "ID": "OPF-099",
+                    "severity": "WARNING",
+                    "locations": [{"path":"a.xhtml"},{"path":"b.xhtml"}]
+                }
+            ]
+        }"#;
+        assert!(matches!(
+            parse_epubcheck_output(json, false),
+            EpubCheckStatus::Failed {
+                errors: 4,
+                warnings: 2,
+            }
+        ));
     }
 }

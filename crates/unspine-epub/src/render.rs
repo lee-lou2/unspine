@@ -30,13 +30,24 @@ pub struct PageBreakAnchor {
 }
 
 /// Internal render result capturing both XHTML and extracted structural indices so
-/// `pack.rs` gets guaranteed 1:1 ID parity for `nav.xhtml` and `toc.ncx`.
+/// `pack.rs` gets guaranteed 1:1 ID parity for `nav.xhtml`, `toc.ncx`, and cross-chapter footnotes.
 pub(crate) struct RenderedChapter {
     pub xhtml: String,
     pub headings: Vec<TocHeading>,
     pub page_breaks: Vec<PageBreakAnchor>,
     pub has_svg: bool,
     pub has_mathml: bool,
+    pub noteref_first_ids: HashMap<String, String>,
+    pub local_note_ids: HashSet<String>,
+}
+
+/// Cross-chapter footnote lookup table:
+/// - `targets`: maps `note_id` -> `(chapter_filename /* e.g. "ch-002.xhtml" */, dom_id)`.
+/// - `backlinks`: maps `note_id` -> `(ref_chapter_filename, ref_dom_id)` for first resolved `NoteRef`.
+#[derive(Debug, Default)]
+pub(crate) struct FootnoteIndex {
+    pub targets: HashMap<String, (String, String)>,
+    pub backlinks: HashMap<String, (String, String)>,
 }
 
 struct RenderCtx<'a> {
@@ -45,11 +56,14 @@ struct RenderCtx<'a> {
     profile: ReaderProfile,
     asset_url_prefix: &'a str,
     emit_ruby_rb: bool,
+    current_chapter_file: Option<&'a str>,
+    footnote_index: Option<&'a FootnoteIndex>,
     used_ids: HashSet<String>,
     /// Maps normalized `note_id` -> emitted backlink `ref-*` element ID (first occurrence).
     noteref_first_ids: HashMap<String, String>,
     /// Maps normalized `note_id` -> emitted `<aside id="...">` DOM ID.
     note_dom_ids: HashMap<String, String>,
+    /// Maps `(chapter_file, dom_id)` presence cache when resolving explicit `#frag` / `ch-NNN.xhtml#frag` hrefs.
     deferred_footnotes: Vec<Block>,
     headings: Vec<TocHeading>,
     page_breaks: Vec<PageBreakAnchor>,
@@ -70,6 +84,8 @@ impl<'a> RenderCtx<'a> {
             profile,
             asset_url_prefix,
             emit_ruby_rb: true,
+            current_chapter_file: None,
+            footnote_index: None,
             used_ids: HashSet::new(),
             noteref_first_ids: HashMap::new(),
             note_dom_ids: HashMap::new(),
@@ -137,7 +153,17 @@ pub fn render_chapter_xhtml(
     profile: ReaderProfile,
     asset_url_prefix: &str,
 ) -> String {
-    render_chapter_internal(ir, chapter, target, profile, asset_url_prefix, true).xhtml
+    render_chapter_internal(
+        ir,
+        chapter,
+        target,
+        profile,
+        asset_url_prefix,
+        true,
+        None,
+        None,
+    )
+    .xhtml
 }
 
 /// Render a slice of blocks as an XHTML fragment (used for live streaming page preview).
@@ -160,6 +186,7 @@ pub fn render_blocks_fragment(
     body
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_chapter_internal(
     ir: &BookIr,
     chapter: &Chapter,
@@ -167,9 +194,13 @@ pub(crate) fn render_chapter_internal(
     profile: ReaderProfile,
     asset_url_prefix: &str,
     emit_ruby_rb: bool,
+    current_chapter_file: Option<&str>,
+    footnote_index: Option<&FootnoteIndex>,
 ) -> RenderedChapter {
     let mut ctx = RenderCtx::new(ir, target, profile, asset_url_prefix);
     ctx.emit_ruby_rb = emit_ruby_rb;
+    ctx.current_chapter_file = current_chapter_file;
+    ctx.footnote_index = footnote_index;
 
     let lang = chapter
         .language
@@ -258,12 +289,15 @@ pub(crate) fn render_chapter_internal(
         title_esc = escape_xml_text(&title_clean),
     );
 
+    let local_note_ids: HashSet<String> = ctx.note_dom_ids.keys().cloned().collect();
     RenderedChapter {
         xhtml,
         headings: ctx.headings,
         page_breaks: ctx.page_breaks,
         has_svg: ctx.has_svg,
         has_mathml: ctx.has_mathml,
+        noteref_first_ids: ctx.noteref_first_ids,
+        local_note_ids,
     }
 }
 
@@ -804,6 +838,25 @@ fn render_footnotes_section(ctx: &mut RenderCtx<'_>, notes: &[Block], out: &mut 
                         clean_label.trim()
                     }),
                 ));
+            } else if let Some((ref_ch, ref_id)) = ctx
+                .footnote_index
+                .and_then(|idx| idx.backlinks.get(note_id))
+            {
+                let back_href = if Some(ref_ch.as_str()) == ctx.current_chapter_file {
+                    format!("#{ref_id}")
+                } else {
+                    format!("{ref_ch}#{ref_id}")
+                };
+                out.push_str(&format!(
+                    "<a href=\"{}\" role=\"doc-backlink\" aria-label=\"{}\">{}</a> ",
+                    escape_xml_attr(&back_href),
+                    escape_xml_attr(&aria),
+                    escape_xml_text(if clean_label.trim().is_empty() {
+                        "↩"
+                    } else {
+                        clean_label.trim()
+                    }),
+                ));
             } else if !clean_label.trim().is_empty() {
                 out.push_str(&format!(
                     "<span>{}</span> ",
@@ -848,8 +901,94 @@ fn emit_page_break(
     ));
 }
 
+fn normalize_noteref_marker(s: &str) -> String {
+    s.trim()
+        .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '（' | '）'))
+        .trim()
+        .to_string()
+}
+
+fn resolve_noteref_href(
+    ctx: &mut RenderCtx<'_>,
+    note_id: &str,
+    target_href: Option<&str>,
+) -> Option<String> {
+    if let Some(raw_href) = target_href.map(str::trim).filter(|s| !s.is_empty()) {
+        // SEC-10 defense-in-depth: block unsafe URI schemes on NoteRef just like Link.
+        if !is_safe_href(raw_href) {
+            return None;
+        }
+        let lower = raw_href.to_ascii_lowercase();
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("mailto:")
+        {
+            return Some(raw_href.to_string());
+        }
+        if let Some(idx) = ctx.footnote_index {
+            if let Some(frag) = raw_href.strip_prefix('#') {
+                // Local fragment: resolve against book-wide index to avoid RSC-012.
+                if let Some((ch_file, dom_id)) = idx.targets.get(note_id) {
+                    return Some(if Some(ch_file.as_str()) == ctx.current_chapter_file {
+                        format!("#{dom_id}")
+                    } else {
+                        format!("{ch_file}#{dom_id}")
+                    });
+                }
+                if let Some((ch_file, dom_id)) = idx.targets.values().find(|(_, d)| d == frag) {
+                    return Some(if Some(ch_file.as_str()) == ctx.current_chapter_file {
+                        format!("#{dom_id}")
+                    } else {
+                        format!("{ch_file}#{dom_id}")
+                    });
+                }
+                return None;
+            }
+            if let Some((file_part, frag)) = raw_href.split_once('#') {
+                let target_file = file_part.rsplit('/').next().unwrap_or(file_part);
+                if idx
+                    .targets
+                    .values()
+                    .any(|(f, d)| f == target_file && d == frag)
+                {
+                    return Some(raw_href.to_string());
+                }
+                return None;
+            }
+        }
+        return Some(raw_href.to_string());
+    }
+
+    if let Some(idx) = ctx.footnote_index {
+        let (ch_file, dom_id) = idx.targets.get(note_id)?;
+        return Some(if Some(ch_file.as_str()) == ctx.current_chapter_file {
+            format!("#{dom_id}")
+        } else {
+            format!("{ch_file}#{dom_id}")
+        });
+    }
+
+    let dom_id = ctx.note_dom_id(note_id);
+    Some(format!("#{dom_id}"))
+}
+
 fn render_inlines(ctx: &mut RenderCtx<'_>, inlines: &[Inline], out: &mut String) {
-    for inline in inlines {
+    let mut i = 0usize;
+    while i < inlines.len() {
+        let inline = &inlines[i];
+        // Deduplicate adjacent `<sup>1</sup>` immediately preceding `<a class="noteref">1</a>` (or `1)`).
+        if let Inline::Sup { children } = inline
+            && let Some(Inline::NoteRef { label, .. }) = inlines.get(i + 1)
+        {
+            let sup_txt = children.iter().map(Inline::plain_text).collect::<String>();
+            let sup_norm = normalize_noteref_marker(&sup_txt);
+            let lbl_norm = normalize_noteref_marker(label);
+            if !sup_norm.is_empty() && sup_norm == lbl_norm {
+                i += 1;
+                continue;
+            }
+        }
+        i += 1;
         match inline {
             Inline::Text { text } => {
                 out.push_str(&escape_xml_text(&normalize_text_for_epub(text)));
@@ -941,20 +1080,22 @@ fn render_inlines(ctx: &mut RenderCtx<'_>, inlines: &[Inline], out: &mut String)
                 label,
                 target_href,
             } => {
+                let clean_label = escape_xml_text(&normalize_text_for_epub(label));
+                let Some(resolved_href) =
+                    resolve_noteref_href(ctx, note_id, target_href.as_deref())
+                else {
+                    out.push_str(&format!(
+                        "<sup class=\"noteref-unresolved\">{clean_label}</sup>"
+                    ));
+                    continue;
+                };
                 let ref_id = ctx.alloc_id(&format!("ref-fn-{note_id}"), "ref-fn");
                 ctx.noteref_first_ids
                     .entry(note_id.clone())
                     .or_insert_with(|| ref_id.clone());
-                let href = match target_href.as_deref().filter(|s| !s.trim().is_empty()) {
-                    Some(h) => escape_xml_attr(h),
-                    None => {
-                        let dom_id = ctx.note_dom_id(note_id);
-                        format!("#{dom_id}")
-                    }
-                };
                 out.push_str(&format!(
-                    "<a id=\"{ref_id}\" class=\"noteref\" epub:type=\"noteref\" role=\"doc-noteref\" href=\"{href}\">{}</a>",
-                    escape_xml_text(&normalize_text_for_epub(label))
+                    "<a id=\"{ref_id}\" class=\"noteref\" epub:type=\"noteref\" role=\"doc-noteref\" href=\"{}\">{clean_label}</a>",
+                    escape_xml_attr(&resolved_href),
                 ));
             }
             Inline::Link { text, href } => {
@@ -1019,18 +1160,99 @@ fn render_inlines(ctx: &mut RenderCtx<'_>, inlines: &[Inline], out: &mut String)
     }
 }
 
-/// Normalize text to Unicode NFC while stripping illegal XML 1.0 control characters.
-/// Preserves IVS (`U+E0100..=U+E01EF`), SVS (`U+FE00..=U+FE0F`), and non-composable Old Hangul.
+fn is_xml10_valid_char(c: char) -> bool {
+    let code = c as u32;
+    matches!(c, '\t' | '\n' | '\r')
+        || (0x20..=0xD7FF).contains(&code)
+        || (0xE000..=0xFFFD).contains(&code)
+        || (0x10000..=0x10FFFF).contains(&code)
+}
+
+fn is_jis_protected_compat(cp: u32) -> bool {
+    (0xFA0E..=0xFA2D).contains(&cp) || (0xFA6B..=0xFA6D).contains(&cp)
+}
+
+fn is_variation_selector(cp: u32) -> bool {
+    (0xFE00..=0xFE0F).contains(&cp) || (0xE0100..=0xE01EF).contains(&cp)
+}
+
+fn is_hangul_jamo_cluster_char(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x1100..=0x11FF | 0x302E..=0x302F | 0xA960..=0xA97C | 0xD7B0..=0xD7FB
+    )
+}
+
+fn is_archaic_hangul_jamo(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x1113..=0x1160
+            | 0x1176..=0x11A7
+            | 0x11C3..=0x11FF
+            | 0x302E..=0x302F
+            | 0xA960..=0xA97C
+            | 0xD7B0..=0xD7FB
+    )
+}
+
+/// Segment-aware Unicode NFC normalization while stripping illegal XML 1.0 control characters.
+/// Preserves verbatim:
+/// - JIS-protected CJK Compatibility Ideographs (`U+FA0E..=U+FA2D`, `U+FA6B..=U+FA6D`)
+/// - Old Hangul Jamo clusters containing archaic Jamo outside modern `L`/`V`/`T` blocks
+/// - Variation selectors (`U+FE00..=U+FE0F`, `U+E0100..=U+E01EF`) and their preceding base char
 pub fn normalize_text_for_epub(s: &str) -> String {
-    s.nfc()
-        .filter(|&c| {
-            let code = c as u32;
-            matches!(c, '\t' | '\n' | '\r')
-                || (0x20..=0xD7FF).contains(&code)
-                || (0xE000..=0xFFFD).contains(&code)
-                || (0x10000..=0x10FFFF).contains(&code)
-        })
-        .collect()
+    let chars: Vec<char> = s.chars().filter(|&c| is_xml10_valid_char(c)).collect();
+    let mut out = String::with_capacity(s.len());
+    let mut seg = String::new();
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        let cp = ch as u32;
+        let followed_by_vs = chars
+            .get(i + 1)
+            .is_some_and(|n| is_variation_selector(*n as u32));
+
+        if is_jis_protected_compat(cp) || is_variation_selector(cp) || followed_by_vs {
+            if !seg.is_empty() {
+                out.extend(seg.nfc());
+                seg.clear();
+            }
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+
+        if is_hangul_jamo_cluster_char(cp) {
+            if !seg.is_empty() {
+                out.extend(seg.nfc());
+                seg.clear();
+            }
+            let start = i;
+            let mut has_archaic = false;
+            while i < chars.len() && is_hangul_jamo_cluster_char(chars[i] as u32) {
+                if is_archaic_hangul_jamo(chars[i] as u32) {
+                    has_archaic = true;
+                }
+                i += 1;
+            }
+            if has_archaic {
+                out.extend(&chars[start..i]);
+            } else {
+                let cluster: String = chars[start..i].iter().collect();
+                out.extend(cluster.nfc());
+            }
+            continue;
+        }
+
+        seg.push(ch);
+        i += 1;
+    }
+
+    if !seg.is_empty() {
+        out.extend(seg.nfc());
+    }
+    out
 }
 
 /// Escape text node content using ONLY XML predefined entities (zero HTML named entities).
@@ -1084,11 +1306,12 @@ pub fn sanitize_id(raw: &str, fallback: &str) -> String {
     }
 }
 
-/// Strip leading `"page"`, `"pg."`, `"p."` labels so `aria-label` contains only the bare folio.
+/// Strip leading `"page"`, `"pg."`, `"p."` labels and trailing `"/ N"` page totals
+/// so `aria-label` contains only the bare folio.
 pub(crate) fn strip_page_prefix(label: &str, original_page: u32) -> String {
     let t = label.trim();
     let lower = t.to_ascii_lowercase();
-    let stripped = if lower.starts_with("page") {
+    let no_prefix = if lower.starts_with("page") {
         t[4..].trim_start_matches(|c: char| c.is_whitespace() || c == '.' || c == ':')
     } else if lower.starts_with("pg") {
         t[2..].trim_start_matches(|c: char| c.is_whitespace() || c == '.' || c == ':')
@@ -1100,6 +1323,16 @@ pub(crate) fn strip_page_prefix(label: &str, original_page: u32) -> String {
         t[1..].trim_start()
     } else {
         t
+    };
+    let stripped = match no_prefix.rsplit_once('/') {
+        Some((lhs, rhs))
+            if !rhs.trim().is_empty()
+                && rhs.trim().chars().all(|c| c.is_ascii_digit())
+                && !lhs.trim().is_empty() =>
+        {
+            lhs.trim()
+        }
+        _ => no_prefix.trim(),
     };
     if stripped.is_empty() {
         original_page.to_string()

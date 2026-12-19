@@ -3,8 +3,8 @@
 use std::collections::BTreeSet;
 
 use unspine_core::{
-    Block, BookIr, DegradedPage, EpubCheckStatus, Inline, PageVerifySummary, TierCostBreakdown,
-    VerifyReport,
+    Block, BookIr, DegradedPage, EpubCheckStatus, Inline, PageVerifySummary, TableRenderMode,
+    TierCostBreakdown, VerifyReport,
 };
 
 use crate::tier0::{
@@ -289,10 +289,13 @@ fn collect_assets_in_block(block: &Block, out: &mut BTreeSet<String>) {
             caption,
             headers,
             rows,
+            render_mode,
             fallback_asset_id,
             ..
         } => {
-            if let Some(id) = fallback_asset_id {
+            if *render_mode == TableRenderMode::ImageWithAccessibleFallback
+                && let Some(id) = fallback_asset_id
+            {
                 out.insert(id.clone());
             }
             if let Some(cap) = caption {

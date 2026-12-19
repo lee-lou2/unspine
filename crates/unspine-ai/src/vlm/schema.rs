@@ -55,12 +55,12 @@ SCHEMA `PageTranscriptionV1`:
   - `{"type":"figure","slot":"fig_1","placeholder":"{{FIGURE:fig_1}}","alt":"concise visual description","caption":[...runs],"status":"keep"|"discard","discard_reason":null|"decorative_rule"|"logo"|"text_only_misboxed"|"duplicate_crop"}`
   - `{"type":"equation","slot":"eq_1","label":"(3.1)","latex":"\\frac{1}{N}\\sum_{i=1}^{N} x_i"}`
   - `{"type":"callout","callout_kind":"note"|"tip"|"warning"|"sidebar"|"pull_quote","title":"...","blocks":[...blocks]}`
-  - `{"type":"footnote","id":"fn_1","label":"1)","note_kind":"footnote"|"endnote"|"marginalia","content":[...runs]}`
+  - `{"type":"footnote","id":"fn_1","label":"1","note_kind":"footnote"|"endnote"|"marginalia","content":[...runs]}`
 - Inline `runs` elements: either a plain JSON string `"text"`, OR one typed object:
   - `{"b":"text"}`, `{"i":"text"}`, `{"u":"text"}`, `{"s":"text"}`, `{"code":"tok"}`, `{"sup":"2"}`, `{"sub":"i"}`
   - `{"ruby":"東京","rt":"とうきょう"}` or `{"ruby":[{"base":"漢","rt":"かん"},{"base":"字","rt":"じ"}]}`
   - `{"tcy":"24"}`, `{"em_dot":"강조"}`
-  - `{"ref":"fn_1","label":"1)"}`, `{"link":"label","href":"https://..."}`
+  - `{"ref":"fn_1","label":"1"}`, `{"link":"label","href":"https://..."}`
   - `{"math":"x^2+y^2","slot":"eq_i1"}`, `{"fig":"fig_3","alt":"icon"}`
 - Top-level flags:
   - `slot_accounting`: `[{"slot":"fig_1","action":"placed","reason":null}]`
@@ -73,7 +73,7 @@ SCHEMA `PageTranscriptionV1`:
 JSON ESCAPING: Escape every LaTeX backslash as `\\` inside JSON strings (`"\\frac{a}{b}"`). Never truncate; output complete valid JSON.
 
 EXAMPLE 1 (Korean/Japanese mixed page with ruby, footnote, figure slot, dropped header):
-{"schema_version":"1.0","blocks":[{"type":"heading","level":2,"content":["1.2 ",{"b":"시각 기반"}," 구조 복원"]},{"type":"paragraph","content":["문헌 예시는 ",{"ruby":[{"base":"漢","rt":"かん"},{"base":"字","rt":"じ"}]},"와 ",{"em_dot":"핵심"}," 용어를 유지한다.",{"ref":"fn_1","label":"1)"}," 기호는 ",{"fig":"fig_2","alt":"화살표 아이콘"},"로 표시한다."]},{"type":"figure","slot":"fig_1","placeholder":"{{FIGURE:fig_1}}","alt":"Flow diagram of routing stages","caption":["그림 1.1 처리 흐름도"],"status":"keep","discard_reason":null},{"type":"footnote","id":"fn_1","label":"1)","note_kind":"footnote","content":["원문 각주 설명."]}],"slot_accounting":[{"slot":"fig_1","action":"placed","reason":null},{"slot":"fig_2","action":"placed_inline","reason":null}],"dropped_elements":[{"kind":"running_header","text_preview":"제1장 서론","reason":"repeating header"},{"kind":"page_number","text_preview":"12","reason":"folio"}],"anchor_discrepancies":[],"uncertainty_flags":[],"continues_prev_page":false,"continues_next_page":true,"is_chapter_break":false,"chapter_title":null,"printed_folio":"12"}
+{"schema_version":"1.0","blocks":[{"type":"heading","level":2,"content":["1.2 ",{"b":"시각 기반"}," 구조 복원"]},{"type":"paragraph","content":["문헌 예시는 ",{"ruby":[{"base":"漢","rt":"かん"},{"base":"字","rt":"じ"}]},"와 ",{"em_dot":"핵심"}," 용어를 유지한다.",{"ref":"fn_1","label":"1"}," 기호는 ",{"fig":"fig_2","alt":"화살표 아이콘"},"로 표시한다."]},{"type":"figure","slot":"fig_1","placeholder":"{{FIGURE:fig_1}}","alt":"Flow diagram of routing stages","caption":["그림 1.1 처리 흐름도"],"status":"keep","discard_reason":null},{"type":"footnote","id":"fn_1","label":"1","note_kind":"footnote","content":["원문 각주 설명."]}],"slot_accounting":[{"slot":"fig_1","action":"placed","reason":null},{"slot":"fig_2","action":"placed_inline","reason":null}],"dropped_elements":[{"kind":"running_header","text_preview":"제1장 서론","reason":"repeating header"},{"kind":"page_number","text_preview":"12","reason":"folio"}],"anchor_discrepancies":[],"uncertainty_flags":[],"continues_prev_page":false,"continues_next_page":true,"is_chapter_break":false,"chapter_title":null,"printed_folio":"12"}
 
 EXAMPLE 2 (English academic table + equation + discarded decorative rule):
 {"schema_version":"1.0","blocks":[{"type":"table","slot":"tbl_1","caption":["Table 2. Latency comparison."],"headers":[{"cells":[{"content":["Path"],"colspan":1,"rowspan":1,"is_header":true},{"content":["Note"],"colspan":1,"rowspan":1,"is_header":true}]}],"rows":[{"cells":[{"content":["A"],"colspan":1,"rowspan":1,"is_header":false},{"content":[{"math":"O(n)"}],"colspan":1,"rowspan":1,"is_header":false}]}],"render_hint":"html"},{"type":"equation","slot":"eq_1","label":"(2.1)","latex":"\\frac{1}{N}\\sum_{i=1}^{N} x_i"}],"slot_accounting":[{"slot":"tbl_1","action":"placed","reason":null},{"slot":"eq_1","action":"placed","reason":null},{"slot":"fig_9","action":"discarded","reason":"decorative_rule"}],"dropped_elements":[{"kind":"page_number","text_preview":"45","reason":"footer folio"}],"anchor_discrepancies":[{"native_excerpt":"1,020","visual_excerpt":"1,080","note":"OCR digit fix"}],"uncertainty_flags":[],"continues_prev_page":true,"continues_next_page":false,"is_chapter_break":false,"chapter_title":null,"printed_folio":"45"}"#
@@ -753,6 +753,29 @@ pub fn lower_to_page_draft_with_origin(
     expected_slots: &[RegionBox],
     asset_map: &HashMap<String, String>,
 ) -> Result<PageDraft, AppError> {
+    lower_to_page_draft_with_origin_and_dir(
+        tx,
+        page_num,
+        route,
+        anchor_trust,
+        origin,
+        WritingDirection::default(),
+        expected_slots,
+        asset_map,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn lower_to_page_draft_with_origin_and_dir(
+    tx: PageTranscriptionV1,
+    page_num: u32,
+    route: PageRoute,
+    anchor_trust: AnchorTrust,
+    origin: OriginTier,
+    plan_writing_dir: WritingDirection,
+    expected_slots: &[RegionBox],
+    asset_map: &HashMap<String, String>,
+) -> Result<PageDraft, AppError> {
     let mut ctx = LowerCtx {
         page_num,
         origin,
@@ -847,7 +870,7 @@ pub fn lower_to_page_draft_with_origin(
         anchor_trust,
         verify_state,
         human_locked: false,
-        writing_direction: tx.writing_direction.unwrap_or_default(),
+        writing_direction: tx.writing_direction.unwrap_or(plan_writing_dir),
         printed_folio: tx.printed_folio,
         is_chapter_break: tx.is_chapter_break,
         continues_prev_page: tx.continues_prev_page,

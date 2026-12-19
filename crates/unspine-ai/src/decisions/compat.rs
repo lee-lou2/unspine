@@ -321,6 +321,10 @@ impl DecisionsProvider for OpenAiCompatDecisionsProvider {
         &self.model
     }
 
+    fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
     fn capabilities(&self) -> ProviderCapabilities {
         compat_capabilities()
     }

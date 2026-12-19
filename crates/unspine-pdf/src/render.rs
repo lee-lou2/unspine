@@ -1,8 +1,12 @@
 //! PDF raster rendering (`pdftoppm` subprocess with pluggable trait).
 
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
@@ -18,6 +22,132 @@ pub const DEFAULT_MAX_API_IMAGE_BYTES: usize = 3_000_000;
 
 /// Hard pixel ceiling (100 MP) guarding against decompression/blueprint OOM bombs.
 const MAX_RENDER_PIXELS: u64 = 100_000_000;
+
+/// Subprocess safety limits shared across `render.rs` and `inspect.rs`.
+pub(crate) const PDF_TOOL_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const PDFTOPPM_TIMEOUT: Duration = Duration::from_secs(25);
+pub(crate) const MAX_SUBPROCESS_STDOUT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_SUBPROCESS_STDERR_BYTES: usize = 1024 * 1024;
+
+/// Execute a subprocess with concurrent bounded stdout/stderr draining and a hard wall timeout.
+/// Kills and reaps the child immediately on timeout or stdout overflow.
+pub(crate) fn run_command_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+    label: &str,
+) -> Result<Output, AppError> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| AppError::InvalidPdf(format!("failed to invoke {label}: {e}")))?;
+
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| AppError::InvalidPdf(format!("failed to capture stdout for {label}")))?;
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| AppError::InvalidPdf(format!("failed to capture stderr for {label}")))?;
+
+    let stdout_overflow = Arc::new(AtomicBool::new(false));
+    let overflow_flag = Arc::clone(&stdout_overflow);
+    let stdout_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            match stdout_pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf.len().saturating_add(n) > max_stdout_bytes {
+                        overflow_flag.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        buf
+    });
+
+    let stderr_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 16 * 1024];
+        loop {
+            match stderr_pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf.len() < MAX_SUBPROCESS_STDERR_BYTES {
+                        let keep = n.min(MAX_SUBPROCESS_STDERR_BYTES - buf.len());
+                        buf.extend_from_slice(&chunk[..keep]);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        buf
+    });
+
+    let start = Instant::now();
+    let status: ExitStatus = loop {
+        if stdout_overflow.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
+            return Err(AppError::InvalidPdf(format!(
+                "{label} stdout exceeded {max_stdout_bytes} byte limit"
+            )));
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(AppError::InvalidPdf(format!(
+                        "{label} timed out after {}s",
+                        timeout.as_secs()
+                    )));
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(AppError::InvalidPdf(format!(
+                    "failed waiting on {label}: {e}"
+                )));
+            }
+        }
+    };
+
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    if stdout_overflow.load(Ordering::Relaxed) {
+        return Err(AppError::InvalidPdf(format!(
+            "{label} stdout exceeded {max_stdout_bytes} byte limit"
+        )));
+    }
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+pub(crate) fn is_subprocess_limit_error(err: &AppError) -> bool {
+    let msg = err.to_string();
+    msg.contains("timed out after") || msg.contains("stdout exceeded")
+}
 
 /// Availability status for Poppler CLI tools (for `unspine doctor`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,51 +288,99 @@ impl PopplerRenderer {
 
         let dir = TempDir::new()?;
         let out_prefix = dir.path().join("page");
-        let status = Command::new(&self.pdftoppm_bin)
-            .args([
-                "-cropbox",
-                "-png",
-                "-singlefile",
-                "-f",
-                &page_num.to_string(),
-                "-l",
-                &page_num.to_string(),
-                "-scale-to-x",
-                &target_w.to_string(),
-                "-scale-to-y",
-                &target_h.to_string(),
-            ])
-            .arg(pdf_path)
-            .arg(&out_prefix)
-            .output()
-            .map_err(|e| AppError::InvalidPdf(format!("failed to invoke pdftoppm: {e}")))?;
-
-        if !status.status.success() {
-            let stderr = String::from_utf8_lossy(&status.stderr);
-            return Err(AppError::InvalidPdf(format!(
-                "pdftoppm failed on page {page_num}: {}",
-                stderr.trim()
-            )));
-        }
+        let mut cmd = Command::new(&self.pdftoppm_bin);
+        cmd.args([
+            "-cropbox",
+            "-png",
+            "-singlefile",
+            "-f",
+            &page_num.to_string(),
+            "-l",
+            &page_num.to_string(),
+            "-scale-to-x",
+            &target_w.to_string(),
+            "-scale-to-y",
+            &target_h.to_string(),
+        ])
+        .arg(pdf_path)
+        .arg(&out_prefix);
+        let status = run_command_with_timeout(
+            &mut cmd,
+            PDFTOPPM_TIMEOUT,
+            MAX_SUBPROCESS_STDOUT_BYTES,
+            "pdftoppm",
+        )?;
 
         let png_path = dir.path().join("page.png");
+        if !status.status.success() {
+            let primary_stderr = String::from_utf8_lossy(&status.stderr).trim().to_string();
+            // Retry once with `-r 150` (no `-scale-to-*`) for malformed JP2/JPX streams
+            // that succeed in Poppler's native DPI render path (e.g. pdfjs_0151_bug_jpx).
+            let fallback_prefix = dir.path().join("page_fallback");
+            let mut fb_cmd = Command::new(&self.pdftoppm_bin);
+            fb_cmd
+                .args([
+                    "-cropbox",
+                    "-png",
+                    "-singlefile",
+                    "-r",
+                    "150",
+                    "-f",
+                    &page_num.to_string(),
+                    "-l",
+                    &page_num.to_string(),
+                ])
+                .arg(pdf_path)
+                .arg(&fallback_prefix);
+            let fb_out = run_command_with_timeout(
+                &mut fb_cmd,
+                PDFTOPPM_TIMEOUT,
+                MAX_SUBPROCESS_STDOUT_BYTES,
+                "pdftoppm",
+            )?;
+            if !fb_out.status.success() {
+                let fb_stderr = String::from_utf8_lossy(&fb_out.stderr);
+                return Err(AppError::InvalidPdf(format!(
+                    "pdftoppm failed on page {page_num}: {primary_stderr} (fallback -r 150: {})",
+                    fb_stderr.trim()
+                )));
+            }
+            let fb_png = dir.path().join("page_fallback.png");
+            let img = image::open(&fb_png)
+                .map_err(|e| AppError::InvalidPdf(format!("failed to decode fallback PNG: {e}")))?;
+            if (img.width() as u64).saturating_mul(img.height() as u64) > MAX_RENDER_PIXELS {
+                return Err(AppError::InvalidPdf(format!(
+                    "fallback rendered image exceeds {MAX_RENDER_PIXELS} pixels on page {page_num}"
+                )));
+            }
+            return Ok(if img.width() != target_w || img.height() != target_h {
+                img.resize_exact(target_w, target_h, FilterType::Triangle)
+            } else {
+                img
+            });
+        }
+
         let img = image::open(&png_path)
             .map_err(|e| AppError::InvalidPdf(format!("failed to decode rendered PNG: {e}")))?;
         Ok(img)
     }
 
     fn query_page_dims_pt(&self, pdf_path: &Path, page_num: u32) -> Result<(f32, f32), AppError> {
-        let out = Command::new(&self.pdfinfo_bin)
-            .args([
-                "-f",
-                &page_num.to_string(),
-                "-l",
-                &page_num.to_string(),
-                "-box",
-            ])
-            .arg(pdf_path)
-            .output()
-            .map_err(|e| AppError::InvalidPdf(format!("failed to invoke pdfinfo: {e}")))?;
+        let mut cmd = Command::new(&self.pdfinfo_bin);
+        cmd.args([
+            "-f",
+            &page_num.to_string(),
+            "-l",
+            &page_num.to_string(),
+            "-box",
+        ])
+        .arg(pdf_path);
+        let out = run_command_with_timeout(
+            &mut cmd,
+            PDF_TOOL_TIMEOUT,
+            MAX_SUBPROCESS_STDOUT_BYTES,
+            "pdfinfo",
+        )?;
 
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -263,30 +441,34 @@ impl PdfRenderer for PopplerRenderer {
 
         let dir = TempDir::new()?;
         let out_prefix = dir.path().join("region");
-        let output = Command::new(&self.pdftoppm_bin)
-            .args([
-                "-cropbox",
-                "-png",
-                "-singlefile",
-                "-r",
-                &format!("{eff_dpi:.2}"),
-                "-f",
-                &page_num.to_string(),
-                "-l",
-                &page_num.to_string(),
-                "-x",
-                &x.to_string(),
-                "-y",
-                &y.to_string(),
-                "-W",
-                &rw.to_string(),
-                "-H",
-                &rh.to_string(),
-            ])
-            .arg(pdf_path)
-            .arg(&out_prefix)
-            .output()
-            .map_err(|e| AppError::InvalidPdf(format!("failed to invoke pdftoppm region: {e}")))?;
+        let mut cmd = Command::new(&self.pdftoppm_bin);
+        cmd.args([
+            "-cropbox",
+            "-png",
+            "-singlefile",
+            "-r",
+            &format!("{eff_dpi:.2}"),
+            "-f",
+            &page_num.to_string(),
+            "-l",
+            &page_num.to_string(),
+            "-x",
+            &x.to_string(),
+            "-y",
+            &y.to_string(),
+            "-W",
+            &rw.to_string(),
+            "-H",
+            &rh.to_string(),
+        ])
+        .arg(pdf_path)
+        .arg(&out_prefix);
+        let output = run_command_with_timeout(
+            &mut cmd,
+            PDFTOPPM_TIMEOUT,
+            MAX_SUBPROCESS_STDOUT_BYTES,
+            "pdftoppm region",
+        )?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -341,7 +523,10 @@ fn find_in_path(bin: &str) -> Option<PathBuf> {
 }
 
 fn probe_poppler_version(bin: &Path) -> Option<String> {
-    let out = Command::new(bin).arg("-v").output().ok()?;
+    let mut cmd = Command::new(bin);
+    cmd.arg("-v");
+    let out = run_command_with_timeout(&mut cmd, Duration::from_secs(5), 64 * 1024, "pdftoppm -v")
+        .ok()?;
     let text = format!(
         "{}\n{}",
         String::from_utf8_lossy(&out.stderr),

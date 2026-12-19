@@ -16,8 +16,8 @@ pub use recovery::{
 pub use schema::{
     PageTranscriptionV1, VlmAnchorDiscrepancy, VlmBlock, VlmDroppedElement, VlmInline,
     VlmInlinePayload, VlmListItem, VlmRubySeg, VlmSlotAccounting, VlmTableCell, VlmTableRow,
-    lower_to_page_draft, lower_to_page_draft_with_origin, parse_transcription_json,
-    stitch_tile_transcriptions, system_prompt_v1,
+    lower_to_page_draft, lower_to_page_draft_with_origin, lower_to_page_draft_with_origin_and_dir,
+    parse_transcription_json, stitch_tile_transcriptions, system_prompt_v1,
 };
 pub use som::{
     DEFAULT_VLM_MAX_LONG_EDGE, MAX_VLM_JPEG_BYTES, draw_som_overlay, encode_clean_page_jpeg,
@@ -602,5 +602,29 @@ mod tests {
         .err()
         .expect("401 must propagate immediately");
         assert!(matches!(err, AppError::NonRetryable { status: 401, .. }));
+    }
+
+    #[test]
+    fn lower_preserves_plan_vertical_rl_and_prompt_avoids_1_paren_bias() {
+        let prompt = system_prompt_v1();
+        assert!(
+            !prompt.contains(r#""label":"1)""#),
+            "system prompt must not bias footnote labels toward 1)"
+        );
+
+        let raw = r#"{"blocks":[{"type":"paragraph","content":["縦書き本文"]}]}"#;
+        let tx = parse_transcription_json(raw).expect("parse");
+        let draft = lower_to_page_draft_with_origin_and_dir(
+            tx,
+            1,
+            PageRoute::VlmImageOnly,
+            AnchorTrust::None,
+            unspine_core::OriginTier::VlmPrimary,
+            WritingDirection::VerticalRl,
+            &[],
+            &HashMap::new(),
+        )
+        .expect("lower");
+        assert_eq!(draft.writing_direction, WritingDirection::VerticalRl);
     }
 }

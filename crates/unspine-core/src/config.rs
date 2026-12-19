@@ -32,7 +32,9 @@ pub enum HitlMode {
 pub enum DecisionsProviderKind {
     #[default]
     Liquid,
+    #[serde(alias = "openai")]
     OpenAi,
+    #[serde(alias = "openai_compat")]
     OpenAiCompat,
     None,
 }
@@ -381,6 +383,11 @@ impl AppConfig {
         {
             self.vision.concurrency = n.clamp(1, 32);
         }
+        if let Ok(v) = std::env::var("UNSPINE_VISION_TIMEOUT_SECS")
+            && let Ok(n) = v.parse::<u64>()
+        {
+            self.vision.timeout_secs = n.max(1);
+        }
 
         if let Ok(v) = std::env::var("UNSPINE_DECISIONS_PROVIDER") {
             match v.trim().to_ascii_lowercase().as_str() {
@@ -425,6 +432,11 @@ impl AppConfig {
             && !v.trim().is_empty()
         {
             self.decisions.model = v;
+        }
+        if let Ok(v) = std::env::var("UNSPINE_DECISIONS_TIMEOUT_SECS")
+            && let Ok(n) = v.parse::<u64>()
+        {
+            self.decisions.timeout_secs = n.max(1);
         }
         if let Ok(v) = std::env::var("UNSPINE_PRESET") {
             match v.trim().to_ascii_lowercase().as_str() {
@@ -478,6 +490,10 @@ impl AppConfig {
             self.server.daily_budget_usd = n.max(0.0);
         }
         if let Ok(v) = std::env::var("UNSPINE_IP_MAX_JOBS_PER_DAY")
+            && let Ok(n) = v.parse::<u32>()
+        {
+            self.server.ip_max_jobs_per_day = n;
+        } else if let Ok(v) = std::env::var("UNSPINE_MAX_JOBS_PER_IP_PER_DAY")
             && let Ok(n) = v.parse::<u32>()
         {
             self.server.ip_max_jobs_per_day = n;
@@ -685,4 +701,63 @@ pub struct SafeConfigView {
     pub epub: EpubConfig,
     #[serde(default)]
     pub limits: SafeLimitsView,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decisions_provider_kind_accepts_canonical_and_alias_names() {
+        let a: DecisionsProviderKind = serde_json::from_str("\"openai\"").unwrap();
+        let b: DecisionsProviderKind = serde_json::from_str("\"open_ai\"").unwrap();
+        let c: DecisionsProviderKind = serde_json::from_str("\"openai_compat\"").unwrap();
+        let d: DecisionsProviderKind = serde_json::from_str("\"open_ai_compat\"").unwrap();
+        assert_eq!(a, DecisionsProviderKind::OpenAi);
+        assert_eq!(b, DecisionsProviderKind::OpenAi);
+        assert_eq!(c, DecisionsProviderKind::OpenAiCompat);
+        assert_eq!(d, DecisionsProviderKind::OpenAiCompat);
+    }
+
+    #[test]
+    fn apply_env_parses_timeouts_and_ip_quota_alias() {
+        // Use unique single-threaded test mutation and restore previous values cleanly.
+        let keys = [
+            "UNSPINE_VISION_TIMEOUT_SECS",
+            "UNSPINE_DECISIONS_TIMEOUT_SECS",
+            "UNSPINE_IP_MAX_JOBS_PER_DAY",
+            "UNSPINE_MAX_JOBS_PER_IP_PER_DAY",
+        ];
+        let saved: Vec<(&str, Option<String>)> =
+            keys.iter().map(|&k| (k, std::env::var(k).ok())).collect();
+
+        // SAFETY: unit test restores all mutated env vars; no concurrent test reads these keys.
+        unsafe {
+            std::env::set_var("UNSPINE_VISION_TIMEOUT_SECS", "75");
+            std::env::set_var("UNSPINE_DECISIONS_TIMEOUT_SECS", "20");
+            std::env::remove_var("UNSPINE_IP_MAX_JOBS_PER_DAY");
+            std::env::set_var("UNSPINE_MAX_JOBS_PER_IP_PER_DAY", "7");
+        }
+        let mut cfg = AppConfig::default();
+        cfg.apply_env();
+        assert_eq!(cfg.vision.timeout_secs, 75);
+        assert_eq!(cfg.decisions.timeout_secs, 20);
+        assert_eq!(cfg.server.ip_max_jobs_per_day, 7);
+
+        // Primary env var takes precedence over fallback alias.
+        unsafe {
+            std::env::set_var("UNSPINE_IP_MAX_JOBS_PER_DAY", "12");
+        }
+        cfg.apply_env();
+        assert_eq!(cfg.server.ip_max_jobs_per_day, 12);
+
+        unsafe {
+            for (k, v) in saved {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
 }

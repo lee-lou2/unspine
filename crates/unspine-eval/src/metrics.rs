@@ -19,9 +19,9 @@ static CRIT_TOK_RE: LazyLock<Regex> = LazyLock::new(|| {
         | [A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}
         | \[\d+(?:[-,]\s*\d+)*\]
         | \d{4}-\d{2}-\d{2}
-        | [$€£¥₩]\s?\d[\d,]*(?:\.\d+)?
-        | \d[\d,]*(?:\.\d+)?\s?%
-        | \d[\d,]*(?:\.\d+)?
+        | [-−]?[$€£¥₩]\s?\d[\d,]*(?:\.\d+)?
+        | [-−]?\d[\d,]*(?:\.\d+)?\s?%
+        | [-−]?\d[\d,]*(?:\.\d+)?
         ",
     )
     .expect("valid critical token regex")
@@ -268,10 +268,37 @@ fn norm_similarity(a: &str, b: &str) -> f64 {
 fn extract_critical_tokens(text: &str) -> HashMap<String, usize> {
     let mut counts = HashMap::new();
     for m in CRIT_TOK_RE.find_iter(text) {
-        let tok = m.as_str().replace(' ', "");
+        let mut raw = m.as_str();
+        // Keep leading `-`/`−` only when unary (not a range/hyphenated word like `10-20` or `v1-2`).
+        if raw.starts_with(['-', '−']) {
+            let prev = text[..m.start()].chars().next_back();
+            let is_binary_minus =
+                prev.is_some_and(|c| c.is_alphanumeric() || matches!(c, ')' | ']' | '%' | '.'));
+            if is_binary_minus {
+                raw = raw.trim_start_matches(['-', '−']);
+            }
+        }
+        let tok = raw.replace(' ', "").replace('−', "-");
         *counts.entry(tok).or_insert(0) += 1;
     }
     counts
+}
+
+fn strip_html_tags_for_tokens(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    for ch in html.chars() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                out.push(' ');
+            }
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Critical token multiset F1 (numbers, currencies, `%`, dates, URLs, emails, citations),
@@ -451,7 +478,29 @@ pub fn score_document(gt: &GroundTruthDoc, pred: &EvalDoc, epub_valid_score: f64
 
     // M1: Text fidelity (28)
     let (cer, nes_sym) = compute_cer_and_nes(&gt_canon, &pred_canon);
-    let crit_tok_f1 = compute_crit_tok_f1(&gt.critical_tokens, &gt_body_raw, &pred_body_raw, lang);
+    let gt_crit_src = if gt.tables.is_empty() {
+        gt_body_raw.clone()
+    } else {
+        let tbl_txt = gt
+            .tables
+            .iter()
+            .map(|t| strip_html_tags_for_tokens(&t.html))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("{gt_body_raw}\n{tbl_txt}")
+    };
+    let pred_crit_src = if pred.tables.is_empty() {
+        pred_body_raw.clone()
+    } else {
+        let tbl_txt = pred
+            .tables
+            .iter()
+            .map(|t| strip_html_tags_for_tokens(&t.html))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("{pred_body_raw}\n{tbl_txt}")
+    };
+    let crit_tok_f1 = compute_crit_tok_f1(&gt.critical_tokens, &gt_crit_src, &pred_crit_src, lang);
     let m1_text = (0.70 * nes_sym + 0.30 * crit_tok_f1).clamp(0.0, 1.0);
     notes.push(format!("nes_sym={nes_sym:.4}"));
     if lang == LangTag::ZhHant {
@@ -700,12 +749,18 @@ pub fn score_document(gt: &GroundTruthDoc, pred: &EvalDoc, epub_valid_score: f64
     let composite_100 = core_score_90 + 10.0 * m6_epub_valid;
 
     // Hard binary assertions
-    let noteref_bijection = if pred.footnotes.is_empty() && gt.footnotes.is_empty() {
-        true
-    } else {
+    let noteref_bijection = if gt.footnotes.is_empty() {
         pred.footnotes
             .iter()
             .all(|e| e.resolved && !e.ref_id.is_empty() && !e.target_id.is_empty())
+    } else if pred.footnotes.is_empty() {
+        false
+    } else {
+        pred.footnotes.len() >= gt.footnotes.len()
+            && pred
+                .footnotes
+                .iter()
+                .all(|e| e.resolved && !e.ref_id.is_empty() && !e.target_id.is_empty())
     };
     let binary_assertions = BinaryAssertions {
         zero_nfd_jamo: pred.raw_nfd_jamo_count == 0,

@@ -259,13 +259,31 @@ pub fn score_book_epub(
         }
     };
 
-    let book_composite_100 = (20.0 * toc_chapter_f1
-        + 20.0 * cross_page_stitch_rate
-        + 15.0 * (1.0 - hf_leak_rate).clamp(0.0, 1.0)
-        + 20.0 * sampled_text_nes
-        + 15.0 * media_score
-        + 10.0 * epub_validity_score)
-        .clamp(0.0, 100.0);
+    let mut weighted_num = 0.0_f64;
+    let mut weight_den = 0.0_f64;
+    if !truth.expected_chapters.is_empty() {
+        weighted_num += 20.0 * toc_chapter_f1;
+        weight_den += 20.0;
+    }
+    if !truth.sample_cross_page_seams.is_empty() {
+        weighted_num += 20.0 * cross_page_stitch_rate;
+        weight_den += 20.0;
+    }
+    if !truth.running_hf_patterns.is_empty() {
+        weighted_num += 15.0 * (1.0 - hf_leak_rate).clamp(0.0, 1.0);
+        weight_den += 15.0;
+    }
+    if !truth.reference_text_pages.is_empty() {
+        weighted_num += 20.0 * sampled_text_nes;
+        weight_den += 20.0;
+    }
+    if truth.min_expected_figures > 0 || truth.min_expected_tables > 0 {
+        weighted_num += 15.0 * media_score;
+        weight_den += 15.0;
+    }
+    weighted_num += 10.0 * epub_validity_score;
+    weight_den += 10.0;
+    let book_composite_100 = ((weighted_num / weight_den.max(1e-9)) * 100.0).clamp(0.0, 100.0);
 
     Ok(BookScore {
         book_id: truth.book_id.clone(),
@@ -750,12 +768,14 @@ fn format_duration_s(total_s: f64) -> String {
     }
 }
 
+fn is_unspine_tool(tool: &str) -> bool {
+    let t = tool.to_ascii_lowercase();
+    t == "unspine" || t.starts_with("unspine-") || t.starts_with("unspine_")
+}
+
 fn book_packaging_badge(tool: &str) -> &'static str {
     let t = tool.to_ascii_lowercase();
-    if t == "unspine"
-        || t.starts_with("unspine-")
-        || matches!(t.as_str(), "pdf_craft" | "pdf-craft" | "calibre")
-    {
+    if is_unspine_tool(&t) || matches!(t.as_str(), "pdf_craft" | "pdf-craft" | "calibre") {
         "`Native EPUB3`"
     } else {
         "`(+pandoc wrap)`"
@@ -938,7 +958,7 @@ pub fn generate_book_markdown_report(runs: &[BookRunLedger]) -> String {
         out.push_str("|---|---:|---:|---:|---:|---|\n");
         let u_idx = aggs
             .iter()
-            .position(|a| a.tool == "unspine" || a.tool.starts_with("unspine-"))
+            .position(|a| is_unspine_tool(&a.tool))
             .unwrap_or(0);
         for (oi, b) in aggs.iter().enumerate() {
             if oi == u_idx {
@@ -1022,9 +1042,11 @@ pub fn generate_book_markdown_report(runs: &[BookRunLedger]) -> String {
 
     out.push_str("## 3. Per-Book Detailed Results\n\n");
     out.push_str(
-        "| Tool | Book | Pages | **Book Comp/100** | TOC F1 | Stitch% | HF Leak% | Fig% | EPUBCheck | Total Time | Sec/Page | API $/Book | $/100p | NativeFast% |\n",
+        "| Tool | Book | Pages | **Book Comp/100** | TOC F1 | Stitch% | HF Leak% | NES | FN% | Fig% | EPUBCheck | Total Time | Sec/Page | API $/Book | $/100p | NativeFast% |\n",
     );
-    out.push_str("|---|---|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|\n");
+    out.push_str(
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|\n",
+    );
 
     for r in ordered {
         let pages = r.pages.max(1);
@@ -1049,13 +1071,15 @@ pub fn generate_book_markdown_report(runs: &[BookRunLedger]) -> String {
                 EpubCheckStatus::SkippedNotInstalled => "SKIP".to_string(),
             };
             out.push_str(&format!(
-                "| {label} | `{}` | {} | **{:.2}** | {:.3} | {:.1}% | {:.1}% | {:.1}% | {} | {} | {:.2}s | ${:.4} | ${:.3} | {} |\n",
+                "| {label} | `{}` | {} | **{:.2}** | {:.3} | {:.1}% | {:.1}% | {:.3} | {:.1}% | {:.1}% | {} | {} | {:.2}s | ${:.4} | ${:.3} | {} |\n",
                 r.book_id,
                 r.pages,
                 sc.book_composite_100,
                 sc.toc_chapter_f1,
                 sc.cross_page_stitch_rate * 100.0,
                 sc.hf_leak_rate * 100.0,
+                sc.sampled_text_nes,
+                sc.footnote_bijection_rate * 100.0,
                 sc.figure_preservation_rate * 100.0,
                 ec,
                 time_str,
@@ -1066,7 +1090,7 @@ pub fn generate_book_markdown_report(runs: &[BookRunLedger]) -> String {
             ));
         } else {
             out.push_str(&format!(
-                "| {label} | `{}` | {} | **0.00** | 0.000 | 0.0% | 0.0% | 0.0% | FAIL(exit {}) | {} | {:.2}s | ${:.4} | ${:.3} | {} |\n",
+                "| {label} | `{}` | {} | **0.00** | 0.000 | 0.0% | 0.0% | 0.000 | 0.0% | 0.0% | FAIL(exit {}) | {} | {:.2}s | ${:.4} | ${:.3} | {} |\n",
                 r.book_id,
                 r.pages,
                 r.exit_code,
@@ -1272,6 +1296,8 @@ mod tests {
             "TOC F1",
             "Stitch%",
             "HF Leak%",
+            "NES",
+            "FN%",
             "Fig%",
             "EPUBCheck",
             "Total Time",
@@ -1285,6 +1311,48 @@ mod tests {
         ] {
             assert!(md.contains(col), "missing `{col}` in report:\n{md}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn score_book_epub_excludes_empty_optional_truth_from_composite()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir =
+            std::env::temp_dir().join(format!("unspine_book_eval_empty_{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let epub = dir.join("sparse_book.epub");
+        write_test_book_epub(&epub)?;
+
+        // Only `expected_chapters` (weight 20) + `epubcheck` (weight 10) are active.
+        // With expected_chapters missing ("NoMatch" -> 0.0) and epubcheck Failed (tier_a_valid=false -> 0.0),
+        // composite MUST be 0.0 — NOT inflated by vacuous 1.0s on empty seams/HF/ref_pages/media!
+        let sparse_truth = BookTruthDoc {
+            book_id: "sparse_book".into(),
+            lang: LangTag::En,
+            pages: 10,
+            is_scanned: false,
+            expected_chapters: vec!["Completely Different Heading".into()],
+            running_hf_patterns: Vec::new(),
+            min_expected_figures: 0,
+            min_expected_tables: 0,
+            expected_footnotes: 0,
+            sample_cross_page_seams: Vec::new(),
+            reference_text_pages: Vec::new(),
+        };
+        let sc = score_book_epub(
+            &sparse_truth,
+            &epub,
+            EpubCheckStatus::Failed {
+                errors: 1,
+                warnings: 0,
+            },
+        )?;
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            sc.book_composite_100 < 0.01,
+            "empty optional truth arrays must not inflate composite; got {}",
+            sc.book_composite_100
+        );
         Ok(())
     }
 }

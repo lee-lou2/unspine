@@ -473,7 +473,13 @@ fn synthesize_plan(
     let writing_direction = match choice_str(answers, "writing_direction") {
         Some("vertical_rl") => WritingDirection::VerticalRl,
         Some("rtl_horizontal") => WritingDirection::RtlHorizontal,
-        Some("ltr_horizontal") => WritingDirection::LtrHorizontal,
+        Some("ltr_horizontal") => {
+            if signals.writing_direction == WritingDirection::VerticalRl {
+                WritingDirection::VerticalRl
+            } else {
+                WritingDirection::LtrHorizontal
+            }
+        }
         _ => signals.writing_direction,
     };
 
@@ -524,8 +530,13 @@ fn synthesize_plan(
         )
     });
 
-    let route = if layout_type == "blank"
-        || (signals.is_blank && h.char_count == 0 && signals.images.is_empty())
+    let has_visual_content = !signals.images.is_empty()
+        || !signals.vectors.is_empty()
+        || signals.image_coverage_pct > 0.5;
+    let is_broken_cmap = matches!(h.verdict, Some(CmapVerdict::BrokenCMap));
+    let route = if (layout_type == "blank"
+        || (signals.is_blank && h.char_count == 0 && signals.images.is_empty()))
+        && (!is_broken_cmap || (signals.is_blank && !has_visual_content))
     {
         PageRoute::SkipBlank
     } else if has_readable_text_p < 0.35
@@ -1384,5 +1395,61 @@ mod tests {
             .await
             .expect("heuristic scan plan");
         assert_eq!(hplan.route, PageRoute::VlmImageOnly);
+    }
+
+    #[test]
+    fn planner_preserves_vertical_rl_and_guards_skip_blank_on_broken_cmap() {
+        let caps = crate::decisions::liquid::liquid_capabilities();
+
+        // Low-confidence / wrong ltr_horizontal Decisions answer must not downgrade vertical-rl.
+        let mut vert = clean_signals(1);
+        vert.text_health.char_count = 80;
+        vert.writing_direction = WritingDirection::VerticalRl;
+        let mut ans_ltr = calibrated_text_only_answers();
+        ans_ltr.insert(
+            "writing_direction".into(),
+            Answer::Choice {
+                choice: "ltr_horizontal".into(),
+                probabilities: BTreeMap::from([("ltr_horizontal".into(), 0.55)]),
+                confidence: 0.55,
+            },
+        );
+        let plan_v = synthesize_plan(&vert, &ans_ltr, caps, Preset::Balanced);
+        assert_eq!(plan_v.writing_direction, WritingDirection::VerticalRl);
+        assert_eq!(plan_v.route, PageRoute::VlmImageOnly);
+
+        // BrokenCMap / Type3 page with visual ink must never route to SkipBlank.
+        let mut type3 = clean_signals(2);
+        type3.text_health.char_count = 12;
+        type3.is_blank = false;
+        type3.text_health.verdict = Some(CmapVerdict::BrokenCMap);
+        type3.vectors.push(VectorRegionHint {
+            id: "v1".into(),
+            bbox: NormBox::from([0.1, 0.9, 0.1, 0.9]),
+            op_count: 120,
+            looks_like_table_grid: false,
+            looks_like_callout: false,
+        });
+        let mut ans_blank = calibrated_text_only_answers();
+        ans_blank.insert(
+            "layout_type".into(),
+            Answer::Choice {
+                choice: "blank".into(),
+                probabilities: BTreeMap::from([("blank".into(), 0.92)]),
+                confidence: 0.92,
+            },
+        );
+        let plan_t3 = synthesize_plan(&type3, &ans_blank, caps, Preset::Balanced);
+        assert_eq!(plan_t3.route, PageRoute::VlmImageOnly);
+
+        // Genuinely blank BrokenCMap page with zero visual content may still SkipBlank.
+        let mut blank_broken = clean_signals(3);
+        blank_broken.spans.clear();
+        blank_broken.sanitized_text.clear();
+        blank_broken.text_health.char_count = 0;
+        blank_broken.is_blank = true;
+        blank_broken.text_health.verdict = Some(CmapVerdict::BrokenCMap);
+        let plan_bb = synthesize_plan(&blank_broken, &ans_blank, caps, Preset::Balanced);
+        assert_eq!(plan_bb.route, PageRoute::SkipBlank);
     }
 }

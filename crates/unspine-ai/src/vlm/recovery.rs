@@ -18,7 +18,7 @@ use unspine_core::{
 };
 
 use super::client::{VlmPageRequest, VlmProvider};
-use super::schema::{lower_to_page_draft_with_origin, stitch_tile_transcriptions};
+use super::schema::{lower_to_page_draft_with_origin_and_dir, stitch_tile_transcriptions};
 use super::som::{
     DEFAULT_VLM_MAX_LONG_EDGE, MAX_VLM_JPEG_BYTES, draw_som_overlay, encode_clean_page_jpeg,
     project_regions_to_tile, requires_slot_accounting, split_page_tiles,
@@ -110,12 +110,13 @@ pub async fn transcribe_with_recovery(
         Ok(outcome) => {
             running_spent += outcome.cost.estimated_usd;
             costs.push(outcome.cost);
-            match lower_to_page_draft_with_origin(
+            match lower_to_page_draft_with_origin_and_dir(
                 outcome.transcription,
                 input.page_num,
                 input.plan.route,
                 initial_trust,
                 OriginTier::VlmPrimary,
+                input.plan.writing_direction,
                 &input.plan.regions,
                 input.asset_map,
             ) {
@@ -182,12 +183,13 @@ pub async fn transcribe_with_recovery(
             Ok(outcome) => {
                 running_spent += outcome.cost.estimated_usd;
                 costs.push(outcome.cost);
-                match lower_to_page_draft_with_origin(
+                match lower_to_page_draft_with_origin_and_dir(
                     outcome.transcription,
                     input.page_num,
                     flipped_route,
                     AnchorTrust::None,
                     OriginTier::VlmRepaired,
+                    input.plan.writing_direction,
                     &input.plan.regions,
                     input.asset_map,
                 ) {
@@ -283,12 +285,13 @@ pub async fn transcribe_with_recovery(
                         costs.push(out_b.cost);
                         let merged =
                             stitch_tile_transcriptions(out_a.transcription, out_b.transcription);
-                        match lower_to_page_draft_with_origin(
+                        match lower_to_page_draft_with_origin_and_dir(
                             merged,
                             input.page_num,
                             PageRoute::VlmImageOnly,
                             AnchorTrust::None,
                             OriginTier::VlmRepaired,
+                            input.plan.writing_direction,
                             &input.plan.regions,
                             input.asset_map,
                         ) {
@@ -333,12 +336,13 @@ pub async fn transcribe_with_recovery(
         match sup.transcribe_page(req_sup).await {
             Ok(outcome) => {
                 costs.push(outcome.cost);
-                match lower_to_page_draft_with_origin(
+                match lower_to_page_draft_with_origin_and_dir(
                     outcome.transcription,
                     input.page_num,
                     PageRoute::VlmImageOnly,
                     AnchorTrust::None,
                     OriginTier::VlmRepaired,
+                    input.plan.writing_direction,
                     &input.plan.regions,
                     input.asset_map,
                 ) {

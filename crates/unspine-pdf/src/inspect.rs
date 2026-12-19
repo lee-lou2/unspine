@@ -7,7 +7,7 @@ use std::process::Command;
 
 use image::DynamicImage;
 use lopdf::content::Content;
-use lopdf::{Dictionary, Document, Object, ObjectId};
+use lopdf::{Dictionary, Document, LoadOptions, Object, ObjectId};
 use quick_xml::events::Event;
 use quick_xml::reader::Reader;
 use regex::Regex;
@@ -23,7 +23,16 @@ use unspine_core::{
     WritingDirection,
 };
 
+use crate::render::{
+    MAX_SUBPROCESS_STDOUT_BYTES, PDF_TOOL_TIMEOUT, is_subprocess_limit_error,
+    run_command_with_timeout,
+};
+
 const MAX_CONTENT_DECOMPRESS_BYTES: usize = 32 * 1024 * 1024;
+const MAX_DOC_CONTENT_DECOMPRESS_BYTES: usize = 64 * 1024 * 1024;
+const MAX_FORM_DECOMPRESS_BYTES: usize = 16 * 1024 * 1024;
+const MAX_OBJSTM_DECOMPRESS_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ANNOT_ARRAY_KEEP: usize = 256;
 const MAX_FORM_DEPTH: usize = 16;
 const MAX_PARENT_DEPTH: usize = 16;
 
@@ -74,6 +83,7 @@ struct StreamTextEntry {
     fill_lum: f32,
     angle_deg: f32,
     z_index: usize,
+    text_hint: String,
 }
 
 #[derive(Debug, Clone)]
@@ -116,6 +126,7 @@ struct PageGeom {
     rotation_deg: u16,
     width_pt: f32,
     height_pt: f32,
+    cropbox_clips_mediabox: bool,
 }
 
 impl PageGeom {
@@ -179,9 +190,43 @@ impl PageGeom {
     }
 }
 
+fn inspect_load_options() -> LoadOptions {
+    LoadOptions {
+        max_decompressed_size: Some(MAX_OBJSTM_DECOMPRESS_BYTES),
+        filter: Some(filter_inspect_object),
+        ..Default::default()
+    }
+}
+
+/// Drop annotation objects and truncate huge `/Annots` arrays during inspection
+/// to neutralize malformed annotation memory spikes (e.g. pdfjs_0132_bug1978317).
+fn filter_inspect_object(id: ObjectId, obj: &mut Object) -> Option<(ObjectId, Object)> {
+    if let Object::Dictionary(dict) = obj {
+        if dict
+            .get(b"Type")
+            .and_then(Object::as_name)
+            .is_ok_and(|t| t == b"Annot")
+        {
+            return None;
+        }
+        if dict
+            .get(b"Type")
+            .and_then(Object::as_name)
+            .is_ok_and(|t| t == b"Page")
+            && dict
+                .get(b"Annots")
+                .and_then(Object::as_array)
+                .is_ok_and(|a| a.len() > MAX_ANNOT_ARRAY_KEEP)
+        {
+            dict.remove(b"Annots");
+        }
+    }
+    Some((id, obj.clone()))
+}
+
 /// Fast in-memory PDF page count (with `pdfinfo` fallback) for admission checks before queuing.
 pub fn count_pdf_pages_mem(bytes: &[u8]) -> Result<u32, AppError> {
-    if let Ok(doc) = Document::load_mem(bytes) {
+    if let Ok(doc) = Document::load_mem_with_options(bytes, inspect_load_options()) {
         let count = doc.get_pages().len() as u32;
         if count > 0 {
             return Ok(count);
@@ -218,7 +263,7 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
     }
 
     let pdfinfo_meta = run_pdfinfo(pdf_path);
-    let lopdf_doc = Document::load(pdf_path).ok();
+    let lopdf_doc = Document::load_with_options(pdf_path, inspect_load_options()).ok();
 
     if lopdf_doc.is_none() && pdfinfo_meta.is_none() {
         return Err(AppError::InvalidPdf(format!(
@@ -244,10 +289,15 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
         }
     }
 
-    let mut bbox_pages = run_pdftotext_bbox_layout(pdf_path).unwrap_or_default();
-    if bbox_pages.is_empty() {
-        bbox_pages = run_pdftotext_plain_fallback(pdf_path).unwrap_or_default();
-    }
+    let (bbox_pages, used_plain_fallback) = match run_pdftotext_bbox_layout(pdf_path) {
+        Ok(pages) if !pages.is_empty() => (pages, false),
+        Err(err) if is_subprocess_limit_error(&err) => return Err(err),
+        _ => match run_pdftotext_plain_fallback(pdf_path) {
+            Ok(pages) => (pages, true),
+            Err(err) if is_subprocess_limit_error(&err) => return Err(err),
+            Err(_) => (Vec::new(), true),
+        },
+    };
     let pdfimages_by_page = run_pdfimages_list(pdf_path);
     if metadata.page_count == 0 {
         metadata.page_count = bbox_pages.len() as u32;
@@ -258,6 +308,7 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
 
     let cid_literal_re = Regex::new(r"\(cid:\d+\)").ok();
     let mut all_signals = Vec::with_capacity(metadata.page_count as usize);
+    let mut remaining_doc_bytes = MAX_DOC_CONTENT_DECOMPRESS_BYTES;
 
     for page_num in 1..=metadata.page_count {
         let mut geom = PageGeom {
@@ -266,6 +317,7 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
             rotation_deg: 0,
             width_pt: 595.0,
             height_pt: 842.0,
+            cropbox_clips_mediabox: false,
         };
         let mut has_lopdf_geom = false;
         let mut font_map: HashMap<Vec<u8>, FontMeta> = HashMap::new();
@@ -299,6 +351,7 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
                 0,
                 GraphicsState::default(),
                 &mut z_counter,
+                &mut remaining_doc_bytes,
                 &mut text_entries,
                 &mut filled_rects,
                 &mut images,
@@ -356,7 +409,7 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
                 } else {
                     0
                 };
-                let (font_meta, size_pt, tr_mode, fill_alpha, fill_lum, angle_deg, z_idx) =
+                let (font_meta, size_pt, mut tr_mode, fill_alpha, fill_lum, angle_deg, z_idx) =
                     match matched {
                         Some(entry) => (
                             font_map.get(&entry.font_key),
@@ -378,7 +431,17 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
                         ),
                     };
 
+                // Catch `3 Tr` invisible OCR words whose bbox fell outside the stream op's
+                // estimated horizontal extent or slightly shifted y-band.
+                if tr_mode != 3
+                    && tr3_text_ops > 0
+                    && matches_tr3_y_band(&word_bbox, &w.text, matched, &text_entries)
+                {
+                    tr_mode = 3;
+                }
+
                 // Detect invisible alpha, white-on-white text (unless painted on a darker fill behind it),
+                // translucent rotated watermark stamps (`fill_alpha < 0.35 && rotated`),
                 // or text buried under a higher-z opaque whiteout/blackout redaction rectangle.
                 let has_dark_backdrop = filled_rects.iter().any(|r| {
                     r.z_index < z_idx
@@ -387,8 +450,10 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
                         && containment(&word_bbox, &r.bbox) >= 0.80
                 });
                 let white_on_white = fill_lum >= 0.98 && !has_dark_backdrop;
+                let translucent_rotated_wm = fill_alpha < 0.35 && is_rotated_angle(angle_deg);
                 let is_occluded = fill_alpha < 0.05
                     || white_on_white
+                    || translucent_rotated_wm
                     || filled_rects.iter().any(|r| {
                         r.z_index > z_idx
                             && r.alpha >= 0.85
@@ -415,11 +480,14 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
             }
         }
 
+        mark_arxiv_margin_watermarks(&mut spans);
         let spans = dedup_faux_bold(spans);
 
-        // Compute rough language sample before CJK normalization.
+        // Compute rough language sample before CJK normalization, excluding `3 Tr` and occluded
+        // spans so poisoned invisible OCR layers cannot hijack the detected page language.
         let raw_concat: String = spans
             .iter()
+            .filter(|s| s.tr_mode != 3 && !s.is_occluded)
             .map(|s| s.text.as_str())
             .collect::<Vec<_>>()
             .join(" ");
@@ -517,6 +585,7 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
                 span.trust,
                 SpanTrust::Clean | SpanTrust::RecoverableNfd | SpanTrust::NeedsKangxiMap
             ) {
+                span.text = norm_text.clone();
                 sanitized_parts.push(norm_text);
             }
             final_spans.push(span);
@@ -538,12 +607,31 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
         let cid_unmapped_ratio =
             ((cid_literal_chars as f32 / denom) + missing_tu_ratio).clamp(0.0, 1.0);
 
+        let sanitized_text = sanitized_parts.join(" ");
+        let final_lang = if sanitized_text.is_empty() {
+            detected_lang
+        } else {
+            detect_dominant_lang(&sanitized_text)
+        };
+        let ks_x_1001_ratio = compute_ks_x_1001_ratio(&sanitized_text);
+        let page_cmap_verdict = detect_broken_cmap(
+            &agg_stats,
+            &FontHealthHint {
+                missing_tounicode: missing_tu_ratio > 0.15,
+                tr3_ratio: tr3_invisible_ratio,
+                extractor_disagreement: 0.0,
+            },
+            &sanitized_text,
+            final_lang,
+        );
+
         let page_verdict = if tr3_invisible_ratio > 0.5 {
             CmapVerdict::InvisibleOcr
         } else if cid_unmapped_ratio > 0.15
             || (agg_stats.fffd_count as f32 / denom) > 0.01
             || (pua_chars as f32 / denom) > 0.04
             || tainted_span_ratio > 0.35
+            || page_cmap_verdict == CmapVerdict::BrokenCMap
         {
             CmapVerdict::BrokenCMap
         } else if tainted_span_ratio > 0.01 || missing_tu_ratio > 0.01 {
@@ -570,6 +658,15 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
         if old_hangul_seen {
             notes.push("old_hangul_detected".into());
         }
+        if geom.cropbox_clips_mediabox {
+            notes.push("cropbox_clips_mediabox".into());
+        }
+        if used_plain_fallback {
+            notes.push("pdftotext_plain_fallback".into());
+        }
+        if page_cmap_verdict == CmapVerdict::BrokenCMap && tainted_span_ratio <= 0.35 {
+            notes.push("page_level_broken_cmap".into());
+        }
 
         let text_health = PageTextHealth {
             verdict: Some(page_verdict),
@@ -582,18 +679,12 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
             nfd_repaired_count: agg_stats.nfd_repaired,
             old_hangul_detected: old_hangul_seen,
             tainted_span_ratio,
-            ks_x_1001_ratio: None,
+            ks_x_1001_ratio,
             notes,
         };
 
-        let sanitized_text = sanitized_parts.join(" ");
-        let final_lang = if sanitized_text.is_empty() {
-            detected_lang
-        } else {
-            detect_dominant_lang(&sanitized_text)
-        };
         let writing_direction = detect_writing_direction(&final_spans, final_lang);
-        let likely_two_column = detect_two_column(&final_spans);
+        let likely_two_column = !used_plain_fallback && detect_two_column(&final_spans);
         let image_coverage_pct = estimate_image_coverage_pct(&images);
         let is_blank = sanitized_text.trim().is_empty()
             && images.is_empty()
@@ -700,14 +791,29 @@ pub fn parse_bbox_layout_xml(xml: &str) -> Result<Vec<BboxLayoutPage>, AppError>
                                 _ => {}
                             }
                         }
-                        let left = xmin / pg.width_pt;
-                        let right = xmax / pg.width_pt;
-                        let top = ymin / pg.height_pt;
-                        let bottom = ymax / pg.height_pt;
-                        cur_word_box = NormBox::try_new(top, bottom, left, right)
-                            .ok()
-                            .map(|b| (b, [xmin, ymin, xmax, ymax]));
-                        cur_word_text.clear();
+                        // Preserve raw point coordinates even when `xMax > pg.width_pt` or
+                        // `yMax > pg.height_pt` (Poppler emits unswapped `<page>` attrs on
+                        // `/Rotate 90`/`270`), deferring CropBox clipping to `pdftotext_rect_to_crop_norm`.
+                        if xmin.is_finite()
+                            && ymin.is_finite()
+                            && xmax.is_finite()
+                            && ymax.is_finite()
+                            && xmax > xmin
+                            && ymax > ymin
+                        {
+                            let raw_left = (xmin / pg.width_pt).clamp(0.0, 0.9999);
+                            let raw_top = (ymin / pg.height_pt).clamp(0.0, 0.9999);
+                            let raw_right = (xmax / pg.width_pt).clamp(raw_left + 0.0001, 1.0);
+                            let raw_bottom = (ymax / pg.height_pt).clamp(raw_top + 0.0001, 1.0);
+                            cur_word_box =
+                                NormBox::try_new(raw_top, raw_bottom, raw_left, raw_right)
+                                    .ok()
+                                    .map(|b| (b, [xmin, ymin, xmax, ymax]));
+                            cur_word_text.clear();
+                        } else {
+                            cur_word_box = None;
+                            cur_word_text.clear();
+                        }
                     }
                 }
                 _ => {}
@@ -821,31 +927,35 @@ pub fn detect_two_up_spread(img: &DynamicImage) -> Option<SpreadSplit> {
         return None;
     }
 
-    // Estimate background median luminance from border pixels.
-    let mut border_samples = Vec::new();
-    let step_x = (w / 40).max(1);
-    let step_y = (h / 40).max(1);
-    for x in (0..w).step_by(step_x as usize) {
-        border_samples.push(gray.get_pixel(x, 0)[0]);
-        border_samples.push(gray.get_pixel(x, h - 1)[0]);
-    }
-    for y in (0..h).step_by(step_y as usize) {
-        border_samples.push(gray.get_pixel(0, y)[0]);
-        border_samples.push(gray.get_pixel(w - 1, y)[0]);
-    }
-    border_samples.sort_unstable();
-    let bg = border_samples[border_samples.len() / 2] as i32;
     let ink_tol = 28i32;
 
     let y0 = ((h as f32 * 0.06) as u32).min(h.saturating_sub(1));
     let y1 = ((h as f32 * 0.94) as u32).max(y0 + 1).min(h);
     let band_h = (y1 - y0).max(1) as f32;
 
+    // Illumination-normalized per-column ink ratio: use each column's 85th-percentile
+    // luminance as local paper baseline so dark curved spine gutter shadows (uniformly
+    // dimmed top-to-bottom) score as low ink instead of repelling the split seam off-center.
     let col_ink = |x: u32| -> f32 {
+        let mut hist = [0u32; 256];
+        let count = y1 - y0;
+        for y in y0..y1 {
+            hist[gray.get_pixel(x, y)[0] as usize] += 1;
+        }
+        let target = ((count as f32 * 0.85) as u32).min(count.saturating_sub(1));
+        let mut cum = 0u32;
+        let mut local_paper = 255i32;
+        for (lum, &c) in hist.iter().enumerate() {
+            cum += c;
+            if cum > target {
+                local_paper = lum as i32;
+                break;
+            }
+        }
         let mut ink = 0u32;
         for y in y0..y1 {
             let lum = gray.get_pixel(x, y)[0] as i32;
-            if (lum - bg).abs() > ink_tol {
+            if (local_paper - lum) > ink_tol {
                 ink += 1;
             }
         }
@@ -923,11 +1033,15 @@ struct PdfInfoMeta {
 }
 
 fn run_pdfinfo(pdf_path: &Path) -> Option<PdfInfoMeta> {
-    let out = Command::new("pdfinfo")
-        .arg("-isodates")
-        .arg(pdf_path)
-        .output()
-        .ok()?;
+    let mut cmd = Command::new("pdfinfo");
+    cmd.arg("-isodates").arg(pdf_path);
+    let out = run_command_with_timeout(
+        &mut cmd,
+        PDF_TOOL_TIMEOUT,
+        MAX_SUBPROCESS_STDOUT_BYTES,
+        "pdfinfo",
+    )
+    .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -958,12 +1072,16 @@ fn run_pdfinfo(pdf_path: &Path) -> Option<PdfInfoMeta> {
 }
 
 fn run_pdftotext_bbox_layout(pdf_path: &Path) -> Result<Vec<BboxLayoutPage>, AppError> {
-    let out = Command::new("pdftotext")
-        .args(["-bbox-layout", "-enc", "UTF-8"])
+    let mut cmd = Command::new("pdftotext");
+    cmd.args(["-bbox-layout", "-enc", "UTF-8"])
         .arg(pdf_path)
-        .arg("-")
-        .output()
-        .map_err(|e| AppError::InvalidPdf(format!("failed to invoke pdftotext: {e}")))?;
+        .arg("-");
+    let out = run_command_with_timeout(
+        &mut cmd,
+        PDF_TOOL_TIMEOUT,
+        MAX_SUBPROCESS_STDOUT_BYTES,
+        "pdftotext",
+    )?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         debug!("pdftotext -bbox-layout failed: {}", stderr.trim());
@@ -977,12 +1095,14 @@ fn run_pdftotext_bbox_layout(pdf_path: &Path) -> Result<Vec<BboxLayoutPage>, App
 }
 
 fn run_pdftotext_plain_fallback(pdf_path: &Path) -> Result<Vec<BboxLayoutPage>, AppError> {
-    let out = Command::new("pdftotext")
-        .args(["-enc", "UTF-8"])
-        .arg(pdf_path)
-        .arg("-")
-        .output()
-        .map_err(|e| AppError::InvalidPdf(format!("failed to invoke pdftotext fallback: {e}")))?;
+    let mut cmd = Command::new("pdftotext");
+    cmd.args(["-enc", "UTF-8"]).arg(pdf_path).arg("-");
+    let out = run_command_with_timeout(
+        &mut cmd,
+        PDF_TOOL_TIMEOUT,
+        MAX_SUBPROCESS_STDOUT_BYTES,
+        "pdftotext fallback",
+    )?;
     if !out.status.success() {
         return Ok(Vec::new());
     }
@@ -1029,11 +1149,14 @@ fn run_pdftotext_plain_fallback(pdf_path: &Path) -> Result<Vec<BboxLayoutPage>, 
 
 fn run_pdfimages_list(pdf_path: &Path) -> HashMap<u32, Vec<(u32, u32)>> {
     let mut out_map: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
-    let Ok(out) = Command::new("pdfimages")
-        .arg("-list")
-        .arg(pdf_path)
-        .output()
-    else {
+    let mut cmd = Command::new("pdfimages");
+    cmd.arg("-list").arg(pdf_path);
+    let Ok(out) = run_command_with_timeout(
+        &mut cmd,
+        PDF_TOOL_TIMEOUT,
+        MAX_SUBPROCESS_STDOUT_BYTES,
+        "pdfimages",
+    ) else {
         return out_map;
     };
     if !out.status.success() {
@@ -1157,12 +1280,17 @@ fn extract_page_geom(doc: &Document, page_id: ObjectId) -> Option<PageGeom> {
     if rot_norm == 90 || rot_norm == 270 {
         std::mem::swap(&mut w, &mut h);
     }
+    let cropbox_clips_mediabox = (visible[0] - mb[0]) > 1.0
+        || (visible[1] - mb[1]) > 1.0
+        || (mb[2] - visible[2]) > 1.0
+        || (mb[3] - visible[3]) > 1.0;
     Some(PageGeom {
         media_box: mb,
         visible_box: visible,
         rotation_deg: rot_norm,
         width_pt: w,
         height_pt: h,
+        cropbox_clips_mediabox,
     })
 }
 
@@ -1355,6 +1483,7 @@ fn walk_page_content(
     depth: usize,
     init_state: GraphicsState,
     z_counter: &mut usize,
+    remaining_doc_bytes: &mut usize,
     text_entries: &mut Vec<StreamTextEntry>,
     filled_rects: &mut Vec<FilledRect>,
     images: &mut Vec<ImageObjectHint>,
@@ -1364,10 +1493,15 @@ fn walk_page_content(
     missing_tu_ops: &mut usize,
     vector_op_count: &mut u32,
 ) {
-    let raw_bytes = match doc.get_page_content_with_limit(page_id, MAX_CONTENT_DECOMPRESS_BYTES) {
+    let limit = MAX_CONTENT_DECOMPRESS_BYTES.min(*remaining_doc_bytes);
+    if limit == 0 {
+        return;
+    }
+    let raw_bytes = match doc.get_page_content_with_limit(page_id, limit) {
         Ok(b) => b,
         Err(_) => return,
     };
+    *remaining_doc_bytes = remaining_doc_bytes.saturating_sub(raw_bytes.len());
     let resources = doc
         .get_page_resources(page_id)
         .ok()
@@ -1384,6 +1518,7 @@ fn walk_page_content(
         depth,
         init_state,
         z_counter,
+        remaining_doc_bytes,
         text_entries,
         filled_rects,
         images,
@@ -1406,6 +1541,7 @@ fn walk_content_bytes(
     depth: usize,
     init_state: GraphicsState,
     z_counter: &mut usize,
+    remaining_doc_bytes: &mut usize,
     text_entries: &mut Vec<StreamTextEntry>,
     filled_rects: &mut Vec<FilledRect>,
     images: &mut Vec<ImageObjectHint>,
@@ -1559,6 +1695,11 @@ fn walk_content_bytes(
                     combined[5] + eff_sz,
                 ];
                 if let Some(bbox) = geom.pdf_rect_to_norm(rect) {
+                    let text_hint = if gs.tr_mode == 3 {
+                        extract_text_op_hint(&op.operands)
+                    } else {
+                        String::new()
+                    };
                     text_entries.push(StreamTextEntry {
                         bbox,
                         font_key: gs.font_key.clone(),
@@ -1568,6 +1709,7 @@ fn walk_content_bytes(
                         fill_lum: gs.fill_lum,
                         angle_deg,
                         z_index: *z_counter,
+                        text_hint,
                     });
                 }
             }
@@ -1696,10 +1838,20 @@ fn walk_content_bytes(
                             });
                         }
                     } else if subtype == b"Form" && visited_forms.insert(obj_id) {
-                        let form_bytes = xobj
-                            .decompressed_content()
-                            .ok()
-                            .unwrap_or_else(|| xobj.content.clone());
+                        let form_limit = MAX_FORM_DECOMPRESS_BYTES.min(*remaining_doc_bytes);
+                        if form_limit == 0 {
+                            visited_forms.remove(&obj_id);
+                            continue;
+                        }
+                        let form_bytes = match xobj.decompressed_content_with_limit(form_limit) {
+                            Ok(b) => b,
+                            Err(_) if xobj.content.len() <= form_limit => xobj.content.clone(),
+                            Err(_) => {
+                                visited_forms.remove(&obj_id);
+                                continue;
+                            }
+                        };
+                        *remaining_doc_bytes = remaining_doc_bytes.saturating_sub(form_bytes.len());
                         let mut next_gs = gs.clone();
                         if let Ok(m_obj) = xobj.dict.get(b"Matrix")
                             && let Some(arr) = m_obj.as_array().ok()
@@ -1727,6 +1879,7 @@ fn walk_content_bytes(
                             depth + 1,
                             next_gs,
                             z_counter,
+                            remaining_doc_bytes,
                             text_entries,
                             filled_rects,
                             images,
@@ -1972,7 +2125,101 @@ fn has_old_hangul(s: &str) -> bool {
         .any(|c| matches!(c as u32, 0x1100..=0x11FF | 0xA960..=0xA97F | 0xD7B0..=0xD7FF))
 }
 
-fn detect_writing_direction(spans: &[RawTextSpan], lang: LangTag) -> WritingDirection {
+fn is_rotated_angle(angle_deg: f32) -> bool {
+    let a = angle_deg.abs() % 360.0;
+    a >= 5.0 && (a - 180.0).abs() >= 5.0 && (360.0 - a) >= 5.0
+}
+
+pub(crate) fn mark_arxiv_margin_watermarks(spans: &mut [RawTextSpan]) {
+    for is_left in [true, false] {
+        let mut idxs: Vec<usize> = Vec::new();
+        for (i, s) in spans.iter().enumerate() {
+            let cx = (s.bbox.left + s.bbox.right) * 0.5;
+            let in_band = if is_left { cx < 0.06 } else { cx > 0.94 };
+            let vertical =
+                (s.angle_deg.abs() - 90.0).abs() < 15.0 || s.bbox.height() > s.bbox.width() * 2.5;
+            if in_band && vertical {
+                idxs.push(i);
+            }
+        }
+        if idxs.is_empty() {
+            continue;
+        }
+        let combined: String = idxs
+            .iter()
+            .map(|&i| spans[i].text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        if combined.contains("arxiv:") {
+            for i in idxs {
+                spans[i].is_occluded = true;
+            }
+        }
+    }
+}
+
+fn extract_text_op_hint(operands: &[Object]) -> String {
+    let mut raw = Vec::new();
+    for op in operands {
+        match op {
+            Object::String(s, _) => raw.extend_from_slice(s),
+            Object::Array(arr) => {
+                for item in arr {
+                    if let Object::String(s, _) = item {
+                        raw.extend_from_slice(s);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if raw.len() >= 512 {
+            break;
+        }
+    }
+    let decoded = if raw.starts_with(&[0xFE, 0xFF]) {
+        let u16s: Vec<u16> = raw[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    } else if let Ok(s) = std::str::from_utf8(&raw) {
+        s.to_string()
+    } else {
+        raw.iter().map(|&b| b as char).collect()
+    };
+    decoded.chars().take(256).collect::<String>().to_lowercase()
+}
+
+fn matches_tr3_y_band(
+    word: &NormBox,
+    word_text: &str,
+    matched: Option<&StreamTextEntry>,
+    entries: &[StreamTextEntry],
+) -> bool {
+    let cy = (word.top + word.bottom) * 0.5;
+    let w_low = word_text.trim().to_lowercase();
+    let has_strong_visible_match =
+        matched.is_some_and(|e| e.tr_mode != 3 && word.iou(&e.bbox) >= 0.05);
+    entries.iter().any(|e| {
+        if e.tr_mode != 3 {
+            return false;
+        }
+        let ecy = (e.bbox.top + e.bbox.bottom) * 0.5;
+        let v_overlap = (word.bottom.min(e.bbox.bottom) - word.top.max(e.bbox.top)) > 0.0;
+        let tol = (e.bbox.height().max(word.height()) * 0.75).max(0.012);
+        if !v_overlap && (cy - ecy).abs() > tol {
+            return false;
+        }
+        let hint_hit =
+            w_low.chars().count() >= 3 && !e.text_hint.is_empty() && e.text_hint.contains(&w_low);
+        hint_hit || !has_strong_visible_match
+    })
+}
+
+pub(crate) fn detect_writing_direction(spans: &[RawTextSpan], lang: LangTag) -> WritingDirection {
     if !matches!(
         lang,
         LangTag::Ja | LangTag::ZhHant | LangTag::ZhHans | LangTag::Mixed
@@ -1981,20 +2228,287 @@ fn detect_writing_direction(spans: &[RawTextSpan], lang: LangTag) -> WritingDire
     }
     let mut vertical_hits = 0usize;
     let mut horiz_hits = 0usize;
+    let mut single_cjk: Vec<(f32, f32)> = Vec::new();
     for s in spans {
-        if s.text.chars().count() >= 2 {
+        if s.tr_mode == 3 || s.is_occluded {
+            continue;
+        }
+        let mut chars = s.text.chars();
+        let Some(first) = chars.next() else {
+            continue;
+        };
+        if chars.next().is_some() {
             if (s.angle_deg.abs() - 90.0).abs() < 15.0 || s.bbox.height() > s.bbox.width() * 2.2 {
                 vertical_hits += 1;
             } else if s.bbox.width() > s.bbox.height() * 1.4 {
                 horiz_hits += 1;
             }
+        } else if is_cjk_vertical_char(first) {
+            let cx = (s.bbox.left + s.bbox.right) * 0.5;
+            let cy = (s.bbox.top + s.bbox.bottom) * 0.5;
+            single_cjk.push((cx, cy));
         }
     }
     if vertical_hits >= 3 && vertical_hits > horiz_hits {
+        return WritingDirection::VerticalRl;
+    }
+
+    // Detect single-glyph vertical CJK columns (e.g. ReportLab vertical-rl docs where each
+    // character is emitted as its own glyph box).
+    let mut columns: Vec<(f32, Vec<f32>)> = Vec::new();
+    for (cx, cy) in single_cjk {
+        if let Some(col) = columns
+            .iter_mut()
+            .find(|(col_x, _)| (*col_x - cx).abs() <= 0.015)
+        {
+            col.1.push(cy);
+        } else {
+            columns.push((cx, vec![cy]));
+        }
+    }
+    let mut max_run = 0usize;
+    let mut run_spans = 0usize;
+    for (_, mut ys) in columns {
+        if ys.len() < 5 {
+            continue;
+        }
+        ys.sort_by(|a, b| a.total_cmp(b));
+        let mut run = 1usize;
+        let mut best = 1usize;
+        for w in ys.windows(2) {
+            let dy = w[1] - w[0];
+            if dy > 0.002 && dy <= 0.12 {
+                run += 1;
+                best = best.max(run);
+            } else if dy > 0.12 {
+                run = 1;
+            }
+        }
+        if best >= 5 {
+            max_run = max_run.max(best);
+            run_spans += best;
+        }
+    }
+    if max_run >= 5 && (horiz_hits <= 3 || run_spans >= horiz_hits) {
         WritingDirection::VerticalRl
     } else {
         WritingDirection::LtrHorizontal
     }
+}
+
+fn is_cjk_vertical_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x2F00..=0x2FDF
+            | 0x3000..=0x303F
+            | 0x3040..=0x30FF
+            | 0x31F0..=0x31FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE4F
+    )
+}
+
+/// KS X 1001 common 2,350 Hangul syllables bitset indexed by `(cp - 0xAC00)`.
+/// Kept local so `unspine-pdf` compiles cleanly independently of `unspine-core`.
+const KSX1001_HANGUL_BITS: [u64; 175] = [
+    0x1303B0113EFF0793,
+    0x0593000011102801,
+    0x3B019703B0111E7B,
+    0x306B959300A01112,
+    0x113032011102B051,
+    0xB879300A011102B0,
+    0x0080001030011306,
+    0x93000011100B0113,
+    0x0593000000102B03,
+    0x3B011323B051746B,
+    0x7000000000001030,
+    0x111029001303B011,
+    0xB015300000012180,
+    0x020000303001030E,
+    0x1300000010230111,
+    0x0113030010106B81,
+    0x0000010030111013,
+    0x3000000022B85530,
+    0x113AFB079702B011,
+    0x00000021011303B0,
+    0x03B011383B0D1B00,
+    0x1300000111330113,
+    0x00000100111C2B05,
+    0x2A011300B0111000,
+    0x1010000102B01930,
+    0x1030030111000000,
+    0x0011146B07130230,
+    0x8FB8F9742B051300,
+    0x00000000103B0113,
+    0x01134AB0D9700000,
+    0x000011030011103B,
+    0x100001112AB15930,
+    0x00100B0111010000,
+    0x0000102B01130000,
+    0x02A0111020000101,
+    0x0102B05930210111,
+    0x011307B019300000,
+    0x00000003B011383B,
+    0x383B0D1300000000,
+    0x000010000103B011,
+    0x0010102001130000,
+    0x0000011000000100,
+    0x0002181130000000,
+    0x0111000000100000,
+    0x0B01930000000023,
+    0x302B011100301110,
+    0x01303B0113C7B011,
+    0xB011300000000280,
+    0x03B011302B011383,
+    0x1102B011300A0011,
+    0x0111010000002000,
+    0x2B011302A011102B,
+    0x3000000101000010,
+    0x11302B0113029011,
+    0xB0113000000066B0,
+    0x07B0113A6B07D302,
+    0x1300000000200103,
+    0x011303B011386B05,
+    0x2B051B00000010B8,
+    0x1000000003000110,
+    0x79700A011102A011,
+    0x0000100A0111A2B0,
+    0x0090111000011100,
+    0x9300000000090111,
+    0x011322B0F9F2BB05,
+    0x000000002001323B,
+    0x303B019306B05930,
+    0x117000001123A011,
+    0x00001010001102B0,
+    0x0000011003011301,
+    0x01010010162B0793,
+    0x0111020011300000,
+    0x00000000B0113029,
+    0x383B05130EB05130,
+    0x000001000303B011,
+    0x0000103901930000,
+    0x000000003B000302,
+    0x0000000000230113,
+    0x0001000000100000,
+    0x0000000290113020,
+    0x1000000000000000,
+    0x0000030111020000,
+    0xB079B02B01130000,
+    0x02B011303B011323,
+    0x1343B0D9F0210111,
+    0x011103B011303B01,
+    0x20011322B0517020,
+    0x300B011101901110,
+    0x0016AB019302B011,
+    0xB011302101130100,
+    0x02B0313029010302,
+    0x1B42B81930000000,
+    0x0000033011383301,
+    0x3305130000000020,
+    0x0000000000001110,
+    0x0130230593000001,
+    0x3011101000010100,
+    0x0230113000000100,
+    0x1100000010100001,
+    0x8513020000000000,
+    0x2B01130010111003,
+    0x303B011363B87730,
+    0x7B30020111A2B091,
+    0xF0D1702B011357F0,
+    0x0AB971301B0111E3,
+    0x13029001303B0113,
+    0x071302B011302B01,
+    0x230113033011302B,
+    0x30AB011302B01130,
+    0x7130090111FEB411,
+    0xB011307B05D347B8,
+    0x0000111021015303,
+    0x1102B011306B0513,
+    0x0513000000103301,
+    0x30000102A01038EB,
+    0x3020001302B01110,
+    0x001010000102B071,
+    0x1011100B01130000,
+    0x000000002B011300,
+    0x1303B095366B0593,
+    0x0000020001103B01,
+    0x20000103B0113000,
+    0x3000000001000010,
+    0x00101001030AB011,
+    0x0000000301110100,
+    0x0300001023011302,
+    0x0100000010000000,
+    0x0000029000100000,
+    0x7B01538630113000,
+    0x0021015103B01130,
+    0x11303B0113000000,
+    0x00011010001102B0,
+    0x020011102B011302,
+    0x0102B01110000000,
+    0x000102B011300100,
+    0x2B01110000011010,
+    0x002B011302101110,
+    0x11302B0393000000,
+    0x0000303B011302B0,
+    0x03B0193000000002,
+    0x0103B011102B0113,
+    0x011302B011300000,
+    0x0001010200001021,
+    0x102B011300000010,
+    0x1130200001020011,
+    0x30113001011102B0,
+    0x02B0113000000002,
+    0x0103B011303B0313,
+    0x0513000000002000,
+    0x10001102B011303B,
+    0x142B011300000110,
+    0x0110000001000001,
+    0xB011300000010280,
+    0x0000001010000102,
+    0x9302101110230113,
+    0x0113003011100B05,
+    0x3B011323B051702B,
+    0x3000000000000030,
+    0x11102B011303B011,
+    0xB011300A01010330,
+    0x0000000020000102,
+    0x9300A01110000011,
+    0x0000020000102B05,
+    0x2901110090111000,
+    0x3000000000B01110,
+    0x11302B211302B011,
+    0x00000020000103B0,
+    0x02B011302B051300,
+    0x13002011103B0113,
+    0x0013028011322B21,
+    0x0A011102A0113028,
+    0x3021011102921130,
+    0x11302B0113020011,
+    0x3011122B03D30290,
+    0x000000002B011302,
+];
+
+pub(crate) fn compute_ks_x_1001_ratio(s: &str) -> Option<f32> {
+    let mut hangul = 0usize;
+    let mut ksx = 0usize;
+    for ch in s.chars() {
+        let cp = ch as u32;
+        if (0xAC00..=0xD7A3).contains(&cp) {
+            hangul += 1;
+            let idx = (cp - 0xAC00) as usize;
+            let word = idx / 64;
+            let bit = idx % 64;
+            if word < KSX1001_HANGUL_BITS.len() && (KSX1001_HANGUL_BITS[word] & (1u64 << bit)) != 0
+            {
+                ksx += 1;
+            }
+        }
+    }
+    (hangul >= 5).then(|| ksx as f32 / hangul as f32)
 }
 
 fn detect_two_column(spans: &[RawTextSpan]) -> bool {

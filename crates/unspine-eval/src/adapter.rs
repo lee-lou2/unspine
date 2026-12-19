@@ -552,18 +552,46 @@ pub fn parse_epub_to_eval_doc(
     };
     let mut toc_entries = Vec::new();
 
-    // Extract TOC labels from nav document when present.
+    // Extract TOC labels strictly from the `toc` <nav> element (never `page-list` or `landmarks`).
     for entry in manifest.values() {
         if entry.properties.split_whitespace().any(|p| p == "nav")
             && let Ok(bytes) = read_zip_entry(&mut archive, &entry.href)
         {
             let nav_html = String::from_utf8_lossy(&bytes);
             let dom = Html::parse_document(&nav_html);
-            if let Ok(sel) = scraper::Selector::parse("nav a") {
-                for a in dom.select(&sel) {
-                    let t: String = a.text().collect::<String>().trim().to_string();
-                    if !t.is_empty() {
-                        toc_entries.push(t);
+            if let (Ok(nav_sel), Ok(a_sel)) = (
+                scraper::Selector::parse("nav"),
+                scraper::Selector::parse("a"),
+            ) {
+                let navs: Vec<ElementRef<'_>> = dom.select(&nav_sel).collect();
+                let toc_navs: Vec<ElementRef<'_>> = navs
+                    .iter()
+                    .copied()
+                    .filter(|n| {
+                        let et = n.value().attr("epub:type").unwrap_or("");
+                        let role = n.value().attr("role").unwrap_or("");
+                        et.split_whitespace().any(|t| t == "toc") || role == "doc-toc"
+                    })
+                    .collect();
+                let chosen: Vec<ElementRef<'_>> = if !toc_navs.is_empty() {
+                    toc_navs
+                } else {
+                    // Fallback to the first <nav> ONLY if none declares `epub:type` or `role`.
+                    let any_typed = navs.iter().any(|n| {
+                        n.value().attr("epub:type").is_some() || n.value().attr("role").is_some()
+                    });
+                    if any_typed {
+                        Vec::new()
+                    } else {
+                        navs.into_iter().take(1).collect()
+                    }
+                };
+                for nav in chosen {
+                    for a in nav.select(&a_sel) {
+                        let t: String = a.text().collect::<String>().trim().to_string();
+                        if !t.is_empty() {
+                            toc_entries.push(t);
+                        }
                     }
                 }
             }

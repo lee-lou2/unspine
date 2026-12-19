@@ -6,8 +6,8 @@ use std::sync::LazyLock;
 use regex::Regex;
 use unicode_normalization::UnicodeNormalization;
 use unspine_core::{
-    AnchorTrust, Block, DegradedReason, Inline, LangTag, NormBox, PageDraft, PageSignals,
-    PageVerifyState, RawTextSpan, RegionBox, RegionKind, SlotDisposition, VerifyCheck,
+    AnchorTrust, Block, DegradedReason, Inline, LangTag, NormBox, PageDraft, PageRoute,
+    PageSignals, PageVerifyState, RawTextSpan, RegionBox, RegionKind, SlotDisposition, VerifyCheck,
 };
 
 static CRIT_TOK_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
@@ -352,12 +352,33 @@ fn matches_edge_spans(preview: &str, spans: &[RawTextSpan]) -> bool {
     false
 }
 
+fn has_financial_or_multi_numeric_tokens(text_preview: &str) -> bool {
+    if text_preview
+        .chars()
+        .any(|c| matches!(c, '₩' | '$' | '¥' | '€' | '£'))
+    {
+        return true;
+    }
+    if looks_like_page_number(text_preview) {
+        return false;
+    }
+    let numeric_count: usize = extract_critical_tokens(text_preview)
+        .iter()
+        .filter(|(tok, _)| tok.chars().any(|c| c.is_ascii_digit()))
+        .map(|(_, &cnt)| cnt)
+        .sum();
+    numeric_count >= 2
+}
+
 fn is_verified_dropped_element(
     kind: &str,
     text_preview: &str,
     bbox: Option<NormBox>,
     spans: &[RawTextSpan],
 ) -> bool {
+    if has_financial_or_multi_numeric_tokens(text_preview) {
+        return false;
+    }
     let k = kind.to_ascii_lowercase();
     let is_hf_kind = is_header_footer_kind(&k);
     match (is_hf_kind, bbox) {
@@ -907,9 +928,16 @@ fn check_footnote_bijection(draft: &PageDraft) -> VerifyCheck {
     let mut local_refs = BTreeSet::new();
     let mut external_refs = BTreeSet::new();
     let mut defs = BTreeSet::new();
+    let mut ref_labels_by_note: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
     for block in &draft.blocks {
-        collect_footnotes_in_block(block, &mut local_refs, &mut external_refs, &mut defs);
+        collect_footnotes_in_block_with_labels(
+            block,
+            &mut local_refs,
+            &mut external_refs,
+            &mut defs,
+            &mut ref_labels_by_note,
+        );
     }
 
     if local_refs.is_empty() && external_refs.is_empty() && defs.is_empty() {
@@ -925,13 +953,26 @@ fn check_footnote_bijection(draft: &PageDraft) -> VerifyCheck {
 
     let missing_defs: Vec<String> = local_refs.difference(&defs).cloned().collect();
     let orphan_defs: Vec<String> = defs.difference(&local_refs).cloned().collect();
+    let dup_label_collisions: Vec<String> = if orphan_defs.is_empty() {
+        Vec::new()
+    } else {
+        ref_labels_by_note
+            .iter()
+            .filter(|(_, labels)| labels.len() >= 2)
+            .map(|(note_id, labels)| {
+                let list: Vec<&str> = labels.iter().map(String::as_str).collect();
+                format!("{note_id}:{list:?}")
+            })
+            .collect()
+    };
 
     let deferred_missing = !missing_defs.is_empty() && draft.continues_next_page;
     let deferred_orphans = !orphan_defs.is_empty() && draft.continues_prev_page;
 
     let hard_missing = !missing_defs.is_empty() && !deferred_missing;
     let hard_orphans = !orphan_defs.is_empty() && !deferred_orphans;
-    let passed = !hard_missing && !hard_orphans;
+    let hard_collision = !dup_label_collisions.is_empty();
+    let passed = !hard_missing && !hard_orphans && !hard_collision;
 
     let total = (local_refs.len() + defs.len()).max(1);
     let score = if passed && missing_defs.is_empty() && orphan_defs.is_empty() {
@@ -940,7 +981,8 @@ fn check_footnote_bijection(draft: &PageDraft) -> VerifyCheck {
         0.90
     } else {
         let errs = usize::from(hard_missing) * missing_defs.len()
-            + usize::from(hard_orphans) * orphan_defs.len();
+            + usize::from(hard_orphans) * orphan_defs.len()
+            + dup_label_collisions.len();
         (1.0 - errs as f32 / total as f32).clamp(0.0, 0.85)
     };
 
@@ -960,6 +1002,9 @@ fn check_footnote_bijection(draft: &PageDraft) -> VerifyCheck {
             "orphan_defs"
         };
         notes.push(format!("{label}={orphan_defs:?}"));
+    }
+    if !dup_label_collisions.is_empty() {
+        notes.push(format!("duplicate_ref_labels={dup_label_collisions:?}"));
     }
     if !external_refs.is_empty() {
         notes.push(format!("external_refs={}", external_refs.len()));
@@ -985,22 +1030,45 @@ pub(crate) fn collect_footnotes_in_block(
     external_refs: &mut BTreeSet<String>,
     defs: &mut BTreeSet<String>,
 ) {
+    let mut ignored_labels = BTreeMap::new();
+    collect_footnotes_in_block_with_labels(
+        block,
+        local_refs,
+        external_refs,
+        defs,
+        &mut ignored_labels,
+    );
+}
+
+fn collect_footnotes_in_block_with_labels(
+    block: &Block,
+    local_refs: &mut BTreeSet<String>,
+    external_refs: &mut BTreeSet<String>,
+    defs: &mut BTreeSet<String>,
+    ref_labels_by_note: &mut BTreeMap<String, BTreeSet<String>>,
+) {
     match block {
         Block::Heading { content, .. } | Block::Paragraph { content, .. } => {
             for inl in content {
-                collect_footnotes_in_inline(inl, local_refs, external_refs);
+                collect_footnotes_in_inline(inl, local_refs, external_refs, ref_labels_by_note);
             }
         }
         Block::List { items, .. } => {
             for item in items {
                 for inl in item {
-                    collect_footnotes_in_inline(inl, local_refs, external_refs);
+                    collect_footnotes_in_inline(inl, local_refs, external_refs, ref_labels_by_note);
                 }
             }
         }
         Block::Blockquote { blocks, .. } | Block::Callout { blocks, .. } => {
             for b in blocks {
-                collect_footnotes_in_block(b, local_refs, external_refs, defs);
+                collect_footnotes_in_block_with_labels(
+                    b,
+                    local_refs,
+                    external_refs,
+                    defs,
+                    ref_labels_by_note,
+                );
             }
         }
         Block::Table {
@@ -1011,13 +1079,18 @@ pub(crate) fn collect_footnotes_in_block(
         } => {
             if let Some(cap) = caption {
                 for inl in cap {
-                    collect_footnotes_in_inline(inl, local_refs, external_refs);
+                    collect_footnotes_in_inline(inl, local_refs, external_refs, ref_labels_by_note);
                 }
             }
             for row in headers.iter().chain(rows.iter()) {
                 for cell in &row.cells {
                     for inl in &cell.content {
-                        collect_footnotes_in_inline(inl, local_refs, external_refs);
+                        collect_footnotes_in_inline(
+                            inl,
+                            local_refs,
+                            external_refs,
+                            ref_labels_by_note,
+                        );
                     }
                 }
             }
@@ -1025,7 +1098,7 @@ pub(crate) fn collect_footnotes_in_block(
         Block::Figure { caption, .. } => {
             if let Some(cap) = caption {
                 for inl in cap {
-                    collect_footnotes_in_inline(inl, local_refs, external_refs);
+                    collect_footnotes_in_inline(inl, local_refs, external_refs, ref_labels_by_note);
                 }
             }
         }
@@ -1034,7 +1107,7 @@ pub(crate) fn collect_footnotes_in_block(
         } => {
             defs.insert(note_id.clone());
             for inl in content {
-                collect_footnotes_in_inline(inl, local_refs, external_refs);
+                collect_footnotes_in_inline(inl, local_refs, external_refs, ref_labels_by_note);
             }
         }
         Block::CodeBlock { .. }
@@ -1048,10 +1121,12 @@ fn collect_footnotes_in_inline(
     inline: &Inline,
     local_refs: &mut BTreeSet<String>,
     external_refs: &mut BTreeSet<String>,
+    ref_labels_by_note: &mut BTreeMap<String, BTreeSet<String>>,
 ) {
     match inline {
         Inline::NoteRef {
             note_id,
+            label,
             target_href,
             ..
         } => {
@@ -1062,6 +1137,13 @@ fn collect_footnotes_in_inline(
                 external_refs.insert(note_id.clone());
             } else {
                 local_refs.insert(note_id.clone());
+                let trimmed = label.trim();
+                if !trimmed.is_empty() {
+                    ref_labels_by_note
+                        .entry(note_id.clone())
+                        .or_default()
+                        .insert(trimmed.to_string());
+                }
             }
         }
         Inline::Strong { children }
@@ -1074,7 +1156,7 @@ fn collect_footnotes_in_inline(
         | Inline::Bidi { children, .. }
         | Inline::Lang { children, .. } => {
             for c in children {
-                collect_footnotes_in_inline(c, local_refs, external_refs);
+                collect_footnotes_in_inline(c, local_refs, external_refs, ref_labels_by_note);
             }
         }
         _ => {}
@@ -1082,14 +1164,18 @@ fn collect_footnotes_in_inline(
 }
 
 fn check_non_empty_content(draft: &PageDraft, signals: &PageSignals) -> VerifyCheck {
-    if signals.is_blank {
+    if signals.is_blank || draft.route == PageRoute::SkipBlank {
         return VerifyCheck {
             name: "non_empty_content".into(),
             tier: 0,
             passed: true,
             score: Some(1.0),
             threshold: Some(1.0),
-            detail: "blank source page".into(),
+            detail: if signals.is_blank {
+                "blank source page".into()
+            } else {
+                "skipped blank page".into()
+            },
         };
     }
 

@@ -320,6 +320,10 @@ impl DecisionsProvider for OpenAiDecisionsProvider {
         &self.model
     }
 
+    fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
     fn capabilities(&self) -> ProviderCapabilities {
         openai_capabilities()
     }

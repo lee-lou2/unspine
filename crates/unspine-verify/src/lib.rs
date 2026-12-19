@@ -795,4 +795,195 @@ mod tests {
                 .any(|c| c.contains("not ground-truth"))
         );
     }
+
+    #[test]
+    fn tier0_refuses_to_launder_currency_or_multi_numeric_drops() {
+        let signals = base_signals("합계 금액 ₩12,500 수량 300 450", LangTag::Ko);
+        let mut draft = base_draft("본문 요약만 남음");
+        draft.dropped_elements = vec![
+            DroppedElement {
+                kind: "footer".into(),
+                text_preview: "₩12,500".into(),
+                reason: "misclassified footer".into(),
+                bbox: Some(NormBox::from([0.90, 0.96, 0.10, 0.90])),
+            },
+            DroppedElement {
+                kind: "footer".into(),
+                text_preview: "300 450".into(),
+                reason: "misclassified numeric row".into(),
+                bbox: Some(NormBox::from([0.90, 0.96, 0.10, 0.90])),
+            },
+        ];
+
+        let checks = run_tier0_checks(&draft, &signals, &[]);
+        let crit = checks
+            .iter()
+            .find(|c| c.name == "crit_tok_f1")
+            .expect("crit_tok_f1");
+        let slot = checks
+            .iter()
+            .find(|c| c.name == "slot_accounting_bijection")
+            .expect("slot_accounting_bijection");
+        assert!(
+            !crit.passed,
+            "currency and multi-numeric drops must not be subtracted"
+        );
+        assert!(
+            !slot.passed,
+            "unverified financial drops must fail slot_accounting_bijection"
+        );
+    }
+
+    #[test]
+    fn tier0_skip_blank_passes_non_empty_content() {
+        let mut signals = base_signals("", LangTag::En);
+        signals.is_blank = false; // e.g., noisy scanned blank sheet
+        let mut draft = base_draft("");
+        draft.route = PageRoute::SkipBlank;
+        draft.anchor_trust = AnchorTrust::None;
+        draft.blocks.clear();
+
+        let checks = run_tier0_checks(&draft, &signals, &[]);
+        let non_empty = checks
+            .iter()
+            .find(|c| c.name == "non_empty_content")
+            .expect("non_empty_content");
+        assert!(non_empty.passed, "SkipBlank must pass non_empty_content");
+        assert_eq!(non_empty.score, Some(1.0));
+    }
+
+    #[test]
+    fn tier0_flags_duplicate_symbolic_footnote_labels_with_orphan_def() {
+        let signals = base_signals("alpha beta", LangTag::En);
+        let mut draft = base_draft("");
+        draft.anchor_trust = AnchorTrust::None;
+        draft.blocks = vec![
+            Block::Paragraph {
+                id: "p1".into(),
+                content: vec![
+                    Inline::Text {
+                        text: "alpha".into(),
+                    },
+                    Inline::NoteRef {
+                        note_id: "fn_1".into(),
+                        label: "*".into(),
+                        target_href: None,
+                    },
+                    Inline::Text {
+                        text: " beta".into(),
+                    },
+                    Inline::NoteRef {
+                        note_id: "fn_1".into(),
+                        label: "†".into(),
+                        target_href: None,
+                    },
+                ],
+                source_page: 1,
+                origin: OriginTier::VlmPrimary,
+                human_locked: false,
+            },
+            Block::FootnoteDef {
+                id: "d1".into(),
+                note_id: "fn_1".into(),
+                label: "*".into(),
+                note_kind: NoteKind::Footnote,
+                content: vec![Inline::Text {
+                    text: "first note".into(),
+                }],
+                source_page: 1,
+            },
+            Block::FootnoteDef {
+                id: "d2".into(),
+                note_id: "fn_2".into(),
+                label: "†".into(),
+                note_kind: NoteKind::Footnote,
+                content: vec![Inline::Text {
+                    text: "second note".into(),
+                }],
+                source_page: 1,
+            },
+        ];
+
+        let checks = run_tier0_checks(&draft, &signals, &[]);
+        let fn_chk = checks
+            .iter()
+            .find(|c| c.name == "footnote_bijection")
+            .expect("footnote_bijection");
+        assert!(!fn_chk.passed);
+        assert!(fn_chk.detail.contains("duplicate_ref_labels"));
+        assert!(fn_chk.detail.contains("orphan_defs"));
+    }
+
+    #[test]
+    fn book_audit_flags_unused_html_table_fallback_asset_as_orphan() {
+        let mk_asset = |id: &str| AssetEntry {
+            id: id.into(),
+            filename: format!("{id}.png"),
+            media_type: "image/png".into(),
+            width_px: 400,
+            height_px: 200,
+            sha256: "deadbeef".into(),
+            dark_mode_hint: DarkModeHint::NaturalPhoto,
+            source_page: 1,
+            original_bbox: None,
+            storage_path: format!("images/{id}.png"),
+        };
+
+        let make_ir = |render_mode: unspine_core::TableRenderMode| BookIr {
+            schema_version: 1,
+            metadata: BookMetadata {
+                identifier: "urn:uuid:tbl".into(),
+                title: "Tbl".into(),
+                subtitle: None,
+                authors: vec![],
+                language: LangTag::En,
+                writing_direction: WritingDirection::LtrHorizontal,
+                cover_asset_id: None,
+                source_filename: "t.pdf".into(),
+                source_pages: 1,
+                modified_utc: "2026-12-19T00:00:00Z".into(),
+            },
+            chapters: vec![Chapter {
+                id: "ch1".into(),
+                title: "Ch1".into(),
+                language: Some("en".into()),
+                writing_direction: None,
+                start_page: 1,
+                end_page: 1,
+                blocks: vec![Block::Table {
+                    id: "t1".into(),
+                    caption: None,
+                    headers: vec![],
+                    rows: vec![],
+                    render_mode,
+                    fallback_asset_id: Some("a_tbl_1".into()),
+                    source_page: 1,
+                }],
+                footnotes: vec![],
+            }],
+            assets: vec![mk_asset("a_tbl_1")],
+        };
+
+        let rep_html = run_tier3_book_audit(
+            "j1",
+            &make_ir(unspine_core::TableRenderMode::NativeHtml),
+            &[],
+            vec![],
+            true,
+            EpubCheckStatus::Passed,
+            TierCostBreakdown::default(),
+        );
+        assert_eq!(rep_html.orphan_assets, 1);
+
+        let rep_fallback = run_tier3_book_audit(
+            "j2",
+            &make_ir(unspine_core::TableRenderMode::ImageWithAccessibleFallback),
+            &[],
+            vec![],
+            true,
+            EpubCheckStatus::Passed,
+            TierCostBreakdown::default(),
+        );
+        assert_eq!(rep_fallback.orphan_assets, 0);
+    }
 }

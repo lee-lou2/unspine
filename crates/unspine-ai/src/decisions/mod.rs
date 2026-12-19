@@ -27,7 +27,7 @@ use unspine_core::{
     WritingDirection,
 };
 
-const CACHE_SCHEMA_VERSION: &str = "decisions-cache-v1";
+const CACHE_SCHEMA_VERSION: &str = "decisions-cache-v2";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProviderCapabilities {
@@ -166,6 +166,9 @@ pub struct DecisionResponse {
 pub trait DecisionsProvider: Send + Sync {
     fn id(&self) -> &'static str;
     fn model(&self) -> &str;
+    fn base_url(&self) -> &str {
+        ""
+    }
     fn capabilities(&self) -> ProviderCapabilities;
     async fn probe(&self) -> Result<String, AppError>;
     async fn decide(&self, req: DecisionRequest) -> Result<DecisionResponse, AppError>;
@@ -253,28 +256,27 @@ struct CachedDecisionsProvider {
 impl CachedDecisionsProvider {
     fn cache_path(&self, req: &DecisionRequest) -> PathBuf {
         let key = req.cache_key.clone().unwrap_or_else(|| {
-            let mut hasher = Sha256::new();
-            hasher.update(CACHE_SCHEMA_VERSION.as_bytes());
-            hasher.update(b"\0");
-            hasher.update(self.inner.id().as_bytes());
-            hasher.update(b"\0");
-            hasher.update(self.inner.model().as_bytes());
-            hasher.update(b"\0");
-            if let Some(state) = &req.state
-                && let Ok(bytes) = serde_json::to_vec(state)
-            {
-                hasher.update(&bytes);
+            let norm_base = self.inner.base_url().trim().trim_end_matches('/');
+            let state_bytes = req
+                .state
+                .as_ref()
+                .and_then(|s| serde_json::to_vec(s).ok())
+                .unwrap_or_default();
+            let img_hashes: Vec<String> =
+                req.images.iter().map(DecisionImage::sha256_hex).collect();
+            let questions_bytes = serde_json::to_vec(&req.questions).unwrap_or_default();
+            let mut parts: Vec<&[u8]> = Vec::with_capacity(7 + img_hashes.len());
+            parts.push(CACHE_SCHEMA_VERSION.as_bytes());
+            parts.push(self.inner.id().as_bytes());
+            parts.push(self.inner.model().as_bytes());
+            parts.push(norm_base.as_bytes());
+            parts.push(req.stage.as_bytes());
+            parts.push(&state_bytes);
+            for h in &img_hashes {
+                parts.push(h.as_bytes());
             }
-            hasher.update(b"\0");
-            for img in &req.images {
-                hasher.update(img.sha256_hex().as_bytes());
-                hasher.update(b",");
-            }
-            hasher.update(b"\0");
-            if let Ok(bytes) = serde_json::to_vec(&req.questions) {
-                hasher.update(&bytes);
-            }
-            hex::encode(hasher.finalize())
+            parts.push(&questions_bytes);
+            crate::cache::DiskCache::compute_key(&parts)
         });
         let shard = key.get(..2).unwrap_or("00");
         self.dir
@@ -292,6 +294,10 @@ impl DecisionsProvider for CachedDecisionsProvider {
 
     fn model(&self) -> &str {
         self.inner.model()
+    }
+
+    fn base_url(&self) -> &str {
+        self.inner.base_url()
     }
 
     fn capabilities(&self) -> ProviderCapabilities {
@@ -333,12 +339,20 @@ impl DecisionsProvider for CachedDecisionsProvider {
             return Ok(resp);
         }
         if let Ok(bytes) = serde_json::to_vec(&resp) {
+            use tokio::io::AsyncWriteExt;
+
             static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let tmp = path.with_extension(format!("json.{seq}.tmp"));
-            if tokio::fs::write(&tmp, &bytes).await.is_ok()
-                && let Err(e) = tokio::fs::rename(&tmp, &path).await
-            {
+            let written = async {
+                let mut file = tokio::fs::File::create(&tmp).await?;
+                file.write_all(&bytes).await?;
+                file.sync_all().await?;
+                drop(file);
+                tokio::fs::rename(&tmp, &path).await
+            }
+            .await;
+            if let Err(e) = written {
                 warn!("failed to commit decisions cache {}: {e}", path.display());
                 let _ = tokio::fs::remove_file(&tmp).await;
             }
@@ -451,7 +465,51 @@ pub(crate) fn reading_order_indices(
 
     match columns {
         ColumnLayout::Single | ColumnLayout::Mixed => {
-            idxs.sort_by(|&a, &b| cmp_row_then_x(&boxes[a], &boxes[b], rtl));
+            // Sort by a strict total order first, cluster into rows linearly, then sort by
+            // (row_id, left/right, top, idx) so driftsort can never see a non-transitive comparator.
+            idxs.sort_by(|&a, &b| {
+                boxes[a]
+                    .top
+                    .total_cmp(&boxes[b].top)
+                    .then_with(|| boxes[a].left.total_cmp(&boxes[b].left))
+                    .then_with(|| a.cmp(&b))
+            });
+            let mut row_id = 0usize;
+            let first = &boxes[idxs[0]];
+            let mut row_min_top = first.top;
+            let mut row_max_bottom = first.bottom;
+            let mut row_top_anchor = first.top;
+            let mut clustered: Vec<(usize, usize)> = Vec::with_capacity(idxs.len());
+            clustered.push((idxs[0], row_id));
+            for &idx in &idxs[1..] {
+                let b = &boxes[idx];
+                let v_overlap = (row_max_bottom.min(b.bottom) - row_min_top.max(b.top)).max(0.0);
+                let row_h = (row_max_bottom - row_min_top).max(1e-4);
+                let min_h = row_h.min(b.height()).max(1e-4);
+                let overlaps_row = (v_overlap / min_h) >= 0.45;
+                if !overlaps_row && (b.top - row_top_anchor).abs() >= 0.03 {
+                    row_id += 1;
+                    row_min_top = b.top;
+                    row_max_bottom = b.bottom;
+                    row_top_anchor = b.top;
+                } else {
+                    row_min_top = row_min_top.min(b.top);
+                    row_max_bottom = row_max_bottom.max(b.bottom);
+                }
+                clustered.push((idx, row_id));
+            }
+            clustered.sort_by(|&(ia, ra), &(ib, rb)| {
+                let x_cmp = if rtl {
+                    boxes[ib].left.total_cmp(&boxes[ia].left)
+                } else {
+                    boxes[ia].left.total_cmp(&boxes[ib].left)
+                };
+                ra.cmp(&rb)
+                    .then(x_cmp)
+                    .then_with(|| boxes[ia].top.total_cmp(&boxes[ib].top))
+                    .then_with(|| ia.cmp(&ib))
+            });
+            idxs = clustered.into_iter().map(|(i, _)| i).collect();
         }
         ColumnLayout::TwoColumn | ColumnLayout::MultiColumn => {
             let num_cols: f32 = if columns == ColumnLayout::TwoColumn {
@@ -518,21 +576,6 @@ fn column_bucket(b: &NormBox, num_cols: f32) -> u8 {
     ((cx * num_cols).floor().clamp(0.0, num_cols - 1.0)) as u8
 }
 
-fn cmp_row_then_x(a: &NormBox, b: &NormBox, rtl: bool) -> std::cmp::Ordering {
-    let v_overlap = (a.bottom.min(b.bottom) - a.top.max(b.top)).max(0.0);
-    let min_h = a.height().min(b.height()).max(1e-4);
-    let same_row = (v_overlap / min_h) >= 0.45 || (a.top - b.top).abs() < 0.03;
-    if same_row {
-        if rtl {
-            b.left.total_cmp(&a.left)
-        } else {
-            a.left.total_cmp(&b.left)
-        }
-    } else {
-        a.top.total_cmp(&b.top)
-    }
-}
-
 pub(crate) fn require_api_key<'a>(
     cfg: &'a DecisionsConfig,
     env_hint: &str,
@@ -561,6 +604,164 @@ pub(crate) fn truncate_utf8_tail_chars(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct StubDecisionsProvider {
+        base_url: String,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl DecisionsProvider for StubDecisionsProvider {
+        fn id(&self) -> &'static str {
+            "stub"
+        }
+
+        fn model(&self) -> &str {
+            "stub-v1"
+        }
+
+        fn base_url(&self) -> &str {
+            &self.base_url
+        }
+
+        fn capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities {
+                boxes: false,
+                multi_label: false,
+                multi_image: false,
+                calibrated: false,
+                max_questions: 16,
+                max_body_bytes: 1_000_000,
+                max_images_with_boxes: 0,
+            }
+        }
+
+        async fn probe(&self) -> Result<String, AppError> {
+            Ok("ok".into())
+        }
+
+        async fn decide(&self, req: DecisionRequest) -> Result<DecisionResponse, AppError> {
+            let n = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
+            let mut answers = BTreeMap::new();
+            answers.insert(
+                "url".into(),
+                Answer::Refusal {
+                    reason: format!("{}:{}:{n}", self.base_url, req.stage),
+                },
+            );
+            Ok(DecisionResponse {
+                provider: "stub".into(),
+                model: "stub-v1".into(),
+                answers,
+                cost: CostEntry::default(),
+            })
+        }
+    }
+
+    #[test]
+    fn reading_order_indices_handles_nontransitive_box_triple_without_panic() {
+        // Under the old pairwise comparator:
+        // - A (top=0.10, bottom=0.14, left=0.80) and B (top=0.125, bottom=0.165, left=0.50) are "same_row"
+        //   -> B < A (by left).
+        // - B and C (top=0.150, bottom=0.190, left=0.20) are "same_row" -> C < B (by left).
+        // - A and C are NOT "same_row" (overlap=0, |top diff|=0.05 >= 0.03) -> A < C (by top).
+        // That created the cycle C < B < A < C, which panicked Rust driftsort!
+        let boxes = vec![
+            NormBox::from([0.10, 0.14, 0.80, 0.90]),   // A
+            NormBox::from([0.125, 0.165, 0.50, 0.60]), // B
+            NormBox::from([0.150, 0.190, 0.20, 0.30]), // C
+            // Tall spanning anchor mixed with small stacked items.
+            NormBox::from([0.30, 0.60, 0.10, 0.20]),
+            NormBox::from([0.32, 0.35, 0.40, 0.50]),
+            NormBox::from([0.55, 0.58, 0.30, 0.45]),
+        ];
+        let order_ltr = reading_order_indices(
+            &boxes,
+            ColumnLayout::Single,
+            WritingDirection::LtrHorizontal,
+        );
+        let order_rtl =
+            reading_order_indices(&boxes, ColumnLayout::Mixed, WritingDirection::VerticalRl);
+        assert_eq!(order_ltr.len(), boxes.len());
+        assert_eq!(order_rtl.len(), boxes.len());
+        let mut sorted = order_ltr.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..boxes.len()).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn cached_decisions_provider_isolates_base_url_and_stage() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "unspine_dec_cache_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let p_a = CachedDecisionsProvider {
+            inner: Arc::new(StubDecisionsProvider {
+                base_url: "https://endpoint-a.example/v1/".into(),
+                calls: AtomicUsize::new(0),
+            }),
+            dir: dir.clone(),
+        };
+        let p_a_norm = CachedDecisionsProvider {
+            inner: Arc::new(StubDecisionsProvider {
+                base_url: "https://endpoint-a.example/v1".into(),
+                calls: AtomicUsize::new(0),
+            }),
+            dir: dir.clone(),
+        };
+        let p_b = CachedDecisionsProvider {
+            inner: Arc::new(StubDecisionsProvider {
+                base_url: "https://endpoint-b.example/v1".into(),
+                calls: AtomicUsize::new(0),
+            }),
+            dir: dir.clone(),
+        };
+
+        let make_req = |stage: &str| {
+            let mut qs = BTreeMap::new();
+            qs.insert(
+                "ok".into(),
+                Question::Noul {
+                    instructions: "test".into(),
+                },
+            );
+            DecisionRequest::new(Some(serde_json::json!({"p": 1})), Vec::new(), qs)
+                .with_stage(stage)
+        };
+
+        let r1 = p_a.decide(make_req("plan_page")).await.expect("p_a");
+        let r1_hit = p_a_norm
+            .decide(make_req("plan_page"))
+            .await
+            .expect("p_a_norm hit");
+        let r2 = p_b.decide(make_req("plan_page")).await.expect("p_b miss");
+        let r3 = p_a
+            .decide(make_req("tier1_verify"))
+            .await
+            .expect("stage miss");
+
+        let reason = |r: &DecisionResponse| match r.answers.get("url") {
+            Some(Answer::Refusal { reason }) => reason.clone(),
+            _ => String::new(),
+        };
+
+        assert_eq!(reason(&r1), "https://endpoint-a.example/v1/:plan_page:1");
+        // Trailing slash normalized -> cache hit returns p_a's cached response.
+        assert_eq!(reason(&r1_hit), reason(&r1));
+        assert_eq!(r1_hit.cost.calls, 0);
+        // Distinct base_url -> cache miss hits p_b.
+        assert_eq!(reason(&r2), "https://endpoint-b.example/v1:plan_page:1");
+        // Distinct stage -> cache miss hits p_a again.
+        assert_eq!(reason(&r3), "https://endpoint-a.example/v1/:tier1_verify:2");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn reading_order_sorts_single_column_top_to_bottom() {

@@ -760,37 +760,432 @@ pub fn detect_broken_cmap(
     CmapVerdict::Clean
 }
 
-pub fn detect_dominant_lang(text: &str) -> LangTag {
-    let mut ko = 0usize;
-    let mut ja_kana = 0usize;
-    let mut han = 0usize;
-    let mut latin = 0usize;
-    for ch in text.chars() {
-        match ch as u32 {
-            0xAC00..=0xD7A3
-            | 0x1100..=0x11FF
-            | 0x3130..=0x318F
-            | 0xA960..=0xA97F
-            | 0xD7B0..=0xD7FF => ko += 1,
-            0x3040..=0x30FF | 0x31F0..=0x31FF => ja_kana += 1,
-            0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x2F00..=0x2FD5 => han += 1,
-            0x0041..=0x005A | 0x0061..=0x007A => latin += 1,
-            _ => {}
+/// Traditional-exclusive Han characters (disjoint from `SIMP_ONLY_HAN`).
+const TRAD_ONLY_HAN: &[char] = &[
+    '臺', '體', '裡', '裏', '學', '國', '為', '說', '發', '資', '證', '頭', '與', '門', '動', '結',
+    '業', '點', '時', '機', '經', '關', '區', '廣', '產', '對', '開', '會', '實', '應', '當', '這',
+    '來', '後', '過', '問', '間', '長', '進', '見', '將', '從', '無', '現', '義', '書', '畫', '語',
+    '話', '論', '條', '記', '歷', '轉', '運', '邊', '選', '達', '適', '還', '醫', '藥', '鐵', '銀',
+    '錢', '買', '賣', '價', '費', '際', '離', '電', '響', '風', '飛', '馬', '魚', '鳥', '齊', '龍',
+    '龜', '灣', '圖', '館', '專', '軟', '數', '網', '頁', '類', '總', '統', '計', '識', '別', '讀',
+    '寫', '號', '碼', '錯', '誤', '檢', '測', '試', '報', '導', '規', '範', '準', '確', '編', '譯',
+    '變', '傳', '處', '華', '東', '車', '樂', '愛', '視', '覺', '聲',
+];
+
+/// Simplified-exclusive Han characters (disjoint from `TRAD_ONLY_HAN`).
+const SIMP_ONLY_HAN: &[char] = &[
+    '台', '体', '里', '学', '国', '为', '说', '发', '资', '证', '头', '与', '门', '动', '结', '业',
+    '点', '时', '机', '经', '关', '区', '广', '产', '对', '开', '会', '实', '应', '当', '这', '来',
+    '后', '过', '问', '间', '长', '进', '见', '将', '从', '无', '现', '义', '书', '画', '语', '话',
+    '论', '条', '记', '历', '转', '运', '边', '选', '达', '适', '还', '医', '药', '铁', '银', '钱',
+    '买', '卖', '价', '费', '际', '离', '电', '响', '风', '飞', '马', '鱼', '鸟', '齐', '龙', '龟',
+    '湾', '图', '馆', '专', '软', '数', '网', '页', '类', '总', '统', '计', '识', '别', '读', '写',
+    '号', '码', '错', '误', '检', '测', '试', '报', '导', '规', '范', '准', '确', '编', '译', '变',
+    '传', '处', '华', '东', '车', '乐', '爱', '视', '觉', '声',
+];
+
+/// Runs Unicode NFC ONLY on non-protected segments while preserving verbatim:
+/// - JIS-protected CJK Compatibility Ideographs (`U+FA0E..=U+FA2D`, `U+FA6B..=U+FA6D`)
+/// - Old Hangul Jamo clusters containing archaic Jamo outside modern `U+1100..=1112`,
+///   `U+1161..=1175`, `U+11A8..=11C2` (including Extended-A/B Jamo)
+/// - Ideographic and standard variation selectors (`U+E0100..=U+E01EF`, `U+FE00..=U+FE0F`)
+///   and the immediately preceding base character
+pub fn nfc_preserving_protected(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    if chars.is_empty() {
+        return String::new();
+    }
+
+    let mut protected = vec![false; chars.len()];
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        let cp = ch as u32;
+
+        if is_protected_compat_ideograph(cp) {
+            protected[i] = true;
+            i += 1;
+            continue;
+        }
+        if is_variation_selector(cp) {
+            protected[i] = true;
+            if i > 0 && (is_han(chars[i - 1]) || !chars[i - 1].is_ascii()) {
+                protected[i - 1] = true;
+            }
+            i += 1;
+            continue;
+        }
+        if is_hangul_jamo_char(cp) {
+            // Segment maximal syllable cluster: L* V* T* (new cluster on L after V/T, or V after T).
+            let start = i;
+            let mut saw_v = false;
+            let mut saw_t = false;
+            let mut has_archaic = !is_modern_conjoining_jamo(cp);
+            i += 1;
+            while i < chars.len() {
+                let ncp = chars[i] as u32;
+                if !is_hangul_jamo_char(ncp) {
+                    break;
+                }
+                let is_l = is_jamo_leading(ncp);
+                let is_v = is_jamo_vowel(ncp);
+                let is_t = is_jamo_trailing(ncp);
+                if (is_l && (saw_v || saw_t)) || (is_v && saw_t) {
+                    break;
+                }
+                if is_v {
+                    saw_v = true;
+                }
+                if is_t {
+                    saw_t = true;
+                }
+                if !is_modern_conjoining_jamo(ncp) {
+                    has_archaic = true;
+                }
+                i += 1;
+            }
+            if has_archaic {
+                for flag in &mut protected[start..i] {
+                    *flag = true;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut seg = String::new();
+    for (ch, is_prot) in chars.into_iter().zip(protected) {
+        if is_prot {
+            if !seg.is_empty() {
+                out.extend(seg.nfc());
+                seg.clear();
+            }
+            out.push(ch);
+        } else {
+            seg.push(ch);
         }
     }
-    let total = (ko + ja_kana + han + latin).max(1);
-    if ko * 4 >= total {
+    if !seg.is_empty() {
+        out.extend(seg.nfc());
+    }
+    out
+}
+
+/// Returns `true` when Arabic script characters dominate the text (ignoring whitespace/punctuation).
+pub fn is_arabic_dominant(text: &str) -> bool {
+    let (ko, ja_kana, han, latin, arabic) = count_script_families(text);
+    is_arabic_dominant_counts(ko, ja_kana, han, latin, arabic)
+}
+
+/// Page-level broken-CMap plausibility check designed for concatenated page text (`>= 12` chars).
+/// Returns `(is_broken, ks_x_1001_ratio, reasons)`.
+pub fn detect_broken_cmap_page(text: &str) -> (bool, Option<f32>, Vec<String>) {
+    let mut reasons = Vec::new();
+    let total_chars = text.chars().filter(|c| !c.is_whitespace()).count();
+    let mut hangul_syl = 0usize;
+    let mut ksx_ok = 0usize;
+    let mut has_old_hangul = false;
+    let mut han = 0usize;
+    let mut in_6200_band = 0usize;
+    let mut band_counts = [0usize; 216]; // (0x3400..=0x9FFF) in 128-cp buckets
+
+    for ch in text.chars() {
+        let cp = ch as u32;
+        if (0xAC00..=0xD7A3).contains(&cp) {
+            hangul_syl += 1;
+            if is_ksx1001_syllable(ch) {
+                ksx_ok += 1;
+            }
+        } else if is_archaic_hangul_jamo(cp) {
+            has_old_hangul = true;
+        } else if (0x3400..=0x9FFF).contains(&cp) {
+            han += 1;
+            if (0x6200..=0x629F).contains(&cp) {
+                in_6200_band += 1;
+            }
+            let b = ((cp - 0x3400) / 128) as usize;
+            if b < band_counts.len() {
+                band_counts[b] += 1;
+            }
+        }
+    }
+
+    let ks_x_1001_ratio = if hangul_syl > 0 {
+        Some(ksx_ok as f32 / hangul_syl as f32)
+    } else {
+        None
+    };
+
+    if total_chars < 12 {
+        return (false, ks_x_1001_ratio, reasons);
+    }
+
+    // 1. Shifted Korean Hangul CMap (KS X 1001 plausibility; skipped when Old Hangul is present).
+    if !has_old_hangul
+        && hangul_syl >= 12
+        && let Some(ratio) = ks_x_1001_ratio
+        && ratio < 0.72
+    {
+        reasons.push(format!("low_ksx1001_ratio={ratio:.3}"));
+    }
+
+    // 2. Shifted Latin->Han CMap concentrated in a narrow 128-codepoint rare-Han band (e.g. U+6200..=U+629F).
+    if han >= 15 {
+        let ratio_6200 = in_6200_band as f32 / han as f32;
+        if in_6200_band >= 10 && ratio_6200 >= 0.25 {
+            reasons.push(format!(
+                "rare_han_band_6200={in_6200_band}/{han}({ratio_6200:.2})"
+            ));
+        } else {
+            let (max_idx, &max_cnt) = band_counts
+                .iter()
+                .enumerate()
+                .max_by_key(|&(_, c)| c)
+                .unwrap_or((0, &0));
+            let band_start = 0x3400 + (max_idx as u32) * 128;
+            let band_ratio = max_cnt as f32 / han as f32;
+            let spaced_han_tokens = text
+                .split_whitespace()
+                .filter(|tok| {
+                    let h = tok
+                        .chars()
+                        .filter(|&c| (0x3400..=0x9FFF).contains(&(c as u32)))
+                        .count();
+                    (2..=16).contains(&h)
+                })
+                .count();
+            if band_start != 0x4E00
+                && max_cnt >= 15
+                && (band_ratio >= 0.30 || (band_ratio >= 0.25 && spaced_han_tokens >= 3))
+            {
+                reasons.push(format!(
+                    "han_band_cluster=0x{band_start:04X}:{max_cnt}/{han}({band_ratio:.2})"
+                ));
+            }
+        }
+    }
+
+    // 3. Shifted Latin-to-Latin gibberish tokens (expand ligatures first so e.g. xpslﬂpx -> xpslflpx).
+    let mut eligible_words = 0usize;
+    let mut total_alpha = 0usize;
+    let mut total_vowels = 0usize;
+    let mut gib_tokens = 0usize;
+    let mut long_consonant_hit = false;
+
+    for raw_tok in text.split_whitespace() {
+        let trimmed =
+            raw_tok.trim_matches(|c: char| !c.is_alphanumeric() && expand_ligature(c).is_none());
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Skip URLs, paths, emails, code identifiers, and numeric tokens.
+        if trimmed.chars().any(|c| {
+            c.is_ascii_digit() || matches!(c, '/' | '\\' | '_' | '@' | '=' | ':' | '.' | '#' | '-')
+        }) {
+            continue;
+        }
+        let mut expanded = String::with_capacity(trimmed.len());
+        let mut all_ascii_alpha = true;
+        for ch in trimmed.chars() {
+            if let Some(lig) = expand_ligature(ch) {
+                expanded.push_str(lig);
+            } else if ch.is_ascii_alphabetic() {
+                expanded.push(ch);
+            } else {
+                all_ascii_alpha = false;
+                break;
+            }
+        }
+        if !all_ascii_alpha || expanded.len() < 4 {
+            continue;
+        }
+        // Exempt ALL-CAPS acronyms (HTTPS, POSIX, JSON, etc.).
+        if expanded.bytes().all(|b| b.is_ascii_uppercase()) {
+            continue;
+        }
+
+        let len = expanded.len();
+        let vowels = expanded
+            .bytes()
+            .filter(|b| {
+                matches!(
+                    b.to_ascii_lowercase(),
+                    b'a' | b'e' | b'i' | b'o' | b'u' | b'y'
+                )
+            })
+            .count();
+        eligible_words += 1;
+        total_alpha += len;
+        total_vowels += vowels;
+
+        let max_cons = max_consonant_run(&expanded);
+        let odd_case = has_unusual_case_alternation(&expanded);
+        if len >= 8 && max_cons >= 7 {
+            long_consonant_hit = true;
+        }
+        if len >= 6
+            && (vowels == 0
+                || (len >= 8 && (vowels as f32 / len as f32) < 0.12)
+                || max_cons >= 6
+                || odd_case)
+        {
+            gib_tokens += 1;
+        }
+    }
+
+    if eligible_words >= 6 && total_alpha >= 30 {
+        let vr = total_vowels as f32 / total_alpha as f32;
+        if !(0.15..=0.72).contains(&vr) {
+            reasons.push(format!("latin_vowel_ratio={vr:.3}"));
+        }
+    }
+    if eligible_words >= 6 && gib_tokens >= 3 && gib_tokens * 3 >= eligible_words {
+        reasons.push(format!(
+            "latin_gibberish_tokens={gib_tokens}/{eligible_words}"
+        ));
+    } else if long_consonant_hit {
+        reasons.push("latin_consonant_run>=7".into());
+    }
+
+    (!reasons.is_empty(), ks_x_1001_ratio, reasons)
+}
+
+pub fn detect_dominant_lang(text: &str) -> LangTag {
+    let (ko, ja_kana, han, latin, arabic) = count_script_families(text);
+    let total = (ko + ja_kana + han + latin + arabic).max(1);
+    if ko * 4 >= total && ko >= arabic {
         LangTag::Ko
-    } else if ja_kana > 0 && (ja_kana + han) * 4 >= total {
+    } else if ja_kana > 0 && (ja_kana + han) * 4 >= total && (ja_kana + han) >= arabic {
         LangTag::Ja
+    } else if is_arabic_dominant_counts(ko, ja_kana, han, latin, arabic) {
+        // Cycle 1: `LangTag` in `types.rs` stays frozen & `Copy` (no `Other`/`Ar` variant yet).
+        // Callers can refine via `is_arabic_dominant(text)`.
+        LangTag::Mixed
     } else if han * 4 >= total {
-        LangTag::ZhHans
+        let mut trad_hits = 0usize;
+        let mut simp_hits = 0usize;
+        for ch in text.chars() {
+            if TRAD_ONLY_HAN.contains(&ch) {
+                trad_hits += 1;
+            } else if SIMP_ONLY_HAN.contains(&ch) {
+                simp_hits += 1;
+            }
+        }
+        if trad_hits > simp_hits && trad_hits >= 1 {
+            LangTag::ZhHant
+        } else {
+            LangTag::ZhHans
+        }
     } else {
         LangTag::En
     }
 }
 
 // ---------- Internal helpers ----------
+
+fn is_arabic_char(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x0600..=0x06FF
+            | 0x0750..=0x077F
+            | 0x08A0..=0x08FF
+            | 0xFB50..=0xFDFF
+            | 0xFE70..=0xFEFF
+    )
+}
+
+fn count_script_families(text: &str) -> (usize, usize, usize, usize, usize) {
+    let mut ko = 0usize;
+    let mut ja_kana = 0usize;
+    let mut han = 0usize;
+    let mut latin = 0usize;
+    let mut arabic = 0usize;
+    for ch in text.chars() {
+        let cp = ch as u32;
+        if matches!(
+            cp,
+            0xAC00..=0xD7A3 | 0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xD7B0..=0xD7FF
+        ) {
+            ko += 1;
+        } else if matches!(cp, 0x3040..=0x30FF | 0x31F0..=0x31FF) {
+            ja_kana += 1;
+        } else if matches!(cp, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x2F00..=0x2FD5) {
+            han += 1;
+        } else if is_arabic_char(cp) {
+            arabic += 1;
+        } else if matches!(cp, 0x0041..=0x005A | 0x0061..=0x007A) {
+            latin += 1;
+        }
+    }
+    (ko, ja_kana, han, latin, arabic)
+}
+
+fn is_arabic_dominant_counts(
+    ko: usize,
+    ja_kana: usize,
+    han: usize,
+    latin: usize,
+    arabic: usize,
+) -> bool {
+    let total = (ko + ja_kana + han + latin + arabic).max(1);
+    arabic > 0 && arabic * 4 >= total && arabic >= latin && arabic >= ko && arabic >= ja_kana + han
+}
+
+fn is_hangul_jamo_char(cp: u32) -> bool {
+    matches!(cp, 0x1100..=0x11FF | 0xA960..=0xA97F | 0xD7B0..=0xD7FF)
+}
+
+fn is_modern_conjoining_jamo(cp: u32) -> bool {
+    matches!(cp, 0x1100..=0x1112 | 0x1161..=0x1175 | 0x11A8..=0x11C2)
+}
+
+fn is_archaic_hangul_jamo(cp: u32) -> bool {
+    is_hangul_jamo_char(cp) && !is_modern_conjoining_jamo(cp)
+}
+
+fn is_jamo_leading(cp: u32) -> bool {
+    matches!(cp, 0x1100..=0x115F | 0xA960..=0xA97F)
+}
+
+fn is_jamo_vowel(cp: u32) -> bool {
+    matches!(cp, 0x1160..=0x11A7 | 0xD7B0..=0xD7C6)
+}
+
+fn is_jamo_trailing(cp: u32) -> bool {
+    matches!(cp, 0x11A8..=0x11FF | 0xD7CB..=0xD7FB)
+}
+
+fn max_consonant_run(ascii_word: &str) -> usize {
+    let mut cur = 0usize;
+    let mut best = 0usize;
+    for b in ascii_word.bytes() {
+        let lb = b.to_ascii_lowercase();
+        if lb.is_ascii_alphabetic() && !matches!(lb, b'a' | b'e' | b'i' | b'o' | b'u' | b'y') {
+            cur += 1;
+            best = best.max(cur);
+        } else {
+            cur = 0;
+        }
+    }
+    best
+}
+
+fn has_unusual_case_alternation(ascii_word: &str) -> bool {
+    let bytes = ascii_word.as_bytes();
+    if bytes.len() < 6 {
+        return false;
+    }
+    let mut lower_to_upper = 0usize;
+    for w in bytes.windows(2) {
+        if w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase() {
+            lower_to_upper += 1;
+        }
+    }
+    // Reject alternating-case gibberish like `aBcDeF` while sparing normal CamelCase/PascalCase.
+    lower_to_upper >= 3 && (bytes.len() as f32 / (lower_to_upper + 1) as f32) <= 2.5
+}
 
 fn is_variation_selector(cp: u32) -> bool {
     (0xFE00..=0xFE0F).contains(&cp) || (0xE0100..=0xE01EF).contains(&cp)
@@ -1566,5 +1961,105 @@ mod tests {
             detect_dominant_lang("\u{2F00}\u{2F08}\u{2F24}\u{2F29}"),
             LangTag::ZhHans
         );
+    }
+
+    #[test]
+    fn nfc_preserving_protected_keeps_jis_old_hangul_and_ivs() {
+        // JIS-protected compat ideographs U+FA2D (鶴) and U+FA20 (蘒) normally fold under raw NFC.
+        let jis = "鶴見\u{FA2D}町 \u{FA20}野 \u{FA11}山 \u{FA0E}谷 \u{FA6B}";
+        assert_eq!(nfc_preserving_protected(jis), jis);
+
+        // Non-protected compat ideograph (U+F90A 金) and modern NFD Hangul normalize to NFC.
+        let mixed = "\u{F90A}沢 \u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}";
+        assert_eq!(nfc_preserving_protected(mixed), "金沢 한글");
+
+        // Old Hangul clusters stay verbatim, while neighboring modern NFD composes.
+        let old_mix = "\u{1103}\u{1172}\u{11F0} \u{1112}\u{119E}\u{11AB} \u{1112}\u{1161}\u{11AB}";
+        assert_eq!(
+            nfc_preserving_protected(old_mix),
+            "\u{1103}\u{1172}\u{11F0} \u{1112}\u{119E}\u{11AB} 한"
+        );
+
+        // Extended-A / Extended-B Old Hangul and IVS/SVS survive verbatim.
+        let ivs_ext = "葛\u{E0101}飾区 辻\u{E0100} \u{A960}\u{1161} 神\u{FE00}社";
+        assert_eq!(nfc_preserving_protected(ivs_ext), ivs_ext);
+
+        // Orphan variation selector stays verbatim (no silent stripping).
+        assert_eq!(nfc_preserving_protected("A\u{E0100}"), "A\u{E0100}");
+    }
+
+    #[test]
+    fn distinguishes_zh_hant_zh_hans_and_arabic_dominance() {
+        let tc =
+            "臺灣圖書館排版規範，在臺北的現代出版系統裡，透過繁體字體與專業軟體持續改善閱讀體驗。";
+        let sc = "这是一个关于中文排版与汉字编码的简体测试文档，包含图书、学习、国家与软件。";
+        let ar = "هذا مستند عربي للاختبار يحتوي على نص واضح مع 2026 PDF.";
+        let en_with_ar_quote = "This English technical report briefly quotes the Arabic word كتاب in a glossary entry for completeness.";
+
+        assert_eq!(detect_dominant_lang(tc), LangTag::ZhHant);
+        assert_eq!(detect_dominant_lang(sc), LangTag::ZhHans);
+        assert_eq!(
+            detect_dominant_lang("東京の臺灣図書館は日本語の文書を処理する。"),
+            LangTag::Ja
+        );
+
+        assert!(is_arabic_dominant(ar));
+        assert_eq!(detect_dominant_lang(ar), LangTag::Mixed);
+        assert!(!is_arabic_dominant(en_with_ar_quote));
+        assert_eq!(detect_dominant_lang(en_with_ar_quote), LangTag::En);
+    }
+
+    #[test]
+    fn detect_broken_cmap_page_catches_shifts_without_false_positives() {
+        // Short shifted Hangul (14 syllables, < 40 chars total!) still caught.
+        let short_shifted_ko = "괚괚 봙괅셁 콹딁 먉핶 솵샦잙 뭝셁늹";
+        let (broken, ratio, reasons) = detect_broken_cmap_page(short_shifted_ko);
+        assert!(broken, "expected short shifted Hangul to fail: {reasons:?}");
+        assert!(ratio.unwrap() < 0.72);
+
+        // W3 FM-03 narrow U+6200..=U+629F rare-Han shifted Latin CMap.
+        let fm03 = "戵戮戱 扄扡扴扥 扢扵扴扴扯 扨扥扡扤扥扲 扴扯扰扩扣";
+        let (broken_fm, _, reasons_fm) = detect_broken_cmap_page(fm03);
+        assert!(broken_fm, "expected U+6200 band to fail: {reasons_fm:?}");
+
+        // Shifted Latin gibberish including ligature expansion (`xpslﬂpx` -> `xpslflpx`).
+        let lat_gib = "CMap Shift Validation #2 fﬃdjfou xpslﬂpx difdl";
+        let (broken_lat, _, reasons_lat) = detect_broken_cmap_page(lat_gib);
+        assert!(
+            broken_lat,
+            "expected Latin gibberish to fail: {reasons_lat:?}"
+        );
+
+        // Alternating case + zero-vowel gibberish batch.
+        let alt_gib = "aBcDeF xYzAbC pqrstvw bcdfgh jklmnp qrstvw";
+        let (broken_alt, _, reasons_alt) = detect_broken_cmap_page(alt_gib);
+        assert!(
+            broken_alt,
+            "expected alternating/zero-vowel gibberish to fail: {reasons_alt:?}"
+        );
+
+        // Zero false positives on clean KO, ZH-Hant, ZH-Hans, JA, EN + acronyms/code.
+        let clean_ko =
+            "한국어 문서는 어절 단위 줄바꿈과 정확한 유니코드 정규화가 반드시 필요합니다.";
+        let (b_ko, r_ko, rs_ko) = detect_broken_cmap_page(clean_ko);
+        assert!(!b_ko, "clean KO false positive: {rs_ko:?}");
+        assert!(r_ko.unwrap() > 0.90);
+
+        let clean_old_ko = "중세 문헌 \u{1102}\u{1161}\u{1105}\u{1161}\u{11BA}\u{1106}\u{1161}\u{11AF}\u{110A}\u{119E} 괚괚봙괅셁콹딁먉핶솵샦잙";
+        assert!(!detect_broken_cmap_page(clean_old_ko).0);
+
+        let clean_tc =
+            "在臺北的現代出版系統裡，一個人在大山與小河之間記錄日、月、水、火、木、石與土的變化。";
+        assert!(!detect_broken_cmap_page(clean_tc).0);
+
+        let clean_sc = "一个人在大山与小河之间行走，心中记录着日、月、水、火、木、石、土的变化。";
+        assert!(!detect_broken_cmap_page(clean_sc).0);
+
+        let clean_ja = "東京の研究室では、日本語の文書を美しく電子化する試みが続いている。";
+        assert!(!detect_broken_cmap_page(clean_ja).0);
+
+        let clean_en = "HTTPS JSON API uses OAuth2 JWT tokens with Rust Tokio Axum PostgreSQL synchronization. Check src/main.rs, my_snake_case_fn, HttpRequestBuilder, and getElementById.";
+        let (b_en, _, rs_en) = detect_broken_cmap_page(clean_en);
+        assert!(!b_en, "clean EN/tech false positive: {rs_en:?}");
     }
 }
