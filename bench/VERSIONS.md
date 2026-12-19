@@ -58,6 +58,11 @@ Because `pdf-craft[local]` requires CUDA, all 8 frozen `corpus/v1/test/*.pdf` do
 
 - **EPUBCheck failure detail:** On both Japanese vertical/two-up docs (`ja_tategaki_novel_test`, `adv_ja_twoup_rtl_scan`), `pdf-craft 2.7.1` emitted `ERROR(RSC-005): OEBPS/nav.xhtml(23,10): element "ol" incomplete; missing required element "li"` (empty TOC `<ol></ol>`).
 
+### Google Colab L4 Extended Runs: `test-real` (16/16) & Full `test-book` (8/8, 247 Pages, No Timeout)
+
+- **`corpus/v1/test-real` (16 real CC BY 4.0 docs):** Completed **16/16** on Colab NVIDIA L4 (`33.0–74.6s/page`, median `44.5s/page`, peak `31.6 GiB` host RAM / `7.2 GiB` VRAM, **16/16 EPUBCheck v5.4.0 PASS**).
+- **`corpus/v1/test-book` (8 real CC BY 4.0 full books, 247 pages, NO timeout cap):** Initially hit `420s/book` timeout on 4/4 books, then re-run end-to-end with **no per-book timeout** on Colab NVIDIA L4 (`libpoppler-glib8` installed on VM for Pass-2 EPUB packing). Completed **8/8 books (247 pages)** in **`184m 48.7s` (`44.89 s/page`)**, **7/8 EPUBCheck v5.4.0 PASS** (`book_en_olmocr` failed with 1 error), `Mean Book/100 = 64.33` (paired vs `unspine` `63.70`: Δ `-0.63`, 95% CI `[-7.47, +4.02]`, `6W-0T-2L` → **`Statistically Tied`**; `unspine` is **12.9× faster** on CPU-only at `3.49 s/page` and `$0.163/100p`). Colab session was terminated immediately after downloading all 8 EPUBs (`Active assignments: 0`).
+
 ## Reproduction Commands
 
 ```bash

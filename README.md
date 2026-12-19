@@ -38,44 +38,44 @@ All numbers below are **100% deterministic, reproducible, and executed locally**
 
 8 complete multi-page CC BY 4.0 books/papers across **Korean, English, Japanese, and Chinese** (20–60 pages/book, 247 pages total, including 2 full-book 190-DPI image-only scans with 0 native text): `book_ko_phwr_pcr` (20p), `book_ko_phwr_travel_scan` (20p scan), `book_en_geodiffusion` (23p), `book_en_olmocr` (33p), `book_ja_ruri` (39p), `book_ja_matcha_scan` (20p scan), `book_zh_hant_wp002` (32p), and `book_zh_hans_capproxies` (60p). Reproducible via `python3 corpus/v1/fetch_book_corpus.py` (see [`corpus/v1/BOOK_SOURCES.md`](corpus/v1/BOOK_SOURCES.md) and [`docs/benchmarks/test-book-report.md`](docs/benchmarks/test-book-report.md)).
 
+> **Evaluation disclosure:** `corpus/v1/test-book` was scored twice — **v1** baseline (`57.66`) before book-scale engine improvements, and **v2** (`63.70`) after tuning strictly on 3 disjoint `dev-book` PDFs; all tools below are scored identically by the fixed `eval-book` evaluator (TOC scoped to `nav[epub:type="toc"]`, no `page-list` inflation). `pdf-craft 2.7.1` was run end-to-end with **no per-book timeout** on Google Colab NVIDIA L4 (23 GiB VRAM, 52 GiB RAM); quality and speed are reported separately.
+>
 > Weights: TOC/Chapters 20 + Cross-Page Stitching 20 + H/F Cleanliness 15 + Sampled Text Fidelity 20 + Figures/Tables 15 + W3C EPUBCheck 5.4.0 Validity 10.
 
-| Rank | Tool | Packaging | Books | Pages | **Mean Book/100** | TOC F1 | Stitch% | H/F Leak% (↓) | Text NES | Fig% | W3C EPUBCheck | Sec/Page | API $/100p | NativeFast% |
+| Rank | Tool | Packaging | Books | Pages | **Mean Book/100** | TOC F1 | Stitch% | H/F Leak% (↓) | Text NES | Fig% | W3C EPUBCheck | Total Time | Sec/Page | API $/100p |
 |---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **1** | **`unspine`** (`0.1.0`, `d1.3-ultra` + `muse-ember-1.1`) | `Native EPUB3` | **8/8** | 247 | **57.66** | 0.204 | **21.2%** | 4.6% | 0.681 | 82.9% | **8/8 (100%)** | 3.47s | $0.164 | 23.5% |
-| 2 | `mineru_standard` (`4.4.6`, `MinerU2.5-Pro-1.2B` Metal) | `(+pandoc wrap)` | 8/8 | 247 | **51.18** | 0.287 | 5.0% | 9.3% | 0.665 | 99.0% | 4/8 (50%) | 2.37s | $0.000 | N/A |
-| 3 | `docling` (`2.159.1`, `layout-heron` + `ocrmac`) | `(+pandoc wrap)` | 8/8 | 247 | **50.99** | 0.234 | 2.5% | **4.4%** | 0.592 | **100.0%** | 5/8 (62.5%) | 0.63s | $0.000 | N/A |
-| 4 | `mineru_flash` (`4.4.6`) | `(+pandoc wrap)` | 8/8 | 247 | **50.33** | **0.314** | 11.2% | 10.0% | 0.662 | **100.0%** | 5/8 (62.5%) | 0.43s | $0.000 | N/A |
-| 5 | `marker` (`2.2.1`, `indra-ocr 1.3.1` ONNX) | `(+pandoc wrap)` | 8/8 | 247 | **49.36** | 0.244 | 18.8% | 8.0% | **0.751** | 25.0% | 4/8 (50%) | 0.35s | $0.000 | N/A |
-| 6 | `pdftotext + pandoc` (`26.04.0` / `3.10`) | `(+pandoc wrap)` | 8/8 | 247 | **25.89** | 0.000 | 0.0% | 37.9% | 0.632 | 25.0% | 3/8 (37.5%) | 0.01s | $0.000 | N/A |
-| 7 | `pdf-craft` (`2.7.1`, `DeepSeek-OCR`, Colab NVIDIA L4) | `Native EPUB3` | 0/4* | 95 | **0.00*** | 0.000 | 0.0% | — | 0.000 | 0.0% | 0/4* | >17.7s* | $0.000 | N/A |
-
-*\*`pdf-craft 2.7.1` was evaluated on 4 representative books (`book_ko_phwr_pcr` 20p, `book_en_geodiffusion` 23p, `book_ja_matcha_scan` 20p scan, `book_zh_hant_wp002` 32p) on Google Colab NVIDIA L4 (23 GiB VRAM, 52 GiB RAM); all 4/4 hit the 420 s/book timeout because serial `DeepSeek-OCR` without a native fast-path requires ~11–35 min per 20–32p book.*
+| 1 | `pdf-craft` (`2.7.1`, `DeepSeek-OCR`, Colab L4 CUDA) | `Native EPUB3` | 8/8 | 247 | **64.33** | 0.313 | **38.8%** | **3.2%** | 0.643 | **100.0%** | **7/8** | 184m 48.7s | 44.89s | $0.000 |
+| **2** | **`unspine`** (`0.1.0`, `d1.3-ultra` + `muse-ember-1.1`, CPU) | **`Native EPUB3`** | **8/8** | 247 | **63.70** | **0.341** | 26.2% | 3.8% | **0.733** | **100.0%** | **7/8** | **14m 22.6s** | **3.49s** | $0.163 |
+| 3 | `mineru_standard` (`4.4.6`, `MinerU2.5-Pro-1.2B` Metal) | `(+pandoc wrap)` | 8/8 | 247 | **51.41** | 0.299 | 5.0% | 9.3% | 0.665 | 99.0% | 4/8 | 9m 44.9s | 2.37s | $0.000 |
+| 4 | `docling` (`2.159.1`, `layout-heron` + `ocrmac`) | `(+pandoc wrap)` | 8/8 | 247 | **51.15** | 0.242 | 2.5% | 4.4% | 0.592 | **100.0%** | 5/8 | 2m 34.5s | 0.63s | $0.000 |
+| 5 | `mineru_flash` (`4.4.6`) | `(+pandoc wrap)` | 8/8 | 247 | **50.61** | 0.328 | 11.2% | 10.0% | 0.662 | **100.0%** | 5/8 | 1m 46.2s | 0.43s | $0.000 |
+| 6 | `marker` (`2.2.1`, `indra-ocr 1.3.1` ONNX) | `(+pandoc wrap)` | 8/8 | 247 | **49.40** | 0.253 | 18.8% | 8.9% | 0.751 | 25.0% | 4/8 | 1m 25.7s | 0.35s | $0.000 |
+| 7 | `pdftotext + pandoc` (`26.04.0` / `3.10`) | `(+pandoc wrap)` | 8/8 | 247 | **25.83** | 0.000 | 0.0% | 38.3% | 0.632 | 25.0% | 3/8 | 1.4s | 0.01s | $0.000 |
 
 #### Paired Bootstrap 95% CI (`test-book`, 10,000 Resamples)
 
 | Comparison | Paired Books | Mean Δ (Book/100) | 95% Bootstrap CI | W-T-L | Honest Verdict |
 |---|---:|---:|---:|---:|---|
-| `unspine` vs `mineru_standard (+pandoc wrap)` | 8 | +6.48 | [-0.69, +13.41] | 6-0-2 | **Statistically Tied** *(6/6 CJK wins, 2 EN arXiv losses)* |
-| `unspine` vs `docling (+pandoc wrap)` | 8 | +6.67 | [-1.63, +14.18] | 6-0-2 | **Statistically Tied** *(6/6 CJK wins, 2 EN arXiv losses)* |
-| `unspine` vs `mineru_flash (+pandoc wrap)` | 8 | +7.34 | [-1.30, +15.41] | 6-0-2 | **Statistically Tied** *(6/6 CJK wins, 2 EN arXiv losses)* |
-| `unspine` vs `marker (+pandoc wrap)` | 8 | +8.30 | [+2.23, +14.28] | 6-0-2 | **Significantly Higher (95% CI > 0)** |
-| `unspine` vs `pdftotext + pandoc` | 8 | +31.77 | [+28.46, +36.24] | 8-0-0 | **Significantly Higher (95% CI > 0)** |
-| `unspine` vs `pdf-craft 2.7.1` *(Colab L4)* | 4 | +57.33 | [+47.18, +66.94] | 4-0-0 | **Significantly Higher** *(4/4 timeouts on L4)* |
+| `unspine` vs `pdf-craft 2.7.1` *(Colab L4 CUDA)* | 8 | -0.63 | [-7.47, +4.02] | **6-0-2** | **Statistically Tied** *(quality tied; `unspine` **12.9× faster** on CPU)* |
+| `unspine` vs `mineru_standard (+pandoc wrap)` | 8 | **+12.29** | **[+8.09, +16.59]** | **8-0-0** | **Significantly Higher (95% CI > 0)** |
+| `unspine` vs `docling (+pandoc wrap)` | 8 | **+12.55** | **[+8.06, +17.43]** | **8-0-0** | **Significantly Higher (95% CI > 0)** |
+| `unspine` vs `mineru_flash (+pandoc wrap)` | 8 | **+13.09** | **[+6.71, +19.11]** | **7-0-1** | **Significantly Higher (95% CI > 0)** |
+| `unspine` vs `marker (+pandoc wrap)` | 8 | **+14.30** | **[+7.22, +20.76]** | **7-0-1** | **Significantly Higher (95% CI > 0)** |
+| `unspine` vs `pdftotext + pandoc` | 8 | **+37.87** | **[+31.76, +44.28]** | **8-0-0** | **Significantly Higher (95% CI > 0)** |
 
-#### Why Decisions + Hybrid Pipeline Beats Raw VLM at Book Scale (Same `muse-ember-1.1`, Same 6-Way Parallelism)
+#### Why Decisions + Hybrid Pipeline Beats Raw VLM at Book Scale (Same `muse-ember-1.1`, Fair Pandoc Wrapping)
 
-Direct head-to-head ablation on a 33-page digital book and a 20-page scanned Korean book ([`docs/benchmarks/test-book-rawvlm-ablation.md`](docs/benchmarks/test-book-rawvlm-ablation.md)):
+Direct head-to-head ablation on a 33-page digital book and a 20-page scanned Korean book (with Pandoc frontmatter sanitization so `raw_vlm` completes cleanly on both books; see [`docs/benchmarks/test-book-rawvlm-ablation.md`](docs/benchmarks/test-book-rawvlm-ablation.md)):
 
-| Book | Tool (both `muse-ember-1.1`, 6-way parallel) | **Book/100** | Fig% | W3C EPUBCheck | Total Time | Sec/Page | API $/Book | $/100p | NativeFast% |
+| Book | Tool (both `muse-ember-1.1`) | **Book/100** | Fig% | W3C EPUBCheck | Total Time | Sec/Page | API $/Book | $/100p | NativeFast% |
 |---|---|---:|---:|---|---:|---:|---:|---:|---:|
-| `book_en_olmocr` (33p digital) | **`unspine`** (`Native EPUB3`) | **61.24** | 16.7% | **PASS** | **51.4s** | **1.56s** | **$0.0142** | **$0.043** | **84.8%** |
-| `book_en_olmocr` (33p digital) | `raw_vlm (+pandoc wrap)` | **0.00** | 0.0% | FAIL *(Pandoc exit 64)* | 71.0s | 2.15s | $0.0589 | $0.179 | 0% |
-| `book_ko_phwr_travel_scan` (20p scan) | **`unspine`** (`Native EPUB3`) | **52.70** | **100.0%** | **PASS** | 98.4s | 4.92s | $0.0471 | $0.236 | 0% |
+| `book_en_olmocr` (33p digital) | **`unspine`** (`Native EPUB3`) | **66.61** | **100.0%** | **PASS** | 1m 40.4s | 3.04s | **$0.0467** | **$0.141** | **57.6%** |
+| `book_en_olmocr` (33p digital) | `raw_vlm (+pandoc wrap)` | 47.89 | 16.7% | FAIL *(5 errors)* | **1m 11.0s** | **2.15s** | $0.0589 | $0.179 | 0% |
+| `book_ko_phwr_travel_scan` (20p scan) | **`unspine`** (`Native EPUB3`) | **52.62** | **100.0%** | **PASS** | 1m 29.6s | 4.48s | $0.0394 | $0.197 | 0% |
 | `book_ko_phwr_travel_scan` (20p scan) | `raw_vlm (+pandoc wrap)` | 34.79 | 0.0% | FAIL *(2 errors)* | **57.6s** | **2.88s** | **$0.0315** | **$0.157** | 0% |
+| **2-Book Mean (53p)** | **`unspine` vs `raw_vlm (+pandoc wrap)`** | **59.62 vs 41.34** | **100.0% vs 8.3%** | **2/2 vs 0/2** | 3m 10.0s vs 2m 08.6s | 3.58s vs 2.43s | **$0.0861 vs $0.0904** | **$0.162 vs $0.171** | **35.8% vs 0%** |
 
-- On **digital books**, Decisions + `NativeFastPath` cuts API spend by **4.15×** (`$0.043` vs `$0.179/100p`), runs **1.38× faster** (`1.56s/p` vs `2.15s/p`), and avoids Pandoc crashes (`61.24` vs `0.00`).
-- On **100%-scanned books**, Decisions planning + 300-DPI figure cropping + Tier-1 verification adds `$0.0156` and `~41s` over blind `raw_vlm` in exchange for **+17.91 Book/100**, **100% vs 0% figures**, and **W3C EPUBCheck PASS vs FAIL**.
+- Paired bootstrap (`unspine` vs `raw_vlm (+pandoc wrap)`): **Δ = `+18.28`**, 95% CI **`[+17.83, +18.72]`**, **`2-0-0` (Significantly Higher)** — delivering **100% vs 8.3% figure preservation**, **2/2 vs 0/2 W3C EPUBCheck pass**, and lower total API spend (`$0.162` vs `$0.171/100p`).
 
 ---
 
@@ -132,14 +132,27 @@ Direct head-to-head ablation on a 33-page digital book and a 20-page scanned Kor
 | 8 | `pymupdf4llm` | `2.3` | **48.91** | — | 36.17 | 54.15 | 26.47 | 74.77 | 82.88 | 5/8 |
 | 9 | `pdftotext + pandoc` | `26.04.0` / `3.10` | **37.87** | **42.87** | 19.93 | 32.25 | 38.26 | 47.73 | 74.36 | 7/8 *(Kangxi fail)* |
 
+### 4. Large-Scale Validation Campaign (2,051 PDFs · 12,500+ Pages · 2-Cycle Hardening)
+
+Beyond the `v1` benchmark splits above, `unspine` underwent a 4-layer large-scale validation, security/side-effects audit, and 2-family calibrated judge campaign (**full report: [`docs/validation/REPORT.md`](docs/validation/REPORT.md)**), tuning strictly on `dev` across two cycles (`v0 → C1 → C2`) and evaluating frozen `test` splits once blind:
+
+| Validation Layer | Scale | Frozen `test` / Scope | Key Verified Outcome (`C2`, commit `2cad6b3`) |
+|---|---|---|---|
+| **Layer A — Real PDF Robustness** | **1,424** real PDFs (6,627p: `pdf.js`, `veraPDF`, `qpdf`, `pypdf`, `lopdf`, 102 KO/JA/ZH/EN gov & arXiv) | Full sweep + 131 affected re-run | **0** signal crashes, **0** Rust panics (`2→0`), **100%** W3C EPUBCheck 5.4.0 (`1,365/1,365` + `114/114`), **0** Kangxi/NFD/PUA leaks, Arabic `ar` `5/5`, `zh-Hant` `70/70p` |
+| **Layer B — Multilingual GT (`5` langs)** | **349** real docs (2,487p: 156 digital + 193 scan; 263 Tier-1 non-circular GT) | `FROZEN_CAMPAIGN_B.sha256` (173 test) + **60 hard test docs live (146p)** | Offline: **349/349 EPUBCheck** (`test Core/90=37.25`, 2-col XY-cut `+0.1255` sig. on PHWR, H/F leaks `-61.5%`). **Live VLM (60 hard test docs, `$0.3249`):** **60/60 EPUBCheck**, **`Core/90=58.69` / `Comp/100=68.62`**, median `CER=0.209 / NES=0.792`, `Kendall τ=0.9658`, 1-page ODB `TEDS=0.728`, `0/0/0` NFD/Kangxi/TC→SC drift |
+| **Layer C — Real Full Books (21–287p)** | **38** real books (3,478p; 13 books ≥ 80p, 6 scans, 1 broken CMap) | `FROZEN_CAMPAIGN_C.sha256` (19 test) + **5 hard test books live (176p)** | Offline: **38/38 EPUBCheck** (`dev 53.01`, `test 49.38`, `0.25s/p`). **Live VLM (5 blind test books, `$0.198/100p`):** **4/4 completed EPUBCheck** (`61.63` completed mean vs `44.12` offline; `c_zht_bureaucracy_scan` `40.00→78.93`, `NES 0.942`, 13.1× smaller EPUB; strict 5-book `49.30` incl. 1 timeout at `conc=1`) |
+| **Layer D — Controlled Compound Edge** (`controlled_experiment`) | **240** synthetic 3–6 fault PDFs (D-1 CJK, D-2 Tables, D-3 Scans, D-4 Acad/Math) | 80 held-out test offline + **32 hard test live (54p)** | **100%** EPUBCheck across all offline & live runs; `3 Tr` leaks **`8/8→0/8`** (`test 0/6`), `/Rotate 90/270` crops unclipped (`2220px`, `4/4 TEDS=1.000`), `RSC-012` **`5→0`**, `eq-label` `10/10`, D-3 blind live `NES=0.9866 / CritTok=0.9926`, D-4 blind live **`+30.83`** (`8-0-0`) |
+| **Security & System Side-Effects** | **66** adversarial/web/XSS/PI checks + **8** server fault/concurrency scenarios | Local `unspine serve` (`v0 → C1 → C2`) | **7/10** security findings fixed (loopback CORS, 100 MB Flate bomb bounded `20s`, `/ObjStm` RSS `-75.1%`, 18/18 public-mode cookie isolation, XSS/PI clean); TOCTOU `2/8`, 503/timeout `3×3` short-circuit (`95.9s→32.8s`), degraded raster `proxy_score` capped at `50.0`, concurrent RSS `-41.2%` |
+| **2-Family Calibrated Judge Panel** | `N=112` GT calibration + 36 position-swapped A/B pairs | Meta `muse-wonder-full-1.0` + Gemini Helium (4 calibrated axes only) | 4/6 axes passed calibration (`ρ=0.62–0.75`, `κ=0.52–0.87`; `structure_headings` & `toc_navigation` excluded). Beat Docling (`7W–1L` / `5W–2L`) & `pdf-craft` on `test-real` (`7W–1L` / `5W–1L`); Cycle 2 flipped 4 previously lost `MinerU` slices unanimously **`0W–4L → 3W–1L`** (100% agreement). On full `test-book` (v3 vs `pdf-craft`), Gemini scored `2W–6L` while Meta scored `4W–3L–1 Pos-Inc`. |
+
 ### Honest Trade-Offs & Known Limitations
 
-We report every loss and trade-off transparently (full logs in [`docs/benchmarks/`](docs/benchmarks/) and exact tool versions in [`bench/VERSIONS.md`](bench/VERSIONS.md)):
+We report every loss and trade-off transparently (full logs in [`docs/benchmarks/`](docs/benchmarks/), [`docs/validation/REPORT.md`](docs/validation/REPORT.md), and exact tool versions in [`bench/VERSIONS.md`](bench/VERSIONS.md)):
 
-- **English dense LaTeX papers**: On `test-book`, `unspine` won all 6 KO/JA/ZH books against `MinerU`/`Docling` (`6-0`), but trailed on the 2 English arXiv LaTeX papers (`book_en_geodiffusion` & `book_en_olmocr`) where TOC heading recall and multi-panel figure cropping on dense math layouts lagged `MinerU`/`Docling`. Similarly on `test-real`, English Core/90 (`59.58`) was our weakest language.
-- **Latency & API cost vs local CPU/Metal parsers**: On 247 real book pages, `unspine` averaged **3.47 s/page** (`1.56 s/page` on 84.8% `NativeFast` digital books) at **$0.164 / 100 pages** (`$0.043 / 100p` on digital books), with ~450 MB RAM and zero local GPU. Local `Marker` (`0.35 s/p`) and `Docling` (`0.63 s/p`) are faster at `$0` API cost, while `MinerU2.5-Pro` (`2.37 s/p`, up to 5.8 GB RAM) and `pdf-craft` (>17.7 s/p, 31.6 GB RAM + 7.2 GB CUDA VRAM) require heavier hardware and failed EPUBCheck on 37.5–50%+ of books.
-- **Statistical ties**: On `test-real` Core/90 (16 docs), `unspine` is statistically tied with `MinerU2.5-Pro` (`W-T-L 9-3-4`) and `pdf-craft 2.7.1` (`W-T-L 11-0-5`, 3.7× slower on L4). On `test-book` (8 books), `unspine` leads mean score (`57.66` vs `51.18`, `6-0-2`) and is the only tool with `8/8` W3C EPUBCheck pass, though the 8-book bootstrap CI against `MinerU2.5-Pro` (`[-0.69, +13.41]`) and `Docling` (`[-1.63, +14.18]`) still crosses zero.
-- **Orphan footnotes on 1-page slices**: On 2 single-page `test-real` Japanese academic slices, `noteref_bijection` flagged superscript citations whose footnote definitions live on a later page outside the 1-page slice.
+- **Full-book comparison vs `pdf-craft 2.7.1`**: On `v1/test-book` (8 books, 247p), `unspine` (`63.70`) and CUDA-only `pdf-craft 2.7.1` (`64.33`, no timeout) are **statistically tied** (`Δ = -0.63`, CI `[-7.47, +4.02]`, `6W-0T-2L`), with `unspine` running **12.9× faster on CPU** (`3.49s/p` vs `44.89s/p` on L4) while outperforming all 5 wrapped Markdown baselines significantly (`+12.29` to `+37.87`). However, in cross-family blind A/B on v3 full books, Gemini Helium preferred `pdf-craft` `6-2` (specifically where v3 dropped a 9-row checklist table on `book_zh_hans_capproxies` p45 or rasterized `book_ko_phwr_travel_scan` p5).
+- **Dense-page `vlm_length_exhausted` & single-concurrency latency**: At `UNSPINE_VISION_CONCURRENCY=1`, dense 31p `c_ko_phwr_translate` hit the `1,200s` timeout (`exit=124`), and `c_en_gazemem` (6/30p) / `phwr_ko_digital_671,691` (p2) hit `vlm_length_exhausted`. Offline `NativeFast` is much faster (`0.25s/p` on Layer C `test`), but does not reconstruct HTML `<table>`, `<pre>`, or footnotes, still has H/F over-protection leaks (`dev 8.0% / test 13.2%`), and slowed on `dev` (`0.26→0.70s/p`).
+- **Remaining Cycle 3 defects**: Cross-page `p0001_fn_*` vs `p0002_fn_*` footnote namespace mismatches (`noteref-unresolved`), vertical Traditional Chinese TOC dot leaders (`3` Wikisource books), shifted-CMap `c_zhs_cpp_design` (`NativeFast` bypass), `pdfjs_0012_Type3WordSpacing` `SkipBlank`, 1 baked-270° rotated Japanese scan misclassified as `vertical-rl`, 3 Low security items (`SEC-06` `400` vs `413` on raw multipart overflow, `SEC-07`, `SEC-08`), and `7f`/`7h` malformed-JSON/loop retry amplification.
+- **Latency & API cost vs local CPU/Metal parsers**: On real books, `unspine` averages **3.49 s/page** at **`$0.163–$0.223 / 100 pages`** with ~450 MB RAM and zero GPU. Local `Marker` (`0.35 s/p`) and `Docling` (`0.63 s/p`) are faster at `$0` API cost, while `MinerU2.5-Pro` (up to 5.8 GB RAM) and `pdf-craft` (31.6 GB RAM + 7.2 GB CUDA VRAM, `44.89 s/p`) require substantially heavier hardware.
 - **Controlled `adv_zh_kangxi` loss**: `unspine` passed `zero_kangxi` (5 competitors leaked raw Kangxi radicals), but scored `40.70` on that frozen fixture due to an early heading-split heuristic (fixed afterward; original frozen score preserved above).
 
 ---
@@ -240,17 +253,20 @@ The container builds natively for `linux/arm64` and `linux/amd64`, binds `0.0.0.
 
 | Env Var | Default | Public Recommended | Purpose |
 |---|---:|---:|---|
-| `UNSPINE_PUBLIC_MODE` | `false` | `true` | Locks provider URLs/API keys from client `PUT /api/config` edits |
+| `UNSPINE_PUBLIC_MODE` | `false` | `true` | Locks provider URLs/API keys from client edits (`403`) & enforces per-visitor `HttpOnly; Secure; SameSite=Lax` cookie isolation (`404` across visitors) |
 | `UNSPINE_TRUST_PROXY_HEADERS` | `false` | `true` | Honors `CF-Connecting-IP` only when peer is a private/loopback proxy |
 | `UNSPINE_MAX_COST_USD_CAP` | `2.0` | `1.5`–`2.0` | Hard server ceiling on per-job `max_cost_usd` (cannot be raised by clients) |
-| `UNSPINE_DAILY_BUDGET_USD` | `10.0` | `5.0`–`10.0` | Server-wide UTC daily budget; rejects new jobs (`429`) + shows UI banner |
-| `UNSPINE_MAX_CONCURRENT_JOBS` | `2` | `1`–`2` | Global concurrent job cap (safe for small ARM64 nodes) |
-| `UNSPINE_IP_MAX_JOBS_PER_DAY` | `10` | `5`–`10` | Max jobs per client IP per UTC day |
+| `UNSPINE_DAILY_BUDGET_USD` | `10.0` | `5.0`–`10.0` | Server-wide UTC daily budget; rejects new jobs (`402`) + shows UI banner |
+| `UNSPINE_MAX_CONCURRENT_JOBS` | `2` | `1`–`2` | Global concurrent job cap (atomic admission guard, safe for small ARM64 nodes) |
+| `UNSPINE_IP_MAX_JOBS_PER_DAY` | `10` | `5`–`10` | Max jobs per client IP per UTC day (alias: `UNSPINE_MAX_JOBS_PER_IP_PER_DAY`) |
 | `UNSPINE_IP_MAX_CONCURRENT_JOBS` | `1` | `1` | Max simultaneous active jobs per client IP |
 | `UNSPINE_MAX_UPLOAD_MB` | `25` | `25` | Max size (MiB) per uploaded PDF |
 | `UNSPINE_MAX_PAGES_PER_PDF` | `80` | `60`–`80` | Max page count per uploaded PDF (checked before queueing) |
 | `UNSPINE_MAX_FILES_PER_UPLOAD` | `3` | `3` | Max PDFs per batch upload |
-| `UNSPINE_JOB_TTL_SECS` | `3600` | `3600` | Auto-deletes finished/idle job artifacts (PDF + EPUB + state) after TTL |
+| `UNSPINE_JOB_TTL_SECS` | `3600` | `3600` | Auto-deletes finished/idle & orphaned job artifacts after TTL |
+| `UNSPINE_RENDER_TIMEOUT_SECS` | `60` | `90`–`120` | `pdftoppm` render timeout (auto-scaled 1.5× at ≥240 DPI; raise on slow ARM boards) |
+| `UNSPINE_PDFTOTEXT_TIMEOUT_SECS` | `20` | `20`–`30` | `pdftotext` subprocess timeout (bounds FlateDecode bombs with 32 MiB stdout cap) |
+| `UNSPINE_PDFINFO_TIMEOUT_SECS` | `15` | `15`–`20` | `pdfinfo` / `pdfimages` subprocess timeout |
 
 ### Reproducing Benchmarks
 
