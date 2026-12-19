@@ -461,6 +461,8 @@ async function uploadFiles(fileList) {
     state.activeBatchId = batch.batch_id;
     for (const j of batch.jobs || []) state.jobs.set(j.job_id, j);
     renderQueue();
+    // Reconnect global SSE so a newly minted public-mode owner cookie is sent on the stream.
+    if (state.config?.server?.public_mode) connectGlobalSse();
     if (batch.jobs?.length) {
       selectJob(batch.jobs[0].job_id);
       switchView("studio");
@@ -483,6 +485,7 @@ async function launchSample(sampleId) {
     });
     state.jobs.set(snap.job_id, snap);
     renderQueue();
+    if (state.config?.server?.public_mode) connectGlobalSse();
     selectJob(snap.job_id);
     switchView("studio");
   } catch (err) {

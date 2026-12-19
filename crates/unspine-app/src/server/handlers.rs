@@ -7,7 +7,7 @@ use std::time::Duration;
 use axum::Json;
 use axum::extract::{ConnectInfo, Multipart, Path, Query, State};
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE,
+    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, SET_COOKIE,
 };
 use axum::http::{Extensions, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -141,21 +141,159 @@ fn default_sample_mode() -> String {
     "replay".to_string()
 }
 
+const OWNER_COOKIE_NAME: &str = "unspine_owner";
+const OWNER_COOKIE_MAX_AGE_SECS: u64 = 60 * 60 * 24 * 7;
+
+fn generate_owner_token() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+fn is_valid_owner_token(token: &str) -> bool {
+    token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn extract_owner_cookie(headers: &HeaderMap) -> Option<String> {
+    for val in headers.get_all(COOKIE) {
+        let Ok(raw) = val.to_str() else { continue };
+        for part in raw.split(';') {
+            let trimmed = part.trim();
+            if let Some(rest) = trimmed.strip_prefix(OWNER_COOKIE_NAME)
+                && let Some(tok) = rest.trim_start().strip_prefix('=')
+            {
+                let tok = tok.trim();
+                if is_valid_owner_token(tok) {
+                    return Some(tok.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn build_owner_set_cookie(token: &str) -> HeaderValue {
+    let val = format!(
+        "{OWNER_COOKIE_NAME}={token}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={OWNER_COOKIE_MAX_AGE_SECS}"
+    );
+    HeaderValue::from_str(&val).expect("valid hex cookie value")
+}
+
+fn not_found_response(message: impl Into<String>) -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(ErrorEnvelope {
+            error: ErrorBody {
+                code: "not_found",
+                message: message.into(),
+            },
+        }),
+    )
+        .into_response()
+}
+
+async fn require_job_access(
+    engine: &AppState,
+    headers: &HeaderMap,
+    job_id: &str,
+) -> Result<(), Response> {
+    let raw_cfg = engine.get_raw_config().await;
+    if !raw_cfg.server.public_mode {
+        return Ok(());
+    }
+    let Some(req_tok) = extract_owner_cookie(headers) else {
+        return Err(not_found_response("Job not found"));
+    };
+    let Some(owner) = engine.job_owner(job_id).await else {
+        return Err(not_found_response("Job not found"));
+    };
+    if constant_time_eq(&req_tok, &owner) {
+        Ok(())
+    } else {
+        Err(not_found_response("Job not found"))
+    }
+}
+
+async fn require_batch_access(
+    engine: &AppState,
+    headers: &HeaderMap,
+    batch_id: &str,
+) -> Result<(), Response> {
+    let raw_cfg = engine.get_raw_config().await;
+    if !raw_cfg.server.public_mode {
+        return Ok(());
+    }
+    let Some(req_tok) = extract_owner_cookie(headers) else {
+        return Err(not_found_response("Batch not found"));
+    };
+    let Some(owner) = engine.batch_owner(batch_id).await else {
+        return Err(not_found_response("Batch not found"));
+    };
+    if constant_time_eq(&req_tok, &owner) {
+        Ok(())
+    } else {
+        Err(not_found_response("Batch not found"))
+    }
+}
+
+fn resolve_or_mint_owner(
+    public_mode: bool,
+    headers: &HeaderMap,
+) -> (Option<String>, Option<HeaderValue>) {
+    if !public_mode {
+        return (None, None);
+    }
+    if let Some(existing) = extract_owner_cookie(headers) {
+        (Some(existing), None)
+    } else {
+        let minted = generate_owner_token();
+        let cookie = build_owner_set_cookie(&minted);
+        (Some(minted), Some(cookie))
+    }
+}
+
 pub(crate) async fn submit_sample(
     State(engine): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<SubmitSampleRequest>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Response {
     if req.sample_id.trim().is_empty() {
-        return Err(ApiError(AppError::Other(
-            "sample_id must not be empty".into(),
-        )));
+        return ApiError(AppError::Other("sample_id must not be empty".into())).into_response();
     }
     let mode = match req.mode.trim().to_ascii_lowercase().as_str() {
         "live" => "live",
         _ => "replay",
     };
-    let snapshot = engine.submit_sample(req.sample_id.trim(), mode).await?;
-    Ok((StatusCode::CREATED, Json(snapshot)))
+    let raw_cfg = engine.get_raw_config().await;
+    let (owner_token, set_cookie) = resolve_or_mint_owner(raw_cfg.server.public_mode, &headers);
+    match engine
+        .submit_sample_with_owner(req.sample_id.trim(), mode, owner_token)
+        .await
+    {
+        Ok(snapshot) => {
+            let mut resp = (StatusCode::CREATED, Json(snapshot)).into_response();
+            if let Some(cookie) = set_cookie {
+                resp.headers_mut().append(SET_COOKIE, cookie);
+            }
+            resp
+        }
+        Err(err) => ApiError(err).into_response(),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -269,18 +407,26 @@ pub(crate) async fn submit_jobs(
         );
     }
 
+    let (owner_token, set_cookie) = resolve_or_mint_owner(raw_cfg.server.public_mode, &headers);
     let job_opts = JobUploadOptions {
         preset: query.preset,
         hitl_mode: query.hitl_mode,
         reader_profile: query.reader_profile,
         horizontalize_vertical: query.horizontalize_vertical,
+        owner_token,
     };
 
     match engine
         .submit_files_for_client(files, query.dry_run, &client_ip, job_opts)
         .await
     {
-        Ok(batch) => (StatusCode::CREATED, Json(batch)).into_response(),
+        Ok(batch) => {
+            let mut resp = (StatusCode::CREATED, Json(batch)).into_response();
+            if let Some(cookie) = set_cookie {
+                resp.headers_mut().append(SET_COOKIE, cookie);
+            }
+            resp
+        }
         Err(err) => ApiError(err).into_response(),
     }
 }
@@ -308,16 +454,32 @@ fn sanitize_upload_filename(raw: &str) -> String {
     }
 }
 
-pub(crate) async fn list_jobs(State(engine): State<AppState>) -> impl IntoResponse {
+pub(crate) async fn list_jobs(
+    State(engine): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let raw_cfg = engine.get_raw_config().await;
+    if raw_cfg.server.public_mode {
+        let Some(tok) = extract_owner_cookie(&headers) else {
+            return Json(Vec::new());
+        };
+        return Json(engine.list_jobs_for_owner(Some(&tok)).await);
+    }
     Json(engine.list_jobs().await)
 }
 
 pub(crate) async fn get_job(
     State(engine): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<impl IntoResponse, ApiError> {
-    let snap = engine.get_job(&id).await?;
-    Ok(Json(snap))
+) -> Response {
+    if let Err(resp) = require_job_access(&engine, &headers, &id).await {
+        return resp;
+    }
+    match engine.get_job(&id).await {
+        Ok(snap) => Json(snap).into_response(),
+        Err(err) => ApiError(err).into_response(),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -394,14 +556,22 @@ pub(crate) async fn stream_job_events(
     Path(id): Path<String>,
     headers: HeaderMap,
     Query(query): Query<EventsQuery>,
-) -> Result<Response, ApiError> {
+) -> Response {
+    if let Err(resp) = require_job_access(&engine, &headers, &id).await {
+        return resp;
+    }
     // Confirm job exists before opening SSE stream.
-    let _ = engine.get_job(&id).await?;
+    if let Err(err) = engine.get_job(&id).await {
+        return ApiError(err).into_response();
+    }
     let mut last_seq = parse_after_seq(&headers, &query);
 
     // Subscribe BEFORE fetching history so no event slips between replay and live tail.
     let live_rx = engine.subscribe_job_events(&id);
-    let history = engine.get_job_history(&id, last_seq).await?;
+    let history = match engine.get_job_history(&id, last_seq).await {
+        Ok(h) => h,
+        Err(err) => return ApiError(err).into_response(),
+    };
 
     let mut initial_items: Vec<Result<Event, Infallible>> = Vec::with_capacity(history.len());
     for ev in history {
@@ -414,7 +584,7 @@ pub(crate) async fn stream_job_events(
     let history_stream = stream::iter(initial_items);
 
     let Some(rx) = live_rx else {
-        return Ok(sse_response(history_stream));
+        return sse_response(history_stream);
     };
 
     let engine_for_lag = Arc::clone(&engine);
@@ -458,10 +628,52 @@ pub(crate) async fn stream_job_events(
         })
         .flat_map(stream::iter);
 
-    Ok(sse_response(history_stream.chain(live_stream)))
+    sse_response(history_stream.chain(live_stream))
 }
 
-pub(crate) async fn stream_all_events(State(engine): State<AppState>) -> Response {
+pub(crate) async fn stream_all_events(
+    State(engine): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    let raw_cfg = engine.get_raw_config().await;
+    if raw_cfg.server.public_mode {
+        let owner = extract_owner_cookie(&headers);
+        let Some(owner_tok) = owner else {
+            let init_event = Event::default().event("queue_snapshot").data("[]");
+            let init_stream = stream::once(async move { Ok::<Event, Infallible>(init_event) });
+            return sse_response(init_stream.chain(stream::pending()));
+        };
+        let rx = engine.subscribe_all_events();
+        let jobs = engine.list_jobs_for_owner(Some(&owner_tok)).await;
+        let init_event = Event::default()
+            .event("queue_snapshot")
+            .json_data(&jobs)
+            .unwrap_or_else(|_| Event::default().event("queue_snapshot").data("[]"));
+        let init_stream = stream::once(async move { Ok::<Event, Infallible>(init_event) });
+        let engine_filter = Arc::clone(&engine);
+        let live_stream = BroadcastStream::new(rx).filter_map(move |res| {
+            let eng = Arc::clone(&engine_filter);
+            let tok = owner_tok.clone();
+            async move {
+                match res {
+                    Ok(ev) => {
+                        let owned = eng
+                            .job_owner(&ev.job_id)
+                            .await
+                            .is_some_and(|o| constant_time_eq(&o, &tok));
+                        if owned {
+                            Some(Ok::<Event, Infallible>(format_sse_event(&ev)))
+                        } else {
+                            None
+                        }
+                    }
+                    Err(BroadcastStreamRecvError::Lagged(_)) => None,
+                }
+            }
+        });
+        return sse_response(init_stream.chain(live_stream));
+    }
+
     let rx = engine.subscribe_all_events();
     let jobs = engine.list_jobs().await;
     let init_event = Event::default()
@@ -482,23 +694,44 @@ pub(crate) async fn stream_all_events(State(engine): State<AppState>) -> Respons
 
 pub(crate) async fn pause_job(
     State(engine): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<impl IntoResponse, ApiError> {
-    Ok(Json(engine.pause_job(&id).await?))
+) -> Response {
+    if let Err(resp) = require_job_access(&engine, &headers, &id).await {
+        return resp;
+    }
+    match engine.pause_job(&id).await {
+        Ok(snap) => Json(snap).into_response(),
+        Err(err) => ApiError(err).into_response(),
+    }
 }
 
 pub(crate) async fn resume_job(
     State(engine): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<impl IntoResponse, ApiError> {
-    Ok(Json(engine.resume_job(&id).await?))
+) -> Response {
+    if let Err(resp) = require_job_access(&engine, &headers, &id).await {
+        return resp;
+    }
+    match engine.resume_job(&id).await {
+        Ok(snap) => Json(snap).into_response(),
+        Err(err) => ApiError(err).into_response(),
+    }
 }
 
 pub(crate) async fn cancel_job(
     State(engine): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<impl IntoResponse, ApiError> {
-    Ok(Json(engine.cancel_job(&id).await?))
+) -> Response {
+    if let Err(resp) = require_job_access(&engine, &headers, &id).await {
+        return resp;
+    }
+    match engine.cancel_job(&id).await {
+        Ok(snap) => Json(snap).into_response(),
+        Err(err) => ApiError(err).into_response(),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -508,20 +741,32 @@ pub(crate) struct ReviewsQuery {
 
 pub(crate) async fn list_reviews(
     State(engine): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Query(query): Query<ReviewsQuery>,
-) -> Result<impl IntoResponse, ApiError> {
-    Ok(Json(
-        engine.list_reviews(&id, query.status.as_deref()).await?,
-    ))
+) -> Response {
+    if let Err(resp) = require_job_access(&engine, &headers, &id).await {
+        return resp;
+    }
+    match engine.list_reviews(&id, query.status.as_deref()).await {
+        Ok(items) => Json(items).into_response(),
+        Err(err) => ApiError(err).into_response(),
+    }
 }
 
 pub(crate) async fn resolve_review(
     State(engine): State<AppState>,
+    headers: HeaderMap,
     Path((id, review_id)): Path<(String, String)>,
     Json(action): Json<ReviewAction>,
-) -> Result<impl IntoResponse, ApiError> {
-    Ok(Json(engine.resolve_review(&id, &review_id, action).await?))
+) -> Response {
+    if let Err(resp) = require_job_access(&engine, &headers, &id).await {
+        return resp;
+    }
+    match engine.resolve_review(&id, &review_id, action).await {
+        Ok(outcome) => Json(outcome).into_response(),
+        Err(err) => ApiError(err).into_response(),
+    }
 }
 
 pub(crate) async fn get_config(State(engine): State<AppState>) -> Json<SafeConfigView> {
@@ -577,12 +822,18 @@ pub(crate) struct PageImageQuery {
 
 pub(crate) async fn get_page_image(
     State(engine): State<AppState>,
+    headers: HeaderMap,
     Path((id, page_num)): Path<(String, u32)>,
     Query(query): Query<PageImageQuery>,
-) -> Result<Response, ApiError> {
+) -> Response {
+    if let Err(resp) = require_job_access(&engine, &headers, &id).await {
+        return resp;
+    }
     let hd = matches!(query.variant.as_deref(), Some("hd"));
-    let (bytes, mime) = engine.get_page_image(&id, page_num, hd).await?;
-    Ok(binary_response(bytes, mime, "private, max-age=3600", None))
+    match engine.get_page_image(&id, page_num, hd).await {
+        Ok((bytes, mime)) => binary_response(bytes, mime, "private, max-age=3600", None),
+        Err(err) => ApiError(err).into_response(),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -601,46 +852,72 @@ fn default_halo() -> u32 {
 
 pub(crate) async fn get_page_crop(
     State(engine): State<AppState>,
+    headers: HeaderMap,
     Path((id, page_num)): Path<(String, u32)>,
     Query(query): Query<CropQuery>,
-) -> Result<Response, ApiError> {
-    let bbox = NormBox::try_new(query.top, query.bottom, query.left, query.right)?;
+) -> Response {
+    if let Err(resp) = require_job_access(&engine, &headers, &id).await {
+        return resp;
+    }
+    let bbox = match NormBox::try_new(query.top, query.bottom, query.left, query.right) {
+        Ok(b) => b,
+        Err(err) => return ApiError(err).into_response(),
+    };
     let halo = query.halo.min(128);
-    let (bytes, mime) = engine.get_page_crop(&id, page_num, bbox, halo).await?;
-    Ok(binary_response(bytes, mime, "private, max-age=60", None))
+    match engine.get_page_crop(&id, page_num, bbox, halo).await {
+        Ok((bytes, mime)) => binary_response(bytes, mime, "private, max-age=60", None),
+        Err(err) => ApiError(err).into_response(),
+    }
 }
 
 pub(crate) async fn get_asset(
     State(engine): State<AppState>,
+    headers: HeaderMap,
     Path((id, asset_id)): Path<(String, String)>,
-) -> Result<Response, ApiError> {
-    if !is_safe_segment(&asset_id) {
-        return Err(ApiError(AppError::Other("invalid asset id".into())));
+) -> Response {
+    if let Err(resp) = require_job_access(&engine, &headers, &id).await {
+        return resp;
     }
-    let (bytes, mime) = engine.get_asset(&id, &asset_id).await?;
-    Ok(binary_response(
-        bytes,
-        &mime,
-        "private, max-age=86400, immutable",
-        None,
-    ))
+    if !is_safe_segment(&asset_id) {
+        return ApiError(AppError::Other("invalid asset id".into())).into_response();
+    }
+    match engine.get_asset(&id, &asset_id).await {
+        Ok((bytes, mime)) => {
+            binary_response(bytes, &mime, "private, max-age=86400, immutable", None)
+        }
+        Err(err) => ApiError(err).into_response(),
+    }
 }
 
 pub(crate) async fn list_chapters(
     State(engine): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<impl IntoResponse, ApiError> {
-    Ok(Json(engine.list_chapters(&id).await?))
+) -> Response {
+    if let Err(resp) = require_job_access(&engine, &headers, &id).await {
+        return resp;
+    }
+    match engine.list_chapters(&id).await {
+        Ok(ch) => Json(ch).into_response(),
+        Err(err) => ApiError(err).into_response(),
+    }
 }
 
 pub(crate) async fn get_chapter_html(
     State(engine): State<AppState>,
+    headers: HeaderMap,
     Path((id, chapter_id)): Path<(String, String)>,
-) -> Result<Response, ApiError> {
-    if !is_safe_segment(&chapter_id) {
-        return Err(ApiError(AppError::Other("invalid chapter id".into())));
+) -> Response {
+    if let Err(resp) = require_job_access(&engine, &headers, &id).await {
+        return resp;
     }
-    let html = engine.render_chapter_html(&id, &chapter_id).await?;
+    if !is_safe_segment(&chapter_id) {
+        return ApiError(AppError::Other("invalid chapter id".into())).into_response();
+    }
+    let html = match engine.render_chapter_html(&id, &chapter_id).await {
+        Ok(h) => h,
+        Err(err) => return ApiError(err).into_response(),
+    };
     let mut resp = (StatusCode::OK, html).into_response();
     resp.headers_mut().insert(
         CONTENT_TYPE,
@@ -655,14 +932,21 @@ pub(crate) async fn get_chapter_html(
     );
     resp.headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    Ok(resp)
+    resp
 }
 
 pub(crate) async fn get_epub_css(
     State(engine): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<Response, ApiError> {
-    let css = engine.get_epub_css(&id).await?;
+) -> Response {
+    if let Err(resp) = require_job_access(&engine, &headers, &id).await {
+        return resp;
+    }
+    let css = match engine.get_epub_css(&id).await {
+        Ok(c) => c,
+        Err(err) => return ApiError(err).into_response(),
+    };
     let mut resp = (StatusCode::OK, css).into_response();
     resp.headers_mut().insert(
         CONTENT_TYPE,
@@ -670,46 +954,59 @@ pub(crate) async fn get_epub_css(
     );
     resp.headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    Ok(resp)
+    resp
 }
 
 pub(crate) async fn download_epub(
     State(engine): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<Response, ApiError> {
-    let (filename, bytes) = engine.get_epub_bytes(&id).await?;
-    let disposition = content_disposition_attachment(&filename, "book.epub");
-    Ok(binary_response(
-        bytes,
-        "application/epub+zip",
-        "no-cache",
-        Some(disposition),
-    ))
+) -> Response {
+    if let Err(resp) = require_job_access(&engine, &headers, &id).await {
+        return resp;
+    }
+    match engine.get_epub_bytes(&id).await {
+        Ok((filename, bytes)) => {
+            let disposition = content_disposition_attachment(&filename, "book.epub");
+            binary_response(bytes, "application/epub+zip", "no-cache", Some(disposition))
+        }
+        Err(err) => ApiError(err).into_response(),
+    }
 }
 
 pub(crate) async fn download_batch_zip(
     State(engine): State<AppState>,
+    headers: HeaderMap,
     Path(batch_id): Path<String>,
-) -> Result<Response, ApiError> {
-    if !is_safe_segment(&batch_id) {
-        return Err(ApiError(AppError::Other("invalid batch id".into())));
+) -> Response {
+    if let Err(resp) = require_batch_access(&engine, &headers, &batch_id).await {
+        return resp;
     }
-    let bytes = engine.get_batch_zip(&batch_id).await?;
-    let filename = format!("unspine-{batch_id}.zip");
-    let disposition = content_disposition_attachment(&filename, "unspine-batch.zip");
-    Ok(binary_response(
-        bytes,
-        "application/zip",
-        "no-cache",
-        Some(disposition),
-    ))
+    if !is_safe_segment(&batch_id) {
+        return ApiError(AppError::Other("invalid batch id".into())).into_response();
+    }
+    match engine.get_batch_zip(&batch_id).await {
+        Ok(bytes) => {
+            let filename = format!("unspine-{batch_id}.zip");
+            let disposition = content_disposition_attachment(&filename, "unspine-batch.zip");
+            binary_response(bytes, "application/zip", "no-cache", Some(disposition))
+        }
+        Err(err) => ApiError(err).into_response(),
+    }
 }
 
 pub(crate) async fn get_report(
     State(engine): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<impl IntoResponse, ApiError> {
-    Ok(Json(engine.get_verify_report(&id).await?))
+) -> Response {
+    if let Err(resp) = require_job_access(&engine, &headers, &id).await {
+        return resp;
+    }
+    match engine.get_verify_report(&id).await {
+        Ok(rep) => Json(rep).into_response(),
+        Err(err) => ApiError(err).into_response(),
+    }
 }
 
 fn binary_response(

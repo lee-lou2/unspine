@@ -160,6 +160,7 @@ pub struct PipelineEngine {
     guard: Arc<AdmissionGuard>,
     jobs: RwLock<HashMap<String, Arc<JobState>>>,
     batches: RwLock<HashMap<String, Vec<String>>>,
+    batch_owners: RwLock<HashMap<String, Option<String>>>,
     all_tx: broadcast::Sender<JobEvent>,
 }
 
@@ -190,6 +191,7 @@ struct JobMutable {
 
 struct JobState {
     job_id: String,
+    owner_token: Option<String>,
     job_dir: PathBuf,
     input_pdf_path: PathBuf,
     filename: String,
@@ -220,6 +222,7 @@ impl PipelineEngine {
             guard,
             jobs: RwLock::new(HashMap::new()),
             batches: RwLock::new(HashMap::new()),
+            batch_owners: RwLock::new(HashMap::new()),
             all_tx,
         }))
     }
@@ -238,7 +241,9 @@ impl PipelineEngine {
             .try_read()
             .map(|g| g.clone())
             .unwrap_or_default();
-        self.create_job_with_config(job_id, batch_id, filename, pdf_bytes, dry_run, mode, cfg)
+        self.create_job_with_config(
+            job_id, batch_id, filename, pdf_bytes, dry_run, mode, cfg, None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -251,6 +256,7 @@ impl PipelineEngine {
         dry_run: bool,
         mode: String,
         config: AppConfig,
+        owner_token: Option<String>,
     ) -> Result<Arc<JobState>, AppError> {
         if !pdf_bytes.starts_with(b"%PDF-") {
             return Err(AppError::InvalidPdf(format!(
@@ -285,6 +291,7 @@ impl PipelineEngine {
         let (tx, _) = broadcast::channel(DEFAULT_JOB_CHANNEL_CAP);
         let state = Arc::new(JobState {
             job_id,
+            owner_token,
             job_dir,
             input_pdf_path,
             filename,
@@ -333,9 +340,14 @@ impl PipelineEngine {
             self.batches
                 .write()
                 .await
-                .entry(batch_id)
+                .entry(batch_id.clone())
                 .or_default()
                 .push(job.job_id.clone());
+            self.batch_owners
+                .write()
+                .await
+                .entry(batch_id)
+                .or_insert_with(|| job.owner_token.clone());
         }
         persist_snapshot(&job).await;
 
@@ -1107,6 +1119,7 @@ impl EngineHandle for PipelineEngine {
             "batch_{}",
             ulid::Ulid::generate().to_string().to_ascii_lowercase()
         );
+        let owner_token = options.owner_token.clone();
         let mut jobs = Vec::with_capacity(files.len());
         for f in files {
             let job_id = format!(
@@ -1121,6 +1134,7 @@ impl EngineHandle for PipelineEngine {
                 dry_run,
                 "live".into(),
                 cfg.clone(),
+                owner_token.clone(),
             )?;
             if !dry_run {
                 self.guard.register_active_job(&job_id, client_ip).await;
@@ -1170,6 +1184,11 @@ impl EngineHandle for PipelineEngine {
                 ids.retain(|id| !expired_ids.contains(id));
                 !ids.is_empty()
             });
+            let live_batches: HashSet<String> = batches.keys().cloned().collect();
+            self.batch_owners
+                .write()
+                .await
+                .retain(|bid, _| live_batches.contains(bid));
         }
         let mut removed = 0usize;
         for (id, dir) in candidates {
@@ -1190,6 +1209,15 @@ impl EngineHandle for PipelineEngine {
     }
 
     async fn submit_sample(&self, sample_id: &str, mode: &str) -> Result<JobSnapshot, AppError> {
+        self.submit_sample_with_owner(sample_id, mode, None).await
+    }
+
+    async fn submit_sample_with_owner(
+        &self,
+        sample_id: &str,
+        mode: &str,
+        owner_token: Option<String>,
+    ) -> Result<JobSnapshot, AppError> {
         let samples = builtin_samples();
         let (info, rel_path) = samples
             .into_iter()
@@ -1218,6 +1246,7 @@ impl EngineHandle for PipelineEngine {
             false,
             run_mode.into(),
             cfg,
+            owner_token,
         )?;
         if run_mode == "live" {
             self.guard.register_active_job(&job_id, "sample").await;
@@ -1226,13 +1255,43 @@ impl EngineHandle for PipelineEngine {
     }
 
     async fn list_jobs(&self) -> Vec<JobSnapshot> {
+        self.list_jobs_for_owner(None).await
+    }
+
+    async fn list_jobs_for_owner(&self, owner_token: Option<&str>) -> Vec<JobSnapshot> {
         let jobs: Vec<Arc<JobState>> = self.jobs.read().await.values().cloned().collect();
         let mut out = Vec::with_capacity(jobs.len());
         for job in jobs {
+            if let Some(req_owner) = owner_token {
+                let matches = job
+                    .owner_token
+                    .as_deref()
+                    .is_some_and(|o| constant_time_token_eq(o, req_owner));
+                if !matches {
+                    continue;
+                }
+            }
             out.push(job.inner.lock().await.snapshot.clone());
         }
         out.sort_by_key(|a| std::cmp::Reverse(a.created_at_ms));
         out
+    }
+
+    async fn job_owner(&self, job_id: &str) -> Option<String> {
+        self.jobs
+            .read()
+            .await
+            .get(job_id)
+            .and_then(|j| j.owner_token.clone())
+    }
+
+    async fn batch_owner(&self, batch_id: &str) -> Option<String> {
+        self.batch_owners
+            .read()
+            .await
+            .get(batch_id)
+            .cloned()
+            .flatten()
     }
 
     async fn get_job(&self, job_id: &str) -> Result<JobSnapshot, AppError> {
@@ -5211,6 +5270,19 @@ fn epub_output_filename(pdf_name: &str) -> String {
         })
         .collect();
     format!("{clean}.epub")
+}
+
+fn constant_time_token_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn now_ms() -> i64 {

@@ -857,4 +857,198 @@ mod tests {
 
         handle.abort();
     }
+
+    fn extract_set_cookie_pair(resp: &str) -> (String, String) {
+        let line = resp
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+            .expect("Set-Cookie header present");
+        let val = line.split_once(':').unwrap().1.trim();
+        let pair = val.split(';').next().unwrap().trim().to_string();
+        (pair, val.to_string())
+    }
+
+    fn extract_json_body(resp: &str) -> serde_json::Value {
+        let (_, body) = resp.split_once("\r\n\r\n").expect("http body separator");
+        serde_json::from_str(body).expect("valid json body")
+    }
+
+    #[tokio::test]
+    async fn public_mode_isolates_visitor_jobs_events_epub_images_and_reviews() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = AppConfig::default();
+        cfg.server.public_mode = true;
+        cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
+        cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
+        let engine = crate::pipeline::PipelineEngine::new(cfg).expect("engine");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let router = build_router(engine);
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        // Client A submits a replay sample job -> receives HttpOnly; Secure; SameSite=Lax owner cookie.
+        let sample_body = r#"{"sample_id":"ko-novel-essay","mode":"replay"}"#;
+        let sample_req = format!(
+            "POST /api/jobs/sample HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sample_body}",
+            sample_body.len()
+        );
+        let resp_a = raw_request(addr, &sample_req).await;
+        assert!(resp_a.starts_with("HTTP/1.1 201 Created"), "{resp_a}");
+        let (cookie_a, full_set_cookie_a) = extract_set_cookie_pair(&resp_a);
+        assert!(
+            cookie_a.starts_with("unspine_owner="),
+            "{full_set_cookie_a}"
+        );
+        assert!(
+            full_set_cookie_a.contains("HttpOnly"),
+            "{full_set_cookie_a}"
+        );
+        assert!(full_set_cookie_a.contains("Secure"), "{full_set_cookie_a}");
+        assert!(
+            full_set_cookie_a.contains("SameSite=Lax"),
+            "{full_set_cookie_a}"
+        );
+        let job_a_id = extract_json_body(&resp_a)["job_id"]
+            .as_str()
+            .expect("job_a id")
+            .to_string();
+
+        // Wait until Client A's replay job completes so EPUB + page image exist.
+        let mut ready = false;
+        for _ in 0..240 {
+            let poll = raw_request(
+                addr,
+                &format!(
+                    "GET /api/jobs/{job_a_id} HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie_a}\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            assert!(poll.starts_with("HTTP/1.1 200 OK"), "{poll}");
+            if extract_json_body(&poll)["epub_ready"].as_bool() == Some(true) {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            ready,
+            "Client A replay job did not reach epub_ready in time"
+        );
+
+        // Client B submits its own job -> receives a DIFFERENT owner cookie.
+        let resp_b = raw_request(addr, &sample_req).await;
+        assert!(resp_b.starts_with("HTTP/1.1 201 Created"), "{resp_b}");
+        let (cookie_b, _) = extract_set_cookie_pair(&resp_b);
+        assert_ne!(cookie_a, cookie_b);
+        let job_b_id = extract_json_body(&resp_b)["job_id"]
+            .as_str()
+            .expect("job_b id")
+            .to_string();
+
+        // 1. Anonymous (no cookie) GET /api/jobs returns [] and never leaks Client A or B.
+        let anon_jobs = raw_request(
+            addr,
+            "GET /api/jobs HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(anon_jobs.starts_with("HTTP/1.1 200 OK"), "{anon_jobs}");
+        assert_eq!(extract_json_body(&anon_jobs).as_array().unwrap().len(), 0);
+
+        // 2. Client B's GET /api/jobs only contains job_b_id, NEVER job_a_id.
+        let list_b = raw_request(
+            addr,
+            &format!(
+                "GET /api/jobs HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie_b}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(list_b.starts_with("HTTP/1.1 200 OK"), "{list_b}");
+        assert!(list_b.contains(&job_b_id), "{list_b}");
+        assert!(
+            !list_b.contains(&job_a_id),
+            "Client B saw Client A's job: {list_b}"
+        );
+
+        // 3. Global SSE /api/events for Client B only snapshots job_b_id, never job_a_id.
+        let mut sse_stream = TcpStream::connect(addr).await.expect("sse connect");
+        sse_stream
+            .write_all(
+                format!(
+                    "GET /api/events HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie_b}\r\nAccept: text/event-stream\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("sse write");
+        let mut sse_buf = [0u8; 4096];
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            sse_stream.read(&mut sse_buf),
+        )
+        .await
+        .expect("sse timeout")
+        .expect("sse read");
+        let sse_text = String::from_utf8_lossy(&sse_buf[..n]);
+        assert!(sse_text.contains("event: queue_snapshot"), "{sse_text}");
+        assert!(sse_text.contains(&job_b_id), "{sse_text}");
+        assert!(
+            !sse_text.contains(&job_a_id),
+            "Client B SSE leaked Client A: {sse_text}"
+        );
+
+        // 4. Client B gets 404 Not Found on ALL of Client A's endpoints (job, events, epub, page image, report, reviews, resolve).
+        for (method, path, body) in [
+            ("GET", format!("/api/jobs/{job_a_id}"), ""),
+            ("GET", format!("/api/jobs/{job_a_id}/events"), ""),
+            ("GET", format!("/api/jobs/{job_a_id}/epub"), ""),
+            ("GET", format!("/api/jobs/{job_a_id}/pages/1/image"), ""),
+            ("GET", format!("/api/jobs/{job_a_id}/report"), ""),
+            ("GET", format!("/api/jobs/{job_a_id}/chapters"), ""),
+            ("GET", format!("/api/jobs/{job_a_id}/reviews"), ""),
+            (
+                "POST",
+                format!("/api/jobs/{job_a_id}/reviews/rev_1/resolve"),
+                r#"{"action":"approve"}"#,
+            ),
+            ("POST", format!("/api/jobs/{job_a_id}/cancel"), ""),
+        ] {
+            let req = if body.is_empty() {
+                format!(
+                    "{method} {path} HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie_b}\r\nConnection: close\r\n\r\n"
+                )
+            } else {
+                format!(
+                    "{method} {path} HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie_b}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            let resp = raw_request(addr, &req).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 404 Not Found"),
+                "expected 404 for Client B on {method} {path}, got: {resp}"
+            );
+        }
+
+        // 5. Client A CAN access its own EPUB and page image cleanly with 200 OK.
+        let epub_a = raw_request(
+            addr,
+            &format!(
+                "GET /api/jobs/{job_a_id}/epub HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie_a}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(epub_a.starts_with("HTTP/1.1 200 OK"), "{epub_a}");
+        let img_a = raw_request(
+            addr,
+            &format!(
+                "GET /api/jobs/{job_a_id}/pages/1/image HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie_a}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(img_a.starts_with("HTTP/1.1 200 OK"), "{img_a}");
+
+        handle.abort();
+    }
 }

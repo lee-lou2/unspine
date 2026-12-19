@@ -14,6 +14,7 @@ pub struct JobUploadOptions {
     pub hitl_mode: Option<HitlMode>,
     pub reader_profile: Option<ReaderProfile>,
     pub horizontalize_vertical: Option<bool>,
+    pub owner_token: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -103,7 +104,28 @@ pub trait EngineHandle: Send + Sync {
 
     async fn submit_sample(&self, sample_id: &str, mode: &str) -> Result<JobSnapshot, AppError>;
 
+    async fn submit_sample_with_owner(
+        &self,
+        sample_id: &str,
+        mode: &str,
+        _owner_token: Option<String>,
+    ) -> Result<JobSnapshot, AppError> {
+        self.submit_sample(sample_id, mode).await
+    }
+
     async fn list_jobs(&self) -> Vec<JobSnapshot>;
+
+    async fn list_jobs_for_owner(&self, _owner_token: Option<&str>) -> Vec<JobSnapshot> {
+        self.list_jobs().await
+    }
+
+    async fn job_owner(&self, _job_id: &str) -> Option<String> {
+        None
+    }
+
+    async fn batch_owner(&self, _batch_id: &str) -> Option<String> {
+        None
+    }
 
     async fn get_job(&self, job_id: &str) -> Result<JobSnapshot, AppError>;
 
