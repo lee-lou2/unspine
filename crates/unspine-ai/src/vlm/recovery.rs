@@ -1,0 +1,526 @@
+//! 4-Rung VLM Recovery State Machine guaranteeing zero silent blank or dropped pages.
+//!
+//! - Attempt 0: Primary VLM call (`B-anchored` or `B-image-only`, configured `max_tokens`)
+//! - Rung 1: Budget bump (`max_tokens` up to ceiling), `reasoning_effort` stepped down to `"low"`,
+//!   and `Anchored` -> `ImageOnly` flip to break suspected anchor poisoning
+//! - Rung 2: Spatial Split & Stitch (2 overlapping 55%/55% tiles; left/right for 2-column)
+//! - Rung 3: Optional Supervisor VLM (if configured & under budget) OR clean Native Fallback
+//!   (strictly when `anchor_trust == AnchorTrust::High`, marked `DegradedReason::VlmLengthExhausted`)
+//! - Rung 4: Lossless Raster Fallback (`Block::Figure` full page, `DegradedReason::RasterFallback`)
+
+use std::collections::HashMap;
+
+use image::DynamicImage;
+use unspine_core::{
+    AnchorTrust, AppError, Block, ColumnLayout, CostEntry, DegradedReason, FigurePlacement, Inline,
+    NormBox, OriginTier, PageDraft, PagePlan, PageRoute, PageSignals, PageVerifyState,
+    SlotDisposition, SlotLedgerEntry, VisionConfig,
+};
+
+use super::client::{VlmPageRequest, VlmProvider};
+use super::schema::{lower_to_page_draft_with_origin, stitch_tile_transcriptions};
+use super::som::{
+    DEFAULT_VLM_MAX_LONG_EDGE, MAX_VLM_JPEG_BYTES, draw_som_overlay, encode_clean_page_jpeg,
+    project_regions_to_tile, requires_slot_accounting, split_page_tiles,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryRung {
+    Attempt0Primary,
+    Rung1BudgetOrFlip,
+    Rung2SplitStitch,
+    Rung3Supervisor,
+    Rung3NativeFallback,
+    Rung4RasterFallback,
+}
+
+pub struct RecoveryContext<'a> {
+    pub primary: &'a dyn VlmProvider,
+    pub supervisor: Option<&'a dyn VlmProvider>,
+    pub primary_cfg: &'a VisionConfig,
+    pub supervisor_cfg: Option<&'a VisionConfig>,
+    pub max_cost_usd: f64,
+    pub spent_usd: f64,
+}
+
+pub struct RecoveryInput<'a> {
+    pub page_num: u32,
+    pub page_img: &'a DynamicImage,
+    pub plan: &'a PagePlan,
+    pub signals: &'a PageSignals,
+    pub asset_map: &'a HashMap<String, String>,
+    pub prev_tail: Option<String>,
+    pub open_thead_hint: Option<Vec<Vec<String>>>,
+    pub full_page_raster_asset_id: Option<String>,
+}
+
+pub struct RecoveryOutput {
+    pub draft: PageDraft,
+    pub costs: Vec<CostEntry>,
+    pub rung_used: RecoveryRung,
+    pub attempts: Vec<String>,
+}
+
+/// Execute the 4-rung recovery state machine for a single VLM-routed page.
+///
+/// Only fatal auth/quota errors (`401`, `402`, `403`) abort immediately; all token-exhaustion,
+/// empty-content, schema, loop, slot-violation, and transient failures descend safely through Rungs 1–4.
+pub async fn transcribe_with_recovery(
+    ctx: RecoveryContext<'_>,
+    input: RecoveryInput<'_>,
+) -> Result<RecoveryOutput, AppError> {
+    let mut costs = Vec::new();
+    let mut attempts = Vec::new();
+    let mut running_spent = ctx.spent_usd;
+
+    let som_jpeg = draw_som_overlay(input.page_img, &input.plan.regions)?;
+    let anchor_available = input.plan.anchor_trust != AnchorTrust::None
+        && !input.signals.sanitized_text.trim().is_empty();
+    let initial_trust = if anchor_available {
+        input.plan.anchor_trust
+    } else {
+        AnchorTrust::None
+    };
+
+    let within_budget = |spent: f64| ctx.max_cost_usd <= 0.0 || spent < ctx.max_cost_usd;
+
+    // Attempt 0 — Primary VLM call
+    let req0 = VlmPageRequest {
+        page_num: input.page_num,
+        image_jpeg: som_jpeg.clone(),
+        anchor_text: if anchor_available {
+            Some(input.signals.sanitized_text.clone())
+        } else {
+            None
+        },
+        anchor_trust: initial_trust,
+        expected_slots: input.plan.regions.clone(),
+        lang_hint: Some(input.signals.detected_lang),
+        writing_dir: input.plan.writing_direction,
+        prev_tail: input.prev_tail.clone(),
+        open_thead_hint: input.open_thead_hint.clone(),
+        max_tokens: ctx.primary_cfg.max_tokens.max(1024),
+        reasoning_effort: ctx.primary_cfg.reasoning_effort.clone(),
+        temperature: 0.0,
+        tile_label: None,
+        is_supervisor: false,
+    };
+
+    match ctx.primary.transcribe_page(req0).await {
+        Ok(outcome) => {
+            running_spent += outcome.cost.estimated_usd;
+            costs.push(outcome.cost);
+            match lower_to_page_draft_with_origin(
+                outcome.transcription,
+                input.page_num,
+                input.plan.route,
+                initial_trust,
+                OriginTier::VlmPrimary,
+                &input.plan.regions,
+                input.asset_map,
+            ) {
+                Ok(draft) => {
+                    attempts.push("attempt0:ok".into());
+                    return Ok(RecoveryOutput {
+                        draft,
+                        costs,
+                        rung_used: RecoveryRung::Attempt0Primary,
+                        attempts,
+                    });
+                }
+                Err(e) => attempts.push(format!("attempt0:lower_err({e})")),
+            }
+        }
+        Err(e) if is_fatal_auth_or_quota(&e) => return Err(e),
+        Err(e) => attempts.push(format!("attempt0:err({e})")),
+    }
+
+    let mut budget_hit = !within_budget(running_spent);
+
+    // Rung 1 — Budget bump + reasoning_effort stepped down to "low" + Anchored -> ImageOnly flip
+    if !budget_hit {
+        let ceiling = ctx
+            .primary_cfg
+            .max_tokens_ceiling
+            .max(ctx.primary_cfg.max_tokens)
+            .max(16_384);
+        let bumped_tokens = ctx
+            .primary_cfg
+            .max_tokens
+            .saturating_mul(2)
+            .max(12_288)
+            .min(ceiling);
+        let stepped_effort = if ctx.primary_cfg.reasoning_effort.is_some() {
+            Some("low".to_string())
+        } else {
+            None
+        };
+        let flipped_route = if anchor_available {
+            PageRoute::VlmImageOnly
+        } else {
+            input.plan.route
+        };
+
+        let req1 = VlmPageRequest {
+            page_num: input.page_num,
+            image_jpeg: som_jpeg.clone(),
+            anchor_text: None, // Always drop anchor on Rung 1 to break suspected anchor poisoning.
+            anchor_trust: AnchorTrust::None,
+            expected_slots: input.plan.regions.clone(),
+            lang_hint: Some(input.signals.detected_lang),
+            writing_dir: input.plan.writing_direction,
+            prev_tail: input.prev_tail.clone(),
+            open_thead_hint: input.open_thead_hint.clone(),
+            max_tokens: bumped_tokens,
+            reasoning_effort: stepped_effort,
+            temperature: 0.0,
+            tile_label: None,
+            is_supervisor: false,
+        };
+
+        match ctx.primary.transcribe_page(req1).await {
+            Ok(outcome) => {
+                running_spent += outcome.cost.estimated_usd;
+                costs.push(outcome.cost);
+                match lower_to_page_draft_with_origin(
+                    outcome.transcription,
+                    input.page_num,
+                    flipped_route,
+                    AnchorTrust::None,
+                    OriginTier::VlmRepaired,
+                    &input.plan.regions,
+                    input.asset_map,
+                ) {
+                    Ok(draft) => {
+                        attempts.push(format!("rung1:ok(max_tokens={bumped_tokens})"));
+                        return Ok(RecoveryOutput {
+                            draft,
+                            costs,
+                            rung_used: RecoveryRung::Rung1BudgetOrFlip,
+                            attempts,
+                        });
+                    }
+                    Err(e) => attempts.push(format!("rung1:lower_err({e})")),
+                }
+            }
+            Err(e) if is_fatal_auth_or_quota(&e) => return Err(e),
+            Err(e) => attempts.push(format!("rung1:err({e})")),
+        }
+        budget_hit = !within_budget(running_spent);
+    }
+
+    // Rung 2 — Spatial Split & Stitch (2 overlapping 55%/55% tiles)
+    if !budget_hit {
+        let two_col = matches!(input.plan.column_layout, ColumnLayout::TwoColumn);
+        let (tile_a_img, tile_b_img) = split_page_tiles(input.page_img, two_col);
+        let slots_a = project_regions_to_tile(&input.plan.regions, two_col, false);
+        let slots_b = project_regions_to_tile(&input.plan.regions, two_col, true);
+        let jpeg_a = if slots_a.is_empty() {
+            encode_clean_page_jpeg(&tile_a_img, DEFAULT_VLM_MAX_LONG_EDGE, MAX_VLM_JPEG_BYTES)?
+        } else {
+            draw_som_overlay(&tile_a_img, &slots_a)?
+        };
+        let jpeg_b = if slots_b.is_empty() {
+            encode_clean_page_jpeg(&tile_b_img, DEFAULT_VLM_MAX_LONG_EDGE, MAX_VLM_JPEG_BYTES)?
+        } else {
+            draw_som_overlay(&tile_b_img, &slots_b)?
+        };
+        let (label_a, label_b) = if two_col {
+            ("left_column", "right_column")
+        } else {
+            ("top_55pct", "bottom_55pct")
+        };
+        let tile_max_tokens = ctx.primary_cfg.max_tokens.max(8192);
+        let tile_effort = ctx
+            .primary_cfg
+            .reasoning_effort
+            .as_ref()
+            .map(|_| "low".to_string());
+
+        let req_a = VlmPageRequest {
+            page_num: input.page_num,
+            image_jpeg: jpeg_a,
+            anchor_text: None,
+            anchor_trust: AnchorTrust::None,
+            expected_slots: slots_a,
+            lang_hint: Some(input.signals.detected_lang),
+            writing_dir: input.plan.writing_direction,
+            prev_tail: input.prev_tail.clone(),
+            open_thead_hint: input.open_thead_hint.clone(),
+            max_tokens: tile_max_tokens,
+            reasoning_effort: tile_effort.clone(),
+            temperature: 0.0,
+            tile_label: Some(label_a.into()),
+            is_supervisor: false,
+        };
+        let req_b = VlmPageRequest {
+            page_num: input.page_num,
+            image_jpeg: jpeg_b,
+            anchor_text: None,
+            anchor_trust: AnchorTrust::None,
+            expected_slots: slots_b,
+            lang_hint: Some(input.signals.detected_lang),
+            writing_dir: input.plan.writing_direction,
+            prev_tail: None,
+            open_thead_hint: None,
+            max_tokens: tile_max_tokens,
+            reasoning_effort: tile_effort,
+            temperature: 0.0,
+            tile_label: Some(label_b.into()),
+            is_supervisor: false,
+        };
+
+        let res_a = ctx.primary.transcribe_page(req_a).await;
+        match res_a {
+            Err(e) if is_fatal_auth_or_quota(&e) => return Err(e),
+            Ok(out_a) => {
+                running_spent += out_a.cost.estimated_usd;
+                costs.push(out_a.cost);
+                match ctx.primary.transcribe_page(req_b).await {
+                    Err(e) if is_fatal_auth_or_quota(&e) => return Err(e),
+                    Ok(out_b) => {
+                        running_spent += out_b.cost.estimated_usd;
+                        costs.push(out_b.cost);
+                        let merged =
+                            stitch_tile_transcriptions(out_a.transcription, out_b.transcription);
+                        match lower_to_page_draft_with_origin(
+                            merged,
+                            input.page_num,
+                            PageRoute::VlmImageOnly,
+                            AnchorTrust::None,
+                            OriginTier::VlmRepaired,
+                            &input.plan.regions,
+                            input.asset_map,
+                        ) {
+                            Ok(draft) => {
+                                attempts.push(format!("rung2:ok(two_col={two_col})"));
+                                return Ok(RecoveryOutput {
+                                    draft,
+                                    costs,
+                                    rung_used: RecoveryRung::Rung2SplitStitch,
+                                    attempts,
+                                });
+                            }
+                            Err(e) => attempts.push(format!("rung2:lower_err({e})")),
+                        }
+                    }
+                    Err(e) => attempts.push(format!("rung2_b:err({e})")),
+                }
+            }
+            Err(e) => attempts.push(format!("rung2_a:err({e})")),
+        }
+        budget_hit = !within_budget(running_spent);
+    }
+
+    // Rung 3a — Optional Supervisor VLM (strictly if configured and under budget cap)
+    if !budget_hit && let (Some(sup), Some(sup_cfg)) = (ctx.supervisor, ctx.supervisor_cfg) {
+        let req_sup = VlmPageRequest {
+            page_num: input.page_num,
+            image_jpeg: som_jpeg,
+            anchor_text: None,
+            anchor_trust: AnchorTrust::None,
+            expected_slots: input.plan.regions.clone(),
+            lang_hint: Some(input.signals.detected_lang),
+            writing_dir: input.plan.writing_direction,
+            prev_tail: input.prev_tail,
+            open_thead_hint: input.open_thead_hint,
+            max_tokens: sup_cfg.max_tokens.max(12_288),
+            reasoning_effort: sup_cfg.reasoning_effort.clone(),
+            temperature: 0.0,
+            tile_label: None,
+            is_supervisor: true,
+        };
+        match sup.transcribe_page(req_sup).await {
+            Ok(outcome) => {
+                costs.push(outcome.cost);
+                match lower_to_page_draft_with_origin(
+                    outcome.transcription,
+                    input.page_num,
+                    PageRoute::VlmImageOnly,
+                    AnchorTrust::None,
+                    OriginTier::VlmRepaired,
+                    &input.plan.regions,
+                    input.asset_map,
+                ) {
+                    Ok(draft) => {
+                        attempts.push("rung3_supervisor:ok".into());
+                        return Ok(RecoveryOutput {
+                            draft,
+                            costs,
+                            rung_used: RecoveryRung::Rung3Supervisor,
+                            attempts,
+                        });
+                    }
+                    Err(e) => attempts.push(format!("rung3_supervisor:lower_err({e})")),
+                }
+            }
+            Err(e) if is_fatal_auth_or_quota(&e) => return Err(e),
+            Err(e) => attempts.push(format!("rung3_supervisor:err({e})")),
+        }
+    }
+
+    let degraded_reason = if budget_hit {
+        DegradedReason::BudgetCapFallback
+    } else {
+        DegradedReason::VlmLengthExhausted
+    };
+
+    // Rung 3b — Clean Native Fallback (ONLY when anchor_trust == High!)
+    if input.plan.anchor_trust == AnchorTrust::High
+        && !input.signals.sanitized_text.trim().is_empty()
+    {
+        let draft =
+            build_native_fallback_draft(input.page_num, input.plan, input.signals, degraded_reason);
+        attempts.push("rung3_native_fallback".into());
+        return Ok(RecoveryOutput {
+            draft,
+            costs,
+            rung_used: RecoveryRung::Rung3NativeFallback,
+            attempts,
+        });
+    }
+
+    // Rung 4 — Lossless Raster Fallback (guarantees zero blank/dropped pages!)
+    let raster_reason = if budget_hit {
+        DegradedReason::BudgetCapFallback
+    } else {
+        DegradedReason::RasterFallback
+    };
+    let draft = build_raster_fallback_draft(
+        input.page_num,
+        input.plan,
+        input.full_page_raster_asset_id,
+        raster_reason,
+    );
+    attempts.push("rung4_raster_fallback".into());
+    Ok(RecoveryOutput {
+        draft,
+        costs,
+        rung_used: RecoveryRung::Rung4RasterFallback,
+        attempts,
+    })
+}
+
+fn is_fatal_auth_or_quota(err: &AppError) -> bool {
+    matches!(
+        err,
+        AppError::NonRetryable {
+            status: 401..=403,
+            ..
+        }
+    )
+}
+
+fn build_native_fallback_draft(
+    page_num: u32,
+    plan: &PagePlan,
+    signals: &PageSignals,
+    degraded: DegradedReason,
+) -> PageDraft {
+    let mut blocks = Vec::new();
+    for (idx, chunk) in signals
+        .sanitized_text
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .enumerate()
+    {
+        blocks.push(Block::Paragraph {
+            id: format!("p{page_num:04}_nf{:03}", idx + 1),
+            content: vec![Inline::Text {
+                text: chunk.to_string(),
+            }],
+            source_page: page_num,
+            origin: OriginTier::NativeFast,
+            human_locked: false,
+        });
+    }
+
+    let slot_accounting = plan
+        .regions
+        .iter()
+        .filter(|r| requires_slot_accounting(r.kind))
+        .map(|r| SlotLedgerEntry {
+            slot_id: r.id.clone(),
+            region_id: r.id.clone(),
+            disposition: SlotDisposition::PendingHitl("native_fallback".into()),
+            verified_by: "recovery_rung3".into(),
+        })
+        .collect();
+
+    PageDraft {
+        page_num,
+        revision: 1,
+        route: PageRoute::NativeFastPath,
+        anchor_trust: AnchorTrust::High,
+        verify_state: PageVerifyState::Degraded,
+        human_locked: false,
+        writing_direction: plan.writing_direction,
+        printed_folio: plan.printed_folio.clone(),
+        is_chapter_break: plan.is_chapter_break,
+        continues_prev_page: false,
+        continues_next_page: false,
+        blocks,
+        slot_accounting,
+        dropped_elements: Vec::new(),
+        anchor_discrepancies: Vec::new(),
+        degraded: Some(degraded),
+    }
+}
+
+fn build_raster_fallback_draft(
+    page_num: u32,
+    plan: &PagePlan,
+    full_page_raster_asset_id: Option<String>,
+    degraded: DegradedReason,
+) -> PageDraft {
+    let slot_id = format!("raster_p{page_num:04}");
+    let asset_id = full_page_raster_asset_id.unwrap_or_else(|| slot_id.clone());
+
+    let mut slot_accounting = vec![SlotLedgerEntry {
+        slot_id: slot_id.clone(),
+        region_id: slot_id.clone(),
+        disposition: SlotDisposition::RasterFallback,
+        verified_by: "recovery_rung4".into(),
+    }];
+    for r in &plan.regions {
+        if requires_slot_accounting(r.kind) {
+            slot_accounting.push(SlotLedgerEntry {
+                slot_id: r.id.clone(),
+                region_id: r.id.clone(),
+                disposition: SlotDisposition::MergedInto(slot_id.clone()),
+                verified_by: "recovery_rung4".into(),
+            });
+        }
+    }
+
+    let blocks = vec![Block::Figure {
+        id: format!("p{page_num:04}_raster"),
+        slot_id,
+        asset_id,
+        alt: format!("Rendered facsimile of page {page_num}"),
+        caption: None,
+        placement: FigurePlacement::FullWidth,
+        original_bbox: Some(NormBox::from([0.0, 1.0, 0.0, 1.0])),
+        source_page: page_num,
+    }];
+
+    PageDraft {
+        page_num,
+        revision: 1,
+        route: PageRoute::FixedLayoutRaster,
+        anchor_trust: AnchorTrust::None,
+        verify_state: PageVerifyState::FallbackRaster,
+        human_locked: false,
+        writing_direction: plan.writing_direction,
+        printed_folio: plan.printed_folio.clone(),
+        is_chapter_break: plan.is_chapter_break,
+        continues_prev_page: false,
+        continues_next_page: false,
+        blocks,
+        slot_accounting,
+        dropped_elements: Vec::new(),
+        anchor_discrepancies: Vec::new(),
+        degraded: Some(degraded),
+    }
+}

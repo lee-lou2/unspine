@@ -70,33 +70,82 @@ pub struct RubySegment {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Inline {
-    Text { text: String },
-    Strong { children: Vec<Inline> },
-    Emphasis { children: Vec<Inline> },
-    Underline { children: Vec<Inline> },
-    Strike { children: Vec<Inline> },
-    Code { text: String },
-    Sup { children: Vec<Inline> },
-    Sub { children: Vec<Inline> },
-    SmallCaps { children: Vec<Inline> },
-    Ruby { segments: Vec<RubySegment>, emit_rp: bool },
-    Tcy { text: String },
-    EmDot { text: String },
-    Bidi { rtl: bool, children: Vec<Inline> },
-    Lang { lang: String, children: Vec<Inline> },
-    NoteRef { note_id: String, label: String, target_href: Option<String> },
-    Link { text: String, href: String },
-    InlineFigure { asset_id: String, alt: String },
-    InlineMath { latex: String, fallback_asset_id: Option<String> },
-    PageBreak { id: String, original_page: u32, label: String },
+    Text {
+        text: String,
+    },
+    Strong {
+        children: Vec<Inline>,
+    },
+    Emphasis {
+        children: Vec<Inline>,
+    },
+    Underline {
+        children: Vec<Inline>,
+    },
+    Strike {
+        children: Vec<Inline>,
+    },
+    Code {
+        text: String,
+    },
+    Sup {
+        children: Vec<Inline>,
+    },
+    Sub {
+        children: Vec<Inline>,
+    },
+    SmallCaps {
+        children: Vec<Inline>,
+    },
+    Ruby {
+        segments: Vec<RubySegment>,
+        emit_rp: bool,
+    },
+    Tcy {
+        text: String,
+    },
+    EmDot {
+        text: String,
+    },
+    Bidi {
+        rtl: bool,
+        children: Vec<Inline>,
+    },
+    Lang {
+        lang: String,
+        children: Vec<Inline>,
+    },
+    NoteRef {
+        note_id: String,
+        label: String,
+        target_href: Option<String>,
+    },
+    Link {
+        text: String,
+        href: String,
+    },
+    InlineFigure {
+        asset_id: String,
+        alt: String,
+    },
+    InlineMath {
+        latex: String,
+        fallback_asset_id: Option<String>,
+    },
+    PageBreak {
+        id: String,
+        original_page: u32,
+        label: String,
+    },
 }
 
 impl Inline {
     pub fn plain_text(&self) -> String {
         match self {
-            Self::Text { text } | Self::Code { text } | Self::Tcy { text } | Self::EmDot { text } => {
-                text.clone()
-            }
+            Self::Text { text }
+            | Self::Code { text }
+            | Self::Tcy { text }
+            | Self::EmDot { text } => text.clone(),
             Self::Strong { children }
             | Self::Emphasis { children }
             | Self::Underline { children }

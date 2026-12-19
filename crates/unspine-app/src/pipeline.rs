@@ -1,1 +1,4769 @@
-//! End-to-end conversion pipeline orchestrator.
+//! End-to-end PDF-to-EPUB conversion pipeline orchestrator implementing `EngineHandle`.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{Cursor, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::Instant;
+
+use async_trait::async_trait;
+use chrono::Utc;
+use serde_json::json;
+use tokio::sync::{Mutex, RwLock, broadcast};
+use unspine_ai::cache::DiskCache;
+use unspine_ai::decisions::planner::PagePlanner;
+use unspine_ai::decisions::{
+    Answer, DecisionImage, DecisionRequest, DecisionsProvider, Question, build_decisions_provider,
+};
+use unspine_ai::ratelimit::{AimdLimiter, RetryPolicy, with_retry};
+use unspine_ai::replay::ReplayVlmProvider;
+use unspine_ai::vlm::{
+    OpenAiVlmClient, RecoveryContext, RecoveryInput, RecoveryRung, VlmProvider,
+    transcribe_with_recovery,
+};
+use unspine_core::cjk::{
+    JoinDecision, LineBoundary, StitchScore, detect_dominant_lang, join_lines, score_cross_page,
+};
+use unspine_core::{
+    AnchorTrust, AppConfig, AppError, AssetEntry, BatchSnapshot, Block, BookIr, BookMetadata,
+    Chapter, CostEntry, CostLedger, DarkModeHint, DecisionsProviderKind, DegradedPage,
+    DegradedReason, DroppedElement, EpubCheckStatus, FigurePlacement, HitlMode, Inline, JobEvent,
+    JobEventKind, JobSnapshot, JobStatus, LangTag, NormBox, OriginTier, PageDraft, PagePlan,
+    PageRoute, PageSignals, PageTextHealth, PageVerifyState, PageVerifySummary, Preset, RegionBox,
+    RegionKind, ReviewAction, ReviewActionKind, ReviewItem, ReviewKind, ReviewPhase,
+    ReviewSeverity, ReviewStatus, SafeConfigView, SlotDisposition, SlotLedgerEntry, SpanTrust,
+    SpreadHalf, TierCostBreakdown, VerifyCheck, VerifyReport, WritingDirection,
+};
+use unspine_epub::css::build_css_bundle;
+use unspine_epub::pack::{PackOptions, pack_epub_bytes};
+use unspine_epub::render::{RenderTarget, render_blocks_fragment, render_chapter_xhtml};
+use unspine_epub::validate::{run_epubcheck_cli, validate_epub_bytes};
+use unspine_pdf::crop::{crop_region, render_halo_crop};
+use unspine_pdf::inspect::{detect_two_up_spread, inspect_pdf};
+use unspine_pdf::render::{
+    DEFAULT_MAX_API_IMAGE_BYTES, PdfRenderer, PopplerRenderer, RenderPurpose,
+    encode_jpeg_under_limit, encode_png,
+};
+use unspine_verify::book_audit::run_tier3_book_audit;
+use unspine_verify::hitl::{apply_review_action_to_draft, build_review_items, validate_resolution};
+use unspine_verify::tier0::{compute_proxy_score, run_tier0_checks};
+use unspine_verify::tier1::{CropHaloJudgment, Tier1Judge, Tier1Judgment, run_tier1_verify};
+use uuid::Uuid;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
+
+use crate::engine_api::{
+    ChapterSummary, ConfigPatch, ConnectionTestResult, EngineHandle, ResolveReviewOutcome,
+    SampleInfo, UploadedPdf,
+};
+
+const MAX_CROP_CACHE_ENTRIES: usize = 64;
+const DEFAULT_JOB_CHANNEL_CAP: usize = 2048;
+const DEFAULT_ALL_CHANNEL_CAP: usize = 2048;
+const COST_PLANNING_FALLBACK_RATE_PER_PAGE: f64 = 0.0002;
+const COST_VLM_FALLBACK_RATE_PER_PAGE: f64 = 0.0020;
+
+/// Public CLI entry point converting a single PDF file to a validated EPUB 3.3 file.
+pub async fn convert_pdf_to_epub(
+    pdf_path: &Path,
+    output_epub: &Path,
+    config: &AppConfig,
+    replay_mode: bool,
+) -> Result<VerifyReport, AppError> {
+    if !pdf_path.is_file() {
+        return Err(AppError::InvalidPdf(format!(
+            "input file does not exist: {}",
+            pdf_path.display()
+        )));
+    }
+    let pdf_bytes = tokio::fs::read(pdf_path).await?;
+    let filename = pdf_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("book.pdf")
+        .to_string();
+
+    let engine = PipelineEngine::new(config.clone())?;
+    let job_id = format!(
+        "cli_{}",
+        ulid::Ulid::generate().to_string().to_ascii_lowercase()
+    );
+    let mode = if replay_mode { "replay" } else { "live" };
+    let job = engine.create_job(
+        job_id.clone(),
+        None,
+        filename,
+        pdf_bytes,
+        false,
+        mode.into(),
+    )?;
+    engine
+        .jobs
+        .write()
+        .await
+        .insert(job_id.clone(), Arc::clone(&job));
+
+    engine.run_job(Arc::clone(&job)).await?;
+
+    let (_, epub_bytes) = engine.get_epub_bytes(&job_id).await?;
+    if let Some(parent) = output_epub.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    atomic_write_bytes(output_epub, &epub_bytes)?;
+
+    engine.get_verify_report(&job_id).await
+}
+
+/// Core stateful conversion engine implementing `EngineHandle` for both CLI and Web Studio.
+pub struct PipelineEngine {
+    self_ref: Weak<Self>,
+    config: RwLock<AppConfig>,
+    data_dir: PathBuf,
+    cache: DiskCache,
+    renderer: Arc<PopplerRenderer>,
+    jobs: RwLock<HashMap<String, Arc<JobState>>>,
+    batches: RwLock<HashMap<String, Vec<String>>>,
+    all_tx: broadcast::Sender<JobEvent>,
+}
+
+struct JobMutable {
+    snapshot: JobSnapshot,
+    events: Vec<JobEvent>,
+    seq: u64,
+    signals: Vec<PageSignals>,
+    metadata: unspine_core::PdfMetadata,
+    plans: BTreeMap<u32, PagePlan>,
+    drafts: BTreeMap<u32, PageDraft>,
+    summaries: BTreeMap<u32, PageVerifySummary>,
+    reviews: BTreeMap<String, ReviewItem>,
+    assets: BTreeMap<String, AssetEntry>,
+    asset_bytes: HashMap<String, Vec<u8>>,
+    asset_sha_to_id: HashMap<String, String>,
+    ir: Option<BookIr>,
+    epub_bytes: Option<Vec<u8>>,
+    report: Option<VerifyReport>,
+    ledger: CostLedger,
+    tier_costs: TierCostBreakdown,
+    degraded: Vec<DegradedPage>,
+    crop_cache: HashMap<String, Vec<u8>>,
+    crop_order: Vec<String>,
+}
+
+struct JobState {
+    job_id: String,
+    job_dir: PathBuf,
+    input_pdf_path: PathBuf,
+    filename: String,
+    dry_run: bool,
+    mode: String,
+    config: AppConfig,
+    paused: AtomicBool,
+    cancelled: AtomicBool,
+    tx: broadcast::Sender<JobEvent>,
+    inner: Mutex<JobMutable>,
+}
+
+impl PipelineEngine {
+    pub fn new(config: AppConfig) -> Result<Arc<Self>, AppError> {
+        let data_dir = PathBuf::from(&config.server.data_dir);
+        let cache_dir = PathBuf::from(&config.cache_dir);
+        std::fs::create_dir_all(&data_dir)?;
+        std::fs::create_dir_all(&cache_dir)?;
+        let (all_tx, _) = broadcast::channel(DEFAULT_ALL_CHANNEL_CAP);
+        Ok(Arc::new_cyclic(|weak| Self {
+            self_ref: weak.clone(),
+            config: RwLock::new(config),
+            data_dir,
+            cache: DiskCache::new(cache_dir),
+            renderer: Arc::new(PopplerRenderer::new()),
+            jobs: RwLock::new(HashMap::new()),
+            batches: RwLock::new(HashMap::new()),
+            all_tx,
+        }))
+    }
+
+    fn create_job(
+        &self,
+        job_id: String,
+        batch_id: Option<String>,
+        filename: String,
+        pdf_bytes: Vec<u8>,
+        dry_run: bool,
+        mode: String,
+    ) -> Result<Arc<JobState>, AppError> {
+        let cfg = self
+            .config
+            .try_read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        self.create_job_with_config(job_id, batch_id, filename, pdf_bytes, dry_run, mode, cfg)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_job_with_config(
+        &self,
+        job_id: String,
+        batch_id: Option<String>,
+        filename: String,
+        pdf_bytes: Vec<u8>,
+        dry_run: bool,
+        mode: String,
+        config: AppConfig,
+    ) -> Result<Arc<JobState>, AppError> {
+        if !pdf_bytes.starts_with(b"%PDF-") {
+            return Err(AppError::InvalidPdf(format!(
+                "file '{filename}' does not begin with %PDF- header"
+            )));
+        }
+        let job_dir = self.data_dir.join(&job_id);
+        std::fs::create_dir_all(job_dir.join("pages"))?;
+        std::fs::create_dir_all(job_dir.join("assets"))?;
+        std::fs::create_dir_all(job_dir.join("output"))?;
+
+        let input_pdf_path = job_dir.join("input.pdf");
+        atomic_write_bytes(&input_pdf_path, &pdf_bytes)?;
+
+        let now = now_ms();
+        let snapshot = JobSnapshot {
+            job_id: job_id.clone(),
+            batch_id,
+            filename: filename.clone(),
+            status: JobStatus::Queued,
+            total_pages: 0,
+            completed_pages: 0,
+            current_page: 0,
+            pending_reviews: 0,
+            structure_proxy_score: None,
+            cost_usd: 0.0,
+            epub_ready: false,
+            error: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        let (tx, _) = broadcast::channel(DEFAULT_JOB_CHANNEL_CAP);
+        let state = Arc::new(JobState {
+            job_id,
+            job_dir,
+            input_pdf_path,
+            filename,
+            dry_run,
+            mode,
+            config,
+            paused: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+            tx,
+            inner: Mutex::new(JobMutable {
+                snapshot,
+                events: Vec::new(),
+                seq: 0,
+                signals: Vec::new(),
+                metadata: unspine_core::PdfMetadata::default(),
+                plans: BTreeMap::new(),
+                drafts: BTreeMap::new(),
+                summaries: BTreeMap::new(),
+                reviews: BTreeMap::new(),
+                assets: BTreeMap::new(),
+                asset_bytes: HashMap::new(),
+                asset_sha_to_id: HashMap::new(),
+                ir: None,
+                epub_bytes: None,
+                report: None,
+                ledger: CostLedger::default(),
+                tier_costs: TierCostBreakdown::default(),
+                degraded: Vec::new(),
+                crop_cache: HashMap::new(),
+                crop_order: Vec::new(),
+            }),
+        });
+        Ok(state)
+    }
+
+    async fn register_and_spawn(&self, job: Arc<JobState>) -> JobSnapshot {
+        let snap = job.inner.lock().await.snapshot.clone();
+        self.jobs
+            .write()
+            .await
+            .insert(job.job_id.clone(), Arc::clone(&job));
+        if let Some(batch_id) = snap.batch_id.clone() {
+            self.batches
+                .write()
+                .await
+                .entry(batch_id)
+                .or_default()
+                .push(job.job_id.clone());
+        }
+        persist_snapshot(&job).await;
+
+        let Some(engine) = self.self_ref.upgrade() else {
+            return snap;
+        };
+        let job_clone = Arc::clone(&job);
+        tokio::spawn(async move {
+            if let Err(err) = engine.run_job(Arc::clone(&job_clone)).await {
+                tracing::error!(job_id = %job_clone.job_id, error = %err, "conversion job failed");
+                let msg = err.to_string();
+                let mut inner = job_clone.inner.lock().await;
+                if inner.snapshot.status != JobStatus::Cancelled {
+                    inner.snapshot.status = JobStatus::Failed;
+                    inner.snapshot.error = Some(msg.clone());
+                    inner.snapshot.updated_at_ms = now_ms();
+                }
+                let snap = inner.snapshot.clone();
+                drop(inner);
+                persist_snapshot_raw(&job_clone.job_dir, &snap);
+                engine
+                    .emit(
+                        &job_clone,
+                        None,
+                        0,
+                        JobEventKind::JobFailed { message: msg },
+                    )
+                    .await;
+            }
+        });
+
+        snap
+    }
+
+    async fn emit(
+        &self,
+        job: &Arc<JobState>,
+        page_num: Option<u32>,
+        revision: u64,
+        kind: JobEventKind,
+    ) {
+        let event = {
+            let mut inner = job.inner.lock().await;
+            inner.seq = inner.seq.saturating_add(1);
+            let ev = JobEvent {
+                seq: inner.seq,
+                ts_ms: now_ms(),
+                job_id: job.job_id.clone(),
+                page_num,
+                revision,
+                kind,
+            };
+            inner.events.push(ev.clone());
+            ev
+        };
+        let _ = job.tx.send(event.clone());
+        let _ = self.all_tx.send(event.clone());
+        append_event_jsonl(&job.job_dir, &event);
+    }
+
+    async fn run_job(self: &Arc<Self>, job: Arc<JobState>) -> Result<(), AppError> {
+        let cfg = job.config.clone();
+        let is_replay = job.mode == "replay";
+
+        {
+            let mut inner = job.inner.lock().await;
+            inner.snapshot.status = JobStatus::Running;
+            inner.snapshot.updated_at_ms = now_ms();
+            persist_snapshot_raw(&job.job_dir, &inner.snapshot);
+        }
+
+        // 1. Inspect PDF (metadata, outline, PageSignals, text health, CMap verdict).
+        let pdf_path = job.input_pdf_path.clone();
+        let (metadata, signals_list) = tokio::task::spawn_blocking(move || inspect_pdf(&pdf_path))
+            .await
+            .map_err(|e| AppError::Other(format!("PDF inspect task panicked: {e}")))??;
+
+        let total_pages = signals_list.len() as u32;
+        if total_pages == 0 {
+            return Err(AppError::InvalidPdf("PDF contains zero pages".into()));
+        }
+
+        let dominant_lang = detect_book_language(&signals_list);
+        let repeated_hf = collect_repeated_margin_lines(&signals_list);
+        let (est_native, est_vlm) = estimate_preflight_split(&signals_list);
+        let est_cost_usd = if is_replay {
+            0.0
+        } else {
+            (total_pages as f64) * COST_PLANNING_FALLBACK_RATE_PER_PAGE
+                + (est_vlm as f64) * COST_VLM_FALLBACK_RATE_PER_PAGE
+        };
+
+        {
+            let mut inner = job.inner.lock().await;
+            inner.metadata = metadata.clone();
+            inner.signals = signals_list.clone();
+            inner.snapshot.total_pages = total_pages;
+            inner.snapshot.updated_at_ms = now_ms();
+            persist_snapshot_raw(&job.job_dir, &inner.snapshot);
+        }
+
+        self.emit(
+            &job,
+            None,
+            0,
+            JobEventKind::JobStarted {
+                filename: job.filename.clone(),
+                total_pages,
+                language: dominant_lang.as_bcp47().to_string(),
+            },
+        )
+        .await;
+        self.emit(
+            &job,
+            None,
+            0,
+            JobEventKind::PreflightReady {
+                total_pages,
+                estimated_native_pages: est_native,
+                estimated_vlm_pages: est_vlm,
+                estimated_cost_usd: est_cost_usd,
+            },
+        )
+        .await;
+
+        if job.dry_run {
+            let mut inner = job.inner.lock().await;
+            inner.snapshot.status = JobStatus::Completed;
+            inner.snapshot.updated_at_ms = now_ms();
+            persist_snapshot_raw(&job.job_dir, &inner.snapshot);
+            return Ok(());
+        }
+
+        // Build providers & AIMD limiters.
+        let decisions_provider: Arc<dyn DecisionsProvider> = if is_replay {
+            let mut offline_cfg = cfg.decisions.clone();
+            offline_cfg.provider = DecisionsProviderKind::None;
+            build_decisions_provider(&offline_cfg, None)
+        } else {
+            build_decisions_provider(&cfg.decisions, Some(self.cache.root().to_path_buf()))
+        };
+        let decisions_limiter = AimdLimiter::new(
+            decisions_provider.id(),
+            cfg.decisions.concurrency.max(1),
+            1,
+            cfg.decisions.concurrency.max(1),
+            8,
+        );
+        let vlm_limiter = AimdLimiter::new(
+            "vlm",
+            cfg.vision.concurrency.max(1),
+            1,
+            cfg.vision.concurrency.max(1),
+            8,
+        );
+        let retry_policy = RetryPolicy::default();
+
+        // Forward AIMD backoff notifications into SSE stream.
+        let backoff_forwarders = spawn_backoff_forwarders(
+            Arc::clone(self),
+            Arc::clone(&job),
+            decisions_limiter.subscribe_backoff(),
+            vlm_limiter.subscribe_backoff(),
+        );
+
+        let vlm_provider: Option<Arc<dyn VlmProvider>> = if is_replay {
+            Some(Arc::new(build_replay_vlm_for_signals(&signals_list)))
+        } else if cfg
+            .vision
+            .api_key
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty())
+        {
+            match OpenAiVlmClient::new(cfg.vision.clone()) {
+                Ok(c) => Some(Arc::new(c)),
+                Err(err) => {
+                    tracing::warn!(error = %err, "VLM client init failed; falling back to native/raster");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let supervisor_provider: Option<Arc<dyn VlmProvider>> = if is_replay {
+            None
+        } else {
+            cfg.supervisor
+                .as_ref()
+                .filter(|s| s.api_key.as_deref().is_some_and(|k| !k.trim().is_empty()))
+                .and_then(|s| OpenAiVlmClient::new(s.clone()).ok())
+                .map(|c| Arc::new(c) as Arc<dyn VlmProvider>)
+        };
+
+        let tier_cost_acc = Arc::new(Mutex::new(TierCostBreakdown::default()));
+        let planner = PagePlanner::new();
+        let mut completed_pages = 0u32;
+        let mut next_logical_page = 1u32;
+        let mut prev_tail: Option<String> = None;
+        let mut injected_replay_review = false;
+
+        // 2. Per-page processing loop (bounded concurrency through AimdLimiter; supports pause/cancel).
+        for sig in &signals_list {
+            wait_while_paused_or_cancelled(&job).await?;
+            let page_start = Instant::now();
+            let page_num = sig.page_num;
+
+            {
+                let mut inner = job.inner.lock().await;
+                inner.snapshot.current_page = page_num;
+                inner.snapshot.updated_at_ms = now_ms();
+            }
+
+            // 2a. Render preview (150 DPI) and planning image (32px-quantized).
+            let renderer = Arc::clone(&self.renderer);
+            let pdf_for_render = job.input_pdf_path.clone();
+            let preview_img = tokio::task::spawn_blocking(move || {
+                renderer.render_page_image(&pdf_for_render, page_num, RenderPurpose::Preview)
+            })
+            .await
+            .map_err(|e| AppError::Other(format!("preview render task failed: {e}")))??;
+
+            let preview_bytes = encode_png(&preview_img)?;
+            let preview_path = job
+                .job_dir
+                .join("pages")
+                .join(format!("p{page_num:04}_preview.png"));
+            atomic_write_bytes(&preview_path, &preview_bytes)?;
+
+            let planning_jpeg = if is_replay || decisions_provider.id() == "heuristic" {
+                Vec::new()
+            } else {
+                let renderer = Arc::clone(&self.renderer);
+                let pdf_for_plan = job.input_pdf_path.clone();
+                tokio::task::spawn_blocking(move || {
+                    renderer.render_page_jpeg(
+                        &pdf_for_plan,
+                        page_num,
+                        RenderPurpose::Planning,
+                        DEFAULT_MAX_API_IMAGE_BYTES,
+                    )
+                })
+                .await
+                .map_err(|e| AppError::Other(format!("planning render task failed: {e}")))??
+            };
+
+            self.emit(
+                &job,
+                Some(page_num),
+                1,
+                JobEventKind::PageRendered {
+                    page_num,
+                    width_px: preview_img.width(),
+                    height_px: preview_img.height(),
+                    preview_url: format!("/api/jobs/{}/pages/{page_num}/image", job.job_id),
+                },
+            )
+            .await;
+            self.emit(
+                &job,
+                Some(page_num),
+                1,
+                JobEventKind::PageScanProgress {
+                    page_num,
+                    progress_pct: 20,
+                    stage: "planning".into(),
+                },
+            )
+            .await;
+
+            // 2b. Plan page with DecisionsProvider (with AIMD + retry; falls back cleanly to heuristic).
+            let (mut plan, plan_cost) = if is_replay {
+                planner
+                    .plan_page(
+                        decisions_provider.as_ref(),
+                        sig,
+                        &[],
+                        cfg.preset,
+                        prev_tail.as_deref(),
+                    )
+                    .await?
+            } else {
+                let dp = Arc::clone(&decisions_provider);
+                let sig_c = sig.clone();
+                let img_c = planning_jpeg.clone();
+                let prev_c = prev_tail.clone();
+                let preset = cfg.preset;
+                match with_retry(&decisions_limiter, &retry_policy, |_| {
+                    let dp = Arc::clone(&dp);
+                    let sig_c = sig_c.clone();
+                    let img_c = img_c.clone();
+                    let prev_c = prev_c.clone();
+                    async move {
+                        let p = PagePlanner::new();
+                        p.plan_page(dp.as_ref(), &sig_c, &img_c, preset, prev_c.as_deref())
+                            .await
+                    }
+                })
+                .await
+                {
+                    Ok(res) => res,
+                    Err(err) => {
+                        tracing::warn!(
+                            page_num,
+                            error = %err,
+                            "decisions provider failed; falling back to heuristic planner"
+                        );
+                        let mut hcfg = cfg.decisions.clone();
+                        hcfg.provider = DecisionsProviderKind::None;
+                        let heuristic = build_decisions_provider(&hcfg, None);
+                        planner
+                            .plan_page(
+                                heuristic.as_ref(),
+                                sig,
+                                &[],
+                                cfg.preset,
+                                prev_tail.as_deref(),
+                            )
+                            .await?
+                    }
+                }
+            };
+
+            // In replay mode without boxes, surface any detected native image objects as visual regions
+            // so the animated scanner demonstrates real bounding boxes and crops.
+            if is_replay && plan.regions.is_empty() && !sig.images.is_empty() {
+                for (idx, img_hint) in sig.images.iter().take(4).enumerate() {
+                    plan.regions.push(RegionBox {
+                        id: format!("p{page_num:04}_fig_{:02}", idx + 1),
+                        kind: RegionKind::Figure,
+                        raw_bbox: Some(img_hint.bbox),
+                        snapped_bbox: img_hint.bbox,
+                        caption_bbox: None,
+                        precision: unspine_core::BboxPrecision::Snapped,
+                        reading_order: idx as u16 + 1,
+                        confidence: 0.91,
+                        source: unspine_core::BoxSource::NativeObject,
+                        anomalies: Vec::new(),
+                    });
+                }
+                plan.has_figures = !plan.regions.is_empty();
+            }
+
+            // Record planning cost.
+            record_cost(&job, &tier_cost_acc, CostBucket::Planning, plan_cost).await;
+
+            // Ensure HD image is rendered when needed (crops, VLM, fixed layout, or landscape scan spread check).
+            let landscape_scan_candidate = should_probe_two_up_spread(
+                sig.transform.width_pt.round().max(1.0) as u32,
+                sig.transform.height_pt.round().max(1.0) as u32,
+                sig.text_health.char_count,
+            );
+            let needs_hd = (!is_replay
+                && (!plan.regions.is_empty()
+                    || matches!(
+                        plan.route,
+                        PageRoute::VlmAnchored
+                            | PageRoute::VlmImageOnly
+                            | PageRoute::NativePlusVlmRegion
+                            | PageRoute::FixedLayoutRaster
+                    )))
+                || landscape_scan_candidate;
+            let hd_img = if needs_hd {
+                let renderer = Arc::clone(&self.renderer);
+                let pdf_for_hd = job.input_pdf_path.clone();
+                let img = tokio::task::spawn_blocking(move || {
+                    renderer.render_page_image(&pdf_for_hd, page_num, RenderPurpose::VlmHd)
+                })
+                .await
+                .map_err(|e| AppError::Other(format!("HD render task failed: {e}")))??;
+                let hd_bytes = encode_png(&img)?;
+                atomic_write_bytes(
+                    &job.job_dir
+                        .join("pages")
+                        .join(format!("p{page_num:04}_hd.png")),
+                    &hd_bytes,
+                )?;
+                img
+            } else {
+                preview_img.clone()
+            };
+
+            // Detect 2-up double-page scans on landscape pages with negligible embedded text.
+            let spread_split = if !matches!(plan.route, PageRoute::SkipBlank)
+                && should_probe_two_up_spread(
+                    hd_img.width(),
+                    hd_img.height(),
+                    sig.text_health.char_count,
+                ) {
+                detect_two_up_spread(&hd_img)
+            } else {
+                None
+            };
+
+            // Build 1 logical unit for normal pages, or 2 sequential units for detected 2-up spreads.
+            let logical_units: Vec<LogicalPageUnit> = if let Some(split) = spread_split {
+                let rtl = is_rtl_spread(plan.writing_direction, sig);
+                tracing::info!(
+                    source_pdf_page = page_num,
+                    split_x_norm = split.split_x_norm,
+                    gutter_ink_ratio = split.gutter_ink_ratio,
+                    rtl,
+                    "detected 2-up spread; splitting into two sequential VlmImageOnly logical pages"
+                );
+                let halves = split_spread_halves(&hd_img, split.split_x_norm, rtl);
+                let mut units = Vec::with_capacity(2);
+                for (half_img, side) in halves {
+                    let lp = next_logical_page;
+                    next_logical_page += 1;
+
+                    let half_bytes = encode_png(&half_img)?;
+                    atomic_write_bytes(
+                        &job.job_dir.join("pages").join(format!("p{lp:04}_hd.png")),
+                        &half_bytes,
+                    )?;
+
+                    let mut half_plan = plan.clone();
+                    half_plan.page_num = lp;
+                    half_plan.route = PageRoute::VlmImageOnly;
+                    half_plan.anchor_trust = AnchorTrust::None;
+                    half_plan.printed_folio = Some(lp.to_string());
+                    half_plan.regions.clear();
+                    half_plan.has_figures = false;
+                    half_plan.has_tables = false;
+                    half_plan.has_math = false;
+                    half_plan.has_footnotes = false;
+                    half_plan.review_reason = Some(format!(
+                        "two_up_spread_split:{side}(src_p={page_num},x={:.3})",
+                        split.split_x_norm
+                    ));
+
+                    let mut half_sig = sig.clone();
+                    half_sig.page_num = lp;
+                    half_sig.transform.page_index = lp.saturating_sub(1);
+                    half_sig.transform.source_pdf_page = page_num;
+                    half_sig.transform.spread_half = Some(if side == "right" {
+                        SpreadHalf::Right
+                    } else {
+                        SpreadHalf::Left
+                    });
+                    let frac = if side == "right" {
+                        1.0 - split.split_x_norm
+                    } else {
+                        split.split_x_norm
+                    };
+                    half_sig.transform.width_pt = (sig.transform.width_pt * frac).max(1.0);
+                    half_sig.spans.clear();
+                    half_sig.sanitized_text.clear();
+                    half_sig.text_health = PageTextHealth::default();
+                    half_sig.images.clear();
+                    half_sig.vectors.clear();
+
+                    units.push(LogicalPageUnit {
+                        page_num: lp,
+                        plan: half_plan,
+                        signals: half_sig,
+                        image: half_img,
+                        halo_crops: Vec::new(),
+                        asset_map: HashMap::new(),
+                        is_spread_half: true,
+                    });
+                }
+                units
+            } else {
+                // 2c. Crop detected Figure/Chart/Diagram/Table regions and deduplicate via SHA-256.
+                let mut asset_map: HashMap<String, String> = HashMap::new();
+                let mut halo_crops: Vec<(String, Vec<u8>)> = Vec::new();
+                let hard_walls: Vec<NormBox> = sig
+                    .spans
+                    .iter()
+                    .filter(|s| s.trust == SpanTrust::Clean && s.text.trim().chars().count() > 16)
+                    .map(|s| s.bbox)
+                    .chain(
+                        plan.regions
+                            .iter()
+                            .filter(|r| {
+                                matches!(
+                                    r.kind,
+                                    RegionKind::Caption | RegionKind::Header | RegionKind::Footer
+                                )
+                            })
+                            .map(|r| r.snapped_bbox),
+                    )
+                    .collect();
+
+                for region in &mut plan.regions {
+                    if !matches!(
+                        region.kind,
+                        RegionKind::Figure
+                            | RegionKind::Chart
+                            | RegionKind::Diagram
+                            | RegionKind::Table
+                    ) {
+                        continue;
+                    }
+                    match crop_region(
+                        &hd_img,
+                        region.snapped_bbox,
+                        &hard_walls,
+                        region.kind,
+                        cfg.epub.photo_codec,
+                    ) {
+                        Ok(cropped) => {
+                            region.snapped_bbox = cropped.snapped_bbox;
+                            region.anomalies = cropped.anomalies.clone();
+                            region.precision = unspine_core::BboxPrecision::Snapped;
+                            let asset_id = register_asset(
+                                &job,
+                                page_num,
+                                &region.id,
+                                cropped.bytes,
+                                cropped.media_type,
+                                cropped.extension,
+                                cropped.width_px,
+                                cropped.height_px,
+                                cropped.sha256_hex,
+                                cropped.dark_mode_hint,
+                                Some(cropped.snapped_bbox),
+                            )
+                            .await?;
+                            asset_map.insert(region.id.clone(), asset_id);
+
+                            if matches!(
+                                region.kind,
+                                RegionKind::Figure | RegionKind::Chart | RegionKind::Diagram
+                            ) && let Ok(halo_png) =
+                                render_halo_crop(&hd_img, region.snapped_bbox, 24)
+                            {
+                                halo_crops.push((region.id.clone(), halo_png));
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                page_num,
+                                region_id = %region.id,
+                                error = %err,
+                                "crop_region failed"
+                            );
+                        }
+                    }
+                }
+
+                let lp = next_logical_page;
+                next_logical_page += 1;
+                let mut lp_plan = plan.clone();
+                lp_plan.page_num = lp;
+                let mut lp_sig = sig.clone();
+                lp_sig.page_num = lp;
+                vec![LogicalPageUnit {
+                    page_num: lp,
+                    plan: lp_plan,
+                    signals: lp_sig,
+                    image: hd_img,
+                    halo_crops,
+                    asset_map,
+                    is_spread_half: false,
+                }]
+            };
+
+            let first_route = logical_units[0].plan.route;
+            let first_reason = logical_units[0]
+                .plan
+                .review_reason
+                .clone()
+                .unwrap_or_else(|| format!("route={first_route:?}"));
+            let bbox_precision = logical_units[0]
+                .plan
+                .regions
+                .iter()
+                .map(|r| r.precision)
+                .next()
+                .unwrap_or(unspine_core::BboxPrecision::Unavailable);
+            let detected_regions = logical_units[0].plan.regions.clone();
+
+            {
+                let mut inner = job.inner.lock().await;
+                for unit in &logical_units {
+                    inner.plans.insert(unit.page_num, unit.plan.clone());
+                }
+            }
+
+            self.emit(
+                &job,
+                Some(page_num),
+                1,
+                JobEventKind::PageRouted {
+                    page_num,
+                    route: first_route,
+                    reason: first_reason,
+                },
+            )
+            .await;
+            self.emit(
+                &job,
+                Some(page_num),
+                1,
+                JobEventKind::PageRegionsDetected {
+                    page_num,
+                    bbox_precision,
+                    regions: detected_regions,
+                },
+            )
+            .await;
+            self.emit(
+                &job,
+                Some(page_num),
+                1,
+                JobEventKind::PageScanProgress {
+                    page_num,
+                    progress_pct: 50,
+                    stage: "transcribing".into(),
+                },
+            )
+            .await;
+
+            // 2d–2g. Transcribe, verify, and record each logical page (1 normal or 2 spread halves).
+            for LogicalPageUnit {
+                page_num: lp,
+                plan: lp_plan,
+                signals: lp_sig,
+                image: lp_img,
+                halo_crops: lp_halos,
+                asset_map: lp_asset_map,
+                is_spread_half,
+            } in logical_units
+            {
+                let spent_usd = job.inner.lock().await.ledger.total_usd;
+                let full_page_raster_asset = if matches!(
+                    lp_plan.route,
+                    PageRoute::FixedLayoutRaster | PageRoute::VlmImageOnly | PageRoute::VlmAnchored
+                ) || vlm_provider.is_none()
+                {
+                    let full_bytes = encode_png(&lp_img)?;
+                    let sha = DiskCache::compute_key(&[&full_bytes]);
+                    Some(
+                        register_asset(
+                            &job,
+                            lp,
+                            &format!("raster_p{lp:04}"),
+                            full_bytes,
+                            "image/png",
+                            "png",
+                            lp_img.width(),
+                            lp_img.height(),
+                            sha,
+                            DarkModeHint::NaturalPhoto,
+                            Some(NormBox::from([0.0, 1.0, 0.0, 1.0])),
+                        )
+                        .await?,
+                    )
+                } else {
+                    None
+                };
+
+                let mut draft = if is_replay
+                    && !is_spread_half
+                    && lp_sig.text_health.char_count >= 30
+                    && !matches!(
+                        lp_plan.route,
+                        PageRoute::SkipBlank | PageRoute::FixedLayoutRaster
+                    ) {
+                    // Use structured NativeFastPath in replay mode so 1-click demos render
+                    // headings, multiple paragraphs, and stripped running headers/footers.
+                    build_native_fast_draft(lp, &lp_plan, &lp_sig, &lp_asset_map, &repeated_hf)
+                } else {
+                    match lp_plan.route {
+                        PageRoute::SkipBlank => PageDraft {
+                            page_num: lp,
+                            revision: 1,
+                            route: PageRoute::SkipBlank,
+                            anchor_trust: AnchorTrust::None,
+                            verify_state: PageVerifyState::Verified,
+                            human_locked: false,
+                            writing_direction: lp_plan.writing_direction,
+                            printed_folio: lp_plan.printed_folio.clone(),
+                            is_chapter_break: false,
+                            continues_prev_page: false,
+                            continues_next_page: false,
+                            blocks: Vec::new(),
+                            slot_accounting: Vec::new(),
+                            dropped_elements: Vec::new(),
+                            anchor_discrepancies: Vec::new(),
+                            degraded: None,
+                        },
+                        PageRoute::FixedLayoutRaster => build_fixed_raster_draft(
+                            lp,
+                            &lp_plan,
+                            full_page_raster_asset.clone(),
+                            None,
+                        ),
+                        PageRoute::NativeFastPath => build_native_fast_draft(
+                            lp,
+                            &lp_plan,
+                            &lp_sig,
+                            &lp_asset_map,
+                            &repeated_hf,
+                        ),
+                        PageRoute::VlmAnchored
+                        | PageRoute::VlmImageOnly
+                        | PageRoute::NativePlusVlmRegion => {
+                            let over_budget =
+                                cfg.max_cost_usd > 0.0 && spent_usd >= cfg.max_cost_usd;
+                            if over_budget {
+                                if lp_plan.anchor_trust == AnchorTrust::High
+                                    && !lp_sig.sanitized_text.trim().is_empty()
+                                {
+                                    let mut nat = build_native_fast_draft(
+                                        lp,
+                                        &lp_plan,
+                                        &lp_sig,
+                                        &lp_asset_map,
+                                        &repeated_hf,
+                                    );
+                                    nat.degraded = Some(DegradedReason::BudgetCapFallback);
+                                    nat.verify_state = PageVerifyState::Degraded;
+                                    nat
+                                } else {
+                                    build_fixed_raster_draft(
+                                        lp,
+                                        &lp_plan,
+                                        full_page_raster_asset.clone(),
+                                        Some(DegradedReason::BudgetCapFallback),
+                                    )
+                                }
+                            } else if let Some(ref vlm) = vlm_provider {
+                                let _permit = vlm_limiter.acquire().await;
+                                let rec = transcribe_with_recovery(
+                                    RecoveryContext {
+                                        primary: vlm.as_ref(),
+                                        supervisor: supervisor_provider.as_deref(),
+                                        primary_cfg: &cfg.vision,
+                                        supervisor_cfg: cfg.supervisor.as_ref(),
+                                        max_cost_usd: cfg.max_cost_usd,
+                                        spent_usd,
+                                    },
+                                    RecoveryInput {
+                                        page_num: lp,
+                                        page_img: &lp_img,
+                                        plan: &lp_plan,
+                                        signals: &lp_sig,
+                                        asset_map: &lp_asset_map,
+                                        prev_tail: prev_tail.clone(),
+                                        open_thead_hint: None,
+                                        full_page_raster_asset_id: full_page_raster_asset.clone(),
+                                    },
+                                )
+                                .await;
+                                drop(_permit);
+
+                                match rec {
+                                    Ok(out) => {
+                                        if matches!(
+                                            out.rung_used,
+                                            RecoveryRung::Rung1BudgetOrFlip
+                                                | RecoveryRung::Rung2SplitStitch
+                                                | RecoveryRung::Rung3Supervisor
+                                                | RecoveryRung::Rung3NativeFallback
+                                                | RecoveryRung::Rung4RasterFallback
+                                        ) {
+                                            self.emit(
+                                                &job,
+                                                Some(lp),
+                                                out.draft.revision,
+                                                JobEventKind::PageRepairStarted {
+                                                    page_num: lp,
+                                                    rung: format!("{:?}", out.rung_used),
+                                                    reason: out.attempts.join("; "),
+                                                },
+                                            )
+                                            .await;
+                                        }
+                                        let bucket =
+                                            if out.rung_used == RecoveryRung::Rung3Supervisor {
+                                                CostBucket::Escalation
+                                            } else {
+                                                CostBucket::Transcription
+                                            };
+                                        for c in out.costs {
+                                            if bucket == CostBucket::Transcription {
+                                                vlm_limiter.record_success();
+                                            }
+                                            record_cost(&job, &tier_cost_acc, bucket, c).await;
+                                        }
+                                        out.draft
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            page_num = lp,
+                                            error = %err,
+                                            "VLM transcription failed; applying lossless fallback"
+                                        );
+                                        if lp_plan.anchor_trust == AnchorTrust::High
+                                            && !lp_sig.sanitized_text.trim().is_empty()
+                                        {
+                                            let mut nat = build_native_fast_draft(
+                                                lp,
+                                                &lp_plan,
+                                                &lp_sig,
+                                                &lp_asset_map,
+                                                &repeated_hf,
+                                            );
+                                            nat.degraded =
+                                                Some(DegradedReason::ProviderUnavailable);
+                                            nat.verify_state = PageVerifyState::Degraded;
+                                            nat
+                                        } else {
+                                            build_fixed_raster_draft(
+                                                lp,
+                                                &lp_plan,
+                                                full_page_raster_asset.clone(),
+                                                Some(DegradedReason::ProviderUnavailable),
+                                            )
+                                        }
+                                    }
+                                }
+                            } else if lp_plan.anchor_trust == AnchorTrust::High
+                                && !lp_sig.sanitized_text.trim().is_empty()
+                            {
+                                let mut nat = build_native_fast_draft(
+                                    lp,
+                                    &lp_plan,
+                                    &lp_sig,
+                                    &lp_asset_map,
+                                    &repeated_hf,
+                                );
+                                nat.degraded = Some(DegradedReason::ProviderUnavailable);
+                                nat.verify_state = PageVerifyState::Degraded;
+                                nat
+                            } else {
+                                build_fixed_raster_draft(
+                                    lp,
+                                    &lp_plan,
+                                    full_page_raster_asset.clone(),
+                                    Some(DegradedReason::ProviderUnavailable),
+                                )
+                            }
+                        }
+                    }
+                };
+
+                if let Some(reason) = draft.degraded.clone() {
+                    job.inner.lock().await.degraded.push(DegradedPage {
+                        page_num: lp,
+                        reason,
+                        detail: format!("route={:?}", draft.route),
+                    });
+                }
+
+                // Cross-page continuation seam hint.
+                if let Some(ref prev_text) = prev_tail {
+                    let head_text = draft
+                        .blocks
+                        .first()
+                        .map(Block::plain_text)
+                        .unwrap_or_default();
+                    let tail_b = LineBoundary {
+                        text: prev_text.clone(),
+                        fill_ratio: 0.90,
+                        has_indent: false,
+                        is_heading_or_list: false,
+                    };
+                    let head_b = LineBoundary {
+                        text: head_text,
+                        fill_ratio: 0.90,
+                        has_indent: false,
+                        is_heading_or_list: matches!(
+                            draft.blocks.first(),
+                            Some(Block::Heading { .. } | Block::List { .. })
+                        ),
+                    };
+                    let seam = if is_replay || decisions_provider.id() == "heuristic" {
+                        match score_cross_page(&tail_b, &head_b) {
+                            StitchScore::Join => unspine_core::SeamHint {
+                                continues_prev: true,
+                                hyphen_join: prev_text.trim_end().ends_with(['-', '\u{00AD}']),
+                                join_insert_space: !prev_text
+                                    .trim_end()
+                                    .ends_with(['-', '\u{00AD}']),
+                                split_table: false,
+                                footnote_continues: false,
+                            },
+                            _ => unspine_core::SeamHint::default(),
+                        }
+                    } else {
+                        planner
+                            .probe_cross_page_seam(decisions_provider.as_ref(), &tail_b, &head_b)
+                            .await
+                            .unwrap_or_default()
+                    };
+                    draft.continues_prev_page = seam.continues_prev;
+                }
+                prev_tail = draft
+                    .blocks
+                    .iter()
+                    .rev()
+                    .find(|b| matches!(b, Block::Paragraph { .. }))
+                    .map(Block::plain_text)
+                    .filter(|s| !s.trim().is_empty());
+
+                // 2e. Live HTML preview fragment via single-renderer `unspine_epub::render`.
+                let (preview_assets, chapter_id_hint) = {
+                    let inner = job.inner.lock().await;
+                    (
+                        inner.assets.values().cloned().collect::<Vec<_>>(),
+                        format!("ch-{:03}", 1),
+                    )
+                };
+                let preview_ir = BookIr {
+                    schema_version: 1,
+                    metadata: BookMetadata {
+                        identifier: format!("urn:uuid:{}", job.job_id),
+                        title: metadata
+                            .title
+                            .clone()
+                            .unwrap_or_else(|| job.filename.clone()),
+                        subtitle: None,
+                        authors: metadata.author.clone().into_iter().collect(),
+                        language: dominant_lang,
+                        writing_direction: effective_writing_dir(
+                            draft.writing_direction,
+                            cfg.epub.horizontalize_vertical,
+                        ),
+                        cover_asset_id: None,
+                        source_filename: job.filename.clone(),
+                        source_pages: total_pages,
+                        modified_utc: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                    },
+                    chapters: Vec::new(),
+                    assets: preview_assets,
+                };
+                let html_fragment = render_blocks_fragment(
+                    &draft.blocks,
+                    &preview_ir,
+                    RenderTarget::Preview,
+                    cfg.epub.reader_profile,
+                    &format!("/api/jobs/{}/assets", job.job_id),
+                );
+                let fig_count = draft
+                    .blocks
+                    .iter()
+                    .filter(|b| matches!(b, Block::Figure { .. }))
+                    .count();
+                let chapter_title = draft
+                    .blocks
+                    .iter()
+                    .find_map(|b| match b {
+                        Block::Heading { content, .. } => {
+                            Some(content.iter().map(Inline::plain_text).collect::<String>())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| format!("Page {lp}"));
+
+                self.emit(
+                    &job,
+                    Some(lp),
+                    draft.revision,
+                    JobEventKind::PageTranscribed {
+                        page_num: lp,
+                        chapter_id: chapter_id_hint,
+                        chapter_title,
+                        html_fragment,
+                        block_count: draft.blocks.len(),
+                        figure_count: fig_count,
+                    },
+                )
+                .await;
+
+                // 2f. Tier 0 deterministic verification + optional Tier 1 Decisions audit.
+                let mut checks = run_tier0_checks(&draft, &lp_sig, &lp_plan.regions);
+                let mut tiers_run = vec![0u8];
+                let run_tier1 = !is_replay
+                    && decisions_provider.id() != "heuristic"
+                    && match cfg.preset {
+                        Preset::Fast => false,
+                        Preset::Balanced => !matches!(
+                            draft.route,
+                            PageRoute::NativeFastPath | PageRoute::SkipBlank
+                        ),
+                        Preset::MaxAccuracy => draft.route != PageRoute::SkipBlank,
+                    };
+                if run_tier1 {
+                    let judge = DecisionsTier1Judge {
+                        provider: Arc::clone(&decisions_provider),
+                        job: Arc::clone(&job),
+                        tier_costs: Arc::clone(&tier_cost_acc),
+                    };
+                    let t1_img = if !is_spread_half && !planning_jpeg.is_empty() {
+                        planning_jpeg.clone()
+                    } else {
+                        encode_jpeg_under_limit(&lp_img, DEFAULT_MAX_API_IMAGE_BYTES)?
+                    };
+                    match run_tier1_verify(&judge, &draft, &lp_sig, &t1_img, &lp_halos).await {
+                        Ok(t1_checks) => {
+                            checks.extend(t1_checks);
+                            tiers_run.push(1);
+                        }
+                        Err(err) => {
+                            tracing::warn!(page_num = lp, error = %err, "Tier 1 verify failed");
+                        }
+                    }
+                }
+
+                let proxy_score = compute_proxy_score(&checks);
+                let all_passed = checks.iter().all(|c| c.passed);
+                draft.verify_state = if draft.degraded == Some(DegradedReason::RasterFallback) {
+                    PageVerifyState::FallbackRaster
+                } else if draft.degraded.is_some() {
+                    PageVerifyState::Degraded
+                } else if all_passed {
+                    PageVerifyState::Verified
+                } else {
+                    PageVerifyState::PendingReview
+                };
+
+                let char_basis = if draft.anchor_trust == AnchorTrust::None {
+                    "scan_unverified".to_string()
+                } else {
+                    "native_match".to_string()
+                };
+
+                // 2g. Build ReviewItems (non-blocking park-and-release HITL queue).
+                let mut new_reviews = build_review_items(
+                    &job.job_id,
+                    &draft,
+                    &checks,
+                    &lp_plan.regions,
+                    cfg.hitl_mode,
+                );
+                if is_replay && !injected_replay_review && (lp == 1 || fig_count > 0) {
+                    injected_replay_review = true;
+                    new_reviews.push(build_replay_demo_review(&job.job_id, &draft, &lp_plan));
+                }
+                if !new_reviews.is_empty() {
+                    draft.verify_state = PageVerifyState::PendingReview;
+                }
+
+                let summary = PageVerifySummary {
+                    page_num: lp,
+                    revision: draft.revision,
+                    state: draft.verify_state,
+                    human_locked: draft.human_locked,
+                    proxy_score,
+                    char_check_basis: char_basis.clone(),
+                    attempts: 1,
+                    checks,
+                };
+
+                {
+                    let mut inner = job.inner.lock().await;
+                    inner.drafts.insert(lp, draft.clone());
+                    inner.summaries.insert(lp, summary);
+                    for item in &new_reviews {
+                        inner.reviews.insert(item.review_id.clone(), item.clone());
+                    }
+                    inner.snapshot.pending_reviews = count_pending_reviews(&inner.reviews);
+                }
+
+                self.emit(
+                    &job,
+                    Some(lp),
+                    draft.revision,
+                    JobEventKind::PageVerified {
+                        page_num: lp,
+                        state: draft.verify_state,
+                        proxy_score,
+                        char_check_status: char_basis,
+                        tiers_run,
+                    },
+                )
+                .await;
+
+                for item in new_reviews {
+                    self.emit(
+                        &job,
+                        Some(lp),
+                        draft.revision,
+                        JobEventKind::ReviewRequired {
+                            item: Box::new(item),
+                        },
+                    )
+                    .await;
+                }
+            }
+
+            completed_pages += 1;
+            let ledger_snap = {
+                let mut inner = job.inner.lock().await;
+                inner.snapshot.completed_pages = completed_pages;
+                inner.snapshot.updated_at_ms = now_ms();
+                persist_snapshot_raw(&job.job_dir, &inner.snapshot);
+                inner.ledger.clone()
+            };
+            self.emit(
+                &job,
+                Some(page_num),
+                1,
+                JobEventKind::PageCompleted {
+                    page_num,
+                    completed_pages,
+                    total_pages,
+                    elapsed_ms: page_start.elapsed().as_millis() as u64,
+                },
+            )
+            .await;
+            self.emit(
+                &job,
+                None,
+                0,
+                JobEventKind::UsageUpdated {
+                    ledger: ledger_snap,
+                },
+            )
+            .await;
+        }
+
+        // Stop backoff forwarders once page loop finishes.
+        for h in backoff_forwarders {
+            h.abort();
+        }
+
+        // 3. Assemble BookIr -> pack EPUB 3.3 -> validate -> Tier 3 audit.
+        let (ir, asset_bytes, summaries, degraded, tier_costs) = {
+            let inner = job.inner.lock().await;
+            let drafts: Vec<PageDraft> = inner.drafts.values().cloned().collect();
+            let assets: Vec<AssetEntry> = inner.assets.values().cloned().collect();
+            let ir = assemble_book_ir(
+                &job.job_id,
+                &job.filename,
+                &inner.metadata,
+                dominant_lang,
+                &drafts,
+                assets,
+                &cfg,
+            );
+            (
+                ir,
+                inner.asset_bytes.clone(),
+                inner.summaries.values().cloned().collect::<Vec<_>>(),
+                inner.degraded.clone(),
+                inner.tier_costs.clone(),
+            )
+        };
+
+        let pack_opts = PackOptions {
+            profile: cfg.epub.reader_profile,
+            emit_page_list: cfg.epub.emit_page_list,
+            emit_ncx: cfg.epub.emit_ncx,
+            reproducible: true,
+        };
+        let epub_bytes = pack_epub_bytes(&ir, &asset_bytes, &pack_opts)?;
+        let epub_filename = epub_output_filename(&job.filename);
+        let epub_path = job.job_dir.join("output").join(&epub_filename);
+        atomic_write_bytes(&epub_path, &epub_bytes)?;
+
+        let validation = validate_epub_bytes(&epub_bytes, cfg.epub.reader_profile);
+        let epubcheck_path = epub_path.clone();
+        let epubcheck_status =
+            tokio::task::spawn_blocking(move || run_epubcheck_cli(&epubcheck_path))
+                .await
+                .unwrap_or(EpubCheckStatus::SkippedNotInstalled);
+
+        let report = run_tier3_book_audit(
+            &job.job_id,
+            &ir,
+            &summaries,
+            degraded,
+            validation.valid,
+            epubcheck_status,
+            tier_costs,
+        );
+        if let Ok(report_json) = serde_json::to_vec_pretty(&report) {
+            let _ = atomic_write_bytes(&job.job_dir.join("report.json"), &report_json);
+        }
+
+        let epub_size_bytes = epub_bytes.len() as u64;
+        let chapter_count = ir.chapters.len();
+        let asset_count = ir.assets.len();
+
+        {
+            let mut inner = job.inner.lock().await;
+            inner.ir = Some(ir);
+            inner.epub_bytes = Some(epub_bytes);
+            inner.report = Some(report.clone());
+            inner.snapshot.epub_ready = true;
+            inner.snapshot.structure_proxy_score = Some(report.structure_proxy_score);
+            inner.snapshot.cost_usd = report.cost_by_tier_usd.total_usd;
+            inner.snapshot.pending_reviews = count_pending_reviews(&inner.reviews);
+            inner.snapshot.status =
+                if inner.snapshot.pending_reviews > 0 && cfg.hitl_mode != HitlMode::Auto {
+                    JobStatus::WaitingReview
+                } else {
+                    JobStatus::Completed
+                };
+            inner.snapshot.updated_at_ms = now_ms();
+            persist_snapshot_raw(&job.job_dir, &inner.snapshot);
+        }
+
+        self.emit(
+            &job,
+            None,
+            0,
+            JobEventKind::BookAssembled {
+                chapter_count,
+                asset_count,
+                epub_size_bytes,
+                validation_passed: validation.valid,
+            },
+        )
+        .await;
+        self.emit(
+            &job,
+            None,
+            0,
+            JobEventKind::JobCompleted {
+                epub_url: format!("/api/jobs/{}/epub", job.job_id),
+                report: Box::new(report),
+            },
+        )
+        .await;
+
+        Ok(())
+    }
+
+    async fn get_job_arc(&self, job_id: &str) -> Result<Arc<JobState>, AppError> {
+        self.jobs
+            .read()
+            .await
+            .get(job_id)
+            .cloned()
+            .ok_or_else(|| AppError::Other(format!("job not found: {job_id}")))
+    }
+
+    async fn ensure_page_image_bytes(
+        &self,
+        job: &Arc<JobState>,
+        page_num: u32,
+        hd: bool,
+    ) -> Result<(Vec<u8>, &'static str), AppError> {
+        let filename = if hd {
+            format!("p{page_num:04}_hd.png")
+        } else {
+            format!("p{page_num:04}_preview.png")
+        };
+        let path = job.job_dir.join("pages").join(&filename);
+        if let Ok(bytes) = tokio::fs::read(&path).await {
+            return Ok((bytes, "image/png"));
+        }
+        let renderer = Arc::clone(&self.renderer);
+        let pdf_path = job.input_pdf_path.clone();
+        let purpose = if hd {
+            RenderPurpose::VlmHd
+        } else {
+            RenderPurpose::Preview
+        };
+        let bytes = tokio::task::spawn_blocking(move || {
+            renderer.render_page_png(&pdf_path, page_num, purpose)
+        })
+        .await
+        .map_err(|e| AppError::Other(format!("render task failed: {e}")))??;
+        let _ = atomic_write_bytes(&path, &bytes);
+        Ok((bytes, "image/png"))
+    }
+
+    async fn rebuild_epub_after_edit(
+        &self,
+        job: &Arc<JobState>,
+        changed_page: u32,
+    ) -> Result<Option<String>, AppError> {
+        let cfg = job.config.clone();
+        let (ir, asset_bytes, summaries, degraded, tier_costs) = {
+            let inner = job.inner.lock().await;
+            let drafts: Vec<PageDraft> = inner.drafts.values().cloned().collect();
+            let assets: Vec<AssetEntry> = inner.assets.values().cloned().collect();
+            let dominant_lang = detect_book_language(&inner.signals);
+            let ir = assemble_book_ir(
+                &job.job_id,
+                &job.filename,
+                &inner.metadata,
+                dominant_lang,
+                &drafts,
+                assets,
+                &cfg,
+            );
+            (
+                ir,
+                inner.asset_bytes.clone(),
+                inner.summaries.values().cloned().collect::<Vec<_>>(),
+                inner.degraded.clone(),
+                inner.tier_costs.clone(),
+            )
+        };
+
+        let updated_chapter_id = ir
+            .chapters
+            .iter()
+            .find(|c| changed_page >= c.start_page && changed_page <= c.end_page)
+            .map(|c| c.id.clone());
+
+        let pack_opts = PackOptions {
+            profile: cfg.epub.reader_profile,
+            emit_page_list: cfg.epub.emit_page_list,
+            emit_ncx: cfg.epub.emit_ncx,
+            reproducible: true,
+        };
+        let epub_bytes = pack_epub_bytes(&ir, &asset_bytes, &pack_opts)?;
+        let validation = validate_epub_bytes(&epub_bytes, cfg.epub.reader_profile);
+        let epub_filename = epub_output_filename(&job.filename);
+        let _ = atomic_write_bytes(
+            &job.job_dir.join("output").join(&epub_filename),
+            &epub_bytes,
+        );
+
+        let epub_size_bytes = epub_bytes.len() as u64;
+        let chapter_count = ir.chapters.len();
+        let asset_count = ir.assets.len();
+
+        let report = run_tier3_book_audit(
+            &job.job_id,
+            &ir,
+            &summaries,
+            degraded,
+            validation.valid,
+            EpubCheckStatus::SkippedNotInstalled,
+            tier_costs,
+        );
+
+        let mut inner = job.inner.lock().await;
+        inner.ir = Some(ir);
+        inner.epub_bytes = Some(epub_bytes);
+        inner.report = Some(report);
+        inner.snapshot.epub_ready = true;
+        inner.snapshot.pending_reviews = count_pending_reviews(&inner.reviews);
+        if inner.snapshot.status == JobStatus::WaitingReview && inner.snapshot.pending_reviews == 0
+        {
+            inner.snapshot.status = JobStatus::Completed;
+        }
+        inner.snapshot.updated_at_ms = now_ms();
+        persist_snapshot_raw(&job.job_dir, &inner.snapshot);
+        drop(inner);
+
+        self.emit(
+            job,
+            None,
+            0,
+            JobEventKind::BookAssembled {
+                chapter_count,
+                asset_count,
+                epub_size_bytes,
+                validation_passed: validation.valid,
+            },
+        )
+        .await;
+
+        Ok(updated_chapter_id)
+    }
+}
+
+#[async_trait]
+impl EngineHandle for PipelineEngine {
+    async fn submit_files(
+        &self,
+        files: Vec<UploadedPdf>,
+        dry_run: bool,
+    ) -> Result<BatchSnapshot, AppError> {
+        if files.is_empty() {
+            return Err(AppError::InvalidPdf("no PDF files uploaded".into()));
+        }
+        let batch_id = format!(
+            "batch_{}",
+            ulid::Ulid::generate().to_string().to_ascii_lowercase()
+        );
+        let cfg = self.config.read().await.clone();
+        let mut jobs = Vec::with_capacity(files.len());
+        for f in files {
+            let job_id = format!(
+                "job_{}",
+                ulid::Ulid::generate().to_string().to_ascii_lowercase()
+            );
+            let job = self.create_job_with_config(
+                job_id,
+                Some(batch_id.clone()),
+                f.filename,
+                f.bytes,
+                dry_run,
+                "live".into(),
+                cfg.clone(),
+            )?;
+            jobs.push(self.register_and_spawn(job).await);
+        }
+        Ok(BatchSnapshot { batch_id, jobs })
+    }
+
+    async fn list_samples(&self) -> Vec<SampleInfo> {
+        builtin_samples()
+            .into_iter()
+            .map(|(info, _)| info)
+            .collect()
+    }
+
+    async fn submit_sample(&self, sample_id: &str, mode: &str) -> Result<JobSnapshot, AppError> {
+        let samples = builtin_samples();
+        let (info, rel_path) = samples
+            .into_iter()
+            .find(|(info, _)| info.id == sample_id || info.id.replace('-', "_") == sample_id)
+            .ok_or_else(|| AppError::Other(format!("unknown sample: {sample_id}")))?;
+
+        let pdf_bytes = load_sample_pdf_bytes(rel_path, &info.title);
+        let run_mode = if mode.eq_ignore_ascii_case("live") {
+            "live"
+        } else {
+            "replay"
+        };
+        let cfg = self.config.read().await.clone();
+        let job_id = format!(
+            "smp_{}",
+            ulid::Ulid::generate().to_string().to_ascii_lowercase()
+        );
+        let job = self.create_job_with_config(
+            job_id,
+            None,
+            format!("{}.pdf", info.id),
+            pdf_bytes,
+            false,
+            run_mode.into(),
+            cfg,
+        )?;
+        Ok(self.register_and_spawn(job).await)
+    }
+
+    async fn list_jobs(&self) -> Vec<JobSnapshot> {
+        let jobs: Vec<Arc<JobState>> = self.jobs.read().await.values().cloned().collect();
+        let mut out = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            out.push(job.inner.lock().await.snapshot.clone());
+        }
+        out.sort_by_key(|a| std::cmp::Reverse(a.created_at_ms));
+        out
+    }
+
+    async fn get_job(&self, job_id: &str) -> Result<JobSnapshot, AppError> {
+        let job = self.get_job_arc(job_id).await?;
+        Ok(job.inner.lock().await.snapshot.clone())
+    }
+
+    async fn get_job_history(
+        &self,
+        job_id: &str,
+        after_seq: u64,
+    ) -> Result<Vec<JobEvent>, AppError> {
+        let job = self.get_job_arc(job_id).await?;
+        let inner = job.inner.lock().await;
+        Ok(inner
+            .events
+            .iter()
+            .filter(|e| e.seq > after_seq)
+            .cloned()
+            .collect())
+    }
+
+    fn subscribe_job_events(&self, job_id: &str) -> Option<broadcast::Receiver<JobEvent>> {
+        self.jobs
+            .try_read()
+            .ok()
+            .and_then(|map| map.get(job_id).map(|j| j.tx.subscribe()))
+    }
+
+    fn subscribe_all_events(&self) -> broadcast::Receiver<JobEvent> {
+        self.all_tx.subscribe()
+    }
+
+    async fn pause_job(&self, job_id: &str) -> Result<JobSnapshot, AppError> {
+        let job = self.get_job_arc(job_id).await?;
+        job.paused.store(true, Ordering::SeqCst);
+        let mut inner = job.inner.lock().await;
+        if inner.snapshot.status == JobStatus::Running {
+            inner.snapshot.status = JobStatus::Paused;
+            inner.snapshot.updated_at_ms = now_ms();
+            persist_snapshot_raw(&job.job_dir, &inner.snapshot);
+        }
+        Ok(inner.snapshot.clone())
+    }
+
+    async fn resume_job(&self, job_id: &str) -> Result<JobSnapshot, AppError> {
+        let job = self.get_job_arc(job_id).await?;
+        job.paused.store(false, Ordering::SeqCst);
+        let mut inner = job.inner.lock().await;
+        if inner.snapshot.status == JobStatus::Paused {
+            inner.snapshot.status = JobStatus::Running;
+            inner.snapshot.updated_at_ms = now_ms();
+            persist_snapshot_raw(&job.job_dir, &inner.snapshot);
+        }
+        Ok(inner.snapshot.clone())
+    }
+
+    async fn cancel_job(&self, job_id: &str) -> Result<JobSnapshot, AppError> {
+        let job = self.get_job_arc(job_id).await?;
+        job.cancelled.store(true, Ordering::SeqCst);
+        let mut inner = job.inner.lock().await;
+        if !matches!(
+            inner.snapshot.status,
+            JobStatus::Completed | JobStatus::Failed
+        ) {
+            inner.snapshot.status = JobStatus::Cancelled;
+            inner.snapshot.updated_at_ms = now_ms();
+            persist_snapshot_raw(&job.job_dir, &inner.snapshot);
+        }
+        Ok(inner.snapshot.clone())
+    }
+
+    async fn list_reviews(
+        &self,
+        job_id: &str,
+        status_filter: Option<&str>,
+    ) -> Result<Vec<ReviewItem>, AppError> {
+        let job = self.get_job_arc(job_id).await?;
+        let inner = job.inner.lock().await;
+        let mut items: Vec<ReviewItem> = inner
+            .reviews
+            .values()
+            .filter(|item| match status_filter {
+                Some("pending") => matches!(item.status, ReviewStatus::Pending),
+                Some("resolved") => matches!(item.status, ReviewStatus::Resolved { .. }),
+                _ => true,
+            })
+            .cloned()
+            .collect();
+        items.sort_by(|a, b| {
+            b.severity
+                .cmp(&a.severity)
+                .then_with(|| a.page_num.cmp(&b.page_num))
+                .then_with(|| a.review_id.cmp(&b.review_id))
+        });
+        Ok(items)
+    }
+
+    async fn resolve_review(
+        &self,
+        job_id: &str,
+        review_id: &str,
+        action: ReviewAction,
+    ) -> Result<ResolveReviewOutcome, AppError> {
+        let job = self.get_job_arc(job_id).await?;
+        let cfg = job.config.clone();
+
+        // Snapshot item + current draft revision for CAS validation.
+        let (item, page_num) = {
+            let inner = job.inner.lock().await;
+            let item = inner
+                .reviews
+                .get(review_id)
+                .cloned()
+                .ok_or_else(|| AppError::Other(format!("review not found: {review_id}")))?;
+            if !matches!(item.status, ReviewStatus::Pending) {
+                return Err(AppError::StaleRevision {
+                    expected: item.expected_revision,
+                    actual: item.expected_revision + 1,
+                });
+            }
+            let current_rev = inner
+                .drafts
+                .get(&item.page_num)
+                .map(|d| d.revision)
+                .unwrap_or(item.expected_revision);
+            validate_resolution(&item, &action, current_rev)?;
+            let page_num = item.page_num;
+            (item, page_num)
+        };
+
+        // Pre-crop new asset when the user adjusted a bbox or forced KeepAsImage with a bbox.
+        let recrop_bbox = match &action {
+            ReviewAction::CropOverride { bbox, .. } => Some(*bbox),
+            ReviewAction::KeepAsImage { bbox: Some(b), .. } => Some(*b),
+            ReviewAction::KeepAsImage { bbox: None, .. } => item.bbox,
+            _ => None,
+        };
+        let new_asset_id = if let Some(bbox) = recrop_bbox {
+            let (hd_bytes, _) = self.ensure_page_image_bytes(&job, page_num, true).await?;
+            let hd_img = image::load_from_memory(&hd_bytes)
+                .map_err(|e| AppError::Other(format!("decode HD image failed: {e}")))?;
+            let cropped =
+                crop_region(&hd_img, bbox, &[], RegionKind::Figure, cfg.epub.photo_codec)?;
+            let slot_id = item
+                .region_id
+                .clone()
+                .unwrap_or_else(|| format!("p{page_num:04}_hitl_img"));
+            Some(
+                register_asset(
+                    &job,
+                    page_num,
+                    &slot_id,
+                    cropped.bytes,
+                    cropped.media_type,
+                    cropped.extension,
+                    cropped.width_px,
+                    cropped.height_px,
+                    cropped.sha256_hex,
+                    cropped.dark_mode_hint,
+                    Some(cropped.snapped_bbox),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+
+        let mut auto_resolved_ids = Vec::new();
+        let action_kind = action_kind_of(&action);
+        let resolved_item = {
+            let mut inner = job.inner.lock().await;
+            let draft = inner
+                .drafts
+                .get_mut(&page_num)
+                .ok_or_else(|| AppError::Other(format!("draft missing for page {page_num}")))?;
+            apply_review_action_to_draft(draft, &item, &action)?;
+
+            if let Some(ref asset_id) = new_asset_id {
+                let target_slot = item.region_id.clone();
+                for block in &mut draft.blocks {
+                    if let Block::Figure {
+                        slot_id,
+                        asset_id: fig_asset,
+                        original_bbox,
+                        ..
+                    } = block
+                        && target_slot.as_deref().is_none_or(|t| t == slot_id)
+                    {
+                        *fig_asset = asset_id.clone();
+                        *original_bbox = recrop_bbox;
+                    }
+                }
+            }
+
+            let now = now_ms();
+            let mut updated_item = item.clone();
+            updated_item.status = ReviewStatus::Resolved {
+                by: "user".into(),
+                action: action_kind,
+                at_ms: now,
+            };
+            inner
+                .reviews
+                .insert(updated_item.review_id.clone(), updated_item.clone());
+
+            if let ReviewAction::AutoApproveRest {
+                ref auto_rule_key,
+                min_fidelity_floor,
+            } = action
+            {
+                let matching_ids: Vec<String> = inner
+                    .reviews
+                    .values()
+                    .filter(|r| {
+                        r.review_id != updated_item.review_id
+                            && matches!(r.status, ReviewStatus::Pending)
+                            && r.severity != ReviewSeverity::Critical
+                            && r.auto_rule_key == *auto_rule_key
+                            && min_fidelity_floor
+                                .is_none_or(|floor| r.confidence.unwrap_or(0.0) >= floor)
+                    })
+                    .map(|r| r.review_id.clone())
+                    .collect();
+                for rid in matching_ids {
+                    if let Some(r) = inner.reviews.get_mut(&rid) {
+                        r.status = ReviewStatus::Resolved {
+                            by: "auto_rule".into(),
+                            action: ReviewActionKind::Approve,
+                            at_ms: now,
+                        };
+                        auto_resolved_ids.push(rid);
+                    }
+                }
+            }
+
+            inner.snapshot.pending_reviews = count_pending_reviews(&inner.reviews);
+            inner.snapshot.updated_at_ms = now;
+            persist_snapshot_raw(&job.job_dir, &inner.snapshot);
+            updated_item
+        };
+
+        let updated_chapter_id = if job.inner.lock().await.epub_bytes.is_some() {
+            self.rebuild_epub_after_edit(&job, page_num).await?
+        } else {
+            None
+        };
+
+        let rev = job
+            .inner
+            .lock()
+            .await
+            .drafts
+            .get(&page_num)
+            .map(|d| d.revision)
+            .unwrap_or(item.expected_revision + 1);
+        self.emit(
+            &job,
+            Some(page_num),
+            rev,
+            JobEventKind::ReviewResolved {
+                review_id: resolved_item.review_id.clone(),
+                page_num,
+                action: format!("{action_kind:?}"),
+            },
+        )
+        .await;
+
+        Ok(ResolveReviewOutcome {
+            review: resolved_item,
+            auto_resolved_ids,
+            updated_chapter_id,
+        })
+    }
+
+    async fn get_config(&self) -> SafeConfigView {
+        self.config.read().await.safe_view()
+    }
+
+    async fn update_config(&self, patch: ConfigPatch) -> Result<SafeConfigView, AppError> {
+        let mut cfg = self.config.write().await;
+        if let Some(p) = patch.preset {
+            cfg.preset = p;
+        }
+        if let Some(h) = patch.hitl_mode {
+            cfg.hitl_mode = h;
+        }
+        if let Some(cap) = patch.max_cost_usd {
+            cfg.max_cost_usd = cap.max(0.0);
+        }
+        if let Some(u) = patch.vision_base_url
+            && !u.trim().is_empty()
+        {
+            cfg.vision.base_url = u.trim().to_string();
+        }
+        if let Some(m) = patch.vision_model
+            && !m.trim().is_empty()
+        {
+            cfg.vision.model = m.trim().to_string();
+        }
+        if let Some(k) = patch.vision_api_key {
+            let trimmed = k.trim();
+            if trimmed.is_empty() {
+                cfg.vision.api_key = None;
+            } else {
+                cfg.vision.api_key = Some(trimmed.to_string());
+            }
+        }
+        if let Some(eff) = patch.vision_reasoning_effort {
+            let t = eff.trim();
+            cfg.vision.reasoning_effort = if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            };
+        }
+        if let Some(mt) = patch.vision_max_tokens {
+            cfg.vision.max_tokens = mt.clamp(1024, 65536);
+        }
+        if let Some(c) = patch.vision_concurrency {
+            cfg.vision.concurrency = c.clamp(1, 32);
+        }
+        if let Some(dp) = patch.decisions_provider {
+            cfg.decisions.provider = dp;
+        }
+        if let Some(du) = patch.decisions_base_url
+            && !du.trim().is_empty()
+        {
+            cfg.decisions.base_url = du.trim().to_string();
+        }
+        if let Some(dm) = patch.decisions_model
+            && !dm.trim().is_empty()
+        {
+            cfg.decisions.model = dm.trim().to_string();
+        }
+        if let Some(dk) = patch.decisions_api_key {
+            let trimmed = dk.trim();
+            if trimmed.is_empty() {
+                cfg.decisions.api_key = None;
+            } else {
+                cfg.decisions.api_key = Some(trimmed.to_string());
+            }
+        }
+        if let Some(rp) = patch.reader_profile {
+            cfg.epub.reader_profile = rp;
+        }
+        if let Some(hv) = patch.horizontalize_vertical {
+            cfg.epub.horizontalize_vertical = hv;
+        }
+        cfg.validate()?;
+        Ok(cfg.safe_view())
+    }
+
+    async fn test_config(&self) -> ConnectionTestResult {
+        let cfg = self.config.read().await.clone();
+
+        let v_start = Instant::now();
+        let (vision_ok, vision_detail) = if cfg
+            .vision
+            .api_key
+            .as_deref()
+            .is_none_or(|k| k.trim().is_empty())
+        {
+            (false, "vision API key not configured".to_string())
+        } else {
+            match OpenAiVlmClient::new(cfg.vision.clone()) {
+                Ok(client) => match client.probe().await {
+                    Ok(msg) => (true, msg),
+                    Err(e) => (false, e.to_string()),
+                },
+                Err(e) => (false, e.to_string()),
+            }
+        };
+        let vision_ms = v_start.elapsed().as_millis() as u64;
+
+        let d_start = Instant::now();
+        let decisions = build_decisions_provider(&cfg.decisions, None);
+        let decisions_supports_boxes = decisions.capabilities().boxes;
+        let (decisions_ok, decisions_detail) = match decisions.probe().await {
+            Ok(msg) => (true, msg),
+            Err(e) => (false, e.to_string()),
+        };
+        let decisions_ms = d_start.elapsed().as_millis() as u64;
+
+        ConnectionTestResult {
+            vision_ok,
+            vision_detail,
+            vision_ms,
+            decisions_ok,
+            decisions_detail,
+            decisions_ms,
+            decisions_supports_boxes,
+        }
+    }
+
+    async fn get_raw_config(&self) -> AppConfig {
+        self.config.read().await.clone()
+    }
+
+    async fn get_page_image(
+        &self,
+        job_id: &str,
+        page_num: u32,
+        hd: bool,
+    ) -> Result<(Vec<u8>, &'static str), AppError> {
+        let job = self.get_job_arc(job_id).await?;
+        self.ensure_page_image_bytes(&job, page_num, hd).await
+    }
+
+    async fn get_page_crop(
+        &self,
+        job_id: &str,
+        page_num: u32,
+        bbox: NormBox,
+        halo_px: u32,
+    ) -> Result<(Vec<u8>, &'static str), AppError> {
+        let job = self.get_job_arc(job_id).await?;
+        let key = format!(
+            "{page_num}:{:.3}:{:.3}:{:.3}:{:.3}:{halo_px}",
+            bbox.top, bbox.bottom, bbox.left, bbox.right
+        );
+        if let Some(cached) = job.inner.lock().await.crop_cache.get(&key).cloned() {
+            return Ok((cached, "image/png"));
+        }
+
+        let (hd_bytes, _) = self.ensure_page_image_bytes(&job, page_num, true).await?;
+        let png = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, AppError> {
+            let img = image::load_from_memory(&hd_bytes)
+                .map_err(|e| AppError::Other(format!("decode image failed: {e}")))?;
+            if halo_px > 0 {
+                render_halo_crop(&img, bbox, halo_px.min(64))
+            } else {
+                let (x, y, w, h) = bbox.to_pixel_rect(img.width(), img.height());
+                let cropped = img.crop_imm(x, y, w, h);
+                encode_png(&cropped)
+            }
+        })
+        .await
+        .map_err(|e| AppError::Other(format!("crop task panicked: {e}")))??;
+
+        let mut inner = job.inner.lock().await;
+        if inner.crop_order.len() >= MAX_CROP_CACHE_ENTRIES {
+            let oldest = inner.crop_order.remove(0);
+            inner.crop_cache.remove(&oldest);
+        }
+        inner.crop_order.push(key.clone());
+        inner.crop_cache.insert(key, png.clone());
+
+        Ok((png, "image/png"))
+    }
+
+    async fn get_asset(&self, job_id: &str, asset_id: &str) -> Result<(Vec<u8>, String), AppError> {
+        let job = self.get_job_arc(job_id).await?;
+        let inner = job.inner.lock().await;
+        let entry = inner
+            .assets
+            .get(asset_id)
+            .ok_or_else(|| AppError::Other(format!("asset not found: {asset_id}")))?;
+        let bytes = inner
+            .asset_bytes
+            .get(asset_id)
+            .cloned()
+            .ok_or_else(|| AppError::Other(format!("asset bytes missing: {asset_id}")))?;
+        Ok((bytes, entry.media_type.clone()))
+    }
+
+    async fn list_chapters(&self, job_id: &str) -> Result<Vec<ChapterSummary>, AppError> {
+        let job = self.get_job_arc(job_id).await?;
+        let inner = job.inner.lock().await;
+        let Some(ref ir) = inner.ir else {
+            return Ok(Vec::new());
+        };
+        Ok(ir
+            .chapters
+            .iter()
+            .map(|c| ChapterSummary {
+                id: c.id.clone(),
+                title: c.title.clone(),
+                start_page: c.start_page,
+                end_page: c.end_page,
+                writing_direction: format!(
+                    "{:?}",
+                    c.writing_direction.unwrap_or(ir.metadata.writing_direction)
+                ),
+            })
+            .collect())
+    }
+
+    async fn render_chapter_html(
+        &self,
+        job_id: &str,
+        chapter_id: &str,
+    ) -> Result<String, AppError> {
+        let job = self.get_job_arc(job_id).await?;
+        let profile = job.config.epub.reader_profile;
+        let inner = job.inner.lock().await;
+        let ir = inner
+            .ir
+            .as_ref()
+            .ok_or_else(|| AppError::Other("book not assembled yet".into()))?;
+        let chapter = ir
+            .chapters
+            .iter()
+            .find(|c| c.id == chapter_id)
+            .ok_or_else(|| AppError::Other(format!("chapter not found: {chapter_id}")))?;
+        Ok(render_chapter_xhtml(
+            ir,
+            chapter,
+            RenderTarget::Preview,
+            profile,
+            &format!("/api/jobs/{job_id}/assets"),
+        ))
+    }
+
+    async fn get_epub_css(&self, job_id: &str) -> Result<String, AppError> {
+        let job = self.get_job_arc(job_id).await?;
+        let profile = job.config.epub.reader_profile;
+        let inner = job.inner.lock().await;
+        if let Some(ref ir) = inner.ir {
+            Ok(build_css_bundle(ir, profile))
+        } else {
+            let dummy = BookIr {
+                schema_version: 1,
+                metadata: BookMetadata {
+                    identifier: "urn:uuid:preview".into(),
+                    title: job.filename.clone(),
+                    subtitle: None,
+                    authors: Vec::new(),
+                    language: LangTag::En,
+                    writing_direction: WritingDirection::LtrHorizontal,
+                    cover_asset_id: None,
+                    source_filename: job.filename.clone(),
+                    source_pages: 1,
+                    modified_utc: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                },
+                chapters: Vec::new(),
+                assets: Vec::new(),
+            };
+            Ok(build_css_bundle(&dummy, profile))
+        }
+    }
+
+    async fn get_epub_bytes(&self, job_id: &str) -> Result<(String, Vec<u8>), AppError> {
+        let job = self.get_job_arc(job_id).await?;
+        let inner = job.inner.lock().await;
+        let bytes = inner
+            .epub_bytes
+            .clone()
+            .ok_or_else(|| AppError::Other("EPUB not ready yet".into()))?;
+        Ok((epub_output_filename(&job.filename), bytes))
+    }
+
+    async fn get_batch_zip(&self, batch_id: &str) -> Result<Vec<u8>, AppError> {
+        let job_ids = self
+            .batches
+            .read()
+            .await
+            .get(batch_id)
+            .cloned()
+            .ok_or_else(|| AppError::Other(format!("batch not found: {batch_id}")))?;
+
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut buf);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            for jid in job_ids {
+                if let Ok((fname, epub)) = self.get_epub_bytes(&jid).await {
+                    let entry_name = format!("{jid}_{fname}");
+                    zip.start_file(entry_name, opts)
+                        .map_err(|e| AppError::Other(format!("zip write error: {e}")))?;
+                    zip.write_all(&epub)?;
+                }
+            }
+            zip.finish()
+                .map_err(|e| AppError::Other(format!("zip finish error: {e}")))?;
+        }
+        Ok(buf.into_inner())
+    }
+
+    async fn get_verify_report(&self, job_id: &str) -> Result<VerifyReport, AppError> {
+        let job = self.get_job_arc(job_id).await?;
+        job.inner
+            .lock()
+            .await
+            .report
+            .clone()
+            .ok_or_else(|| AppError::Other("verification report not ready yet".into()))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CostBucket {
+    Planning,
+    Transcription,
+    Verification,
+    Escalation,
+}
+
+async fn record_cost(
+    job: &Arc<JobState>,
+    tier_costs: &Arc<Mutex<TierCostBreakdown>>,
+    bucket: CostBucket,
+    entry: CostEntry,
+) {
+    let usd = entry.estimated_usd;
+    {
+        let mut inner = job.inner.lock().await;
+        inner.ledger.record(entry);
+        inner.snapshot.cost_usd = inner.ledger.total_usd;
+    }
+    let mut tc = tier_costs.lock().await;
+    match bucket {
+        CostBucket::Planning => tc.planning_usd += usd,
+        CostBucket::Transcription => tc.transcription_usd += usd,
+        CostBucket::Verification => tc.verification_usd += usd,
+        CostBucket::Escalation => tc.escalation_usd += usd,
+    }
+    tc.total_usd = tc.planning_usd + tc.transcription_usd + tc.verification_usd + tc.escalation_usd;
+    job.inner.lock().await.tier_costs = tc.clone();
+}
+
+struct DecisionsTier1Judge {
+    provider: Arc<dyn DecisionsProvider>,
+    job: Arc<JobState>,
+    tier_costs: Arc<Mutex<TierCostBreakdown>>,
+}
+
+#[async_trait]
+impl Tier1Judge for DecisionsTier1Judge {
+    async fn judge_page(
+        &self,
+        page_img_jpeg: &[u8],
+        summary_json: serde_json::Value,
+    ) -> Result<Tier1Judgment, AppError> {
+        let mut questions = BTreeMap::new();
+        questions.insert(
+            "transcription_complete".into(),
+            Question::Noul {
+                instructions: "Is all visible main body text faithfully present in summary.text_excerpt without dropped paragraphs or truncation?".into(),
+            },
+        );
+        questions.insert(
+            "reading_order_correct".into(),
+            Question::Noul {
+                instructions: "Does the excerpt follow the natural visual reading order across columns, sidebars, and writing direction?".into(),
+            },
+        );
+        questions.insert(
+            "header_footer_leaked".into(),
+            Question::Noul {
+                instructions: "Did running headers, footers, or page numbers leak into body prose?"
+                    .into(),
+            },
+        );
+        questions.insert(
+            "any_unboxed_visual".into(),
+            Question::Noul {
+                instructions: "Is there any substantive photo, chart, diagram, or table visible on the page that is missing from slot_accounting?".into(),
+            },
+        );
+        questions.insert(
+            "overall_fidelity".into(),
+            Question::Score {
+                instructions: "Rate overall conversion fidelity from 0 (broken/truncated) to 4 (faithful publication-ready).".into(),
+                criteria: vec![
+                    "0: Unusable or severely truncated".into(),
+                    "1: Major omission or reading-order break".into(),
+                    "2: Minor defect (leak, clipped figure, or table issue)".into(),
+                    "3: Clean and readable with negligible cosmetic issues".into(),
+                    "4: Faithful, clean conversion".into(),
+                ],
+            },
+        );
+        questions.insert(
+            "needs_human_review".into(),
+            Question::Noul {
+                instructions: "Should a human review this page before final EPUB export?".into(),
+            },
+        );
+        questions.insert(
+            "review_reason".into(),
+            Question::Choice {
+                instructions: "Select the primary review reason if review is warranted.".into(),
+                criteria: BTreeMap::from([
+                    ("none".into(), "No issue".into()),
+                    (
+                        "figure_crop_ambiguous".into(),
+                        "Figure crop or legend may be clipped".into(),
+                    ),
+                    (
+                        "reading_order_ambiguous".into(),
+                        "Column or sidebar flow uncertain".into(),
+                    ),
+                    (
+                        "missing_or_garbled_text".into(),
+                        "Missing, garbled, or suspicious characters".into(),
+                    ),
+                    (
+                        "table_or_math_complex".into(),
+                        "Complex table or math equation".into(),
+                    ),
+                    ("damaged_scan".into(), "Blurry or damaged scan".into()),
+                ]),
+            },
+        );
+
+        let req = DecisionRequest::new(
+            Some(summary_json),
+            vec![DecisionImage::from_bytes(page_img_jpeg.to_vec())],
+            questions,
+        )
+        .with_stage("tier1_verify");
+        let resp = self.provider.decide(req).await?;
+        record_cost(
+            &self.job,
+            &self.tier_costs,
+            CostBucket::Verification,
+            resp.cost,
+        )
+        .await;
+
+        Ok(Tier1Judgment {
+            transcription_complete: answer_noul(&resp.answers, "transcription_complete", 0.0),
+            reading_order_correct: answer_noul(&resp.answers, "reading_order_correct", 0.0),
+            header_footer_leaked: answer_noul(&resp.answers, "header_footer_leaked", 1.0),
+            any_unboxed_visual: answer_noul(&resp.answers, "any_unboxed_visual", 1.0),
+            overall_fidelity: answer_score(&resp.answers, "overall_fidelity", 0.0),
+            needs_human_review: answer_noul(&resp.answers, "needs_human_review", 1.0),
+            review_reason: answer_choice(&resp.answers, "review_reason"),
+        })
+    }
+
+    async fn judge_crop_halo(
+        &self,
+        halo_png: &[u8],
+        slot_id: &str,
+    ) -> Result<CropHaloJudgment, AppError> {
+        let mut questions = BTreeMap::new();
+        questions.insert(
+            "crop_clips_content".into(),
+            Question::Noul {
+                instructions: "Does any figure content (axes, ticks, labels, legend, subject) cross outside the drawn crop cut-line into the dimmed outer halo?".into(),
+            },
+        );
+        questions.insert(
+            "crop_is_decorative".into(),
+            Question::Noul {
+                instructions: "Is this region purely decorative (rule, border, ornament, logo) and safe to discard?".into(),
+            },
+        );
+        questions.insert(
+            "crop_includes_body_or_caption".into(),
+            Question::Noul {
+                instructions: "Does surrounding body prose or an external prose caption sit inside the crop cut-line?".into(),
+            },
+        );
+
+        let req = DecisionRequest::new(
+            Some(json!({ "slot_id": slot_id })),
+            vec![DecisionImage::from_bytes(halo_png.to_vec())],
+            questions,
+        )
+        .with_stage("tier1_crop_halo");
+        let resp = self.provider.decide(req).await?;
+        record_cost(
+            &self.job,
+            &self.tier_costs,
+            CostBucket::Verification,
+            resp.cost,
+        )
+        .await;
+
+        Ok(CropHaloJudgment {
+            crop_clips_content: answer_noul(&resp.answers, "crop_clips_content", 1.0),
+            crop_is_decorative: answer_noul(&resp.answers, "crop_is_decorative", 0.0),
+            crop_includes_body_or_caption: answer_noul(
+                &resp.answers,
+                "crop_includes_body_or_caption",
+                1.0,
+            ),
+        })
+    }
+}
+
+fn answer_noul(answers: &BTreeMap<String, Answer>, key: &str, default_fail_closed: f32) -> f32 {
+    match answers.get(key) {
+        Some(Answer::Noul { probability }) => *probability,
+        _ => default_fail_closed,
+    }
+}
+
+fn answer_score(answers: &BTreeMap<String, Answer>, key: &str, default_fail_closed: f32) -> f32 {
+    match answers.get(key) {
+        Some(Answer::Score { score, .. }) => *score,
+        _ => default_fail_closed,
+    }
+}
+
+fn answer_choice(answers: &BTreeMap<String, Answer>, key: &str) -> Option<String> {
+    match answers.get(key) {
+        Some(Answer::Choice { choice, .. }) if choice != "none" => Some(choice.clone()),
+        _ => None,
+    }
+}
+
+fn spawn_backoff_forwarders(
+    engine: Arc<PipelineEngine>,
+    job: Arc<JobState>,
+    mut rx_dec: broadcast::Receiver<unspine_ai::ratelimit::BackoffNotice>,
+    mut rx_vlm: broadcast::Receiver<unspine_ai::ratelimit::BackoffNotice>,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    let e1 = Arc::clone(&engine);
+    let j1 = Arc::clone(&job);
+    let h1 = tokio::spawn(async move {
+        while let Ok(notice) = rx_dec.recv().await {
+            e1.emit(&j1, None, 0, notice.into_event_kind()).await;
+        }
+    });
+    let h2 = tokio::spawn(async move {
+        while let Ok(notice) = rx_vlm.recv().await {
+            engine.emit(&job, None, 0, notice.into_event_kind()).await;
+        }
+    });
+    vec![h1, h2]
+}
+
+async fn wait_while_paused_or_cancelled(job: &Arc<JobState>) -> Result<(), AppError> {
+    loop {
+        if job.cancelled.load(Ordering::SeqCst) {
+            return Err(AppError::Other("job cancelled by user".into()));
+        }
+        if !job.paused.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn register_asset(
+    job: &Arc<JobState>,
+    page_num: u32,
+    slot_id: &str,
+    bytes: Vec<u8>,
+    media_type: &str,
+    extension: &str,
+    width_px: u32,
+    height_px: u32,
+    sha256: String,
+    dark_mode_hint: DarkModeHint,
+    original_bbox: Option<NormBox>,
+) -> Result<String, AppError> {
+    let mut inner = job.inner.lock().await;
+    if let Some(existing_id) = inner.asset_sha_to_id.get(&sha256).cloned() {
+        return Ok(existing_id);
+    }
+    let id = sanitize_asset_id(&format!("a_{slot_id}_{}", &sha256[..8.min(sha256.len())]));
+    let filename = format!("{id}.{extension}");
+    let rel_path = format!("assets/{filename}");
+    let full_path = job.job_dir.join(&rel_path);
+    atomic_write_bytes(&full_path, &bytes)?;
+
+    inner.asset_sha_to_id.insert(sha256.clone(), id.clone());
+    inner.asset_bytes.insert(id.clone(), bytes);
+    inner.assets.insert(
+        id.clone(),
+        AssetEntry {
+            id: id.clone(),
+            filename,
+            media_type: media_type.to_string(),
+            width_px,
+            height_px,
+            sha256,
+            dark_mode_hint,
+            source_page: page_num,
+            original_bbox,
+            storage_path: rel_path,
+        },
+    );
+    Ok(id)
+}
+
+fn sanitize_asset_id(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn build_native_fast_draft(
+    page_num: u32,
+    plan: &PagePlan,
+    signals: &PageSignals,
+    asset_map: &HashMap<String, String>,
+    repeated_hf: &HashSet<String>,
+) -> PageDraft {
+    let excluded_boxes: Vec<NormBox> = plan
+        .regions
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.kind,
+                RegionKind::Header | RegionKind::Footer | RegionKind::Watermark
+            )
+        })
+        .map(|r| r.snapped_bbox)
+        .collect();
+    let visual_boxes: Vec<NormBox> = plan
+        .regions
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.kind,
+                RegionKind::Figure | RegionKind::Chart | RegionKind::Diagram | RegionKind::Table
+            )
+        })
+        .map(|r| r.snapped_bbox)
+        .collect();
+
+    let clean_spans: Vec<&unspine_core::RawTextSpan> = signals
+        .spans
+        .iter()
+        .filter(|s| {
+            !s.text.trim().is_empty()
+                && s.tr_mode != 3
+                && !s.is_occluded
+                && !matches!(
+                    s.trust,
+                    SpanTrust::LegacyOcrTr3 | SpanTrust::Occluded | SpanTrust::TaintedCMap
+                )
+                && !excluded_boxes.iter().any(|eb| eb.iou(&s.bbox) > 0.35)
+                && !visual_boxes.iter().any(|vb| vb.iou(&s.bbox) > 0.65)
+        })
+        .collect();
+
+    let mut ordered_items: Vec<(f32, Block)> = Vec::new();
+    let mut dropped_elements: Vec<DroppedElement> = Vec::new();
+    let mut block_seq = 0usize;
+
+    if !clean_spans.is_empty() {
+        let grouped = group_spans_into_lines(clean_spans, signals.detected_lang);
+
+        // Strip running header/footer bands (`top < 0.085` or `bottom > 0.905`)
+        // when they match standalone page numbers or cross-page repeated margin text.
+        let mut body_lines: Vec<VisualLine> = Vec::with_capacity(grouped.len());
+        for line in grouped {
+            let in_header_band = line.top < HEADER_BAND_MAX_TOP;
+            let in_footer_band = line.bottom > FOOTER_BAND_MIN_BOTTOM;
+            if in_header_band || in_footer_band {
+                let is_folio = is_page_number_line(&line.text);
+                let norm_key = normalize_hf_key(&line.text);
+                let is_repeated = !norm_key.is_empty() && repeated_hf.contains(&norm_key);
+                if is_folio || is_repeated {
+                    dropped_elements.push(DroppedElement {
+                        kind: if in_header_band {
+                            "running_header".into()
+                        } else {
+                            "running_footer".into()
+                        },
+                        text_preview: line.text.chars().take(80).collect(),
+                        reason: if is_folio {
+                            "page_number_margin".into()
+                        } else {
+                            "repeated_margin_band".into()
+                        },
+                        bbox: Some(line.bbox),
+                    });
+                    continue;
+                }
+            }
+            body_lines.push(line);
+        }
+
+        // Compute median body font size, line height, baseline step, and left margin.
+        let mut sizes: Vec<f32> = body_lines
+            .iter()
+            .filter(|l| l.dominant_pt > 1.0)
+            .map(|l| l.dominant_pt)
+            .collect();
+        sizes.sort_by(|a, b| a.total_cmp(b));
+        let body_pt = if sizes.is_empty() {
+            11.0
+        } else {
+            sizes[sizes.len() / 2]
+        };
+
+        let mut heights: Vec<f32> = body_lines
+            .iter()
+            .map(|l| (l.bottom - l.top).max(0.008))
+            .collect();
+        heights.sort_by(|a, b| a.total_cmp(b));
+        let median_line_h = if heights.is_empty() {
+            0.014
+        } else {
+            heights[heights.len() / 2]
+        };
+
+        let mut lefts: Vec<f32> = body_lines.iter().map(|l| l.left).collect();
+        lefts.sort_by(|a, b| a.total_cmp(b));
+        let body_left = if lefts.is_empty() {
+            0.08
+        } else {
+            // 10th percentile avoids letting one stray left-margin glyph skew indent checks.
+            lefts[lefts.len() / 10]
+        };
+
+        let mut right_edge: f32 = 0.0;
+        for l in &body_lines {
+            if l.right > right_edge {
+                right_edge = l.right;
+            }
+        }
+        let body_width = (right_edge - body_left).max(0.35);
+
+        let mut leading_steps: Vec<f32> = Vec::new();
+        for pair in body_lines.windows(2) {
+            let step = pair[1].top - pair[0].top;
+            if step > median_line_h * 0.6 && step <= median_line_h * 2.2 {
+                leading_steps.push(step);
+            }
+        }
+        leading_steps.sort_by(|a, b| a.total_cmp(b));
+        let normal_step = if leading_steps.is_empty() {
+            median_line_h
+        } else {
+            leading_steps[leading_steps.len() / 2]
+        };
+        let para_gap_threshold = (median_line_h * 1.45).max(normal_step * 1.22);
+
+        let mut para_text = String::new();
+        let mut para_top = 0.0f32;
+        let mut para_prev_line: Option<LineBoundary> = None;
+        let mut para_heading_level: Option<u8> = None;
+        let mut prev_top = 0.0f32;
+        let mut prev_ended_short_terminal = false;
+
+        let flush_para = |text: &mut String,
+                          top: f32,
+                          heading_level: Option<u8>,
+                          out: &mut Vec<(f32, Block)>,
+                          seq: &mut usize| {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                text.clear();
+                return;
+            }
+            *seq += 1;
+            let id = format!("p{page_num:04}_n{:03}", *seq);
+            let block = if let Some(level) = heading_level {
+                Block::Heading {
+                    id,
+                    level,
+                    content: vec![Inline::Text {
+                        text: trimmed.to_string(),
+                    }],
+                    source_page: page_num,
+                    origin: OriginTier::NativeFast,
+                }
+            } else {
+                Block::Paragraph {
+                    id,
+                    content: vec![Inline::Text {
+                        text: trimmed.to_string(),
+                    }],
+                    source_page: page_num,
+                    origin: OriginTier::NativeFast,
+                    human_locked: false,
+                }
+            };
+            out.push((top, block));
+            text.clear();
+        };
+
+        for line in body_lines {
+            let line_fill = ((line.right - line.left) / body_width).clamp(0.0, 1.0);
+            let heading_level = classify_heading_level(&line, body_pt, line_fill);
+            let is_heading_line = heading_level.is_some();
+            let has_indent = (line.left - body_left) > 0.018 && !is_heading_line;
+            let cur_boundary = LineBoundary {
+                text: line.text.clone(),
+                fill_ratio: line_fill,
+                has_indent,
+                is_heading_or_list: is_heading_line,
+            };
+
+            let y_step = if prev_top > 0.0 {
+                line.top - prev_top
+            } else {
+                0.0
+            };
+            let should_break = !para_text.is_empty()
+                && (y_step > para_gap_threshold
+                    || has_indent
+                    || is_heading_line
+                    || para_heading_level.is_some()
+                    || prev_ended_short_terminal);
+
+            if should_break {
+                flush_para(
+                    &mut para_text,
+                    para_top,
+                    para_heading_level,
+                    &mut ordered_items,
+                    &mut block_seq,
+                );
+                para_prev_line = None;
+                para_heading_level = None;
+            }
+
+            if para_text.is_empty() {
+                para_top = line.top;
+                para_heading_level = heading_level;
+                para_text.push_str(&line.text);
+            } else if let Some(prev_b) = &para_prev_line {
+                match join_lines(prev_b, &cur_boundary, signals.detected_lang) {
+                    JoinDecision::NoSpace => para_text.push_str(&line.text),
+                    JoinDecision::StripHyphen => {
+                        let trimmed = para_text.trim_end_matches(['-', '\u{00AD}']).to_string();
+                        para_text = format!("{trimmed}{}", line.text);
+                    }
+                    JoinDecision::KeepHyphen => para_text.push_str(&line.text),
+                    JoinDecision::Space | JoinDecision::AskDecisions => {
+                        para_text.push(' ');
+                        para_text.push_str(&line.text);
+                    }
+                }
+            }
+            prev_ended_short_terminal = line_fill < 0.72 && ends_with_terminal_punct(&line.text);
+            para_prev_line = Some(cur_boundary);
+            prev_top = line.top;
+        }
+        flush_para(
+            &mut para_text,
+            para_top,
+            para_heading_level,
+            &mut ordered_items,
+            &mut block_seq,
+        );
+    } else if !signals.sanitized_text.trim().is_empty() {
+        for (i, chunk) in signals
+            .sanitized_text
+            .split("\n\n")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .enumerate()
+        {
+            ordered_items.push((
+                0.05 + (i as f32) * 0.05,
+                Block::Paragraph {
+                    id: format!("p{page_num:04}_t{:03}", i + 1),
+                    content: vec![Inline::Text {
+                        text: chunk.to_string(),
+                    }],
+                    source_page: page_num,
+                    origin: OriginTier::NativeFast,
+                    human_locked: false,
+                },
+            ));
+        }
+    }
+
+    // Account for every visual region and insert cropped figures in vertical reading order.
+    let mut slot_accounting = Vec::new();
+    for r in &plan.regions {
+        match r.kind {
+            RegionKind::Figure | RegionKind::Chart | RegionKind::Diagram | RegionKind::Table => {
+                if let Some(asset_id) = asset_map.get(&r.id) {
+                    ordered_items.push((
+                        r.snapped_bbox.top,
+                        Block::Figure {
+                            id: format!("p{page_num:04}_blk_{}", r.id),
+                            slot_id: r.id.clone(),
+                            asset_id: asset_id.clone(),
+                            alt: format!("{:?} from page {page_num}", r.kind),
+                            caption: None,
+                            placement: FigurePlacement::Block,
+                            original_bbox: Some(r.snapped_bbox),
+                            source_page: page_num,
+                        },
+                    ));
+                    slot_accounting.push(SlotLedgerEntry {
+                        slot_id: r.id.clone(),
+                        region_id: r.id.clone(),
+                        disposition: SlotDisposition::Placed,
+                        verified_by: "native_fast".into(),
+                    });
+                } else {
+                    slot_accounting.push(SlotLedgerEntry {
+                        slot_id: r.id.clone(),
+                        region_id: r.id.clone(),
+                        disposition: SlotDisposition::PendingHitl("crop_missing".into()),
+                        verified_by: "native_fast".into(),
+                    });
+                }
+            }
+            RegionKind::Header | RegionKind::Footer | RegionKind::Watermark => {
+                slot_accounting.push(SlotLedgerEntry {
+                    slot_id: r.id.clone(),
+                    region_id: r.id.clone(),
+                    disposition: SlotDisposition::Discarded(format!("{:?}", r.kind)),
+                    verified_by: "native_fast".into(),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    ordered_items.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let blocks = ordered_items.into_iter().map(|(_, b)| b).collect();
+
+    PageDraft {
+        page_num,
+        revision: 1,
+        route: PageRoute::NativeFastPath,
+        anchor_trust: AnchorTrust::High,
+        verify_state: PageVerifyState::Provisional,
+        human_locked: false,
+        writing_direction: plan.writing_direction,
+        printed_folio: plan.printed_folio.clone(),
+        is_chapter_break: plan.is_chapter_break,
+        continues_prev_page: false,
+        continues_next_page: false,
+        blocks,
+        slot_accounting,
+        dropped_elements,
+        anchor_discrepancies: Vec::new(),
+        degraded: None,
+    }
+}
+
+const HEADER_BAND_MAX_TOP: f32 = 0.085;
+const FOOTER_BAND_MIN_BOTTOM: f32 = 0.905;
+
+struct VisualLine {
+    text: String,
+    top: f32,
+    bottom: f32,
+    left: f32,
+    right: f32,
+    bbox: NormBox,
+    dominant_pt: f32,
+    is_bold: bool,
+}
+
+fn group_spans_into_lines(
+    spans: Vec<&unspine_core::RawTextSpan>,
+    lang: LangTag,
+) -> Vec<VisualLine> {
+    let mut sorted = spans;
+    sorted.sort_by(|a, b| {
+        a.bbox
+            .top
+            .total_cmp(&b.bbox.top)
+            .then_with(|| a.bbox.left.total_cmp(&b.bbox.left))
+    });
+
+    let mut groups: Vec<Vec<&unspine_core::RawTextSpan>> = Vec::new();
+    for sp in sorted {
+        let sp_cy = (sp.bbox.top + sp.bbox.bottom) * 0.5;
+        if let Some(last_line) = groups.last_mut()
+            && let Some(anchor) = last_line.last()
+        {
+            let a_cy = (anchor.bbox.top + anchor.bbox.bottom) * 0.5;
+            let a_h = anchor.bbox.height().max(0.012);
+            let s_h = sp.bbox.height().max(0.012);
+            let v_overlap = (anchor.bbox.bottom.min(sp.bbox.bottom)
+                - anchor.bbox.top.max(sp.bbox.top))
+            .max(0.0);
+            let same_line =
+                (sp_cy - a_cy).abs() <= a_h.max(s_h) * 0.55 || (v_overlap / a_h.min(s_h)) >= 0.45;
+            if same_line {
+                last_line.push(sp);
+                continue;
+            }
+        }
+        groups.push(vec![sp]);
+    }
+
+    let cjk_tight = matches!(lang, LangTag::Ja | LangTag::ZhHans | LangTag::ZhHant);
+    let mut out = Vec::with_capacity(groups.len());
+    for mut g in groups {
+        g.sort_by(|a, b| a.bbox.left.total_cmp(&b.bbox.left));
+        let top = g.iter().map(|s| s.bbox.top).fold(1.0f32, f32::min);
+        let bottom = g.iter().map(|s| s.bbox.bottom).fold(0.0f32, f32::max);
+        let left = g.iter().map(|s| s.bbox.left).fold(1.0f32, f32::min);
+        let right = g.iter().map(|s| s.bbox.right).fold(0.0f32, f32::max);
+        let max_pt = g.iter().map(|s| s.size_pt).fold(0.0f32, f32::max);
+
+        let mut total_chars = 0usize;
+        let mut bold_chars = 0usize;
+        let mut pt_weighted = 0.0f32;
+        let mut text = String::new();
+        let mut prev_right: Option<f32> = None;
+
+        for sp in &g {
+            let t = sp.text.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let ch_len = t.chars().count();
+            total_chars += ch_len;
+            if sp.weight_est >= 600 {
+                bold_chars += ch_len;
+            }
+            if sp.size_pt > 1.0 {
+                pt_weighted += sp.size_pt * ch_len as f32;
+            }
+            if let Some(pr) = prev_right {
+                let x_gap = sp.bbox.left - pr;
+                if (!cjk_tight && x_gap >= -0.002) || (cjk_tight && x_gap > 0.015) {
+                    text.push(' ');
+                }
+            }
+            text.push_str(t);
+            prev_right = Some(sp.bbox.right);
+        }
+        if text.trim().is_empty() {
+            continue;
+        }
+        let dominant_pt = if total_chars > 0 && pt_weighted > 0.0 {
+            pt_weighted / total_chars as f32
+        } else {
+            max_pt
+        };
+        let bbox = NormBox::try_new(top, bottom, left, right)
+            .unwrap_or_else(|_| NormBox::from([0.0, 0.01, 0.0, 0.01]));
+        out.push(VisualLine {
+            text,
+            top,
+            bottom,
+            left,
+            right,
+            bbox,
+            dominant_pt,
+            is_bold: total_chars > 0 && bold_chars * 2 >= total_chars,
+        });
+    }
+    out
+}
+
+fn collect_repeated_margin_lines(signals: &[PageSignals]) -> HashSet<String> {
+    if signals.len() < 2 {
+        return HashSet::new();
+    }
+    let mut seen_pages: HashMap<String, HashSet<u32>> = HashMap::new();
+    for sig in signals {
+        let margin_spans: Vec<&unspine_core::RawTextSpan> = sig
+            .spans
+            .iter()
+            .filter(|s| {
+                !s.text.trim().is_empty()
+                    && (s.bbox.top < HEADER_BAND_MAX_TOP || s.bbox.bottom > FOOTER_BAND_MIN_BOTTOM)
+            })
+            .collect();
+        for line in group_spans_into_lines(margin_spans, sig.detected_lang) {
+            if line.top < HEADER_BAND_MAX_TOP || line.bottom > FOOTER_BAND_MIN_BOTTOM {
+                let key = normalize_hf_key(&line.text);
+                if !key.is_empty() && key.chars().count() <= 100 {
+                    seen_pages.entry(key).or_default().insert(sig.page_num);
+                }
+            }
+        }
+    }
+    seen_pages
+        .into_iter()
+        .filter_map(|(key, pages)| (pages.len() >= 2).then_some(key))
+        .collect()
+}
+
+fn normalize_hf_key(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_digit = false;
+    let mut prev_space = false;
+    for ch in text.trim().chars() {
+        if ch.is_ascii_digit() {
+            if !prev_digit {
+                out.push('#');
+            }
+            prev_digit = true;
+            prev_space = false;
+        } else if ch.is_whitespace() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+            }
+            prev_space = true;
+            prev_digit = false;
+        } else {
+            out.push(ch);
+            prev_digit = false;
+            prev_space = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn is_page_number_line(text: &str) -> bool {
+    let t = text
+        .trim()
+        .trim_matches(|c: char| matches!(c, '-' | '–' | '—' | '·' | '|' | '[' | ']' | '(' | ')'));
+    let t = t.trim();
+    if t.is_empty() || t.chars().count() > 20 {
+        return false;
+    }
+    if t.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix("page ")
+        .or_else(|| lower.strip_prefix("p. "))
+        .or_else(|| lower.strip_prefix("p."))
+    {
+        let cleaned = rest.trim().replace(" of ", "/");
+        return cleaned.split('/').all(|part| {
+            !part.trim().is_empty() && part.trim().chars().all(|c| c.is_ascii_digit())
+        });
+    }
+    if t.contains('/') {
+        let parts: Vec<&str> = t.split('/').map(str::trim).collect();
+        if parts.len() == 2
+            && parts
+                .iter()
+                .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        {
+            return true;
+        }
+    }
+    if let Some(stem) = t
+        .strip_prefix('제')
+        .unwrap_or(t)
+        .strip_suffix("쪽")
+        .or_else(|| t.strip_suffix("페이지"))
+        .or_else(|| t.strip_prefix('第').and_then(|s| s.strip_suffix('頁')))
+        .or_else(|| t.strip_prefix('第').and_then(|s| s.strip_suffix('页')))
+        .or_else(|| t.strip_suffix('頁'))
+        .or_else(|| t.strip_suffix('页'))
+    {
+        let core = stem.trim();
+        if !core.is_empty() && core.chars().all(|c| c.is_ascii_digit()) {
+            return true;
+        }
+    }
+    // Roman numerals (i..cccxcix) in margin band.
+    t.len() <= 7
+        && t.bytes()
+            .all(|b| matches!(b.to_ascii_lowercase(), b'i' | b'v' | b'x' | b'l' | b'c'))
+}
+
+fn classify_heading_level(line: &VisualLine, body_pt: f32, line_fill: f32) -> Option<u8> {
+    let char_count = line.text.trim().chars().count();
+    if char_count == 0 || char_count > 100 {
+        return None;
+    }
+    let ratio = line.dominant_pt / body_pt.max(1.0);
+    if ratio >= 1.45 {
+        return Some(1);
+    }
+    if ratio >= 1.28 && line_fill < 0.85 {
+        return Some(2);
+    }
+    if ratio >= 1.18 && line_fill < 0.72 && !ends_with_terminal_punct(&line.text) {
+        return Some(3);
+    }
+    if line.is_bold
+        && line_fill < 0.65
+        && char_count <= 45
+        && !ends_with_terminal_punct(&line.text)
+        && !line.text.trim_end().ends_with([',', '，', '、', ';', '；'])
+        && !looks_like_caption_label(&line.text)
+    {
+        return Some(if ratio >= 1.08 { 2 } else { 3 });
+    }
+    None
+}
+
+fn ends_with_terminal_punct(text: &str) -> bool {
+    text.trim_end().ends_with([
+        '.', '!', '?', '。', '！', '？', '”', '"', '’', '\'', '」', '』',
+    ])
+}
+
+fn looks_like_caption_label(text: &str) -> bool {
+    let t = text.trim();
+    let lower = t.to_ascii_lowercase();
+    lower.starts_with("fig.")
+        || lower.starts_with("fig ")
+        || lower.starts_with("figure ")
+        || lower.starts_with("table ")
+        || t.starts_with("그림 ")
+        || t.starts_with("표 ")
+        || t.starts_with("図")
+        || t.starts_with("表")
+        || t.starts_with("图")
+}
+
+fn build_fixed_raster_draft(
+    page_num: u32,
+    plan: &PagePlan,
+    raster_asset_id: Option<String>,
+    degraded: Option<DegradedReason>,
+) -> PageDraft {
+    let slot_id = format!("raster_p{page_num:04}");
+    let asset_id = raster_asset_id.unwrap_or_else(|| slot_id.clone());
+    let mut slot_accounting = vec![SlotLedgerEntry {
+        slot_id: slot_id.clone(),
+        region_id: slot_id.clone(),
+        disposition: SlotDisposition::RasterFallback,
+        verified_by: "pipeline_raster".into(),
+    }];
+    for r in &plan.regions {
+        if matches!(
+            r.kind,
+            RegionKind::Figure | RegionKind::Chart | RegionKind::Diagram | RegionKind::Table
+        ) {
+            slot_accounting.push(SlotLedgerEntry {
+                slot_id: r.id.clone(),
+                region_id: r.id.clone(),
+                disposition: SlotDisposition::MergedInto(slot_id.clone()),
+                verified_by: "pipeline_raster".into(),
+            });
+        }
+    }
+    PageDraft {
+        page_num,
+        revision: 1,
+        route: PageRoute::FixedLayoutRaster,
+        anchor_trust: AnchorTrust::None,
+        verify_state: if degraded.is_some() {
+            PageVerifyState::FallbackRaster
+        } else {
+            PageVerifyState::Verified
+        },
+        human_locked: false,
+        writing_direction: plan.writing_direction,
+        printed_folio: plan.printed_folio.clone(),
+        is_chapter_break: plan.is_chapter_break,
+        continues_prev_page: false,
+        continues_next_page: false,
+        blocks: vec![Block::Figure {
+            id: format!("p{page_num:04}_full"),
+            slot_id,
+            asset_id,
+            alt: format!("Page {page_num}"),
+            caption: None,
+            placement: FigurePlacement::FullWidth,
+            original_bbox: Some(NormBox::from([0.0, 1.0, 0.0, 1.0])),
+            source_page: page_num,
+        }],
+        slot_accounting,
+        dropped_elements: Vec::new(),
+        anchor_discrepancies: Vec::new(),
+        degraded,
+    }
+}
+
+fn assemble_book_ir(
+    job_id: &str,
+    filename: &str,
+    meta: &unspine_core::PdfMetadata,
+    dominant_lang: LangTag,
+    drafts: &[PageDraft],
+    assets: Vec<AssetEntry>,
+    cfg: &AppConfig,
+) -> BookIr {
+    let outline_starts: HashMap<u32, String> = meta
+        .outline
+        .iter()
+        .filter(|o| o.level <= 1)
+        .map(|o| (o.page_num, o.title.clone()))
+        .collect();
+
+    let default_title = meta
+        .title
+        .clone()
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| {
+            Path::new(filename)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Untitled")
+                .to_string()
+        });
+
+    let global_dir = drafts
+        .iter()
+        .find(|d| d.writing_direction == WritingDirection::VerticalRl)
+        .map(|_| WritingDirection::VerticalRl)
+        .unwrap_or(WritingDirection::LtrHorizontal);
+    let effective_global_dir = effective_writing_dir(global_dir, cfg.epub.horizontalize_vertical);
+
+    let mut chapters: Vec<Chapter> = Vec::new();
+    let mut cur_blocks: Vec<Block> = Vec::new();
+    let mut cur_footnotes: Vec<Block> = Vec::new();
+    let mut cur_title = default_title.clone();
+    let mut cur_start = 1u32;
+    let mut cur_end = 1u32;
+    let mut cur_dir: Option<WritingDirection> = None;
+
+    let flush_chapter = |chapters: &mut Vec<Chapter>,
+                         blocks: &mut Vec<Block>,
+                         footnotes: &mut Vec<Block>,
+                         title: &str,
+                         start: u32,
+                         end: u32,
+                         dir: Option<WritingDirection>| {
+        if blocks.is_empty() && footnotes.is_empty() {
+            return;
+        }
+        let idx = chapters.len() + 1;
+        chapters.push(Chapter {
+            id: format!("ch-{idx:03}"),
+            title: title.to_string(),
+            language: Some(dominant_lang.as_bcp47().to_string()),
+            writing_direction: dir,
+            start_page: start,
+            end_page: end,
+            blocks: std::mem::take(blocks),
+            footnotes: std::mem::take(footnotes),
+        });
+    };
+
+    for draft in drafts {
+        let h1_title = draft.blocks.iter().find_map(|b| match b {
+            Block::Heading {
+                level: 1, content, ..
+            } => Some(content.iter().map(Inline::plain_text).collect::<String>()),
+            _ => None,
+        });
+        let outline_title = outline_starts.get(&draft.page_num).cloned();
+        let should_split = (!cur_blocks.is_empty() || !cur_footnotes.is_empty())
+            && (outline_title.is_some() || draft.is_chapter_break || h1_title.is_some());
+
+        if should_split {
+            flush_chapter(
+                &mut chapters,
+                &mut cur_blocks,
+                &mut cur_footnotes,
+                &cur_title,
+                cur_start,
+                cur_end,
+                cur_dir,
+            );
+            cur_start = draft.page_num;
+            cur_dir = Some(effective_writing_dir(
+                draft.writing_direction,
+                cfg.epub.horizontalize_vertical,
+            ));
+            cur_title = outline_title
+                .or(h1_title)
+                .unwrap_or_else(|| format!("Section {}", chapters.len() + 1));
+        } else if cur_blocks.is_empty() && cur_footnotes.is_empty() {
+            cur_start = draft.page_num;
+            cur_dir = Some(effective_writing_dir(
+                draft.writing_direction,
+                cfg.epub.horizontalize_vertical,
+            ));
+            if let Some(t) = outline_title.or(h1_title) {
+                cur_title = t;
+            }
+        }
+        cur_end = draft.page_num;
+
+        // Add EPUB page-list break marker for multi-page chapters.
+        if cfg.epub.emit_page_list && !cur_blocks.is_empty() {
+            let label = draft
+                .printed_folio
+                .clone()
+                .unwrap_or_else(|| draft.page_num.to_string());
+            cur_blocks.push(Block::PageBreak {
+                id: format!("pb-p{:04}", draft.page_num),
+                original_page: draft.page_num,
+                label,
+            });
+        }
+
+        for (bi, blk) in draft.blocks.iter().cloned().enumerate() {
+            if matches!(blk, Block::FootnoteDef { .. }) {
+                cur_footnotes.push(blk);
+                continue;
+            }
+            // Cross-page paragraph stitching when flagged and previous block is a paragraph.
+            if bi == 0
+                && draft.continues_prev_page
+                && let Block::Paragraph {
+                    content: next_content,
+                    ..
+                } = &blk
+                && let Some(prev_para_idx) = cur_blocks
+                    .iter()
+                    .rposition(|b| !matches!(b, Block::PageBreak { .. }))
+                && let Block::Paragraph {
+                    content: prev_content,
+                    human_locked,
+                    ..
+                } = &mut cur_blocks[prev_para_idx]
+                && !*human_locked
+            {
+                let prev_txt = prev_content
+                    .iter()
+                    .map(Inline::plain_text)
+                    .collect::<String>();
+                if prev_txt.trim_end().ends_with(['-', '\u{00AD}'])
+                    && let Some(Inline::Text { text }) = prev_content.last_mut()
+                {
+                    let trimmed = text.trim_end_matches(['-', '\u{00AD}']).to_string();
+                    *text = trimmed;
+                } else if !matches!(
+                    dominant_lang,
+                    LangTag::Ja | LangTag::ZhHans | LangTag::ZhHant
+                ) {
+                    prev_content.push(Inline::Text {
+                        text: " ".to_string(),
+                    });
+                }
+                prev_content.extend(next_content.clone());
+                continue;
+            }
+            cur_blocks.push(blk);
+        }
+    }
+
+    flush_chapter(
+        &mut chapters,
+        &mut cur_blocks,
+        &mut cur_footnotes,
+        &cur_title,
+        cur_start,
+        cur_end,
+        cur_dir,
+    );
+
+    if chapters.is_empty() {
+        chapters.push(Chapter {
+            id: "ch-001".into(),
+            title: default_title.clone(),
+            language: Some(dominant_lang.as_bcp47().to_string()),
+            writing_direction: Some(effective_global_dir),
+            start_page: 1,
+            end_page: meta.page_count.max(1),
+            blocks: Vec::new(),
+            footnotes: Vec::new(),
+        });
+    }
+
+    let cover_asset_id = drafts
+        .first()
+        .filter(|d| d.route == PageRoute::FixedLayoutRaster)
+        .and_then(|d| {
+            d.blocks.iter().find_map(|b| match b {
+                Block::Figure { asset_id, .. } => Some(asset_id.clone()),
+                _ => None,
+            })
+        });
+
+    // Fix 1: Detect final BookMetadata.language from assembled chapter plain text
+    // (falling back to signals.detected_lang) so scanned/broken-CMap CJK books get accurate xml:lang.
+    let mut assembled_text = String::new();
+    for ch in &chapters {
+        for blk in ch.blocks.iter().chain(ch.footnotes.iter()) {
+            let txt = blk.plain_text();
+            if !txt.trim().is_empty() {
+                assembled_text.push_str(&txt);
+                assembled_text.push('\n');
+            }
+        }
+    }
+    let final_lang = detect_assembled_language(&assembled_text, dominant_lang);
+    for ch in &mut chapters {
+        ch.language = Some(final_lang.as_bcp47().to_string());
+    }
+
+    // Fix 2: Prune BookIr.assets to strictly referenced assets so orphan_assets == 0.
+    let mut referenced_assets: HashSet<String> = HashSet::new();
+    if let Some(ref cid) = cover_asset_id {
+        referenced_assets.insert(cid.clone());
+    }
+    for ch in &chapters {
+        for blk in ch.blocks.iter().chain(ch.footnotes.iter()) {
+            collect_block_asset_refs(blk, &mut referenced_assets);
+        }
+    }
+    let pruned_assets: Vec<AssetEntry> = assets
+        .into_iter()
+        .filter(|a| referenced_assets.contains(&a.id))
+        .collect();
+
+    BookIr {
+        schema_version: 1,
+        metadata: BookMetadata {
+            identifier: format!("urn:uuid:{}", deterministic_uuid(job_id)),
+            title: default_title,
+            subtitle: None,
+            authors: meta.author.clone().into_iter().collect(),
+            language: final_lang,
+            writing_direction: effective_global_dir,
+            cover_asset_id,
+            source_filename: filename.to_string(),
+            source_pages: meta.page_count.max(drafts.len() as u32),
+            modified_utc: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        },
+        chapters,
+        assets: pruned_assets,
+    }
+}
+
+fn detect_assembled_language(assembled_text: &str, fallback: LangTag) -> LangTag {
+    let meaningful_chars = assembled_text
+        .chars()
+        .filter(|c| {
+            c.is_alphabetic()
+                || ('\u{3040}'..='\u{30FF}').contains(c)
+                || ('\u{4E00}'..='\u{9FFF}').contains(c)
+        })
+        .count();
+    if meaningful_chars < 10 {
+        return fallback;
+    }
+    let detected = detect_dominant_lang(assembled_text);
+    if detected == LangTag::ZhHans {
+        let trad_hits = assembled_text
+            .chars()
+            .filter(|c| {
+                matches!(
+                    c,
+                    '這' | '為'
+                        | '國'
+                        | '經'
+                        | '濟'
+                        | '發'
+                        | '展'
+                        | '問'
+                        | '題'
+                        | '學'
+                        | '與'
+                        | '體'
+                        | '書'
+                        | '說'
+                        | '時'
+                        | '會'
+                        | '後'
+                        | '裡'
+                        | '來'
+                        | '進'
+                        | '過'
+                        | '電'
+                        | '應'
+                        | '開'
+                        | '關'
+                        | '長'
+                        | '實'
+                        | '點'
+                        | '個'
+                        | '對'
+                )
+            })
+            .count();
+        let simp_hits = assembled_text
+            .chars()
+            .filter(|c| {
+                matches!(
+                    c,
+                    '这' | '为'
+                        | '国'
+                        | '经'
+                        | '济'
+                        | '发'
+                        | '展'
+                        | '问'
+                        | '题'
+                        | '学'
+                        | '与'
+                        | '体'
+                        | '书'
+                        | '说'
+                        | '时'
+                        | '会'
+                        | '后'
+                        | '里'
+                        | '来'
+                        | '进'
+                        | '过'
+                        | '电'
+                        | '应'
+                        | '开'
+                        | '关'
+                        | '长'
+                        | '实'
+                        | '点'
+                        | '个'
+                        | '对'
+                )
+            })
+            .count();
+        if (trad_hits >= 2 && trad_hits > simp_hits * 2)
+            || (fallback == LangTag::ZhHant && simp_hits == 0)
+        {
+            return LangTag::ZhHant;
+        }
+    }
+    detected
+}
+
+fn collect_block_asset_refs(block: &Block, out: &mut HashSet<String>) {
+    match block {
+        Block::Heading { content, .. }
+        | Block::Paragraph { content, .. }
+        | Block::FootnoteDef { content, .. } => {
+            for inl in content {
+                collect_inline_asset_refs(inl, out);
+            }
+        }
+        Block::List { items, .. } => {
+            for item in items {
+                for inl in item {
+                    collect_inline_asset_refs(inl, out);
+                }
+            }
+        }
+        Block::Blockquote { blocks, .. } | Block::Callout { blocks, .. } => {
+            for b in blocks {
+                collect_block_asset_refs(b, out);
+            }
+        }
+        Block::Table {
+            caption,
+            headers,
+            rows,
+            fallback_asset_id,
+            ..
+        } => {
+            if let Some(id) = fallback_asset_id {
+                out.insert(id.clone());
+            }
+            if let Some(cap) = caption {
+                for inl in cap {
+                    collect_inline_asset_refs(inl, out);
+                }
+            }
+            for row in headers.iter().chain(rows.iter()) {
+                for cell in &row.cells {
+                    for inl in &cell.content {
+                        collect_inline_asset_refs(inl, out);
+                    }
+                }
+            }
+        }
+        Block::Figure {
+            asset_id, caption, ..
+        } => {
+            out.insert(asset_id.clone());
+            if let Some(cap) = caption {
+                for inl in cap {
+                    collect_inline_asset_refs(inl, out);
+                }
+            }
+        }
+        Block::Equation {
+            fallback_asset_id, ..
+        } => {
+            if let Some(id) = fallback_asset_id {
+                out.insert(id.clone());
+            }
+        }
+        Block::CodeBlock { .. } | Block::ThematicBreak { .. } | Block::PageBreak { .. } => {}
+    }
+}
+
+fn collect_inline_asset_refs(inline: &Inline, out: &mut HashSet<String>) {
+    match inline {
+        Inline::InlineFigure { asset_id, .. } => {
+            out.insert(asset_id.clone());
+        }
+        Inline::InlineMath {
+            fallback_asset_id: Some(id),
+            ..
+        } => {
+            out.insert(id.clone());
+        }
+        Inline::Strong { children }
+        | Inline::Emphasis { children }
+        | Inline::Underline { children }
+        | Inline::Strike { children }
+        | Inline::Sup { children }
+        | Inline::Sub { children }
+        | Inline::SmallCaps { children }
+        | Inline::Bidi { children, .. }
+        | Inline::Lang { children, .. } => {
+            for c in children {
+                collect_inline_asset_refs(c, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn effective_writing_dir(dir: WritingDirection, horizontalize: bool) -> WritingDirection {
+    if horizontalize && dir == WritingDirection::VerticalRl {
+        WritingDirection::LtrHorizontal
+    } else {
+        dir
+    }
+}
+
+fn should_probe_two_up_spread(width: u32, height: u32, char_count: usize) -> bool {
+    height > 0 && (width as f32 / height as f32) >= 1.18 && char_count < 30
+}
+
+struct LogicalPageUnit {
+    page_num: u32,
+    plan: PagePlan,
+    signals: PageSignals,
+    image: image::DynamicImage,
+    halo_crops: Vec<(String, Vec<u8>)>,
+    asset_map: HashMap<String, String>,
+    is_spread_half: bool,
+}
+
+fn is_rtl_spread(plan_dir: WritingDirection, signals: &PageSignals) -> bool {
+    plan_dir == WritingDirection::VerticalRl
+        || signals.writing_direction == WritingDirection::VerticalRl
+        || signals.detected_lang == LangTag::Ja
+}
+
+fn split_spread_halves(
+    img: &image::DynamicImage,
+    split_x_norm: f32,
+    rtl: bool,
+) -> [(image::DynamicImage, &'static str); 2] {
+    let w = img.width().max(2);
+    let h = img.height().max(1);
+    let split_x = ((w as f32 * split_x_norm).round() as u32).clamp(1, w - 1);
+    let left = img.crop_imm(0, 0, split_x, h);
+    let right = img.crop_imm(split_x, 0, w - split_x, h);
+    if rtl {
+        [(right, "right"), (left, "left")]
+    } else {
+        [(left, "left"), (right, "right")]
+    }
+}
+
+fn deterministic_uuid(seed: &str) -> Uuid {
+    let key = DiskCache::compute_key(&[b"unspine-book-id", seed.as_bytes()]);
+    let mut bytes = [0u8; 16];
+    if let Ok(decoded) = hex::decode(&key[..32])
+        && decoded.len() == 16
+    {
+        bytes.copy_from_slice(&decoded);
+    }
+    // Set RFC 4122 version 5 / variant bits for valid UUID shape.
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
+}
+
+fn detect_book_language(signals: &[PageSignals]) -> LangTag {
+    let mut counts = [0usize; 6];
+    let order = [
+        LangTag::Ko,
+        LangTag::En,
+        LangTag::Ja,
+        LangTag::ZhHans,
+        LangTag::ZhHant,
+        LangTag::Mixed,
+    ];
+    for s in signals {
+        let idx = match s.detected_lang {
+            LangTag::Ko => 0,
+            LangTag::En => 1,
+            LangTag::Ja => 2,
+            LangTag::ZhHans => 3,
+            LangTag::ZhHant => 4,
+            LangTag::Mixed => 5,
+        };
+        counts[idx] += s.text_health.char_count.max(1);
+    }
+    let (best_idx, _) = counts
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, c)| **c)
+        .unwrap_or((1, &0));
+    order[best_idx]
+}
+
+fn estimate_preflight_split(signals: &[PageSignals]) -> (u32, u32) {
+    let mut native = 0u32;
+    let mut vlm = 0u32;
+    for s in signals {
+        if s.is_blank {
+            continue;
+        }
+        let clean_native = s.text_health.char_count >= 30
+            && !s.likely_two_column
+            && s.writing_direction == WritingDirection::LtrHorizontal
+            && s.text_health.tr3_invisible_ratio == 0.0
+            && s.text_health.tainted_span_ratio == 0.0
+            && s.image_coverage_pct <= 25.0
+            && !s.vectors.iter().any(|v| v.looks_like_table_grid);
+        if clean_native {
+            native += 1;
+        } else {
+            vlm += 1;
+        }
+    }
+    (native, vlm)
+}
+
+fn build_replay_vlm_for_signals(signals: &[PageSignals]) -> ReplayVlmProvider {
+    let mut p = ReplayVlmProvider::new("replay-showcase-v1");
+    for s in signals {
+        let mut blocks = Vec::new();
+        for chunk in s
+            .sanitized_text
+            .split("\n\n")
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            blocks.push(json!({
+                "type": "paragraph",
+                "content": [chunk],
+            }));
+        }
+        if blocks.is_empty() {
+            blocks.push(json!({
+                "type": "paragraph",
+                "content": [format!("Sample page {} transcribed in offline replay mode.", s.page_num)],
+            }));
+        }
+        let payload = json!({
+            "schema_version": "1.0",
+            "blocks": blocks,
+            "slot_accounting": [],
+            "dropped_elements": [],
+        });
+        p = p.with_page(s.page_num, payload.to_string());
+    }
+    p
+}
+
+fn build_replay_demo_review(job_id: &str, draft: &PageDraft, plan: &PagePlan) -> ReviewItem {
+    let region = plan.regions.first();
+    let bbox = region
+        .map(|r| r.snapped_bbox)
+        .unwrap_or_else(|| NormBox::from([0.15, 0.45, 0.10, 0.90]));
+    ReviewItem {
+        review_id: format!("rev_replay_p{:04}_01", draft.page_num),
+        job_id: job_id.to_string(),
+        phase: ReviewPhase::Page,
+        page_num: draft.page_num,
+        affected_pages: vec![draft.page_num],
+        region_id: region.map(|r| r.id.clone()),
+        expected_revision: draft.revision,
+        kind: ReviewKind::FigureCrop,
+        severity: ReviewSeverity::Warn,
+        auto_rule_key: "figure_crop:replay_demo".into(),
+        confidence: Some(0.62),
+        reason_short: "Sample replay check: verify cropped margin before export".into(),
+        bbox: Some(bbox),
+        context_bbox: Some(NormBox::from([
+            (bbox.top - 0.04).max(0.0),
+            (bbox.bottom + 0.04).min(1.0),
+            (bbox.left - 0.04).max(0.0),
+            (bbox.right + 0.04).min(1.0),
+        ])),
+        proposed_text: None,
+        diff_before: None,
+        diff_after: None,
+        recommended_action: ReviewActionKind::Approve,
+        allowed_actions: vec![
+            ReviewActionKind::Approve,
+            ReviewActionKind::CropOverride,
+            ReviewActionKind::KeepAsImage,
+            ReviewActionKind::SkipRegion,
+            ReviewActionKind::AutoApproveRest,
+        ],
+        tier_evidence: vec![VerifyCheck {
+            name: "replay_margin_demo".into(),
+            tier: 1,
+            passed: false,
+            score: Some(0.62),
+            threshold: Some(0.80),
+            detail: "demo HITL item for offline showcase".into(),
+        }],
+        status: ReviewStatus::Pending,
+    }
+}
+
+fn builtin_samples() -> Vec<(SampleInfo, &'static str)> {
+    vec![
+        (
+            SampleInfo {
+                id: "ko-novel-essay".into(),
+                title: "Korean Essay (KO)".into(),
+                language: "ko".into(),
+                description: "Hangul spacing, dialogue, and cross-page paragraphs".into(),
+                pages: 4,
+            },
+            "corpus/v1/dev/ko_novel_essay.pdf",
+        ),
+        (
+            SampleInfo {
+                id: "en-arxiv-2col".into(),
+                title: "English 2-Col Paper (EN)".into(),
+                language: "en".into(),
+                description: "Two-column layout, figures, equations, and tables".into(),
+                pages: 5,
+            },
+            "corpus/v1/dev/en_arxiv_2col.pdf",
+        ),
+        (
+            SampleInfo {
+                id: "ja-ruby-article".into(),
+                title: "Japanese Ruby Article (JA)".into(),
+                language: "ja".into(),
+                description: "Furigana ruby annotations and zero-space CJK joins".into(),
+                pages: 3,
+            },
+            "corpus/v1/dev/ja_ruby_article.pdf",
+        ),
+        (
+            SampleInfo {
+                id: "zh-hans-finance".into(),
+                title: "Chinese Finance Report (ZH)".into(),
+                language: "zh-Hans".into(),
+                description: "Financial tables, critical numeric tokens, and charts".into(),
+                pages: 4,
+            },
+            "corpus/v1/dev/zh_hans_finance.pdf",
+        ),
+    ]
+}
+
+fn load_sample_pdf_bytes(rel_path: &str, title: &str) -> Vec<u8> {
+    let candidates = [
+        PathBuf::from(rel_path),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(rel_path),
+    ];
+    for p in candidates {
+        if let Ok(bytes) = std::fs::read(&p)
+            && bytes.starts_with(b"%PDF-")
+        {
+            return bytes;
+        }
+    }
+    build_minimal_fallback_pdf(title)
+}
+
+/// Generates a minimal, spec-valid 1-page PDF 1.4 in pure ASCII for environments
+/// where `corpus/v1/dev/` is not present alongside the binary.
+pub(crate) fn build_minimal_fallback_pdf(title: &str) -> Vec<u8> {
+    let safe_title: String = title
+        .chars()
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .map(|c| match c {
+            '(' | ')' | '\\' => ' ',
+            other => other,
+        })
+        .take(64)
+        .collect();
+    let stream = format!(
+        "BT /F1 18 Tf 72 720 Td ({safe_title}) Tj 0 -30 Td /F1 12 Tf (Generated sample page for offline unspine replay and verification.) Tj ET"
+    );
+    let mut out = Vec::new();
+    let mut offsets = vec![0usize];
+    out.extend_from_slice(b"%PDF-1.4\n");
+
+    let objs = [
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+        "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_string(),
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n".to_string(),
+        "4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_string(),
+        format!(
+            "5 0 obj\n<< /Length {} >>\nstream\n{stream}\nendstream\nendobj\n",
+            stream.len()
+        ),
+    ];
+    for obj in &objs {
+        offsets.push(out.len());
+        out.extend_from_slice(obj.as_bytes());
+    }
+    let xref_pos = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n", objs.len() + 1).as_bytes());
+    out.extend_from_slice(b"0000000000 65535 f \n");
+    for off in &offsets[1..] {
+        out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+            objs.len() + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+fn action_kind_of(action: &ReviewAction) -> ReviewActionKind {
+    match action {
+        ReviewAction::Approve => ReviewActionKind::Approve,
+        ReviewAction::KeepAsImage { .. } => ReviewActionKind::KeepAsImage,
+        ReviewAction::CropOverride { .. } => ReviewActionKind::CropOverride,
+        ReviewAction::EditText { .. } => ReviewActionKind::EditText,
+        ReviewAction::MarkChapterStart { .. } => ReviewActionKind::MarkChapterStart,
+        ReviewAction::SkipRegion { .. } => ReviewActionKind::SkipRegion,
+        ReviewAction::AutoApproveRest { .. } => ReviewActionKind::AutoApproveRest,
+    }
+}
+
+fn count_pending_reviews(reviews: &BTreeMap<String, ReviewItem>) -> usize {
+    reviews
+        .values()
+        .filter(|r| matches!(r.status, ReviewStatus::Pending))
+        .count()
+}
+
+fn epub_output_filename(pdf_name: &str) -> String {
+    let stem = Path::new(pdf_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("book");
+    let clean: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("{clean}.epub")
+}
+
+fn now_ms() -> i64 {
+    Utc::now().timestamp_millis()
+}
+
+static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("out");
+    let tmp = path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(AppError::Io(err));
+    }
+    Ok(())
+}
+
+async fn persist_snapshot(job: &Arc<JobState>) {
+    let snap = job.inner.lock().await.snapshot.clone();
+    persist_snapshot_raw(&job.job_dir, &snap);
+}
+
+fn persist_snapshot_raw(job_dir: &Path, snapshot: &JobSnapshot) {
+    if let Ok(bytes) = serde_json::to_vec_pretty(snapshot) {
+        let _ = atomic_write_bytes(&job_dir.join("state.json"), &bytes);
+    }
+}
+
+fn append_event_jsonl(job_dir: &Path, event: &JobEvent) {
+    let Ok(mut line) = serde_json::to_string(event) else {
+        return;
+    };
+    line.push('\n');
+    let path = job_dir.join("events.jsonl");
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unspine_core::ReaderProfile;
+
+    #[tokio::test]
+    async fn pipeline_converts_minimal_pdf_end_to_end_in_replay_mode() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pdf_path = tmp.path().join("demo.pdf");
+        let out_epub = tmp.path().join("demo.epub");
+        std::fs::write(
+            &pdf_path,
+            build_minimal_fallback_pdf("Unspine Integration Test"),
+        )
+        .expect("write pdf");
+
+        let mut cfg = AppConfig::default();
+        cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
+        cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
+        cfg.decisions.provider = DecisionsProviderKind::None;
+
+        let report = convert_pdf_to_epub(&pdf_path, &out_epub, &cfg, true)
+            .await
+            .expect("convert succeeds");
+        assert!(out_epub.is_file());
+        let epub_bytes = std::fs::read(&out_epub).expect("read epub");
+        let validation = validate_epub_bytes(&epub_bytes, ReaderProfile::Universal);
+        assert!(validation.valid, "issues: {:#?}", validation.issues);
+        assert!(report.epub_tier_a_passed);
+        assert!(report.is_proxy_score);
+    }
+
+    #[tokio::test]
+    async fn engine_sample_replay_emits_review_and_resolves_live() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = AppConfig::default();
+        cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
+        cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
+        cfg.decisions.provider = DecisionsProviderKind::None;
+
+        let engine = PipelineEngine::new(cfg).expect("engine");
+        let samples = engine.list_samples().await;
+        assert_eq!(samples.len(), 4);
+
+        let snap = engine
+            .submit_sample("ko-novel-essay", "replay")
+            .await
+            .expect("submit sample");
+
+        // Wait up to 30s for replay job to finish assembly.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut final_snap = snap.clone();
+        while tokio::time::Instant::now() < deadline {
+            final_snap = engine.get_job(&snap.job_id).await.expect("get job");
+            if final_snap.epub_ready
+                || matches!(final_snap.status, JobStatus::Failed | JobStatus::Cancelled)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(final_snap.epub_ready, "job did not finish: {final_snap:?}");
+
+        let pending = engine
+            .list_reviews(&snap.job_id, Some("pending"))
+            .await
+            .expect("list reviews");
+        assert!(!pending.is_empty(), "replay should emit 1 demo HITL review");
+
+        let outcome = engine
+            .resolve_review(&snap.job_id, &pending[0].review_id, ReviewAction::Approve)
+            .await
+            .expect("resolve review");
+        assert!(matches!(
+            outcome.review.status,
+            ReviewStatus::Resolved { .. }
+        ));
+        assert!(outcome.updated_chapter_id.is_some());
+
+        let (fname, epub_bytes) = engine
+            .get_epub_bytes(&snap.job_id)
+            .await
+            .expect("epub bytes");
+        assert!(fname.ends_with(".epub"));
+        let val = validate_epub_bytes(&epub_bytes, ReaderProfile::Universal);
+        assert!(val.valid, "issues: {:#?}", val.issues);
+
+        // Ensure API keys are masked in safe config view.
+        let patched = engine
+            .update_config(ConfigPatch {
+                preset: Some(Preset::Fast),
+                hitl_mode: None,
+                max_cost_usd: None,
+                vision_base_url: None,
+                vision_model: None,
+                vision_api_key: Some("SUPER_SECRET_TEST_KEY_9876".into()),
+                vision_reasoning_effort: None,
+                vision_max_tokens: None,
+                vision_concurrency: None,
+                decisions_provider: None,
+                decisions_base_url: None,
+                decisions_model: None,
+                decisions_api_key: None,
+                reader_profile: None,
+                horizontalize_vertical: None,
+            })
+            .await
+            .expect("update config");
+        let serialized = serde_json::to_string(&patched).expect("json");
+        assert!(!serialized.contains("SUPER_SECRET_TEST_KEY_9876"));
+        assert!(serialized.contains("…9876"));
+    }
+
+    #[tokio::test]
+    async fn engine_config_rejects_deprecated_liquid_model() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = AppConfig::default();
+        cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
+        cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
+        let engine = PipelineEngine::new(cfg).expect("engine");
+        let err = engine
+            .update_config(ConfigPatch {
+                preset: None,
+                hitl_mode: None,
+                max_cost_usd: None,
+                vision_base_url: None,
+                vision_model: None,
+                vision_api_key: None,
+                vision_reasoning_effort: None,
+                vision_max_tokens: None,
+                vision_concurrency: None,
+                decisions_provider: Some(DecisionsProviderKind::Liquid),
+                decisions_base_url: None,
+                decisions_model: Some("d1".into()),
+                decisions_api_key: None,
+                reader_profile: None,
+                horizontalize_vertical: None,
+            })
+            .await
+            .expect_err("deprecated model must fail");
+        assert!(matches!(err, AppError::Config(_)));
+    }
+
+    fn make_span(
+        text: &str,
+        top: f32,
+        bottom: f32,
+        left: f32,
+        right: f32,
+        size_pt: f32,
+        weight: u16,
+    ) -> unspine_core::RawTextSpan {
+        unspine_core::RawTextSpan {
+            text: text.to_string(),
+            bbox: NormBox::try_new(top, bottom, left, right).expect("valid span box"),
+            font_name: "TestFont".into(),
+            size_pt,
+            weight_est: weight,
+            is_italic: false,
+            is_mono: false,
+            angle_deg: 0.0,
+            tr_mode: 0,
+            fill_alpha: 1.0,
+            is_occluded: false,
+            trust: SpanTrust::Clean,
+        }
+    }
+
+    fn make_test_signals(
+        page_num: u32,
+        lang: LangTag,
+        spans: Vec<unspine_core::RawTextSpan>,
+    ) -> PageSignals {
+        PageSignals {
+            page_num,
+            transform: unspine_core::PageTransform {
+                page_index: page_num - 1,
+                source_pdf_page: page_num,
+                spread_half: None,
+                width_pt: 595.0,
+                height_pt: 842.0,
+                rotation_deg: 0,
+                deskew_deg: 0.0,
+            },
+            spans,
+            sanitized_text: String::new(),
+            text_health: unspine_core::PageTextHealth::default(),
+            images: Vec::new(),
+            vectors: Vec::new(),
+            image_coverage_pct: 0.0,
+            detected_lang: lang,
+            writing_direction: WritingDirection::LtrHorizontal,
+            likely_two_column: false,
+            is_blank: false,
+        }
+    }
+
+    fn make_test_plan(page_num: u32) -> PagePlan {
+        PagePlan {
+            page_num,
+            route: PageRoute::NativeFastPath,
+            anchor_trust: AnchorTrust::High,
+            writing_direction: WritingDirection::LtrHorizontal,
+            column_layout: unspine_core::ColumnLayout::Single,
+            is_chapter_break: false,
+            chapter_title_hint: None,
+            printed_folio: None,
+            has_figures: false,
+            has_tables: false,
+            has_math: false,
+            has_footnotes: false,
+            needs_human_review: false,
+            review_reason: None,
+            confidence: 0.99,
+            regions: Vec::new(),
+            seam_hint: unspine_core::SeamHint::default(),
+        }
+    }
+
+    fn make_dummy_asset(id: &str) -> AssetEntry {
+        AssetEntry {
+            id: id.into(),
+            filename: format!("{id}.png"),
+            media_type: "image/png".into(),
+            width_px: 100,
+            height_px: 100,
+            sha256: "0".repeat(64),
+            dark_mode_hint: DarkModeHint::NaturalPhoto,
+            source_page: 1,
+            original_bbox: None,
+            storage_path: format!("assets/{id}.png"),
+        }
+    }
+
+    #[test]
+    fn post_transcription_lang_detection_overrides_en_fallback_for_cjk() {
+        let cfg = AppConfig::default();
+        let meta = unspine_core::PdfMetadata {
+            page_count: 1,
+            ..Default::default()
+        };
+        let cases = [
+            (
+                "이 문서는 스캔된 한국어 도서의 본문 텍스트입니다.",
+                LangTag::Ko,
+            ),
+            (
+                "これはスキャンされた日本語の小説の本文テキストです。",
+                LangTag::Ja,
+            ),
+            ("这是扫描的简体中文经济报告正文内容测试。", LangTag::ZhHans),
+            (
+                "這是掃描的繁體中文經濟發展問題學術報告內容。",
+                LangTag::ZhHant,
+            ),
+        ];
+        for (text, expected) in cases {
+            let draft = PageDraft {
+                page_num: 1,
+                revision: 1,
+                route: PageRoute::VlmImageOnly,
+                anchor_trust: AnchorTrust::None,
+                verify_state: PageVerifyState::Verified,
+                human_locked: false,
+                writing_direction: WritingDirection::LtrHorizontal,
+                printed_folio: Some("1".into()),
+                is_chapter_break: false,
+                continues_prev_page: false,
+                continues_next_page: false,
+                blocks: vec![Block::Paragraph {
+                    id: "p1".into(),
+                    content: vec![Inline::Text {
+                        text: text.to_string(),
+                    }],
+                    source_page: 1,
+                    origin: OriginTier::VlmPrimary,
+                    human_locked: false,
+                }],
+                slot_accounting: Vec::new(),
+                dropped_elements: Vec::new(),
+                anchor_discrepancies: Vec::new(),
+                degraded: None,
+            };
+            let ir = assemble_book_ir(
+                "j1",
+                "scan.pdf",
+                &meta,
+                LangTag::En,
+                &[draft],
+                Vec::new(),
+                &cfg,
+            );
+            assert_eq!(ir.metadata.language, expected, "text={text}");
+            assert_eq!(
+                ir.chapters[0].language.as_deref(),
+                Some(expected.as_bcp47())
+            );
+        }
+    }
+
+    #[test]
+    fn assemble_book_ir_prunes_unreferenced_assets() {
+        let cfg = AppConfig::default();
+        let meta = unspine_core::PdfMetadata {
+            page_count: 1,
+            ..Default::default()
+        };
+        let draft = PageDraft {
+            page_num: 1,
+            revision: 1,
+            route: PageRoute::VlmAnchored,
+            anchor_trust: AnchorTrust::High,
+            verify_state: PageVerifyState::Verified,
+            human_locked: false,
+            writing_direction: WritingDirection::LtrHorizontal,
+            printed_folio: Some("1".into()),
+            is_chapter_break: false,
+            continues_prev_page: false,
+            continues_next_page: false,
+            blocks: vec![
+                Block::Figure {
+                    id: "f1".into(),
+                    slot_id: "s1".into(),
+                    asset_id: "keep_fig".into(),
+                    alt: "chart".into(),
+                    caption: None,
+                    placement: FigurePlacement::Block,
+                    original_bbox: None,
+                    source_page: 1,
+                },
+                Block::Table {
+                    id: "t1".into(),
+                    caption: None,
+                    headers: Vec::new(),
+                    rows: Vec::new(),
+                    render_mode: unspine_core::TableRenderMode::ImageWithAccessibleFallback,
+                    fallback_asset_id: Some("keep_tbl".into()),
+                    source_page: 1,
+                },
+                Block::Equation {
+                    id: "e1".into(),
+                    latex: "E=mc^2".into(),
+                    fallback_asset_id: Some("keep_eq".into()),
+                    source_page: 1,
+                },
+                Block::Paragraph {
+                    id: "p1".into(),
+                    content: vec![
+                        Inline::Text {
+                            text: "Inline ".into(),
+                        },
+                        Inline::InlineFigure {
+                            asset_id: "keep_inline".into(),
+                            alt: "icon".into(),
+                        },
+                        Inline::InlineMath {
+                            latex: "x^2".into(),
+                            fallback_asset_id: Some("keep_inline_math".into()),
+                        },
+                    ],
+                    source_page: 1,
+                    origin: OriginTier::VlmPrimary,
+                    human_locked: false,
+                },
+            ],
+            slot_accounting: Vec::new(),
+            dropped_elements: Vec::new(),
+            anchor_discrepancies: Vec::new(),
+            degraded: None,
+        };
+        let assets = vec![
+            make_dummy_asset("keep_fig"),
+            make_dummy_asset("keep_tbl"),
+            make_dummy_asset("keep_eq"),
+            make_dummy_asset("keep_inline"),
+            make_dummy_asset("keep_inline_math"),
+            make_dummy_asset("drop_orphan_raster"),
+        ];
+        let ir = assemble_book_ir("j2", "book.pdf", &meta, LangTag::En, &[draft], assets, &cfg);
+        let kept: HashSet<&str> = ir.assets.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(kept.len(), 5);
+        assert!(kept.contains("keep_fig"));
+        assert!(kept.contains("keep_tbl"));
+        assert!(kept.contains("keep_eq"));
+        assert!(kept.contains("keep_inline"));
+        assert!(kept.contains("keep_inline_math"));
+        assert!(!kept.contains("drop_orphan_raster"));
+
+        let report = run_tier3_book_audit(
+            "j2",
+            &ir,
+            &[],
+            Vec::new(),
+            true,
+            EpubCheckStatus::SkippedNotInstalled,
+            TierCostBreakdown::default(),
+        );
+        assert_eq!(report.orphan_assets, 0);
+    }
+
+    #[test]
+    fn native_fast_path_strips_hf_detects_headings_and_splits_paragraphs() {
+        let p1_sig = make_test_signals(
+            1,
+            LangTag::En,
+            vec![
+                make_span("Running Book Header", 0.03, 0.05, 0.10, 0.45, 9.0, 400),
+                make_span("Chapter One", 0.12, 0.15, 0.10, 0.35, 18.0, 700),
+                make_span("First", 0.20, 0.22, 0.10, 0.18, 11.0, 400),
+                make_span(
+                    "paragraph line one wraps smoothly",
+                    0.20,
+                    0.22,
+                    0.20,
+                    0.85,
+                    11.0,
+                    400,
+                ),
+                make_span(
+                    "onto line two without breaking.",
+                    0.225,
+                    0.245,
+                    0.10,
+                    0.72,
+                    11.0,
+                    400,
+                ),
+                // Vertical gap > 1.45 * line_height (0.02)
+                make_span(
+                    "Second paragraph after vertical gap.",
+                    0.285,
+                    0.305,
+                    0.10,
+                    0.82,
+                    11.0,
+                    400,
+                ),
+                // Indented third paragraph
+                make_span(
+                    "Third paragraph starts indented.",
+                    0.33,
+                    0.35,
+                    0.15,
+                    0.78,
+                    11.0,
+                    400,
+                ),
+                // Bold short line heading
+                make_span("Key Takeaways", 0.40, 0.42, 0.10, 0.32, 11.0, 700),
+                make_span(
+                    "Body text under bold heading.",
+                    0.45,
+                    0.47,
+                    0.10,
+                    0.65,
+                    11.0,
+                    400,
+                ),
+                make_span("1", 0.93, 0.95, 0.48, 0.52, 9.0, 400),
+            ],
+        );
+        let p2_sig = make_test_signals(
+            2,
+            LangTag::En,
+            vec![
+                make_span("Running Book Header", 0.03, 0.05, 0.10, 0.45, 9.0, 400),
+                make_span("Page two body text.", 0.15, 0.17, 0.10, 0.45, 11.0, 400),
+                make_span("2", 0.93, 0.95, 0.48, 0.52, 9.0, 400),
+            ],
+        );
+
+        let repeated = collect_repeated_margin_lines(&[p1_sig.clone(), p2_sig]);
+        assert!(repeated.contains("Running Book Header"));
+
+        let draft =
+            build_native_fast_draft(1, &make_test_plan(1), &p1_sig, &HashMap::new(), &repeated);
+        assert_eq!(draft.dropped_elements.len(), 2);
+        assert!(
+            draft
+                .dropped_elements
+                .iter()
+                .any(|d| d.kind == "running_header")
+        );
+        assert!(
+            draft
+                .dropped_elements
+                .iter()
+                .any(|d| d.kind == "running_footer")
+        );
+
+        let joined_text: String = draft.blocks.iter().map(Block::plain_text).collect();
+        assert!(!joined_text.contains("Running Book Header"));
+
+        assert_eq!(draft.blocks.len(), 6, "blocks={:#?}", draft.blocks);
+        assert!(matches!(&draft.blocks[0], Block::Heading { level: 1, .. }));
+        assert_eq!(draft.blocks[0].plain_text(), "Chapter One");
+        assert!(matches!(&draft.blocks[1], Block::Paragraph { .. }));
+        assert!(
+            draft.blocks[1].plain_text().contains(
+                "First paragraph line one wraps smoothly onto line two without breaking."
+            )
+        );
+        assert!(matches!(&draft.blocks[2], Block::Paragraph { .. }));
+        assert!(matches!(&draft.blocks[3], Block::Paragraph { .. }));
+        assert!(matches!(&draft.blocks[4], Block::Heading { level: 3, .. }));
+        assert_eq!(draft.blocks[4].plain_text(), "Key Takeaways");
+        assert!(matches!(&draft.blocks[5], Block::Paragraph { .. }));
+    }
+
+    #[test]
+    fn two_up_spread_splits_rtl_and_ltr_and_emits_page_break() {
+        use image::{DynamicImage, Rgb, RgbImage};
+
+        assert!(should_probe_two_up_spread(1200, 900, 0));
+        assert!(!should_probe_two_up_spread(900, 1200, 0));
+        assert!(!should_probe_two_up_spread(1200, 900, 150));
+
+        // Left half = red, right half = blue so reading order is unambiguously verified.
+        let mut img = RgbImage::new(600, 400);
+        for y in 0..400 {
+            for x in 0..600 {
+                let color = if x < 300 {
+                    Rgb([220, 40, 40])
+                } else {
+                    Rgb([40, 40, 220])
+                };
+                img.put_pixel(x, y, color);
+            }
+        }
+        let dyn_img = DynamicImage::ImageRgb8(img);
+
+        let ltr = split_spread_halves(&dyn_img, 0.5, false);
+        assert_eq!(ltr[0].1, "left");
+        assert_eq!(ltr[1].1, "right");
+        assert_eq!(ltr[0].0.to_rgb8().get_pixel(10, 10).0, [220, 40, 40]);
+        assert_eq!(ltr[1].0.to_rgb8().get_pixel(10, 10).0, [40, 40, 220]);
+
+        let rtl = split_spread_halves(&dyn_img, 0.5, true);
+        assert_eq!(rtl[0].1, "right");
+        assert_eq!(rtl[1].1, "left");
+        assert_eq!(rtl[0].0.to_rgb8().get_pixel(10, 10).0, [40, 40, 220]);
+        assert_eq!(rtl[1].0.to_rgb8().get_pixel(10, 10).0, [220, 40, 40]);
+
+        // Verify RTL trigger helper matches VerticalRl or Ja.
+        let ja_sig = make_test_signals(1, LangTag::Ja, Vec::new());
+        let en_sig = make_test_signals(1, LangTag::En, Vec::new());
+        assert!(is_rtl_spread(WritingDirection::LtrHorizontal, &ja_sig));
+        assert!(is_rtl_spread(WritingDirection::VerticalRl, &en_sig));
+        assert!(!is_rtl_spread(WritingDirection::LtrHorizontal, &en_sig));
+
+        // Verify two sequential logical drafts emit a PageBreak between them.
+        let mk_half = |lp: u32, text: &str| PageDraft {
+            page_num: lp,
+            revision: 1,
+            route: PageRoute::VlmImageOnly,
+            anchor_trust: AnchorTrust::None,
+            verify_state: PageVerifyState::Verified,
+            human_locked: false,
+            writing_direction: WritingDirection::VerticalRl,
+            printed_folio: Some(lp.to_string()),
+            is_chapter_break: false,
+            continues_prev_page: false,
+            continues_next_page: false,
+            blocks: vec![Block::Paragraph {
+                id: format!("p{lp}_b1"),
+                content: vec![Inline::Text {
+                    text: text.to_string(),
+                }],
+                source_page: lp,
+                origin: OriginTier::VlmPrimary,
+                human_locked: false,
+            }],
+            slot_accounting: Vec::new(),
+            dropped_elements: Vec::new(),
+            anchor_discrepancies: Vec::new(),
+            degraded: None,
+        };
+        let cfg = AppConfig::default();
+        let meta = unspine_core::PdfMetadata {
+            page_count: 1,
+            ..Default::default()
+        };
+        let ir = assemble_book_ir(
+            "spread-job",
+            "spread.pdf",
+            &meta,
+            LangTag::Ja,
+            &[mk_half(1, "右ページ本文"), mk_half(2, "左ページ本文")],
+            Vec::new(),
+            &cfg,
+        );
+        assert_eq!(ir.chapters.len(), 1);
+        let blocks = &ir.chapters[0].blocks;
+        assert_eq!(blocks.len(), 3, "blocks={blocks:#?}");
+        assert_eq!(blocks[0].plain_text(), "右ページ本文");
+        assert!(
+            matches!(&blocks[1], Block::PageBreak { original_page: 2, label, .. } if label == "2")
+        );
+        assert_eq!(blocks[2].plain_text(), "左ページ本文");
+    }
+
+    #[tokio::test]
+    async fn replay_sample_renders_structured_blocks_not_single_paragraph() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = AppConfig::default();
+        cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
+        cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
+        cfg.decisions.provider = DecisionsProviderKind::None;
+
+        let engine = PipelineEngine::new(cfg).expect("engine");
+        let snap = engine
+            .submit_sample("ko-novel-essay", "replay")
+            .await
+            .expect("submit sample");
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut final_snap = snap.clone();
+        while tokio::time::Instant::now() < deadline {
+            final_snap = engine.get_job(&snap.job_id).await.expect("get job");
+            if final_snap.epub_ready
+                || matches!(final_snap.status, JobStatus::Failed | JobStatus::Cancelled)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(final_snap.epub_ready);
+
+        let history = engine
+            .get_job_history(&snap.job_id, 0)
+            .await
+            .expect("history");
+        let page1_blocks = history.iter().find_map(|ev| match &ev.kind {
+            JobEventKind::PageTranscribed {
+                page_num: 1,
+                block_count,
+                html_fragment,
+                ..
+            } => Some((*block_count, html_fragment.clone())),
+            _ => None,
+        });
+        let (block_count, html) = page1_blocks.expect("page 1 transcribed");
+        assert!(
+            block_count >= 2 || html.contains("<h"),
+            "expected structured replay blocks, got count={block_count} html={html}"
+        );
+    }
+}

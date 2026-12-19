@@ -1,0 +1,101 @@
+{
+  "doc_id": "zh_hans_finance",
+  "lang": "zh_hans",
+  "split": "dev",
+  "pages": 1,
+  "has_tables": true,
+  "has_figures": true,
+  "noise_items": [
+    {
+      "kind": "header",
+      "text": "合成季度财务简报",
+      "count": 1
+    },
+    {
+      "kind": "footer",
+      "regex": "仅供参考 ·\\s*\\d+\\s*/\\s*\\d+",
+      "count": 1
+    }
+  ],
+  "blocks": [
+    {
+      "id": "b1",
+      "kind": "heading",
+      "level": 1,
+      "text": "2026年第三季度财务简报",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b2",
+      "kind": "paragraph",
+      "text": "本报告为合成测试文档，用于验证简体中文财务报表中的数字保真度、合并单元格还原以及跨行无空格连接规则。报告期总营收达到¥1,685.7百万元，同比增长12.4%。",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b3",
+      "kind": "heading",
+      "level": 2,
+      "text": "1. 分部业绩概览",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b4",
+      "kind": "paragraph",
+      "text": "云端服务持续保持高速增长，营收由¥980.2百万元提升至¥1,240.5百万元。其他调整项录得负数(312.8)百万元，须在表格解析中保留括号负号语义。",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b5",
+      "kind": "heading",
+      "level": 2,
+      "text": "2. 风险提示",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b6",
+      "kind": "paragraph",
+      "text": "所有数据均为虚构示例数据，不构成任何投资建议。财务数字在OCR或视觉模型转录时严禁发生小数点偏移或位数丢失。",
+      "page": 1,
+      "col": 0
+    }
+  ],
+  "reading_order": [
+    "b1",
+    "b2",
+    "b3",
+    "b4",
+    "b5",
+    "b6"
+  ],
+  "critical_tokens": [
+    "¥1,685.7",
+    "¥1,240.5",
+    "¥980.2",
+    "12.4%",
+    "18.4%",
+    "312.8"
+  ],
+  "tables": [
+    {
+      "id": "t1",
+      "html": "<table><thead><tr><th rowspan=\"2\">业务分部</th><th colspan=\"2\">营收 (百万元)</th><th rowspan=\"2\">同比变化</th></tr><tr><th>2025年</th><th>2026年</th></tr></thead><tbody><tr><td>云端服务</td><td>¥980.2</td><td>¥1,240.5</td><td>+26.6%</td></tr><tr><td>智能终端</td><td>¥640.0</td><td>¥758.0</td><td>+18.4%</td></tr><tr><td>其他调整</td><td>(120.4)</td><td>(312.8)</td><td>-</td></tr><tr><td>合计</td><td>¥1,499.8</td><td>¥1,685.7</td><td>+12.4%</td></tr></tbody></table>",
+      "cross_page": false
+    }
+  ],
+  "figures": [
+    {
+      "id": "f1",
+      "source_kind": "vector_path",
+      "caption": "图1. 2026年第三季度分部营收对比",
+      "anchor_block": "b4"
+    }
+  ],
+  "footnotes": [],
+  "ruby_pairs": [],
+  "assertions": []
+}

@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "generator": "corpus/v1/generate_adversarial.py",
+  "license": "CC0-1.0 (100% synthetic self-generated)",
+  "fixtures": [
+    {
+      "id": "adv_ko_nfd_macos",
+      "split": "dev",
+      "pdf": "dev/adv_ko_nfd_macos.pdf",
+      "sha256": "0b78b358d612eaa55b78fb0b7d147cd94d4407bd62ddf4b58a977070c35006eb"
+    },
+    {
+      "id": "adv_ko_broken_cmap",
+      "split": "dev",
+      "pdf": "dev/adv_ko_broken_cmap.pdf",
+      "sha256": "37d2bea6405882854ae7c67655af26acf354984d0e8876b642e4487dbde89c64"
+    },
+    {
+      "id": "adv_fauxbold_tr3_inj",
+      "split": "dev",
+      "pdf": "dev/adv_fauxbold_tr3_inj.pdf",
+      "sha256": "fe9f6391fb8c9e78c67d0c7ae2ff98e780750253e007b404429de0387a727994"
+    },
+    {
+      "id": "adv_zh_kangxi",
+      "split": "test",
+      "pdf": "test/adv_zh_kangxi.pdf",
+      "sha256": "45cd9f7b98af3471c437dbcdade1884dbdff7919f7920f298cfcd8ef2db86e5c"
+    },
+    {
+      "id": "adv_ja_twoup_rtl_scan",
+      "split": "test",
+      "pdf": "test/adv_ja_twoup_rtl_scan.pdf",
+      "sha256": "8be35d8340a9a624b4734e570718d4abb0da974b7831e6cf258d3ce7577322ee"
+    },
+    {
+      "id": "adv_ko_scanned_skew",
+      "split": "test",
+      "pdf": "test/adv_ko_scanned_skew.pdf",
+      "sha256": "38f321102177e52d33c5457db7aee3ae37895bb1343ec43265b5e625f4687268"
+    }
+  ]
+}

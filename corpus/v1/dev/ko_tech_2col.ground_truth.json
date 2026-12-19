@@ -1,0 +1,156 @@
+{
+  "doc_id": "ko_tech_2col",
+  "lang": "ko",
+  "split": "dev",
+  "pages": 1,
+  "has_tables": true,
+  "has_figures": true,
+  "noise_items": [
+    {
+      "kind": "header",
+      "text": "2026 기술 보고서",
+      "count": 1
+    },
+    {
+      "kind": "footer",
+      "regex": "Tech Report v2\\.4 ·\\s*\\d+\\s*/\\s*\\d+",
+      "count": 1
+    }
+  ],
+  "blocks": [
+    {
+      "id": "b1",
+      "kind": "heading",
+      "level": 1,
+      "text": "분산 문서 변환 아키텍처 기술 보고서",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b2",
+      "kind": "paragraph",
+      "text": "초록: 본 보고서는 2026-11-01 기준 다국어 PDF 문서를 의미 기반 EPUB3 구조로 변환하는 하이브리드 파이프라인의 정확도 94.2% 및 평균 지연 1,280ms 성능을 측정한다.",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b3",
+      "kind": "heading",
+      "level": 2,
+      "text": "1. 배경 및 설계 목표",
+      "page": 1,
+      "col": 1
+    },
+    {
+      "id": "b4",
+      "kind": "paragraph",
+      "text": "기존 규칙 기반 변환기는 2단 논문과 복합 표에서 읽기 순서를 빈번하게 뒤섞는다. 본 시스템은 네이티브 텍스트 건강도를 먼저 진단하고, 손상된 영역에만 비전 모델을 선택적으로 호출해 비용을 절감한다.",
+      "page": 1,
+      "col": 1
+    },
+    {
+      "id": "b5",
+      "kind": "heading",
+      "level": 2,
+      "text": "2. 읽기 순서 복원",
+      "page": 1,
+      "col": 1
+    },
+    {
+      "id": "b6",
+      "kind": "paragraph",
+      "text": "좌측 단의 마지막 문장이 우측 단의 첫 문장보다 항상 먼저 직렬화되어야 한다. 제목과 초록처럼 두 단을 가로지르는 블록은 수평 대역 분리 기준으로 먼저 처리한다.",
+      "page": 1,
+      "col": 2
+    },
+    {
+      "id": "b7",
+      "kind": "heading",
+      "level": 2,
+      "text": "3. 실험 결과 요약",
+      "page": 1,
+      "col": 2
+    },
+    {
+      "id": "b8",
+      "kind": "paragraph",
+      "text": "복합 병합 헤더 표와 벡터 기반 막대 그래프에서도 하이브리드 파이프라인은 기존 방식 대비 높은 재현율을 보였다. 메모리 사용량은 최대 64MB 수준으로 제한된다.",
+      "page": 1,
+      "col": 2
+    },
+    {
+      "id": "b9",
+      "kind": "heading",
+      "level": 2,
+      "text": "4. 결론",
+      "page": 1,
+      "col": 2
+    },
+    {
+      "id": "b10",
+      "kind": "paragraph",
+      "text": "향후 다중 페이지 연속 표와 스캔본 품질 검증을 확장하여 v2.4 릴리스에서 한국어·일본어·중국어 일관성을 더욱 강화할 예정이다.",
+      "page": 1,
+      "col": 2
+    }
+  ],
+  "reading_order": [
+    "b1",
+    "b2",
+    "b3",
+    "b4",
+    "b5",
+    "b6",
+    "b7",
+    "b8",
+    "b9",
+    "b10"
+  ],
+  "critical_tokens": [
+    "94.2%",
+    "1,280ms",
+    "2026-11-01",
+    "64MB",
+    "91.4%"
+  ],
+  "tables": [
+    {
+      "id": "t1",
+      "html": "<table><thead><tr><th rowspan=\"2\">구성 요소</th><th colspan=\"2\">처리 성능</th><th rowspan=\"2\">메모리</th></tr><tr><th>정확도</th><th>지연 시간</th></tr></thead><tbody><tr><td>네이티브 추출</td><td>91.4%</td><td>42ms</td><td>18MB</td></tr><tr><td>하이브리드 파이프라인</td><td>94.2%</td><td>1,280ms</td><td>64MB</td></tr><tr><td>수동 검수 기준</td><td>99.1%</td><td>-</td><td>-</td></tr></tbody></table>",
+      "cross_page": false
+    },
+    {
+      "id": "t2",
+      "html": "<table><thead><tr><th>언어</th><th>문서 수</th><th>NFC 오류</th></tr></thead><tbody><tr><td>한국어</td><td>12</td><td>0</td></tr><tr><td>일본어</td><td>8</td><td>0</td></tr><tr><td>중국어</td><td>10</td><td>0</td></tr></tbody></table>",
+      "cross_page": false
+    }
+  ],
+  "figures": [
+    {
+      "id": "f1",
+      "source_kind": "vector_path",
+      "caption": "그림 1. 파이프라인별 정확도 비교",
+      "anchor_block": "b4"
+    },
+    {
+      "id": "f2",
+      "source_kind": "vector_path",
+      "caption": "그림 2. 동시 작업 수에 따른 처리량",
+      "anchor_block": "b8"
+    }
+  ],
+  "footnotes": [],
+  "ruby_pairs": [],
+  "assertions": [
+    {
+      "kind": "col_before",
+      "a": "b4",
+      "b": "b6"
+    },
+    {
+      "kind": "col_before",
+      "a": "b6",
+      "b": "b10"
+    }
+  ]
+}

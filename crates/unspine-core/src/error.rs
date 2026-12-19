@@ -15,7 +15,9 @@ pub enum AppError {
     #[error("transient network or upstream error: {0}")]
     Transient(String),
 
-    #[error("VLM token budget exhausted (reasoning={reasoning_tokens:?}, completion={completion_tokens})")]
+    #[error(
+        "VLM token budget exhausted (reasoning={reasoning_tokens:?}, completion={completion_tokens})"
+    )]
     TokenBudgetExhausted {
         reasoning_tokens: Option<u64>,
         completion_tokens: u64,

@@ -1,0 +1,59 @@
+{
+  "doc_id": "adv_ja_twoup_rtl_scan",
+  "lang": "ja",
+  "split": "test",
+  "pages": 1,
+  "logical_book_pages": 2,
+  "spread_order": "rtl",
+  "writing_direction": "vertical-rl",
+  "trap": "two_up_rtl_japanese_skewed_scan",
+  "blocks": [
+    {
+      "id": "b1",
+      "type": "h1",
+      "level": 1,
+      "text": "第一章　朝霧の町",
+      "logical_page": 1,
+      "spread_half": "right"
+    },
+    {
+      "id": "b2",
+      "type": "p",
+      "text": "朝の光が静かな通りにゆっくりと広がった。駅前の時計台の下では白い息が風に消えた。",
+      "logical_page": 1,
+      "spread_half": "right"
+    },
+    {
+      "id": "b3",
+      "type": "h1",
+      "level": 1,
+      "text": "第二章　静かな図書館",
+      "logical_page": 2,
+      "spread_half": "left"
+    },
+    {
+      "id": "b4",
+      "type": "p",
+      "text": "重い木の扉を開けると古い紙の香りがした。窓辺の机に座った彼は小さな手帳を開いた。",
+      "logical_page": 2,
+      "spread_half": "left"
+    }
+  ],
+  "reading_order": [
+    "b1",
+    "b2",
+    "b3",
+    "b4"
+  ],
+  "assertions": [
+    {
+      "kind": "col_before",
+      "a": "b1",
+      "b": "b3"
+    },
+    {
+      "kind": "page_list_count",
+      "expected": 2
+    }
+  ]
+}

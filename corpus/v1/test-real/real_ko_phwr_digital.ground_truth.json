@@ -1,0 +1,141 @@
+{
+  "doc_id": "real_ko_phwr_digital",
+  "lang": "ko",
+  "split": "test-real",
+  "pages": 1,
+  "has_tables": false,
+  "has_figures": false,
+  "noise_items": [
+    {
+      "kind": "header",
+      "text": "eISSN 2586-0860",
+      "count": 1
+    },
+    {
+      "kind": "footer",
+      "text": "Vol 18, No 11 Supplement, 2025",
+      "count": 1
+    },
+    {
+      "kind": "pagenum",
+      "regex": "\\bS55\\b",
+      "count": 1
+    }
+  ],
+  "blocks": [
+    {
+      "id": "b1",
+      "kind": "heading",
+      "level": 1,
+      "text": "2023년 국제 결핵 발생 현황",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b2",
+      "kind": "paragraph",
+      "text": "이혜원, 김진선, 김지은, 박영준 / 질병관리청 감염병정책국 결핵정책과",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b3",
+      "kind": "heading",
+      "level": 2,
+      "text": "초록",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b4",
+      "kind": "paragraph",
+      "text": "목적: 결핵은 공기를 통해 결핵균이 전파되어 발병하며, 최소 6개월 이상의 장기 치료가 필요한 감염병이다. 전 세계 인구의 약 4분의 1이 결핵균에 감염된 것으로 추정되며, 2023년 기준 전 세계에서 1,080만 명의 결핵환자가 발생했다. 본 원고는 세계보건기구(World Health Organization, WHO)가 2024년 10월에 발간한 「국제 결핵 연례보고서 2024 (Global Tuberculosis Report 2024)」를 바탕으로, 2023년 기준 전 세계 경제협력개발기구(Organisation for Economic Co-operation and Development, OECD) 회원국, 그리고 우리나라의 결핵 현황을 기술하고자 한다.",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b5",
+      "kind": "paragraph",
+      "text": "방법: 전 세계 결핵 현황은 「국제 결핵 연례보고서 2024」에서 발췌하였으며, WHO가 각국의 결핵 지표를 추정‧산출한 데이터를 WHO 웹사이트에서 내려받아 분석하였다.",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b6",
+      "kind": "paragraph",
+      "text": "결과: 2023년 전 세계 결핵 발생자 수는 1,080만 명(인구 10만 명당 134명)으로 2022년(1,070만 명) 대비 0.9% 증가하였으며, 결핵 사망자 수는 125만 명으로 2022년(132만 명) 대비 5.3% 감소하였다. WHO가 추정한 2023년 우리나라의 결핵 발생률은 인구 10만 명당 38명, 결핵 사망률은 인구 10만 명당 3명으로, OECD 38개 회원국 중 결핵 발생률 2위, 결핵 사망률 5위로 나타났다.",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b7",
+      "kind": "paragraph",
+      "text": "결론: 전 세계적으로 「WHO 결핵 퇴치 전략 (WHO End TB strategy)」의 중간 목표인 ‘2015년 대비 2025년까지 전 세계 결핵 발생률 50% 감소, 결핵 사망자 수 75% 감소’에 따라, 우리나라는 2023년 결핵 발생률이 2015년 대비 51.9% 감소하여 중간 목표를 달성하였다. 반면, 결핵 사망자 수는 같은 기간 44.4% 감소에 그쳤고, 초고령 사회로 진입한 상황에서 결핵환자 중 65세 이상 고령층 비중이 증가하고 있다. 이에 따라, 고령층에서 결핵을 조기 발견하고 적기에 치료‧관리하는 정책을 지속적으로 강화할 필요가 있다.",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b8",
+      "kind": "paragraph",
+      "text": "주요 검색어: 결핵; 세계보건기구; 감시; 발생; 사망률",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b9",
+      "kind": "heading",
+      "level": 2,
+      "text": "서론",
+      "page": 1,
+      "col": 1
+    },
+    {
+      "id": "b10",
+      "kind": "paragraph",
+      "text": "결핵은 공기를 통해 결핵균(Mycobacterium tuberculosis)이 전파되어 발병하는 감염병으로, 평균적으로 6개월 이상 규칙적으로 항결핵약제를 복용하면 완치가 가능한 것으로 알려져 있다[1]. 전 세계 인구의 약 4분의 1이 결핵균에 감염된 것으로 추정되며, 이 중 약 5%는 감염 후 2년 이내, 추가로 5%는 평생에 걸쳐 결핵으로 발병할 가능성이 있다[1]. 결",
+      "page": 1,
+      "col": 1
+    }
+  ],
+  "reading_order": [
+    "b1",
+    "b2",
+    "b3",
+    "b4",
+    "b5",
+    "b6",
+    "b7",
+    "b8",
+    "b9",
+    "b10"
+  ],
+  "critical_tokens": [
+    "1,080",
+    "1,070",
+    "0.9%",
+    "5.3%",
+    "51.9%",
+    "44.4%",
+    "65",
+    "2023"
+  ],
+  "tables": [],
+  "figures": [],
+  "footnotes": [
+    {
+      "id": "fn1",
+      "text": "Corresponding author: 박영준, Tel: +82-43-719-7310, E-mail: pahmun@korea.kr"
+    },
+    {
+      "id": "fn2",
+      "text": "이 저자들은 본 연구에서 공동 제1저자로 기여하였음."
+    }
+  ],
+  "ruby_pairs": [],
+  "assertions": [
+    {
+      "kind": "present",
+      "text": "결핵균(Mycobacterium tuberculosis)이 전파되어 발병하는 감염병으로"
+    }
+  ]
+}

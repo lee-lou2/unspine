@@ -1,0 +1,72 @@
+{
+  "doc_id": "adv_ko_scanned_skew",
+  "lang": "ko",
+  "split": "test",
+  "pages": 1,
+  "trap": "scanned_skew_figure_and_table",
+  "noise_items": [
+    {
+      "kind": "header",
+      "text": "2026 기술 리포트",
+      "count": 1
+    },
+    {
+      "kind": "pagenum",
+      "regex": "^\\s*-\\s*1\\s*-\\s*$",
+      "count": 1
+    }
+  ],
+  "blocks": [
+    {
+      "id": "b1",
+      "type": "h1",
+      "level": 1,
+      "text": "스캔 한국어 문서 변환 실험",
+      "page": 1
+    },
+    {
+      "id": "b2",
+      "type": "h2",
+      "level": 2,
+      "text": "1. 연구 배경",
+      "page": 1
+    },
+    {
+      "id": "b3",
+      "type": "p",
+      "text": "실제 스캔 문서에는 미세한 기울기, 종이 질감 노이즈, 그림 및 표가 함께 포함되어 단순 광학 문자 인식만으로는 정확한 읽기 순서와 구조를 보존하기 어렵습니다.",
+      "page": 1
+    },
+    {
+      "id": "f1",
+      "type": "figure",
+      "caption": "그림 1. 처리 방식별 정확도 비교",
+      "page": 1
+    },
+    {
+      "id": "b4",
+      "type": "h2",
+      "level": 2,
+      "text": "2. 성능 비교",
+      "page": 1
+    },
+    {
+      "id": "t1",
+      "type": "table",
+      "page": 1
+    }
+  ],
+  "tables": [
+    {
+      "id": "t1",
+      "html": "<table><thead><tr><th>방식</th><th>정확도</th><th>평균 비용</th></tr></thead><tbody><tr><td>기본 추출</td><td>62.0%</td><td>$0.00</td></tr><tr><td>혼합 변환</td><td>88.3%</td><td>$0.14</td></tr><tr><td>검증 포함</td><td>96.4%</td><td>$0.21</td></tr></tbody></table>"
+    }
+  ],
+  "critical_tokens": [
+    "62.0%",
+    "88.3%",
+    "96.4%",
+    "$0.14",
+    "$0.21"
+  ]
+}

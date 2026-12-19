@@ -4,3 +4,795 @@ pub mod book_audit;
 pub mod hitl;
 pub mod tier0;
 pub mod tier1;
+
+pub use book_audit::run_tier3_book_audit;
+pub use hitl::{
+    apply_automated_patch, apply_review_action_to_draft, build_review_items,
+    ensure_not_human_locked, validate_resolution,
+};
+pub use tier0::{
+    collect_all_draft_text, compute_proxy_score, draft_plain_text, extract_critical_tokens,
+    find_dangling_placeholders, has_composable_nfd, run_tier0_checks,
+};
+pub use tier1::{CropHaloJudgment, Tier1Judge, Tier1Judgment, run_tier1_verify};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use unspine_core::{
+        AnchorTrust, AppError, AssetEntry, BboxPrecision, Block, BookIr, BookMetadata, Chapter,
+        DarkModeHint, DegradedPage, DegradedReason, DroppedElement, EpubCheckStatus,
+        FigurePlacement, HitlMode, Inline, LangTag, NormBox, NoteKind, OriginTier, PageDraft,
+        PageRoute, PageSignals, PageTextHealth, PageTransform, PageVerifyState, PageVerifySummary,
+        RegionBox, RegionKind, ReviewAction, ReviewActionKind, ReviewSeverity, SlotDisposition,
+        SlotLedgerEntry, TierCostBreakdown, WritingDirection,
+    };
+
+    fn base_signals(text: &str, lang: LangTag) -> PageSignals {
+        PageSignals {
+            page_num: 1,
+            transform: PageTransform {
+                page_index: 0,
+                source_pdf_page: 1,
+                spread_half: None,
+                width_pt: 595.0,
+                height_pt: 842.0,
+                rotation_deg: 0,
+                deskew_deg: 0.0,
+            },
+            spans: vec![],
+            sanitized_text: text.to_string(),
+            text_health: PageTextHealth {
+                char_count: text.chars().count(),
+                ..Default::default()
+            },
+            images: vec![],
+            vectors: vec![],
+            image_coverage_pct: 0.0,
+            detected_lang: lang,
+            writing_direction: WritingDirection::LtrHorizontal,
+            likely_two_column: false,
+            is_blank: false,
+        }
+    }
+
+    fn base_draft(text: &str) -> PageDraft {
+        PageDraft {
+            page_num: 1,
+            revision: 1,
+            route: PageRoute::VlmAnchored,
+            anchor_trust: AnchorTrust::High,
+            verify_state: PageVerifyState::Provisional,
+            human_locked: false,
+            writing_direction: WritingDirection::LtrHorizontal,
+            printed_folio: Some("1".into()),
+            is_chapter_break: false,
+            continues_prev_page: false,
+            continues_next_page: false,
+            blocks: vec![Block::Paragraph {
+                id: "p1_b1".into(),
+                content: vec![Inline::Text {
+                    text: text.to_string(),
+                }],
+                source_page: 1,
+                origin: OriginTier::VlmPrimary,
+                human_locked: false,
+            }],
+            slot_accounting: vec![],
+            dropped_elements: vec![],
+            anchor_discrepancies: vec![],
+            degraded: None,
+        }
+    }
+
+    fn fig_region(id: &str) -> RegionBox {
+        RegionBox {
+            id: id.into(),
+            kind: RegionKind::Figure,
+            raw_bbox: None,
+            snapped_bbox: NormBox {
+                top: 0.2,
+                bottom: 0.5,
+                left: 0.1,
+                right: 0.9,
+            },
+            caption_bbox: None,
+            precision: BboxPrecision::Snapped,
+            reading_order: 1,
+            confidence: 0.9,
+            source: unspine_core::BoxSource::LiquidBox,
+            anomalies: vec![],
+        }
+    }
+
+    fn find_check<'a>(
+        checks: &'a [unspine_core::VerifyCheck],
+        name: &str,
+    ) -> &'a unspine_core::VerifyCheck {
+        checks
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("missing check {name}"))
+    }
+
+    #[test]
+    fn tier0_catches_silent_digit_mutation() {
+        let signals = base_signals("2026년 성장률은 12.5%이며 매출은 1,240원이다.", LangTag::Ko);
+        let draft = base_draft("2026년 성장률은 125%이며 매출은 1240원이다.");
+        let checks = run_tier0_checks(&draft, &signals, &[]);
+        let crit = find_check(&checks, "crit_tok_f1");
+        assert!(!crit.passed, "12.5% -> 125% must fail crit_tok_f1");
+        assert!(crit.detail.contains("12.5%"));
+        assert!(crit.detail.contains("125%"));
+
+        // Exact normalized match passes (1,240 == 1240).
+        let clean = base_draft("2026년 성장률은 12.5%이며 매출은 1240원이다.");
+        let clean_checks = run_tier0_checks(&clean, &signals, &[]);
+        assert!(find_check(&clean_checks, "crit_tok_f1").passed);
+
+        // AnchorTrust::None honestly skips parity check.
+        let mut scan_draft = base_draft("2026년 성장률은 125%이다.");
+        scan_draft.anchor_trust = AnchorTrust::None;
+        let scan_checks = run_tier0_checks(&scan_draft, &signals, &[]);
+        let skip = find_check(&scan_checks, "crit_tok_f1");
+        assert!(skip.passed && skip.score.is_none());
+    }
+
+    #[test]
+    fn tier0_nfc_mojibake_preserves_old_hangul_and_ivs() {
+        // Composable NFD Hangul must fail.
+        let nfd = "\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}";
+        let signals = base_signals("한글", LangTag::Ko);
+        let checks_nfd = run_tier0_checks(&base_draft(nfd), &signals, &[]);
+        assert!(!find_check(&checks_nfd, "unicode_nfc_and_mojibake").passed);
+
+        // U+FFFD, Kangxi radical, and PUA must fail.
+        for bad in ["깨진\u{FFFD}글자", "⼀", "bad\u{E001}pua"] {
+            let checks = run_tier0_checks(&base_draft(bad), &signals, &[]);
+            assert!(
+                !find_check(&checks, "unicode_nfc_and_mojibake").passed,
+                "expected failure for {bad:?}"
+            );
+        }
+
+        // Valid Old Hangul (non-composable modern NFC) and IVS (U+E0100) must pass.
+        let old_and_ivs = "나랏\u{1113}\u{119E} 葛\u{E0100} 정상 텍스트";
+        let checks_ok = run_tier0_checks(&base_draft(old_and_ivs), &signals, &[]);
+        let enc = find_check(&checks_ok, "unicode_nfc_and_mojibake");
+        assert!(enc.passed, "unexpected failure: {}", enc.detail);
+        assert!(enc.detail.contains("old_hangul_preserved=2"));
+        assert!(enc.detail.contains("ivs_preserved=1"));
+    }
+
+    #[test]
+    fn tier0_catches_tc_sc_drift() {
+        let signals = base_signals("這是一個關於國家經濟發展的學術問題", LangTag::ZhHant);
+        let drifted = base_draft("这是一个關於國家經濟發展的學術問題");
+        let checks = run_tier0_checks(&drifted, &signals, &[]);
+        assert!(!find_check(&checks, "tc_sc_drift").passed);
+
+        let clean = base_draft("這是一個關於國家經濟發展的學術問題");
+        let checks_ok = run_tier0_checks(&clean, &signals, &[]);
+        assert!(find_check(&checks_ok, "tc_sc_drift").passed);
+    }
+
+    #[test]
+    fn tier0_catches_dangling_placeholder_missing_slot_and_unverified_drop() {
+        let signals = base_signals("본문 설명입니다.", LangTag::Ko);
+        let mut draft = base_draft("그림 참조 {{FIGURE:fig_1}} 본문 설명입니다.");
+        draft.dropped_elements.push(DroppedElement {
+            kind: "body_note".into(),
+            text_preview: "실수로 삭제된 본문".into(),
+            reason: "looks noisy".into(),
+            bbox: None,
+        });
+        let expected = vec![fig_region("fig_1")];
+        let checks = run_tier0_checks(&draft, &signals, &expected);
+        let slot = find_check(&checks, "slot_accounting_bijection");
+        assert!(!slot.passed);
+        assert!(slot.detail.contains("missing_slots"));
+        assert!(slot.detail.contains("{{FIGURE:fig_1}}"));
+        assert!(slot.detail.contains("unverified_dropped_elements"));
+
+        // Hard invariant failure caps proxy score <= 75.
+        assert!(compute_proxy_score(&checks) <= 75.0);
+    }
+
+    #[test]
+    fn tier0_verifies_header_footer_and_page_number_drops_without_bbox() {
+        use unspine_core::{RawTextSpan, SpanTrust};
+
+        let mut signals = base_signals(
+            "2026 기술 보고서\n핵심 성과 지표는 94.2%이다.\nPage 1 / 2",
+            LangTag::Ko,
+        );
+        signals.spans = vec![
+            RawTextSpan {
+                text: "2026 기술 보고서".into(),
+                bbox: NormBox {
+                    top: 0.03,
+                    bottom: 0.07,
+                    left: 0.1,
+                    right: 0.6,
+                },
+                font_name: "NotoSans".into(),
+                size_pt: 8.5,
+                weight_est: 400,
+                is_italic: false,
+                is_mono: false,
+                angle_deg: 0.0,
+                tr_mode: 0,
+                fill_alpha: 1.0,
+                is_occluded: false,
+                trust: SpanTrust::Clean,
+            },
+            RawTextSpan {
+                text: "핵심 성과 지표는 94.2%이다.".into(),
+                bbox: NormBox {
+                    top: 0.40,
+                    bottom: 0.45,
+                    left: 0.1,
+                    right: 0.8,
+                },
+                font_name: "NotoSans".into(),
+                size_pt: 11.0,
+                weight_est: 400,
+                is_italic: false,
+                is_mono: false,
+                angle_deg: 0.0,
+                tr_mode: 0,
+                fill_alpha: 1.0,
+                is_occluded: false,
+                trust: SpanTrust::Clean,
+            },
+            RawTextSpan {
+                text: "1 / 2".into(),
+                bbox: NormBox {
+                    top: 0.92,
+                    bottom: 0.96,
+                    left: 0.45,
+                    right: 0.55,
+                },
+                font_name: "NotoSans".into(),
+                size_pt: 8.5,
+                weight_est: 400,
+                is_italic: false,
+                is_mono: false,
+                angle_deg: 0.0,
+                tr_mode: 0,
+                fill_alpha: 1.0,
+                is_occluded: false,
+                trust: SpanTrust::Clean,
+            },
+        ];
+
+        let mut draft = base_draft("핵심 성과 지표는 94.2%이다.");
+        draft.dropped_elements = vec![
+            DroppedElement {
+                kind: "running_header".into(),
+                text_preview: "2026 기술 보고서".into(),
+                reason: "repeating header".into(),
+                bbox: None,
+            },
+            DroppedElement {
+                kind: "page_number".into(),
+                text_preview: "Page 1 / 2".into(),
+                reason: "folio".into(),
+                bbox: None,
+            },
+        ];
+        let checks = run_tier0_checks(&draft, &signals, &[]);
+        assert!(
+            find_check(&checks, "slot_accounting_bijection").passed,
+            "header/footer/page_number without bbox matching edges/pattern should verify: {:?}",
+            find_check(&checks, "slot_accounting_bijection")
+        );
+        assert!(
+            find_check(&checks, "crit_tok_f1").passed,
+            "dropped header year and page numbers must be subtracted from native tokens: {:?}",
+            find_check(&checks, "crit_tok_f1")
+        );
+
+        // Spoofed body paragraph labeled running_header (not in top/bottom 12% and not a page number) MUST fail.
+        let mut spoofed = base_draft("다른 내용");
+        spoofed.dropped_elements = vec![DroppedElement {
+            kind: "running_header".into(),
+            text_preview: "핵심 성과 지표는 94.2%이다.".into(),
+            reason: "header".into(),
+            bbox: None,
+        }];
+        let spoof_checks = run_tier0_checks(&spoofed, &signals, &[]);
+        assert!(!find_check(&spoof_checks, "slot_accounting_bijection").passed);
+        assert!(!find_check(&spoof_checks, "crit_tok_f1").passed);
+    }
+
+    #[test]
+    fn tier0_footnote_bijection_and_non_empty() {
+        let signals = base_signals("Sentence with note.", LangTag::En);
+        let mut draft = base_draft("");
+        draft.blocks = vec![Block::Paragraph {
+            id: "p1".into(),
+            content: vec![
+                Inline::Text {
+                    text: "Sentence with note.".into(),
+                },
+                Inline::NoteRef {
+                    note_id: "fn_1".into(),
+                    label: "1".into(),
+                    target_href: None,
+                },
+            ],
+            source_page: 1,
+            origin: OriginTier::NativeFast,
+            human_locked: false,
+        }];
+        let checks = run_tier0_checks(&draft, &signals, &[]);
+        assert!(!find_check(&checks, "footnote_bijection").passed);
+
+        // Adding matching FootnoteDef passes.
+        draft.blocks.push(Block::FootnoteDef {
+            id: "fn_blk".into(),
+            note_id: "fn_1".into(),
+            label: "1".into(),
+            note_kind: NoteKind::Footnote,
+            content: vec![Inline::Text {
+                text: "Footnote detail.".into(),
+            }],
+            source_page: 1,
+        });
+        assert!(
+            find_check(
+                &run_tier0_checks(&draft, &signals, &[]),
+                "footnote_bijection"
+            )
+            .passed
+        );
+
+        // Empty non-blank page fails without RasterFallback, passes with RasterFallback.
+        let mut empty = base_draft("");
+        empty.blocks.clear();
+        let empty_checks = run_tier0_checks(&empty, &signals, &[]);
+        assert!(!find_check(&empty_checks, "non_empty_content").passed);
+        assert!(compute_proxy_score(&empty_checks) <= 20.0);
+
+        empty.degraded = Some(DegradedReason::RasterFallback);
+        assert!(
+            find_check(
+                &run_tier0_checks(&empty, &signals, &[]),
+                "non_empty_content"
+            )
+            .passed
+        );
+    }
+
+    struct MockJudge {
+        page: Tier1Judgment,
+        crop: CropHaloJudgment,
+    }
+
+    #[async_trait]
+    impl Tier1Judge for MockJudge {
+        async fn judge_page(
+            &self,
+            _page_img_jpeg: &[u8],
+            _summary_json: serde_json::Value,
+        ) -> Result<Tier1Judgment, AppError> {
+            Ok(self.page.clone())
+        }
+
+        async fn judge_crop_halo(
+            &self,
+            _halo_png: &[u8],
+            _slot_id: &str,
+        ) -> Result<CropHaloJudgment, AppError> {
+            Ok(self.crop.clone())
+        }
+    }
+
+    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut fut = std::pin::pin!(fut);
+        loop {
+            match fut.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(out) => return out,
+                std::task::Poll::Pending => std::thread::yield_now(),
+            }
+        }
+    }
+
+    #[test]
+    fn tier1_mock_judge_and_crop_halo() {
+        let judge = MockJudge {
+            page: Tier1Judgment {
+                transcription_complete: 0.96,
+                reading_order_correct: 0.91,
+                header_footer_leaked: 0.05,
+                any_unboxed_visual: 0.65, // fails inverted correlation check!
+                overall_fidelity: 3.1,    // fails >= 3.2 threshold
+                needs_human_review: 0.20,
+                review_reason: Some("figure_crop_ambiguous".into()),
+            },
+            crop: CropHaloJudgment {
+                crop_clips_content: 0.72, // fails <= 0.25
+                crop_is_decorative: 0.10, // passes <= 0.70
+                crop_includes_body_or_caption: 0.40,
+            },
+        };
+        let draft = base_draft("Clean prose.");
+        let signals = base_signals("Clean prose.", LangTag::En);
+        let halos = vec![("fig_1".to_string(), vec![1u8, 2, 3])];
+        let checks = block_on(run_tier1_verify(
+            &judge, &draft, &signals, &[0u8; 4], &halos,
+        ))
+        .expect("mock judge should succeed");
+
+        assert!(find_check(&checks, "transcription_complete").passed);
+        assert!(find_check(&checks, "reading_order_correct").passed);
+        assert!(find_check(&checks, "header_footer_leaked").passed);
+        assert!(!find_check(&checks, "any_unboxed_visual").passed);
+        assert!(!find_check(&checks, "overall_fidelity").passed);
+        assert!(!find_check(&checks, "crop_clips_content:fig_1").passed);
+        assert!(find_check(&checks, "crop_is_decorative:fig_1").passed);
+        assert!(!find_check(&checks, "crop_includes_body_or_caption:fig_1").passed);
+    }
+
+    #[test]
+    fn hitl_critical_blocks_auto_approve_and_enforces_cas_and_human_lock() {
+        let signals = base_signals("Rate is 12.5%", LangTag::En);
+        let draft_bad = base_draft("Rate is 125% {{FIGURE:fig_1}}");
+        let expected = vec![fig_region("fig_1")];
+        let checks = run_tier0_checks(&draft_bad, &signals, &expected);
+        let items = build_review_items("job_1", &draft_bad, &checks, &expected, HitlMode::Auto);
+
+        assert!(
+            !items.is_empty(),
+            "Critical items must survive HitlMode::Auto"
+        );
+        assert_eq!(items[0].severity, ReviewSeverity::Critical);
+        assert!(
+            !items[0]
+                .allowed_actions
+                .contains(&ReviewActionKind::AutoApproveRest)
+        );
+
+        let err = validate_resolution(
+            &items[0],
+            &ReviewAction::AutoApproveRest {
+                auto_rule_key: items[0].auto_rule_key.clone(),
+                min_fidelity_floor: None,
+            },
+            draft_bad.revision,
+        );
+        assert!(matches!(
+            err,
+            Err(AppError::CriticalCannotAutoApprove { .. })
+        ));
+
+        // Stale revision CAS guard.
+        let stale = validate_resolution(&items[0], &ReviewAction::Approve, draft_bad.revision + 1);
+        assert!(matches!(stale, Err(AppError::StaleRevision { .. })));
+
+        // EditText locks draft, sets HumanEdited origin, and bumps revision.
+        let mut draft = base_draft("Draft typo");
+        let item = &items[0];
+        apply_review_action_to_draft(
+            &mut draft,
+            item,
+            &ReviewAction::EditText {
+                content: "Human fixed text".into(),
+                re_verify_tier0: true,
+            },
+        )
+        .expect("human edit should apply");
+        assert!(draft.human_locked);
+        assert_eq!(draft.revision, 2);
+        assert_eq!(draft.verify_state, PageVerifyState::Reviewed);
+        match &draft.blocks[0] {
+            Block::Paragraph {
+                origin,
+                human_locked,
+                ..
+            } => {
+                assert_eq!(*origin, OriginTier::HumanEdited);
+                assert!(*human_locked);
+            }
+            other => panic!("expected paragraph, got {other:?}"),
+        }
+
+        // Automated pass CANNOT overwrite human-locked page.
+        let auto_err = apply_automated_patch(&mut draft, 2, "p1_b1", "Bot overwrite".into());
+        assert!(matches!(auto_err, Err(AppError::HumanLocked { .. })));
+    }
+
+    #[test]
+    fn hitl_skip_keep_mark_chapter_and_crop_override() {
+        let mut draft = base_draft("Body text");
+        let region = fig_region("fig_1");
+        draft.slot_accounting.push(SlotLedgerEntry {
+            slot_id: "fig_1".into(),
+            region_id: "fig_1".into(),
+            disposition: SlotDisposition::Placed,
+            verified_by: "tier0_native".into(),
+        });
+        let check = unspine_core::VerifyCheck {
+            name: "crop_clips_content:fig_1".into(),
+            tier: 1,
+            passed: false,
+            score: Some(0.4),
+            threshold: Some(0.75),
+            detail: "slot=fig_1".into(),
+        };
+        let items = build_review_items(
+            "job_2",
+            &draft,
+            &[check],
+            &[region],
+            HitlMode::AskOnUncertain,
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].region_id.as_deref(), Some("fig_1"));
+        assert!(items[0].bbox.is_some());
+
+        // CropOverride
+        let new_box = NormBox {
+            top: 0.15,
+            bottom: 0.55,
+            left: 0.08,
+            right: 0.92,
+        };
+        apply_review_action_to_draft(
+            &mut draft,
+            &items[0],
+            &ReviewAction::CropOverride {
+                bbox: new_box,
+                pad_px: Some(8),
+            },
+        )
+        .expect("crop override succeeds");
+        assert_eq!(draft.revision, 2);
+
+        // MarkChapterStart
+        let mut item2 = items[0].clone();
+        item2.expected_revision = draft.revision;
+        apply_review_action_to_draft(
+            &mut draft,
+            &item2,
+            &ReviewAction::MarkChapterStart {
+                title: "Chapter 1".into(),
+                level: 1,
+            },
+        )
+        .expect("mark chapter start succeeds");
+        assert!(draft.is_chapter_break);
+        assert!(matches!(draft.blocks[0], Block::Heading { level: 1, .. }));
+
+        // KeepAsImage
+        let mut item3 = items[0].clone();
+        item3.expected_revision = draft.revision;
+        apply_review_action_to_draft(
+            &mut draft,
+            &item3,
+            &ReviewAction::KeepAsImage {
+                bbox: Some(new_box),
+                caption_text: Some("Fig. 1".into()),
+                alt_text: Some("Chart".into()),
+            },
+        )
+        .expect("keep as image succeeds");
+        assert!(
+            draft
+                .blocks
+                .iter()
+                .any(|b| matches!(b, Block::Figure { slot_id, .. } if slot_id == "fig_1"))
+        );
+
+        // SkipRegion
+        let mut item4 = items[0].clone();
+        item4.expected_revision = draft.revision;
+        apply_review_action_to_draft(
+            &mut draft,
+            &item4,
+            &ReviewAction::SkipRegion {
+                reason: "decorative".into(),
+            },
+        )
+        .expect("skip region succeeds");
+        assert!(
+            !draft
+                .blocks
+                .iter()
+                .any(|b| matches!(b, Block::Figure { slot_id, .. } if slot_id == "fig_1"))
+        );
+        assert!(draft.slot_accounting.iter().any(|s| {
+            s.slot_id == "fig_1"
+                && matches!(&s.disposition, SlotDisposition::Discarded(r) if r == "decorative")
+                && s.verified_by == "user_hitl"
+        }));
+
+        // Warn item allows AutoApproveRest on unlocked draft, blocks when human_locked.
+        let mut unlocked_draft = base_draft("Unreviewed text");
+        let warn_check = unspine_core::VerifyCheck {
+            name: "crop_clips_content:fig_1".into(),
+            tier: 1,
+            passed: false,
+            score: Some(0.55),
+            threshold: Some(0.75),
+            detail: "slot=fig_1".into(),
+        };
+        let warn_items = build_review_items(
+            "job_2",
+            &unlocked_draft,
+            &[warn_check],
+            &[fig_region("fig_1")],
+            HitlMode::AskOnUncertain,
+        );
+        let auto_action = ReviewAction::AutoApproveRest {
+            auto_rule_key: warn_items[0].auto_rule_key.clone(),
+            min_fidelity_floor: Some(0.50),
+        };
+        apply_review_action_to_draft(&mut unlocked_draft, &warn_items[0], &auto_action)
+            .expect("non-critical AutoApproveRest succeeds on unlocked draft");
+        assert_eq!(unlocked_draft.verify_state, PageVerifyState::Reviewed);
+        assert!(!unlocked_draft.human_locked);
+
+        // Once human_locked, AutoApproveRest is rejected with HumanLocked.
+        let mut locked_item = warn_items[0].clone();
+        locked_item.expected_revision = draft.revision;
+        let locked_err = apply_review_action_to_draft(&mut draft, &locked_item, &auto_action);
+        assert!(matches!(locked_err, Err(AppError::HumanLocked { .. })));
+    }
+
+    #[test]
+    fn tier3_book_audit_catches_orphans_dangling_notes_and_reports_proxy_caveats() {
+        let ir = BookIr {
+            schema_version: 1,
+            metadata: BookMetadata {
+                identifier: "urn:uuid:test".into(),
+                title: "Test Book".into(),
+                subtitle: None,
+                authors: vec!["Author".into()],
+                language: LangTag::Ko,
+                writing_direction: WritingDirection::LtrHorizontal,
+                cover_asset_id: None,
+                source_filename: "test.pdf".into(),
+                source_pages: 2,
+                modified_utc: "2026-12-19T00:00:00Z".into(),
+            },
+            chapters: vec![Chapter {
+                id: "ch1".into(),
+                title: "Chapter 1".into(),
+                language: Some("ko".into()),
+                writing_direction: None,
+                start_page: 1,
+                end_page: 2,
+                blocks: vec![
+                    Block::Heading {
+                        id: "h1".into(),
+                        level: 1,
+                        content: vec![Inline::Text {
+                            text: "Intro".into(),
+                        }],
+                        source_page: 1,
+                        origin: OriginTier::NativeFast,
+                    },
+                    Block::Heading {
+                        id: "h3".into(),
+                        level: 3, // skipped H2!
+                        content: vec![Inline::Text {
+                            text: "Jump".into(),
+                        }],
+                        source_page: 1,
+                        origin: OriginTier::NativeFast,
+                    },
+                    Block::Paragraph {
+                        id: "p1".into(),
+                        content: vec![
+                            Inline::Text {
+                                text: "Dangling {{FIGURE:missing_1}}".into(),
+                            },
+                            Inline::NoteRef {
+                                note_id: "fn_missing".into(),
+                                label: "1".into(),
+                                target_href: None,
+                            },
+                        ],
+                        source_page: 2,
+                        origin: OriginTier::VlmPrimary,
+                        human_locked: false,
+                    },
+                    Block::Figure {
+                        id: "f1".into(),
+                        slot_id: "fig_1".into(),
+                        asset_id: "used_img".into(),
+                        alt: "Used".into(),
+                        caption: None,
+                        placement: FigurePlacement::Block,
+                        original_bbox: None,
+                        source_page: 2,
+                    },
+                ],
+                footnotes: vec![],
+            }],
+            assets: vec![
+                AssetEntry {
+                    id: "used_img".into(),
+                    filename: "used.png".into(),
+                    media_type: "image/png".into(),
+                    width_px: 400,
+                    height_px: 300,
+                    sha256: "aaa".into(),
+                    dark_mode_hint: DarkModeHint::NaturalPhoto,
+                    source_page: 2,
+                    original_bbox: None,
+                    storage_path: "assets/used.png".into(),
+                },
+                AssetEntry {
+                    id: "orphan_img".into(),
+                    filename: "orphan.png".into(),
+                    media_type: "image/png".into(),
+                    width_px: 100,
+                    height_px: 100,
+                    sha256: "bbb".into(),
+                    dark_mode_hint: DarkModeHint::NaturalPhoto,
+                    source_page: 2,
+                    original_bbox: None,
+                    storage_path: "assets/orphan.png".into(),
+                },
+            ],
+        };
+
+        let summaries = vec![PageVerifySummary {
+            page_num: 1,
+            revision: 1,
+            state: PageVerifyState::Verified,
+            human_locked: false,
+            proxy_score: 95.0,
+            char_check_basis: "scan_unverified".into(),
+            attempts: 1,
+            checks: vec![],
+        }];
+        let report = run_tier3_book_audit(
+            "job_audit",
+            &ir,
+            &summaries,
+            vec![DegradedPage {
+                page_num: 2,
+                reason: DegradedReason::RasterFallback,
+                detail: "test".into(),
+            }],
+            true,
+            EpubCheckStatus::SkippedNotInstalled,
+            TierCostBreakdown {
+                planning_usd: 0.001,
+                transcription_usd: 0.02,
+                verification_usd: 0.005,
+                escalation_usd: 0.0,
+                total_usd: 0.0,
+            },
+        );
+
+        assert!(report.is_proxy_score);
+        assert!(!report.slot_ledger_ok);
+        assert_eq!(report.orphan_placeholders, 1);
+        assert_eq!(report.orphan_assets, 1);
+        assert_eq!(report.ground_truth_basis, "scan_unverified");
+        assert!(report.structure_proxy_score <= 60.0);
+        assert!((report.cost_by_tier_usd.total_usd - 0.026).abs() < 1e-9);
+        assert!(
+            report
+                .caveats
+                .iter()
+                .any(|c| c.contains("EPUBCheck skipped"))
+        );
+        assert!(report.caveats.iter().any(|c| c.contains("H1 -> H3")));
+        assert!(report.caveats.iter().any(|c| c.contains("fn_missing")));
+        assert!(
+            report
+                .caveats
+                .iter()
+                .any(|c| c.contains("not ground-truth"))
+        );
+    }
+}

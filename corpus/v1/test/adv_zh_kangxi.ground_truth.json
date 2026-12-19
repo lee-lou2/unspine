@@ -1,0 +1,44 @@
+{
+  "doc_id": "adv_zh_kangxi",
+  "lang": "zh-Hans",
+  "split": "test",
+  "pages": 1,
+  "trap": "kangxi_radical_homoglyphs",
+  "injected_kangxi_count": 52,
+  "blocks": [
+    {
+      "id": "b1",
+      "type": "h1",
+      "level": 1,
+      "text": "第一章 文本编码与汉字统一",
+      "page": 1
+    },
+    {
+      "id": "b2",
+      "type": "p",
+      "text": "一个人在大山与小河之间行走，心中记录着日、月、水、火、木、石、土的变化。用文字书写自然万物，是人类文明流传的重要方式。",
+      "page": 1
+    },
+    {
+      "id": "b3",
+      "type": "p",
+      "text": "现代电子书转换工具常常遇到一种隐蔽故障：页面上看起来完全正常的汉字，其底层编码实际上是康熙部首字符，例如一、人、大、小、山、工、心、手、文、目、口、女、子、力、生、白、用。",
+      "page": 1
+    },
+    {
+      "id": "b4",
+      "type": "p",
+      "text": "若不进行部首到统一表意文字的精确映射，全文检索、词典查询与语音朗读都会出现错误。",
+      "page": 1
+    }
+  ],
+  "assertions": [
+    {
+      "kind": "zero_kangxi_radicals"
+    },
+    {
+      "kind": "contains",
+      "text": "一个人在大山与小河之间行走"
+    }
+  ]
+}

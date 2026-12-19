@@ -1,0 +1,130 @@
+{
+  "doc_id": "real_ja_ruri_digital",
+  "lang": "ja",
+  "split": "test-real",
+  "pages": 1,
+  "has_tables": false,
+  "has_figures": false,
+  "noise_items": [
+    {
+      "kind": "footer",
+      "text": "Licensed under CC BY 4.0",
+      "count": 1
+    }
+  ],
+  "blocks": [
+    {
+      "id": "b1",
+      "kind": "heading",
+      "level": 1,
+      "text": "Ruri：日本語に特化した汎用テキスト埋め込みモデル",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b2",
+      "kind": "paragraph",
+      "text": "塚越 駿・笹野 遼平",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b3",
+      "kind": "paragraph",
+      "text": "近年，英語や多言語の汎用的なテキスト埋め込みモデルの開発が盛んに行われている．しかし，日本語を対象としたモデル開発の取り組みは限定的であり，その理由としてはデータセットの不足やモデル開発のための知見が少ないことが挙げられる．本稿では，日本語汎用テキスト埋め込みモデル Ruri を開発し，その過程について述べる．具体的には，訓練データの不足を補うための大規模言語モデルによる合成データセット構築，対照事前学習によるベースモデルの訓練，そして高品質データを用いた微調整について説明する．構築したテキスト埋め込みモデル Ruri は，日本語テキスト埋め込みのベンチマークにおいて既存のモデルを上回る性能を達成した．",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b4",
+      "kind": "paragraph",
+      "text": "キーワード：テキスト埋め込み，文埋め込み，文ベクトル",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b5",
+      "kind": "heading",
+      "level": 2,
+      "text": "Ruri: Japanese General Text Embeddings",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b6",
+      "kind": "paragraph",
+      "text": "Hayato Tsukagoshi and Ryohei Sasano",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b7",
+      "kind": "paragraph",
+      "text": "In recent years, there has been active development of general-purpose text embedding models for English and multilingual settings. However, efforts to develop such models for Japanese remain limited, primarily due to the lack of suitable datasets and limited practical know-how for model development. In this paper, we present the development of Ruri, a general-purpose Japanese text embedding model, and describe the process behind it. Specifically, we explain how we construct synthetic datasets using large language models to compensate for the scarcity of training data, train a base model via contrastive pre-training, and subsequently fine-tune it on high-quality data. The resulting text embedding model, Ruri, achieves performance that surpasses existing models on benchmarks for Japanese text embeddings.",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b8",
+      "kind": "paragraph",
+      "text": "Key Words: Text Embedding, Sentence Embedding, Sentence Vector",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b9",
+      "kind": "heading",
+      "level": 2,
+      "text": "1 はじめに",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b10",
+      "kind": "paragraph",
+      "text": "テキスト埋め込みは，検索拡張生成や類似文書検索などのタスクで広く利用されており，特に近年は多様なデータセットで学習した汎用的なテキスト埋め込みモデルの開発が盛んに行われている (Wang et al. 2022, 2024b; Li et al. 2023; Xiao et al. 2024; Günther et al. 2024; Nussbaum",
+      "page": 1,
+      "col": 0
+    }
+  ],
+  "reading_order": [
+    "b1",
+    "b2",
+    "b3",
+    "b4",
+    "b5",
+    "b6",
+    "b7",
+    "b8",
+    "b9",
+    "b10"
+  ],
+  "critical_tokens": [
+    "2022",
+    "2023",
+    "2024"
+  ],
+  "tables": [],
+  "figures": [],
+  "footnotes": [
+    {
+      "id": "fn1",
+      "text": "名古屋大学, Nagoya University"
+    },
+    {
+      "id": "fn2",
+      "text": "本論文の一部は，arXiv で公開済みの論文 (Tsukagoshi and Sasano 2024) および言語処理学会 第 31 回年次大会にて発表済みの論文 (塚越，笹野 2025) に基づくものである．"
+    }
+  ],
+  "ruby_pairs": [],
+  "assertions": [
+    {
+      "kind": "present",
+      "text": "efforts"
+    },
+    {
+      "kind": "present",
+      "text": "fine-tune"
+    }
+  ]
+}

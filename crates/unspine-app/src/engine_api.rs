@@ -85,7 +85,11 @@ pub trait EngineHandle: Send + Sync {
 
     async fn get_job(&self, job_id: &str) -> Result<JobSnapshot, AppError>;
 
-    async fn get_job_history(&self, job_id: &str, after_seq: u64) -> Result<Vec<JobEvent>, AppError>;
+    async fn get_job_history(
+        &self,
+        job_id: &str,
+        after_seq: u64,
+    ) -> Result<Vec<JobEvent>, AppError>;
 
     fn subscribe_job_events(&self, job_id: &str) -> Option<broadcast::Receiver<JobEvent>>;
 
@@ -97,7 +101,11 @@ pub trait EngineHandle: Send + Sync {
 
     async fn cancel_job(&self, job_id: &str) -> Result<JobSnapshot, AppError>;
 
-    async fn list_reviews(&self, job_id: &str, status_filter: Option<&str>) -> Result<Vec<ReviewItem>, AppError>;
+    async fn list_reviews(
+        &self,
+        job_id: &str,
+        status_filter: Option<&str>,
+    ) -> Result<Vec<ReviewItem>, AppError>;
 
     async fn resolve_review(
         &self,
@@ -114,7 +122,12 @@ pub trait EngineHandle: Send + Sync {
 
     async fn get_raw_config(&self) -> AppConfig;
 
-    async fn get_page_image(&self, job_id: &str, page_num: u32, hd: bool) -> Result<(Vec<u8>, &'static str), AppError>;
+    async fn get_page_image(
+        &self,
+        job_id: &str,
+        page_num: u32,
+        hd: bool,
+    ) -> Result<(Vec<u8>, &'static str), AppError>;
 
     async fn get_page_crop(
         &self,
@@ -128,7 +141,8 @@ pub trait EngineHandle: Send + Sync {
 
     async fn list_chapters(&self, job_id: &str) -> Result<Vec<ChapterSummary>, AppError>;
 
-    async fn render_chapter_html(&self, job_id: &str, chapter_id: &str) -> Result<String, AppError>;
+    async fn render_chapter_html(&self, job_id: &str, chapter_id: &str)
+    -> Result<String, AppError>;
 
     async fn get_epub_css(&self, job_id: &str) -> Result<String, AppError>;
 

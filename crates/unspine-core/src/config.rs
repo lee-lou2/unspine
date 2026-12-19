@@ -221,7 +221,11 @@ impl AppConfig {
         }
         if let Ok(v) = std::env::var("UNSPINE_VISION_REASONING_EFFORT") {
             let t = v.trim();
-            self.vision.reasoning_effort = if t.is_empty() { None } else { Some(t.to_string()) };
+            self.vision.reasoning_effort = if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            };
         }
         if let Ok(v) = std::env::var("UNSPINE_VISION_MAX_TOKENS")
             && let Ok(n) = v.parse::<u32>()

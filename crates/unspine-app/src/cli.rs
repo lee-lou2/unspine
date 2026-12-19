@@ -1,10 +1,758 @@
-use clap::Parser;
+//! Command-line interface for `unspine`.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, bail};
+use clap::{Parser, Subcommand, ValueEnum};
+use unspine_ai::decisions::build_decisions_provider;
+use unspine_ai::vlm::{OpenAiVlmClient, VlmProvider};
+use unspine_core::{AppConfig, DecisionsProviderKind, EpubCheckStatus, Preset, ReaderProfile};
+use unspine_epub::validate::{IssueSeverity, run_epubcheck_cli, validate_epub_bytes};
+use unspine_eval::{
+    RunLedger, generate_markdown_report, generate_pareto_svg, load_ground_truth,
+    parse_epub_to_eval_doc, parse_markdown_to_eval_doc, score_document, verify_frozen_sha256,
+};
+use unspine_pdf::inspect::inspect_pdf;
+use unspine_pdf::render::check_poppler_available;
+
+use crate::pipeline::{PipelineEngine, convert_pdf_to_epub};
 
 #[derive(Debug, Parser)]
-#[command(name = "unspine", version, about = "Cut the rigid print spine off PDFs into clean, validated EPUB 3 books")]
-pub struct Cli {}
+#[command(
+    name = "unspine",
+    version,
+    about = "Cut the rigid print spine off PDFs into clean, validated EPUB 3 books"
+)]
+pub struct Cli {
+    /// Optional path to an `unspine.toml` configuration file.
+    #[arg(long, global = true)]
+    pub config: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Convert a PDF file into a validated EPUB 3.3 book.
+    Convert {
+        /// Input PDF file path.
+        input: PathBuf,
+        /// Output EPUB file path.
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Quality/cost preset.
+        #[arg(long, value_enum)]
+        preset: Option<PresetArg>,
+        /// Decisions routing provider.
+        #[arg(long, value_enum)]
+        decisions: Option<DecisionsArg>,
+        /// Vision LLM model ID (OpenAI-compatible schema).
+        #[arg(long)]
+        model: Option<String>,
+        /// Vision LLM OpenAI-compatible base URL.
+        #[arg(long)]
+        base_url: Option<String>,
+        /// Target EPUB reader profile.
+        #[arg(long, value_enum)]
+        profile: Option<ProfileArg>,
+        /// Convert vertical-rl CJK text to horizontal LTR layout.
+        #[arg(long)]
+        horizontalize: bool,
+        /// Write the JSON verification report to this path.
+        #[arg(long)]
+        report: Option<PathBuf>,
+        /// Run in offline replay mode (zero external API calls).
+        #[arg(long)]
+        replay: bool,
+    },
+
+    /// Start the local Axum visual Web Studio server.
+    Serve {
+        /// Bind host address (default: 127.0.0.1).
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// Bind port (default: 8787).
+        #[arg(long, default_value_t = 8787)]
+        port: u16,
+    },
+
+    /// Inspect a PDF locally with zero API calls (page health, CMap verdict, lang, layout).
+    Inspect {
+        /// Input PDF file path.
+        input: PathBuf,
+        /// Emit structured JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Validate an EPUB 3.3 file using the 7-layer Rust validator and optional EPUBCheck CLI.
+    Validate {
+        /// Input EPUB file path.
+        epub: PathBuf,
+        /// Reader profile to validate against.
+        #[arg(long, value_enum, default_value_t = ProfileArg::Universal)]
+        profile: ProfileArg,
+        /// Also invoke external W3C EPUBCheck CLI when installed.
+        #[arg(long)]
+        epubcheck: bool,
+    },
+
+    /// Check local dependencies (Poppler, Java/EPUBCheck) and probe configured AI providers.
+    Doctor,
+
+    /// Score EPUB or Markdown outputs against a multilingual ground-truth corpus.
+    Eval {
+        /// Corpus root directory (e.g. `corpus/v1`).
+        #[arg(long)]
+        corpus: PathBuf,
+        /// Results directory containing `<tool>/<doc_id>.(epub|md)` (or flat `<doc_id>.(epub|md)`).
+        #[arg(long)]
+        results: PathBuf,
+        /// Corpus split to evaluate (e.g. `dev`, `test`, `test-real`).
+        #[arg(long, default_value = "dev")]
+        split: String,
+        /// Optional path to write the Markdown comparison report.
+        #[arg(long)]
+        out_md: Option<PathBuf>,
+        /// Optional path to write the Pareto frontier SVG chart.
+        #[arg(long)]
+        out_svg: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum PresetArg {
+    Fast,
+    Balanced,
+    #[value(name = "max_accuracy")]
+    MaxAccuracy,
+}
+
+impl From<PresetArg> for Preset {
+    fn from(v: PresetArg) -> Self {
+        match v {
+            PresetArg::Fast => Self::Fast,
+            PresetArg::Balanced => Self::Balanced,
+            PresetArg::MaxAccuracy => Self::MaxAccuracy,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum DecisionsArg {
+    Liquid,
+    Openai,
+    #[value(name = "openai_compat")]
+    OpenAiCompat,
+    None,
+}
+
+impl From<DecisionsArg> for DecisionsProviderKind {
+    fn from(v: DecisionsArg) -> Self {
+        match v {
+            DecisionsArg::Liquid => Self::Liquid,
+            DecisionsArg::Openai => Self::OpenAi,
+            DecisionsArg::OpenAiCompat => Self::OpenAiCompat,
+            DecisionsArg::None => Self::None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ProfileArg {
+    Universal,
+    #[value(name = "kindle_friendly")]
+    KindleFriendly,
+    #[value(name = "strict_epub3")]
+    StrictEpub3,
+}
+
+impl From<ProfileArg> for ReaderProfile {
+    fn from(v: ProfileArg) -> Self {
+        match v {
+            ProfileArg::Universal => Self::Universal,
+            ProfileArg::KindleFriendly => Self::KindleFriendly,
+            ProfileArg::StrictEpub3 => Self::StrictEpub3,
+        }
+    }
+}
 
 pub async fn run() -> anyhow::Result<()> {
-    let _cli = Cli::parse();
+    let cli = Cli::parse();
+    let default_toml = Path::new("unspine.toml");
+    let toml_path = cli
+        .config
+        .as_deref()
+        .or_else(|| default_toml.exists().then_some(default_toml));
+    let mut config = AppConfig::load(toml_path)?;
+
+    match cli.command {
+        Commands::Convert {
+            input,
+            output,
+            preset,
+            decisions,
+            model,
+            base_url,
+            profile,
+            horizontalize,
+            report,
+            replay,
+        } => {
+            if let Some(p) = preset {
+                config.preset = p.into();
+            }
+            if let Some(d) = decisions {
+                config.decisions.provider = d.into();
+            }
+            if let Some(m) = model {
+                config.vision.model = m;
+            }
+            if let Some(u) = base_url {
+                config.vision.base_url = u;
+            }
+            if let Some(pr) = profile {
+                config.epub.reader_profile = pr.into();
+            }
+            if horizontalize {
+                config.epub.horizontalize_vertical = true;
+            }
+            config.validate()?;
+
+            let verify_report = convert_pdf_to_epub(&input, &output, &config, replay).await?;
+            if let Some(report_path) = report {
+                if let Some(parent) = report_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let json = serde_json::to_vec_pretty(&verify_report)?;
+                std::fs::write(&report_path, json)?;
+            }
+
+            println!("Converted {} -> {}", input.display(), output.display());
+            println!(
+                "Pages: {} | Structure proxy score: {:.1}/100 ({}) | Tier-A valid: {} | EPUBCheck: {:?} | Degraded: {} | Cost: ${:.4}",
+                verify_report.pages.len(),
+                verify_report.structure_proxy_score,
+                verify_report.ground_truth_basis,
+                verify_report.epub_tier_a_passed,
+                verify_report.epubcheck_status,
+                verify_report.degraded_pages.len(),
+                verify_report.cost_by_tier_usd.total_usd,
+            );
+            for caveat in &verify_report.caveats {
+                println!("  note: {caveat}");
+            }
+            Ok(())
+        }
+
+        Commands::Serve { host, port } => {
+            #[cfg(feature = "web")]
+            {
+                let engine = PipelineEngine::new(config)?;
+                println!("unspine Web Studio -> http://{host}:{port}");
+                crate::server::serve(engine, &host, port).await
+            }
+            #[cfg(not(feature = "web"))]
+            {
+                let _ = (host, port);
+                bail!("this binary was built without the `web` feature")
+            }
+        }
+
+        Commands::Inspect { input, json } => {
+            let (meta, pages) = inspect_pdf(&input)?;
+            if json {
+                let payload = serde_json::json!({
+                    "metadata": meta,
+                    "pages": pages.iter().map(|p| {
+                        serde_json::json!({
+                            "page_num": p.page_num,
+                            "lang": p.detected_lang,
+                            "writing_direction": p.writing_direction,
+                            "likely_two_column": p.likely_two_column,
+                            "is_blank": p.is_blank,
+                            "image_coverage_pct": p.image_coverage_pct,
+                            "image_count": p.images.len(),
+                            "vector_count": p.vectors.len(),
+                            "text_health": p.text_health,
+                        })
+                    }).collect::<Vec<_>>(),
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!(
+                    "File: {} | Pages: {} | Title: {} | Embedded fonts: {}",
+                    input.display(),
+                    meta.page_count,
+                    meta.title.as_deref().unwrap_or("(untitled)"),
+                    meta.has_embedded_fonts,
+                );
+                if !meta.outline.is_empty() {
+                    println!("Outline entries: {}", meta.outline.len());
+                }
+                for p in &pages {
+                    println!(
+                        "  p.{:>3} | lang={:<6} | dir={:?} | 2col={:<5} | chars={:<5} | img={:>4.1}% | cmap={:?} | tr3={:.2}",
+                        p.page_num,
+                        p.detected_lang.as_bcp47(),
+                        p.writing_direction,
+                        p.likely_two_column,
+                        p.text_health.char_count,
+                        p.image_coverage_pct,
+                        p.text_health.verdict,
+                        p.text_health.tr3_invisible_ratio,
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        Commands::Validate {
+            epub,
+            profile,
+            epubcheck,
+        } => {
+            let bytes = std::fs::read(&epub)
+                .with_context(|| format!("failed to read {}", epub.display()))?;
+            let target_profile: ReaderProfile = profile.into();
+            let mut report = validate_epub_bytes(&bytes, target_profile);
+            if epubcheck {
+                report.epubcheck = run_epubcheck_cli(&epub);
+            }
+
+            let errors = report
+                .issues
+                .iter()
+                .filter(|i| i.severity == IssueSeverity::Error)
+                .count();
+            let warnings = report
+                .issues
+                .iter()
+                .filter(|i| i.severity == IssueSeverity::Warning)
+                .count();
+            println!(
+                "EPUB: {} | Profile: {:?} | Valid: {} | Chapters: {} | Assets: {} | Errors: {} | Warnings: {} | EPUBCheck: {:?}",
+                epub.display(),
+                target_profile,
+                report.valid,
+                report.chapter_count,
+                report.asset_count,
+                errors,
+                warnings,
+                report.epubcheck,
+            );
+            for issue in &report.issues {
+                println!(
+                    "  [{:?}] L{} {} @ {}: {}",
+                    issue.severity, issue.layer, issue.code, issue.location, issue.message
+                );
+            }
+            let epubcheck_failed = matches!(report.epubcheck, EpubCheckStatus::Failed { .. });
+            if !report.valid || epubcheck_failed {
+                bail!("EPUB validation failed");
+            }
+            Ok(())
+        }
+
+        Commands::Doctor => run_doctor(&config).await,
+
+        Commands::Eval {
+            corpus,
+            results,
+            split,
+            out_md,
+            out_svg,
+        } => run_eval(
+            &corpus,
+            &results,
+            &split,
+            out_md.as_deref(),
+            out_svg.as_deref(),
+        ),
+    }
+}
+
+async fn run_doctor(config: &AppConfig) -> anyhow::Result<()> {
+    println!("unspine doctor");
+    let poppler = check_poppler_available();
+    println!(
+        "  Poppler pdftoppm : {} ({})",
+        if poppler.available { "OK" } else { "MISSING" },
+        poppler
+            .pdftoppm_version
+            .as_deref()
+            .unwrap_or("install poppler / poppler-utils"),
+    );
+    println!(
+        "  Poppler pdftotext: {}",
+        if poppler.pdftotext_available {
+            "OK"
+        } else {
+            "MISSING"
+        }
+    );
+    println!(
+        "  Poppler pdfinfo  : {}",
+        if poppler.pdfinfo_available {
+            "OK"
+        } else {
+            "MISSING"
+        }
+    );
+
+    let java_ok = Command::new("java").arg("-version").output().is_ok();
+    let epubcheck_jar = find_epubcheck_jar();
+    println!(
+        "  Java runtime     : {}",
+        if java_ok { "OK" } else { "MISSING (optional)" }
+    );
+    println!(
+        "  EPUBCheck JAR    : {}",
+        epubcheck_jar
+            .as_deref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "not found (optional)".into())
+    );
+
+    let safe = config.safe_view();
+    println!(
+        "  Vision config    : model={} base={} key={}",
+        safe.vision.model,
+        safe.vision.base_url,
+        if safe.vision.key_configured {
+            safe.vision.key_hint.as_deref().unwrap_or("set")
+        } else {
+            "missing"
+        }
+    );
+    if safe.vision.key_configured {
+        match OpenAiVlmClient::new(config.vision.clone()) {
+            Ok(client) => match client.probe().await {
+                Ok(msg) => println!("  Vision probe     : OK ({msg})"),
+                Err(e) => println!("  Vision probe     : FAIL ({e})"),
+            },
+            Err(e) => println!("  Vision probe     : FAIL ({e})"),
+        }
+    }
+
+    println!(
+        "  Decisions config : provider={:?} model={} boxes={} key={}",
+        safe.decisions.provider,
+        safe.decisions.model,
+        safe.decisions.supports_boxes,
+        if safe.decisions.key_configured {
+            safe.decisions.key_hint.as_deref().unwrap_or("set")
+        } else {
+            "missing"
+        }
+    );
+    let dp = build_decisions_provider(&config.decisions, None);
+    match dp.probe().await {
+        Ok(msg) => println!("  Decisions probe  : OK ({msg})"),
+        Err(e) => println!("  Decisions probe  : FAIL ({e})"),
+    }
     Ok(())
+}
+
+fn find_epubcheck_jar() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("EPUBCHECK_JAR") {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    for candidate in [
+        "bench/.tools/epubcheck/epubcheck.jar",
+        "/opt/epubcheck/epubcheck.jar",
+        "/usr/share/java/epubcheck.jar",
+    ] {
+        let pb = PathBuf::from(candidate);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    None
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct RunnerJsonlRow {
+    tool: String,
+    #[serde(default)]
+    tool_version: Option<String>,
+    #[serde(default)]
+    model_id: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
+    split: String,
+    doc_id: String,
+    #[serde(default)]
+    output_path: Option<String>,
+    #[serde(default)]
+    exit_code: i32,
+    #[serde(default)]
+    cold_ms: Option<u64>,
+    #[serde(default)]
+    warm_ms: Option<u64>,
+    #[serde(default)]
+    elapsed_ms: Option<u64>,
+    #[serde(default)]
+    tokens_in: u64,
+    #[serde(default)]
+    tokens_out: u64,
+    #[serde(default)]
+    api_usd: Option<f64>,
+}
+
+fn score_output_file(
+    gt: &unspine_eval::GroundTruthDoc,
+    path: &Path,
+) -> anyhow::Result<Option<unspine_eval::DocScore>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "epub" {
+        let bytes = std::fs::read(path)?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let mut val = validate_epub_bytes(&bytes, ReaderProfile::Universal);
+        val.epubcheck = run_epubcheck_cli(path);
+        let epub_score = epub_valid_score(&val);
+        let pred = parse_epub_to_eval_doc(path, &gt.doc_id, gt.lang)?;
+        Ok(Some(score_document(gt, &pred, epub_score)))
+    } else if ext == "md" {
+        let pred = parse_markdown_to_eval_doc(path, &gt.doc_id, gt.lang)?;
+        Ok(Some(score_document(gt, &pred, 0.0)))
+    } else {
+        Ok(None)
+    }
+}
+
+fn run_eval(
+    corpus: &Path,
+    results: &Path,
+    split_str: &str,
+    out_md: Option<&Path>,
+    out_svg: Option<&Path>,
+) -> anyhow::Result<()> {
+    if split_str == "test" {
+        verify_frozen_sha256(corpus)?;
+        println!("Verified FROZEN.sha256 integrity for split '{split_str}'.");
+    }
+
+    let split_dir = corpus.join(split_str);
+    if !split_dir.is_dir() {
+        bail!("corpus split directory not found: {}", split_dir.display());
+    }
+
+    let mut gt_docs = Vec::new();
+    for entry in std::fs::read_dir(&split_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".ground_truth.json"))
+        {
+            gt_docs.push(load_ground_truth(&path)?);
+        }
+    }
+    gt_docs.sort_by(|a, b| a.doc_id.cmp(&b.doc_id));
+    if gt_docs.is_empty() {
+        bail!(
+            "no *.ground_truth.json files found in {}",
+            split_dir.display()
+        );
+    }
+
+    let gt_map: std::collections::HashMap<String, &unspine_eval::GroundTruthDoc> =
+        gt_docs.iter().map(|g| (g.doc_id.clone(), g)).collect();
+
+    let mut ledgers = Vec::new();
+    let jsonl_path = results.join("runs.jsonl");
+    if jsonl_path.is_file() {
+        let raw = std::fs::read_to_string(&jsonl_path)?;
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let row: RunnerJsonlRow = serde_json::from_str(trimmed)
+                .with_context(|| format!("failed to parse runs.jsonl row: {trimmed}"))?;
+            if row.split != split_str {
+                continue;
+            }
+            let Some(&gt) = gt_map.get(&row.doc_id) else {
+                continue;
+            };
+            let out_path = row.output_path.as_deref().map(|rel| {
+                let p = PathBuf::from(rel);
+                if p.is_absolute() { p } else { results.join(p) }
+            });
+
+            let mut api_usd = row.api_usd.unwrap_or(0.0);
+            if api_usd == 0.0
+                && let Some(ref p) = out_path
+                && let Some(parent) = p.parent()
+            {
+                let report_json = parent.join("report.json");
+                if report_json.is_file()
+                    && let Ok(txt) = std::fs::read_to_string(&report_json)
+                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt)
+                    && let Some(cost) = val
+                        .pointer("/cost_by_tier_usd/total_usd")
+                        .and_then(|v| v.as_f64())
+                {
+                    api_usd = cost;
+                }
+            }
+
+            let score = if row.exit_code == 0 {
+                if let Some(ref p) = out_path {
+                    score_output_file(gt, p).unwrap_or(None)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let elapsed = row.elapsed_ms.unwrap_or(0);
+            ledgers.push(RunLedger {
+                tool: row.tool,
+                tool_version: row
+                    .tool_version
+                    .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string()),
+                model_id: row.model_id,
+                provider: row.provider,
+                split: split_str.to_string(),
+                doc_id: row.doc_id,
+                cold_ms: row.cold_ms.unwrap_or(elapsed),
+                warm_ms: row.warm_ms.unwrap_or(elapsed),
+                api_usd,
+                tokens: row.tokens_in + row.tokens_out,
+                exit_code: row.exit_code,
+                score,
+            });
+        }
+    } else {
+        let mut tool_dirs: Vec<(String, PathBuf)> = Vec::new();
+        for entry in std::fs::read_dir(results)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_dir() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                tool_dirs.push((name, path));
+            }
+        }
+        tool_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+        if tool_dirs.is_empty() {
+            let fallback_name = results
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("unspine")
+                .to_string();
+            tool_dirs.push((fallback_name, results.to_path_buf()));
+        }
+
+        for (tool_name, dir) in tool_dirs {
+            for gt in &gt_docs {
+                let candidates = [
+                    dir.join(format!("{}.epub", gt.doc_id)),
+                    dir.join(format!("{}.md", gt.doc_id)),
+                    dir.join(split_str).join(&gt.doc_id).join("out.epub"),
+                    dir.join(split_str).join(&gt.doc_id).join("out.md"),
+                    dir.join(split_str)
+                        .join(&gt.doc_id)
+                        .join(format!("{}.md", gt.doc_id)),
+                ];
+                let mut found = None;
+                for cand in &candidates {
+                    if let Some(sc) = score_output_file(gt, cand)? {
+                        found = Some(sc);
+                        break;
+                    }
+                }
+                let Some(sc) = found else {
+                    continue;
+                };
+                ledgers.push(RunLedger {
+                    tool: tool_name.clone(),
+                    tool_version: env!("CARGO_PKG_VERSION").to_string(),
+                    model_id: None,
+                    provider: Some("local".to_string()),
+                    split: split_str.to_string(),
+                    doc_id: gt.doc_id.clone(),
+                    cold_ms: 0,
+                    warm_ms: 0,
+                    api_usd: 0.0,
+                    tokens: 0,
+                    exit_code: 0,
+                    score: Some(sc),
+                });
+            }
+        }
+    }
+
+    if ledgers.is_empty() {
+        bail!(
+            "no matching <doc_id>.epub or <doc_id>.md results found in {} for split '{split_str}'",
+            results.display()
+        );
+    }
+
+    let md = generate_markdown_report(&ledgers);
+    if let Some(md_out) = out_md {
+        if let Some(parent) = md_out.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(md_out, &md)?;
+        println!("Wrote Markdown report -> {}", md_out.display());
+    } else {
+        println!("{md}");
+    }
+
+    if let Some(svg_out) = out_svg {
+        if let Some(parent) = svg_out.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let svg = generate_pareto_svg(&ledgers);
+        std::fs::write(svg_out, svg)?;
+        println!("Wrote Pareto SVG -> {}", svg_out.display());
+    }
+
+    Ok(())
+}
+
+fn epub_valid_score(report: &unspine_epub::validate::ValidationReport) -> f64 {
+    let errors = report
+        .issues
+        .iter()
+        .filter(|i| i.severity == IssueSeverity::Error)
+        .count();
+    let warnings = report
+        .issues
+        .iter()
+        .filter(|i| i.severity == IssueSeverity::Warning)
+        .count();
+    if errors == 0 && report.valid {
+        (1.0 - 0.02 * (warnings.min(10) as f64)).max(0.80)
+    } else if errors <= 5 {
+        0.50
+    } else {
+        0.20
+    }
 }

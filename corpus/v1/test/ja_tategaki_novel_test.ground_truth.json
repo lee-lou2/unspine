@@ -1,0 +1,75 @@
+{
+  "doc_id": "ja_tategaki_novel_test",
+  "lang": "ja",
+  "split": "test",
+  "pages": 1,
+  "has_tables": false,
+  "has_figures": false,
+  "noise_items": [
+    {
+      "kind": "footer",
+      "regex": "縦書き試験 ·\\s*\\d+\\s*/\\s*\\d+",
+      "count": 1
+    }
+  ],
+  "blocks": [
+    {
+      "id": "b1",
+      "kind": "heading",
+      "level": 1,
+      "text": "冬の港町",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b2",
+      "kind": "paragraph",
+      "text": "朝霧が晴れると、石畳の坂道から潮の香りが漂ってきた。時計は午前12時を指していた。",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b3",
+      "kind": "paragraph",
+      "text": "「本当に船は出るのか？」と彼は呟いた。波止場の灯台は静かに光り、遠い沖合には白い帆が一つだけ揺れていた!!",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b4",
+      "kind": "paragraph",
+      "text": "長い冬のあいだ、町の人々は手紙の束を大切にしまい込んで春を待った。海風がページをめくるたび、古い記憶が少しずつよみがえる。",
+      "page": 1,
+      "col": 0
+    }
+  ],
+  "reading_order": [
+    "b1",
+    "b2",
+    "b3",
+    "b4"
+  ],
+  "critical_tokens": [
+    "12"
+  ],
+  "tables": [],
+  "figures": [],
+  "footnotes": [],
+  "ruby_pairs": [
+    {
+      "base": "朝霧",
+      "rt": "あさぎり"
+    },
+    {
+      "base": "灯台",
+      "rt": "とうだい"
+    }
+  ],
+  "assertions": [
+    {
+      "kind": "col_before",
+      "a": "b1",
+      "b": "b4"
+    }
+  ]
+}

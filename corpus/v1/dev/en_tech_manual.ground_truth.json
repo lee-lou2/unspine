@@ -1,0 +1,107 @@
+{
+  "doc_id": "en_tech_manual",
+  "lang": "en",
+  "split": "dev",
+  "pages": 1,
+  "has_tables": true,
+  "has_figures": false,
+  "noise_items": [
+    {
+      "kind": "header",
+      "text": "Converter CLI Manual",
+      "count": 1
+    },
+    {
+      "kind": "footer",
+      "regex": "Rev 2026-12 ·\\s*\\d+\\s*/\\s*\\d+",
+      "count": 1
+    }
+  ],
+  "blocks": [
+    {
+      "id": "b1",
+      "kind": "heading",
+      "level": 1,
+      "text": "CLI Reference Manual",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b2",
+      "kind": "paragraph",
+      "text": "This manual documents the architectural design and configuration contract for the converter CLI. Official docs live at https://example.org/docs/cli and support requests go to help@example.org.",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b3",
+      "kind": "heading",
+      "level": 2,
+      "text": "1. Quickstart Example",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b4",
+      "kind": "paragraph",
+      "text": "Run the pipeline with --dry-run first to inspect font encoding health, column counts, and estimated spend before sending any pages to an external endpoint.",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "c1",
+      "kind": "code_block",
+      "text": "fn normalize_page(raw: &str) -> String {\n    if raw.is_empty() {\n        return String::new();\n    }\n    raw.trim().to_string()\n}",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b5",
+      "kind": "callout",
+      "text": "Warning: Never commit API keys or internal proxy endpoints inside public configuration files. Use environment variables for secrets.",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b6",
+      "kind": "heading",
+      "level": 2,
+      "text": "2. Configuration Flags",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b7",
+      "kind": "paragraph",
+      "text": "The table below lists the primary runtime switches accepted by the convert subcommand.",
+      "page": 1,
+      "col": 0
+    }
+  ],
+  "reading_order": [
+    "b1",
+    "b2",
+    "b3",
+    "b4",
+    "c1",
+    "b5",
+    "b6",
+    "b7"
+  ],
+  "critical_tokens": [
+    "https://example.org/docs/cli",
+    "help@example.org",
+    "5.00"
+  ],
+  "tables": [
+    {
+      "id": "t1",
+      "html": "<table><thead><tr><th>Flag</th><th>Default</th><th>Description</th></tr></thead><tbody><tr><td>--preset</td><td>balanced</td><td>Select quality/cost preset</td></tr><tr><td>--max-cost</td><td>5.00</td><td>Abort cleanly above USD cap</td></tr><tr><td>--dry-run</td><td>false</td><td>Inspect PDF with zero API calls</td></tr></tbody></table>",
+      "cross_page": false
+    }
+  ],
+  "figures": [],
+  "footnotes": [],
+  "ruby_pairs": [],
+  "assertions": []
+}

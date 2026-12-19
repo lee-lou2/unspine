@@ -1,1 +1,762 @@
-//! Axum 0.8 visual Web Studio server & embedded assets.
+//! Axum 0.8 visual Web Studio server & embedded static assets.
+
+mod handlers;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, Request};
+use axum::http::header::{
+    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
+};
+use axum::http::{HeaderValue, StatusCode, Uri};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use rust_embed::RustEmbed;
+use tower_http::cors::{Any, CorsLayer};
+use tower_http::trace::TraceLayer;
+
+use crate::engine_api::EngineHandle;
+
+const MAX_UPLOAD_BYTES: usize = 250 * 1024 * 1024;
+
+#[derive(RustEmbed)]
+#[folder = "web/"]
+struct WebAssets;
+
+pub fn build_router(engine: Arc<dyn EngineHandle>) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods(Any)
+        .allow_headers(Any);
+
+    Router::new()
+        .route("/api/health", get(handlers::health))
+        .route("/api/events", get(handlers::stream_all_events))
+        .route("/api/samples", get(handlers::list_samples))
+        .route("/api/jobs/sample", post(handlers::submit_sample))
+        .route(
+            "/api/jobs",
+            get(handlers::list_jobs).post(handlers::submit_jobs),
+        )
+        .route("/api/jobs/{id}", get(handlers::get_job))
+        .route("/api/jobs/{id}/events", get(handlers::stream_job_events))
+        .route("/api/jobs/{id}/pause", post(handlers::pause_job))
+        .route("/api/jobs/{id}/resume", post(handlers::resume_job))
+        .route("/api/jobs/{id}/cancel", post(handlers::cancel_job))
+        .route("/api/jobs/{id}/reviews", get(handlers::list_reviews))
+        .route(
+            "/api/jobs/{id}/reviews/{review_id}/resolve",
+            post(handlers::resolve_review),
+        )
+        .route(
+            "/api/config",
+            get(handlers::get_config).put(handlers::update_config),
+        )
+        .route("/api/config/test", post(handlers::test_config))
+        .route(
+            "/api/jobs/{id}/pages/{page_num}/image",
+            get(handlers::get_page_image),
+        )
+        .route(
+            "/api/jobs/{id}/pages/{page_num}/crop",
+            get(handlers::get_page_crop),
+        )
+        .route("/api/jobs/{id}/assets/{asset_id}", get(handlers::get_asset))
+        .route("/api/jobs/{id}/chapters", get(handlers::list_chapters))
+        .route(
+            "/api/jobs/{id}/chapters/{chapter_id}/html",
+            get(handlers::get_chapter_html),
+        )
+        .route("/api/jobs/{id}/epub/css", get(handlers::get_epub_css))
+        .route("/api/jobs/{id}/epub", get(handlers::download_epub))
+        .route("/api/jobs/{id}/report", get(handlers::get_report))
+        .route(
+            "/api/batches/{batch_id}/download",
+            get(handlers::download_batch_zip),
+        )
+        .fallback(serve_static)
+        .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
+        .layer(cors)
+        .layer(TraceLayer::new_for_http())
+        .layer(middleware::from_fn(apply_security_headers))
+        .with_state(engine)
+}
+
+pub async fn serve(engine: Arc<dyn EngineHandle>, host: &str, port: u16) -> anyhow::Result<()> {
+    let addr: SocketAddr = format!("{host}:{port}").parse()?;
+    if !addr.ip().is_loopback() {
+        tracing::warn!(
+            %addr,
+            "binding Web Studio to a non-loopback address; ensure access is restricted"
+        );
+    }
+
+    let app = build_router(engine);
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!("unspine Web Studio listening on http://{addr}");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+    tracing::info!("shutdown signal received, stopping Web Studio");
+}
+
+async fn apply_security_headers(req: Request<Body>, next: Next) -> Response {
+    let is_chapter_html = req.uri().path().ends_with("/html");
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers
+        .entry(X_CONTENT_TYPE_OPTIONS)
+        .or_insert(HeaderValue::from_static("nosniff"));
+    headers
+        .entry(REFERRER_POLICY)
+        .or_insert(HeaderValue::from_static("no-referrer"));
+    if !is_chapter_html && !headers.contains_key(CONTENT_SECURITY_POLICY) {
+        headers.insert(
+            CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(
+                "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-src 'self' data: blob:; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'self'",
+            ),
+        );
+    }
+    resp
+}
+
+async fn serve_static(uri: Uri) -> Response {
+    let raw_path = uri.path();
+    if raw_path.starts_with("/api/") || raw_path == "/api" {
+        return (
+            StatusCode::NOT_FOUND,
+            [(CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+            "{\"error\":{\"code\":\"not_found\",\"message\":\"API endpoint not found\"}}",
+        )
+            .into_response();
+    }
+
+    let trimmed = raw_path.trim_start_matches('/');
+    if trimmed.contains("..") || trimmed.contains('\\') {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+
+    let requested = if trimmed.is_empty() {
+        "index.html"
+    } else {
+        trimmed
+    };
+
+    if let Some(file) = WebAssets::get(requested) {
+        return asset_response(requested, file.data.into_owned());
+    }
+
+    // SPA navigation fallback only for extension-less routes.
+    if !requested.contains('.')
+        && let Some(index) = WebAssets::get("index.html")
+    {
+        return asset_response("index.html", index.data.into_owned());
+    }
+
+    StatusCode::NOT_FOUND.into_response()
+}
+
+fn asset_response(path: &str, bytes: Vec<u8>) -> Response {
+    let mime = mime_guess::from_path(path).first_or_octet_stream();
+    let cache = if path == "index.html" {
+        "no-cache"
+    } else {
+        "public, max-age=300"
+    };
+    let mut resp = (StatusCode::OK, bytes).into_response();
+    if let Ok(val) = HeaderValue::from_str(mime.as_ref()) {
+        resp.headers_mut().insert(CONTENT_TYPE, val);
+    }
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static(cache));
+    resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::{RwLock, broadcast};
+    use unspine_core::{
+        AppConfig, AppError, BatchSnapshot, DecisionsProviderKind, EpubCheckStatus, HitlMode,
+        JobEvent, JobEventKind, JobSnapshot, JobStatus, NormBox, PageRoute, Preset, ReaderProfile,
+        ReviewAction, ReviewActionKind, ReviewItem, ReviewKind, ReviewPhase, ReviewSeverity,
+        ReviewStatus, SafeConfigView, TierCostBreakdown, VerifyReport,
+    };
+
+    use crate::engine_api::{
+        ChapterSummary, ConfigPatch, ConnectionTestResult, ResolveReviewOutcome, SampleInfo,
+        UploadedPdf,
+    };
+
+    struct MockEngine {
+        cfg: RwLock<AppConfig>,
+        job_tx: broadcast::Sender<JobEvent>,
+        review_mode: RwLock<MockReviewBehavior>,
+    }
+
+    #[derive(Clone, Copy)]
+    enum MockReviewBehavior {
+        Ok,
+        Stale,
+        CriticalAuto,
+    }
+
+    impl MockEngine {
+        fn new(secret_vision: &str, secret_decisions: &str) -> Self {
+            let mut cfg = AppConfig::default();
+            cfg.vision.api_key = Some(secret_vision.to_string());
+            cfg.decisions.api_key = Some(secret_decisions.to_string());
+            let (job_tx, _) = broadcast::channel(32);
+            Self {
+                cfg: RwLock::new(cfg),
+                job_tx,
+                review_mode: RwLock::new(MockReviewBehavior::Ok),
+            }
+        }
+
+        fn sample_job(id: &str) -> JobSnapshot {
+            JobSnapshot {
+                job_id: id.into(),
+                batch_id: Some("batch-1".into()),
+                filename: "sample.pdf".into(),
+                status: JobStatus::Running,
+                total_pages: 4,
+                completed_pages: 1,
+                current_page: 2,
+                pending_reviews: 0,
+                structure_proxy_score: Some(0.95),
+                cost_usd: 0.0042,
+                epub_ready: false,
+                error: None,
+                created_at_ms: 1000,
+                updated_at_ms: 2000,
+            }
+        }
+
+        fn sample_review(job_id: &str, review_id: &str) -> ReviewItem {
+            ReviewItem {
+                review_id: review_id.into(),
+                job_id: job_id.into(),
+                phase: ReviewPhase::Page,
+                page_num: 2,
+                affected_pages: vec![2],
+                region_id: Some("reg-1".into()),
+                expected_revision: 1,
+                kind: ReviewKind::FigureCrop,
+                severity: ReviewSeverity::Warn,
+                auto_rule_key: "figure_crop:margin".into(),
+                confidence: Some(0.58),
+                reason_short: "Axis label may be clipped".into(),
+                bbox: Some(NormBox::from([0.1, 0.5, 0.1, 0.9])),
+                context_bbox: Some(NormBox::from([0.05, 0.55, 0.05, 0.95])),
+                proposed_text: None,
+                diff_before: None,
+                diff_after: None,
+                recommended_action: ReviewActionKind::CropOverride,
+                allowed_actions: vec![
+                    ReviewActionKind::Approve,
+                    ReviewActionKind::CropOverride,
+                    ReviewActionKind::SkipRegion,
+                ],
+                tier_evidence: vec![],
+                status: ReviewStatus::Pending,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl EngineHandle for MockEngine {
+        async fn submit_files(
+            &self,
+            files: Vec<UploadedPdf>,
+            _dry_run: bool,
+        ) -> Result<BatchSnapshot, AppError> {
+            let jobs = files
+                .into_iter()
+                .enumerate()
+                .map(|(i, f)| JobSnapshot {
+                    job_id: format!("job-{i}"),
+                    filename: f.filename,
+                    ..Self::sample_job(&format!("job-{i}"))
+                })
+                .collect();
+            Ok(BatchSnapshot {
+                batch_id: "batch-test".into(),
+                jobs,
+            })
+        }
+
+        async fn list_samples(&self) -> Vec<SampleInfo> {
+            vec![SampleInfo {
+                id: "ko-essay".into(),
+                title: "Korean Essay".into(),
+                language: "ko".into(),
+                description: "Editorial test".into(),
+                pages: 3,
+            }]
+        }
+
+        async fn submit_sample(
+            &self,
+            sample_id: &str,
+            _mode: &str,
+        ) -> Result<JobSnapshot, AppError> {
+            Ok(Self::sample_job(sample_id))
+        }
+
+        async fn list_jobs(&self) -> Vec<JobSnapshot> {
+            vec![Self::sample_job("job-1")]
+        }
+
+        async fn get_job(&self, job_id: &str) -> Result<JobSnapshot, AppError> {
+            if job_id == "missing" {
+                Err(AppError::Other("job not found".into()))
+            } else {
+                Ok(Self::sample_job(job_id))
+            }
+        }
+
+        async fn get_job_history(
+            &self,
+            job_id: &str,
+            after_seq: u64,
+        ) -> Result<Vec<JobEvent>, AppError> {
+            let ev = JobEvent {
+                seq: 1,
+                ts_ms: 1234,
+                job_id: job_id.into(),
+                page_num: Some(1),
+                revision: 1,
+                kind: JobEventKind::PageRouted {
+                    page_num: 1,
+                    route: PageRoute::NativeFastPath,
+                    reason: "clean text".into(),
+                },
+            };
+            Ok(if ev.seq > after_seq { vec![ev] } else { vec![] })
+        }
+
+        fn subscribe_job_events(&self, _job_id: &str) -> Option<broadcast::Receiver<JobEvent>> {
+            Some(self.job_tx.subscribe())
+        }
+
+        fn subscribe_all_events(&self) -> broadcast::Receiver<JobEvent> {
+            self.job_tx.subscribe()
+        }
+
+        async fn pause_job(&self, job_id: &str) -> Result<JobSnapshot, AppError> {
+            let mut j = Self::sample_job(job_id);
+            j.status = JobStatus::Paused;
+            Ok(j)
+        }
+
+        async fn resume_job(&self, job_id: &str) -> Result<JobSnapshot, AppError> {
+            Ok(Self::sample_job(job_id))
+        }
+
+        async fn cancel_job(&self, job_id: &str) -> Result<JobSnapshot, AppError> {
+            let mut j = Self::sample_job(job_id);
+            j.status = JobStatus::Cancelled;
+            Ok(j)
+        }
+
+        async fn list_reviews(
+            &self,
+            job_id: &str,
+            _status_filter: Option<&str>,
+        ) -> Result<Vec<ReviewItem>, AppError> {
+            Ok(vec![Self::sample_review(job_id, "rev-1")])
+        }
+
+        async fn resolve_review(
+            &self,
+            job_id: &str,
+            review_id: &str,
+            _action: ReviewAction,
+        ) -> Result<ResolveReviewOutcome, AppError> {
+            match *self.review_mode.read().await {
+                MockReviewBehavior::Stale => Err(AppError::StaleRevision {
+                    expected: 1,
+                    actual: 3,
+                }),
+                MockReviewBehavior::CriticalAuto => Err(AppError::CriticalCannotAutoApprove {
+                    review_id: review_id.into(),
+                }),
+                MockReviewBehavior::Ok => Ok(ResolveReviewOutcome {
+                    review: Self::sample_review(job_id, review_id),
+                    auto_resolved_ids: vec![],
+                    updated_chapter_id: Some("ch-1".into()),
+                }),
+            }
+        }
+
+        async fn get_config(&self) -> SafeConfigView {
+            self.cfg.read().await.safe_view()
+        }
+
+        async fn update_config(&self, patch: ConfigPatch) -> Result<SafeConfigView, AppError> {
+            let mut cfg = self.cfg.write().await;
+            if let Some(p) = patch.preset {
+                cfg.preset = p;
+            }
+            if let Some(h) = patch.hitl_mode {
+                cfg.hitl_mode = h;
+            }
+            if let Some(k) = patch.vision_api_key
+                && !k.trim().is_empty()
+            {
+                cfg.vision.api_key = Some(k);
+            }
+            if let Some(d) = patch.decisions_provider {
+                cfg.decisions.provider = d;
+            }
+            if let Some(r) = patch.reader_profile {
+                cfg.epub.reader_profile = r;
+            }
+            Ok(cfg.safe_view())
+        }
+
+        async fn test_config(&self) -> ConnectionTestResult {
+            ConnectionTestResult {
+                vision_ok: true,
+                vision_detail: "ok".into(),
+                vision_ms: 42,
+                decisions_ok: true,
+                decisions_detail: "ok".into(),
+                decisions_ms: 19,
+                decisions_supports_boxes: true,
+            }
+        }
+
+        async fn get_raw_config(&self) -> AppConfig {
+            self.cfg.read().await.clone()
+        }
+
+        async fn get_page_image(
+            &self,
+            _job_id: &str,
+            _page_num: u32,
+            _hd: bool,
+        ) -> Result<(Vec<u8>, &'static str), AppError> {
+            Ok((vec![1, 2, 3], "image/png"))
+        }
+
+        async fn get_page_crop(
+            &self,
+            _job_id: &str,
+            _page_num: u32,
+            _bbox: NormBox,
+            _halo_px: u32,
+        ) -> Result<(Vec<u8>, &'static str), AppError> {
+            Ok((vec![4, 5, 6], "image/png"))
+        }
+
+        async fn get_asset(
+            &self,
+            _job_id: &str,
+            _asset_id: &str,
+        ) -> Result<(Vec<u8>, String), AppError> {
+            Ok((vec![7, 8, 9], "image/png".into()))
+        }
+
+        async fn list_chapters(&self, _job_id: &str) -> Result<Vec<ChapterSummary>, AppError> {
+            Ok(vec![ChapterSummary {
+                id: "ch-1".into(),
+                title: "Chapter 1".into(),
+                start_page: 1,
+                end_page: 4,
+                writing_direction: "ltr_horizontal".into(),
+            }])
+        }
+
+        async fn render_chapter_html(
+            &self,
+            _job_id: &str,
+            _chapter_id: &str,
+        ) -> Result<String, AppError> {
+            Ok("<p>Hello unspine</p>".into())
+        }
+
+        async fn get_epub_css(&self, _job_id: &str) -> Result<String, AppError> {
+            Ok("body { line-height: 1.7; }".into())
+        }
+
+        async fn get_epub_bytes(&self, _job_id: &str) -> Result<(String, Vec<u8>), AppError> {
+            Ok(("sample.epub".into(), b"PK\x03\x04test".to_vec()))
+        }
+
+        async fn get_batch_zip(&self, _batch_id: &str) -> Result<Vec<u8>, AppError> {
+            Ok(b"PK\x03\x04zip".to_vec())
+        }
+
+        async fn get_verify_report(&self, job_id: &str) -> Result<VerifyReport, AppError> {
+            Ok(VerifyReport {
+                schema_version: 1,
+                job_id: job_id.into(),
+                is_proxy_score: true,
+                structure_proxy_score: 0.95,
+                ground_truth_basis: "native_match".into(),
+                pages: vec![],
+                slot_ledger_ok: true,
+                orphan_placeholders: 0,
+                orphan_assets: 0,
+                epub_tier_a_passed: true,
+                epubcheck_status: EpubCheckStatus::SkippedNotInstalled,
+                degraded_pages: vec![],
+                cost_by_tier_usd: TierCostBreakdown::default(),
+                caveats: vec![],
+            })
+        }
+    }
+
+    async fn spawn_test_server(
+        engine: Arc<MockEngine>,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let router = build_router(engine);
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (addr, handle)
+    }
+
+    async fn raw_request(addr: SocketAddr, req: &str) -> String {
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        stream.write_all(req.as_bytes()).await.expect("write");
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.expect("read");
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    async fn raw_request_bytes(addr: SocketAddr, req: &[u8]) -> String {
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        stream.write_all(req).await.expect("write");
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.expect("read");
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[tokio::test]
+    async fn health_config_and_static_assets_work_without_leaking_keys() {
+        let vision_secret = "SUPER_SECRET_VISION_TOKEN_9911";
+        let decisions_secret = "SUPER_SECRET_DECISIONS_TOKEN_8822";
+        let engine = Arc::new(MockEngine::new(vision_secret, decisions_secret));
+        let (addr, handle) = spawn_test_server(engine).await;
+
+        let health = raw_request(
+            addr,
+            "GET /api/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(health.starts_with("HTTP/1.1 200 OK"), "{health}");
+        assert!(health.contains("\"service\":\"unspine\""));
+
+        let cfg = raw_request(
+            addr,
+            "GET /api/config HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(cfg.starts_with("HTTP/1.1 200 OK"), "{cfg}");
+        assert!(cfg.contains("\"key_configured\":true"));
+        assert!(cfg.contains("…9911"));
+        assert!(cfg.contains("…8822"));
+        assert!(!cfg.contains(vision_secret));
+        assert!(!cfg.contains(decisions_secret));
+
+        let index = raw_request(
+            addr,
+            "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(index.starts_with("HTTP/1.1 200 OK"), "{index}");
+        assert!(index.contains("text/html"));
+        assert!(
+            index
+                .to_ascii_lowercase()
+                .contains("x-content-type-options: nosniff")
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn upload_validates_pdf_magic_and_review_conflicts_return_409() {
+        let engine = Arc::new(MockEngine::new("vkey-1234", "dkey-5678"));
+        let (addr, handle) = spawn_test_server(Arc::clone(&engine)).await;
+
+        let boundary = "----unspineBoundary";
+        let bad_body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"files[]\"; filename=\"fake.pdf\"\r\nContent-Type: application/pdf\r\n\r\nNOT_A_PDF\r\n--{boundary}--\r\n"
+        );
+        let bad_req = format!(
+            "POST /api/jobs HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_body}",
+            bad_body.len()
+        );
+        let bad_resp = raw_request_bytes(addr, bad_req.as_bytes()).await;
+        assert!(
+            bad_resp.starts_with("HTTP/1.1 400 Bad Request"),
+            "{bad_resp}"
+        );
+        assert!(bad_resp.contains("invalid_pdf"));
+
+        let good_body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"files[]\"; filename=\"ok.pdf\"\r\nContent-Type: application/pdf\r\n\r\n%PDF-1.7\n%%EOF\r\n--{boundary}--\r\n"
+        );
+        let good_req = format!(
+            "POST /api/jobs HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{good_body}",
+            good_body.len()
+        );
+        let good_resp = raw_request_bytes(addr, good_req.as_bytes()).await;
+        assert!(good_resp.starts_with("HTTP/1.1 201 Created"), "{good_resp}");
+        assert!(good_resp.contains("batch-test"));
+
+        *engine.review_mode.write().await = MockReviewBehavior::Stale;
+        let resolve_body = r#"{"action":"approve"}"#;
+        let resolve_req = format!(
+            "POST /api/jobs/job-1/reviews/rev-1/resolve HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resolve_body}",
+            resolve_body.len()
+        );
+        let stale_resp = raw_request(addr, &resolve_req).await;
+        assert!(
+            stale_resp.starts_with("HTTP/1.1 409 Conflict"),
+            "{stale_resp}"
+        );
+        assert!(stale_resp.contains("stale_revision"));
+
+        *engine.review_mode.write().await = MockReviewBehavior::CriticalAuto;
+        let crit_body = r#"{"action":"auto_approve_rest","auto_rule_key":"tier0:drop"}"#;
+        let crit_req = format!(
+            "POST /api/jobs/job-1/reviews/rev-1/resolve HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{crit_body}",
+            crit_body.len()
+        );
+        let crit_resp = raw_request(addr, &crit_req).await;
+        assert!(
+            crit_resp.starts_with("HTTP/1.1 409 Conflict"),
+            "{crit_resp}"
+        );
+        assert!(crit_resp.contains("critical_cannot_auto_approve"));
+
+        // Chapter HTML enforces strict script-blocking CSP.
+        let ch_resp = raw_request(
+            addr,
+            "GET /api/jobs/job-1/chapters/ch-1/html HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(ch_resp.starts_with("HTTP/1.1 200 OK"), "{ch_resp}");
+        assert!(ch_resp.to_ascii_lowercase().contains("default-src 'none'"));
+
+        // Invalid crop box rejected cleanly with 400.
+        let bad_crop = raw_request(
+            addr,
+            "GET /api/jobs/job-1/pages/1/crop?top=0.8&bottom=0.2&left=0.1&right=0.9 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            bad_crop.starts_with("HTTP/1.1 400 Bad Request"),
+            "{bad_crop}"
+        );
+
+        // Config patch updates cleanly without exposing api_key.
+        let patch = serde_json::to_string(&ConfigPatch {
+            preset: Some(Preset::MaxAccuracy),
+            hitl_mode: Some(HitlMode::AlwaysReviewComplex),
+            max_cost_usd: None,
+            vision_base_url: None,
+            vision_model: None,
+            vision_api_key: Some("NEW_SECRET_7777".into()),
+            vision_reasoning_effort: None,
+            vision_max_tokens: None,
+            vision_concurrency: None,
+            decisions_provider: Some(DecisionsProviderKind::OpenAi),
+            decisions_base_url: None,
+            decisions_model: None,
+            decisions_api_key: None,
+            reader_profile: Some(ReaderProfile::KindleFriendly),
+            horizontalize_vertical: None,
+        })
+        .expect("serialize patch");
+        let put_req = format!(
+            "PUT /api/config HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{patch}",
+            patch.len()
+        );
+        let put_resp = raw_request(addr, &put_req).await;
+        assert!(put_resp.starts_with("HTTP/1.1 200 OK"), "{put_resp}");
+        assert!(!put_resp.contains("NEW_SECRET_7777"));
+        assert!(put_resp.contains("…7777"));
+        assert!(put_resp.contains("max_accuracy"));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn sse_replays_history_and_streams_events() {
+        let engine = Arc::new(MockEngine::new("vkey-1234", "dkey-5678"));
+        let tx = engine.job_tx.clone();
+        let (addr, handle) = spawn_test_server(engine).await;
+
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        stream
+            .write_all(
+                b"GET /api/jobs/job-1/events HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n",
+            )
+            .await
+            .expect("write");
+
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        let _ = tx.send(JobEvent {
+            seq: 2,
+            ts_ms: 2345,
+            job_id: "job-1".into(),
+            page_num: Some(1),
+            revision: 1,
+            kind: JobEventKind::PageCompleted {
+                page_num: 1,
+                completed_pages: 1,
+                total_pages: 4,
+                elapsed_ms: 120,
+            },
+        });
+
+        let mut acc = Vec::new();
+        let mut chunk = [0u8; 2048];
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(300),
+                stream.read(&mut chunk),
+            )
+            .await
+            {
+                Ok(Ok(n)) if n > 0 => {
+                    acc.extend_from_slice(&chunk[..n]);
+                    let s = String::from_utf8_lossy(&acc);
+                    if s.contains("event: page_routed") && s.contains("event: page_completed") {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        let body = String::from_utf8_lossy(&acc);
+        assert!(body.contains("text/event-stream"), "{body}");
+        assert!(body.contains("event: page_routed"), "{body}");
+        assert!(body.contains("event: page_completed"), "{body}");
+        assert!(body.contains("id: 2"), "{body}");
+
+        handle.abort();
+    }
+}

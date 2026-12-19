@@ -1,0 +1,87 @@
+{
+  "doc_id": "en_scanned_multi_col_test",
+  "lang": "en",
+  "split": "test",
+  "pages": 1,
+  "has_tables": false,
+  "has_figures": false,
+  "noise_items": [
+    {
+      "kind": "header",
+      "text": "Scanned Archive Benchmark",
+      "count": 1
+    }
+  ],
+  "blocks": [
+    {
+      "id": "b1",
+      "kind": "heading",
+      "level": 1,
+      "text": "Archival Scan Recovery Study",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b2",
+      "kind": "paragraph",
+      "text": "This document is intentionally rasterized at 180 DPI and rotated by 1.6 degrees to verify zero-native-text OCR and multi-column reading order recovery.",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b3",
+      "kind": "heading",
+      "level": 2,
+      "text": "1. Left Column Findings",
+      "page": 1,
+      "col": 1
+    },
+    {
+      "id": "b4",
+      "kind": "paragraph",
+      "text": "Legacy archives frequently contain tilted scans with subtle paper tint and background grain. Extractors relying solely on embedded PDF text streams emit zero characters on this fixture.",
+      "page": 1,
+      "col": 1
+    },
+    {
+      "id": "b5",
+      "kind": "heading",
+      "level": 2,
+      "text": "2. Right Column Summary",
+      "page": 1,
+      "col": 2
+    },
+    {
+      "id": "b6",
+      "kind": "paragraph",
+      "text": "Recovered precision reached 93.8% across 240 sampled blocks in the 2026 evaluation cycle. Preserving reading order between Column 1 and Column 2 remains the primary challenge.",
+      "page": 1,
+      "col": 2
+    }
+  ],
+  "reading_order": [
+    "b1",
+    "b2",
+    "b3",
+    "b4",
+    "b5",
+    "b6"
+  ],
+  "critical_tokens": [
+    "180",
+    "93.8%",
+    "240",
+    "2026"
+  ],
+  "tables": [],
+  "figures": [],
+  "footnotes": [],
+  "ruby_pairs": [],
+  "assertions": [
+    {
+      "kind": "col_before",
+      "a": "b4",
+      "b": "b6"
+    }
+  ]
+}

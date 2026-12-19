@@ -1,0 +1,105 @@
+{
+  "doc_id": "ja_ruby_article",
+  "lang": "ja",
+  "split": "dev",
+  "pages": 1,
+  "has_tables": false,
+  "has_figures": false,
+  "noise_items": [
+    {
+      "kind": "header",
+      "text": "電子組版研究ノート",
+      "count": 1
+    },
+    {
+      "kind": "footer",
+      "regex": "第1号 ·\\s*\\d+\\s*/\\s*\\d+",
+      "count": 1
+    }
+  ],
+  "blocks": [
+    {
+      "id": "b1",
+      "kind": "heading",
+      "level": 1,
+      "text": "電子書籍の組版と文字認識",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b2",
+      "kind": "paragraph",
+      "text": "東京の研究室では、日本語の文書を美しく電子化する試みが続いている。特に振仮名と本文を正確に分離することが重要である。",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b3",
+      "kind": "heading",
+      "level": 2,
+      "text": "1. 改行と空白の処理",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b4",
+      "kind": "paragraph",
+      "text": "英語とは異なり、漢字やかなの間には折り返しによる空白を挿入してはならない。句読点の前後に余分な空白が混入すると、可読性が著しく低下する。",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b5",
+      "kind": "heading",
+      "level": 2,
+      "text": "2. 混在文字の評価",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b6",
+      "kind": "paragraph",
+      "text": "2026年の検証では、UTF-8および正規化の適用により、文字誤り率を3.2%以下へ抑えることを目標としている。",
+      "page": 1,
+      "col": 0
+    }
+  ],
+  "reading_order": [
+    "b1",
+    "b2",
+    "b3",
+    "b4",
+    "b5",
+    "b6"
+  ],
+  "critical_tokens": [
+    "2026",
+    "3.2%"
+  ],
+  "tables": [],
+  "figures": [],
+  "footnotes": [],
+  "ruby_pairs": [
+    {
+      "base": "東京",
+      "rt": "とうきょう"
+    },
+    {
+      "base": "日本語",
+      "rt": "にほんご"
+    },
+    {
+      "base": "文書",
+      "rt": "ぶんしょ"
+    },
+    {
+      "base": "振仮名",
+      "rt": "ふりがな"
+    },
+    {
+      "base": "正規化",
+      "rt": "せいきか"
+    }
+  ],
+  "assertions": []
+}

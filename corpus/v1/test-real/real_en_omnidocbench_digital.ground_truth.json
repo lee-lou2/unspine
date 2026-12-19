@@ -1,0 +1,91 @@
+{
+  "doc_id": "real_en_omnidocbench_digital",
+  "lang": "en",
+  "split": "test-real",
+  "pages": 1,
+  "has_tables": false,
+  "has_figures": false,
+  "noise_items": [
+    {
+      "kind": "watermark",
+      "text": "arXiv:2603.04205v2",
+      "count": 1
+    }
+  ],
+  "blocks": [
+    {
+      "id": "b1",
+      "kind": "heading",
+      "level": 1,
+      "text": "Real5-OmniDocBench: A Full-Scale Physical Reconstruction Benchmark for Robust Document Parsing in the Wild",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b2",
+      "kind": "paragraph",
+      "text": "Cheng Cui, Changda Zhou, Ziyue Gao, Xueqing Wang, Tingquan Gao, Jing Tang, Yi Liu / PaddlePaddle Team, Baidu Inc.; The Hong Kong University of Science and Technology (Guangzhou) / paddleocr@baidu.com",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b3",
+      "kind": "heading",
+      "level": 2,
+      "text": "Abstract",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b4",
+      "kind": "paragraph",
+      "text": "While Vision-Language Models (VLMs) achieve near-perfect scores on digital document benchmarks like OmniDocBench, their performance in the unpredictable physical world remains largely unknown due to the lack of controlled yet realistic evaluations. We introduce Real5-OmniDocBench, the first benchmark that performs a full-scale, one-to-one physical reconstruction of the entire OmniDocBench v1.5 (1,355 images) across five critical real-world scenarios: Scanning, Warping, Screen-Photography, Illumination, and Skew. Unlike prior benchmark that either lack digital correspondence or employ partial sampling, our complete ground-truth mapping enables, for the first time, rigorous factor-wise attribution of performance degradation-allowing us to pinpoint whether failures stem from geometric distortions, optical artifacts, or model limitations. Our benchmark establishes a challenging new standard for the community, demonstrating that the “reality gap” in document parsing is far from closed, and provides a diagnostic tool to guide the development of truly resilient document intelligence.",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b5",
+      "kind": "heading",
+      "level": 2,
+      "text": "1. Introduction",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b6",
+      "kind": "paragraph",
+      "text": "Document parsing, defined as the task of transforming unstructured document images into structured formats such as Markdown and LaTeX, has become a critical benchmark for evaluating the fine-grained visual reasoning capabilities of Vision-Language Models (VLMs). Recent progress has been largely driven by high-quality benchmarks like OmniDocBench [1], which provide precise annotations across diverse document types and enable standardized evaluation. However, these benchmarks predominantly rely on “born-digital” documents captured under ideal, distortion-free conditions. The uncomfortable truth is that a model scoring extremely high on OmniDocBench today might fail catastrophically when faced with real-world documents, such as a page curved by a book spine, a receipt photographed under a desk lamp, or a screenshot corrupted by moiré patterns.",
+      "page": 1,
+      "col": 0
+    }
+  ],
+  "reading_order": [
+    "b1",
+    "b2",
+    "b3",
+    "b4",
+    "b5",
+    "b6"
+  ],
+  "critical_tokens": [
+    "1,355",
+    "1.5",
+    "[1]",
+    "paddleocr@baidu.com"
+  ],
+  "tables": [],
+  "figures": [],
+  "footnotes": [
+    {
+      "id": "fn1",
+      "text": "The dataset is publicly available at: https://huggingface.co/datasets/PaddlePaddle/Real5-OmniDocBench"
+    }
+  ],
+  "ruby_pairs": [],
+  "assertions": [
+    {
+      "kind": "absent",
+      "text": "arXiv:2603.04205v2"
+    }
+  ]
+}

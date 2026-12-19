@@ -4,3 +4,660 @@ pub mod css;
 pub mod pack;
 pub mod render;
 pub mod validate;
+
+pub use css::build_css_bundle;
+pub use pack::{PackOptions, pack_epub_bytes};
+pub use render::{
+    RenderTarget, escape_xml_attr, escape_xml_text, normalize_text_for_epub,
+    render_blocks_fragment, render_chapter_xhtml, sanitize_id,
+};
+pub use validate::{
+    IssueSeverity, ValidationIssue, ValidationReport, run_epubcheck_cli, validate_epub_bytes,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{ImageFormat, RgbImage};
+    use std::collections::HashMap;
+    use std::io::Cursor;
+    use unspine_core::{
+        AssetEntry, Block, BookIr, BookMetadata, CalloutKind, Chapter, DarkModeHint,
+        FigurePlacement, Inline, LangTag, NoteKind, OriginTier, ReaderProfile, RubySegment,
+        TableCell, TableRenderMode, TableRow, WritingDirection,
+    };
+
+    fn make_png(w: u32, h: u32) -> Vec<u8> {
+        let img = RgbImage::from_pixel(w, h, image::Rgb([40, 90, 160]));
+        let mut buf = Cursor::new(Vec::new());
+        img.write_to(&mut buf, ImageFormat::Png).unwrap();
+        buf.into_inner()
+    }
+
+    fn make_webp(w: u32, h: u32) -> Vec<u8> {
+        let img = RgbImage::from_pixel(w, h, image::Rgb([180, 120, 60]));
+        let mut buf = Cursor::new(Vec::new());
+        img.write_to(&mut buf, ImageFormat::WebP).unwrap();
+        buf.into_inner()
+    }
+
+    fn make_asset(
+        id: &str,
+        filename: &str,
+        media_type: &str,
+        w: u32,
+        h: u32,
+        hint: DarkModeHint,
+    ) -> AssetEntry {
+        AssetEntry {
+            id: id.into(),
+            filename: filename.into(),
+            media_type: media_type.into(),
+            width_px: w,
+            height_px: h,
+            sha256: "0".repeat(64),
+            dark_mode_hint: hint,
+            source_page: 1,
+            original_bbox: None,
+            storage_path: String::new(),
+        }
+    }
+
+    fn rich_book_ir(lang: LangTag, dir: WritingDirection, cover_id: Option<&str>) -> BookIr {
+        BookIr {
+            schema_version: 1,
+            metadata: BookMetadata {
+                identifier: "urn:uuid:12345678-1234-1234-1234-1234567890ab".into(),
+                title: "다국어 테스트 도서 & Guide".into(),
+                subtitle: Some("EPUB 3.3 Edition".into()),
+                authors: vec!["홍길동".into()],
+                language: lang,
+                writing_direction: dir,
+                cover_asset_id: cover_id.map(str::to_string),
+                source_filename: "sample.pdf".into(),
+                source_pages: 3,
+                modified_utc: "2026-12-19T09:00:00Z".into(),
+            },
+            chapters: vec![
+                Chapter {
+                    id: "ch-1".into(),
+                    title: "제1장 시작".into(),
+                    language: None,
+                    writing_direction: None,
+                    start_page: 1,
+                    end_page: 2,
+                    blocks: vec![
+                        Block::Heading {
+                            id: "h1".into(),
+                            level: 1,
+                            content: vec![Inline::Text {
+                                text: "제1장 시작".into(),
+                            }],
+                            source_page: 1,
+                            origin: OriginTier::NativeFast,
+                        },
+                        Block::Paragraph {
+                            id: "p1".into(),
+                            content: vec![
+                                Inline::Text {
+                                    text: "한국어 어절 단위 줄바꿈 테스트 ".into(),
+                                },
+                                Inline::Strong {
+                                    children: vec![Inline::Text {
+                                        text: "핵심".into(),
+                                    }],
+                                },
+                                Inline::NoteRef {
+                                    note_id: "fn1".into(),
+                                    label: "1".into(),
+                                    target_href: None,
+                                },
+                                Inline::PageBreak {
+                                    id: "pb-1".into(),
+                                    original_page: 2,
+                                    label: "p. 2".into(),
+                                },
+                                Inline::Text {
+                                    text: " 그리고 다음 쪽으로 이어지는 문장입니다.".into(),
+                                },
+                            ],
+                            source_page: 1,
+                            origin: OriginTier::NativeFast,
+                            human_locked: false,
+                        },
+                        Block::Figure {
+                            id: "fig1".into(),
+                            slot_id: "fig_1".into(),
+                            asset_id: "a-fig".into(),
+                            alt: "아키텍처 도식".into(),
+                            caption: Some(vec![Inline::Text {
+                                text: "그림 1. 처리 흐름".into(),
+                            }]),
+                            placement: FigurePlacement::Block,
+                            original_bbox: None,
+                            source_page: 1,
+                        },
+                        Block::Table {
+                            id: "tbl1".into(),
+                            caption: Some(vec![Inline::Text {
+                                text: "표 1. 비교".into(),
+                            }]),
+                            headers: vec![TableRow {
+                                cells: vec![
+                                    TableCell {
+                                        content: vec![Inline::Text {
+                                            text: "항목".into(),
+                                        }],
+                                        colspan: 1,
+                                        rowspan: 1,
+                                        is_header: true,
+                                    },
+                                    TableCell {
+                                        content: vec![Inline::Text { text: "값".into() }],
+                                        colspan: 1,
+                                        rowspan: 1,
+                                        is_header: true,
+                                    },
+                                ],
+                            }],
+                            rows: vec![TableRow {
+                                cells: vec![
+                                    TableCell {
+                                        content: vec![Inline::Text {
+                                            text: "정확도".into(),
+                                        }],
+                                        colspan: 1,
+                                        rowspan: 1,
+                                        is_header: false,
+                                    },
+                                    TableCell {
+                                        content: vec![Inline::Text {
+                                            text: "99.1%".into(),
+                                        }],
+                                        colspan: 1,
+                                        rowspan: 1,
+                                        is_header: false,
+                                    },
+                                ],
+                            }],
+                            render_mode: TableRenderMode::NativeHtml,
+                            fallback_asset_id: None,
+                            source_page: 2,
+                        },
+                        Block::Callout {
+                            id: "cal1".into(),
+                            callout_kind: CalloutKind::Tip,
+                            title: Some("참고".into()),
+                            blocks: vec![Block::Paragraph {
+                                id: "p-cal".into(),
+                                content: vec![Inline::Text {
+                                    text: "팁 본문".into(),
+                                }],
+                                source_page: 2,
+                                origin: OriginTier::NativeFast,
+                                human_locked: false,
+                            }],
+                            source_page: 2,
+                        },
+                        Block::CodeBlock {
+                            id: "code1".into(),
+                            language: Some("rust".into()),
+                            code: "fn main() {\n    println!(\"a < b && c > d\");\n}".into(),
+                            source_page: 2,
+                        },
+                    ],
+                    footnotes: vec![Block::FootnoteDef {
+                        id: "fd-1".into(),
+                        note_id: "fn1".into(),
+                        label: "1".into(),
+                        note_kind: NoteKind::Footnote,
+                        content: vec![Inline::Text {
+                            text: "각주 내용입니다.".into(),
+                        }],
+                        source_page: 1,
+                    }],
+                },
+                Chapter {
+                    id: "ch-2".into(),
+                    title: "第二章 縦書き".into(),
+                    language: Some("ja".into()),
+                    writing_direction: Some(WritingDirection::VerticalRl),
+                    start_page: 3,
+                    end_page: 3,
+                    blocks: vec![
+                        Block::Heading {
+                            id: "h2".into(),
+                            level: 1,
+                            content: vec![Inline::Text {
+                                text: "第二章".into(),
+                            }],
+                            source_page: 3,
+                            origin: OriginTier::VlmPrimary,
+                        },
+                        Block::Paragraph {
+                            id: "p2".into(),
+                            content: vec![
+                                Inline::Ruby {
+                                    segments: vec![
+                                        RubySegment {
+                                            base: "漢".into(),
+                                            rt: "かん".into(),
+                                        },
+                                        RubySegment {
+                                            base: "字".into(),
+                                            rt: "じ".into(),
+                                        },
+                                    ],
+                                    emit_rp: true,
+                                },
+                                Inline::Text { text: "の".into() },
+                                Inline::Tcy { text: "24".into() },
+                                Inline::EmDot {
+                                    text: "重要".into(),
+                                },
+                                Inline::Text {
+                                    text: "、葛\u{E0101}、".into(),
+                                },
+                                Inline::Bidi {
+                                    rtl: true,
+                                    children: vec![Inline::Text {
+                                        text: "سلام".into()
+                                    }],
+                                },
+                            ],
+                            source_page: 3,
+                            origin: OriginTier::VlmPrimary,
+                            human_locked: false,
+                        },
+                    ],
+                    footnotes: vec![],
+                },
+            ],
+            assets: vec![
+                make_asset(
+                    "a-cover",
+                    "cover.png",
+                    "image/png",
+                    60,
+                    90,
+                    DarkModeHint::NaturalPhoto,
+                ),
+                make_asset(
+                    "a-fig",
+                    "fig1.png",
+                    "image/png",
+                    80,
+                    50,
+                    DarkModeHint::AddLightPlate,
+                ),
+            ],
+        }
+    }
+
+    #[test]
+    fn roundtrip_ko_ja_vertical_ruby_footnotes_tables_figures_valid() {
+        let ir = rich_book_ir(
+            LangTag::Ko,
+            WritingDirection::LtrHorizontal,
+            Some("a-cover"),
+        );
+        let mut assets = HashMap::new();
+        assets.insert("a-cover".to_string(), make_png(60, 90));
+        assets.insert("a-fig".to_string(), make_png(80, 50));
+
+        let opts = PackOptions {
+            profile: ReaderProfile::Universal,
+            emit_page_list: true,
+            emit_ncx: true,
+            reproducible: true,
+        };
+        let epub = pack_epub_bytes(&ir, &assets, &opts).expect("pack succeeds");
+        let report = validate_epub_bytes(&epub, ReaderProfile::Universal);
+        assert!(
+            report.valid,
+            "expected valid EPUB, got issues: {:#?}",
+            report.issues
+        );
+        assert_eq!(report.chapter_count, 2);
+        assert_eq!(report.asset_count, 2);
+
+        // Reproducible build emits identical bytes.
+        let epub2 = pack_epub_bytes(&ir, &assets, &opts).expect("second pack succeeds");
+        assert_eq!(
+            epub, epub2,
+            "reproducible EPUB bytes must match identically"
+        );
+    }
+
+    #[test]
+    fn zh_and_en_and_kindle_profile_transcodes_webp_to_png() {
+        let mut ir = rich_book_ir(LangTag::ZhHant, WritingDirection::LtrHorizontal, None);
+        ir.assets = vec![make_asset(
+            "a-fig",
+            "fig1.webp",
+            "image/webp",
+            64,
+            48,
+            DarkModeHint::NaturalPhoto,
+        )];
+        let mut assets = HashMap::new();
+        assets.insert("a-fig".to_string(), make_webp(64, 48));
+
+        let epub = pack_epub_bytes(
+            &ir,
+            &assets,
+            &PackOptions {
+                profile: ReaderProfile::KindleFriendly,
+                ..Default::default()
+            },
+        )
+        .expect("pack transcodes webp");
+        let report = validate_epub_bytes(&epub, ReaderProfile::KindleFriendly);
+        assert!(report.valid, "issues: {:#?}", report.issues);
+    }
+
+    #[test]
+    fn ja_global_vertical_rl_sets_rtl_spine_and_passes_validator() {
+        let ir = rich_book_ir(LangTag::Ja, WritingDirection::VerticalRl, None);
+        let mut assets = HashMap::new();
+        assets.insert("a-fig".to_string(), make_png(80, 50));
+
+        let epub = pack_epub_bytes(&ir, &assets, &PackOptions::default()).unwrap();
+        let report = validate_epub_bytes(&epub, ReaderProfile::StrictEpub3);
+        assert!(report.valid, "issues: {:#?}", report.issues);
+
+        let mut archive = zip::ZipArchive::new(Cursor::new(&epub)).unwrap();
+        let mut opf = String::new();
+        std::io::Read::read_to_string(&mut archive.by_name("OEBPS/content.opf").unwrap(), &mut opf)
+            .unwrap();
+        assert!(opf.contains("page-progression-direction=\"rtl\""));
+        assert!(opf.contains("primary-writing-mode"));
+    }
+
+    #[test]
+    fn single_renderer_preview_vs_epub_hooks() {
+        let ir = rich_book_ir(LangTag::Ko, WritingDirection::LtrHorizontal, None);
+        let preview = render_chapter_xhtml(
+            &ir,
+            &ir.chapters[0],
+            RenderTarget::Preview,
+            ReaderProfile::Universal,
+            "/api/jobs/j1/assets",
+        );
+        let epub_html = render_chapter_xhtml(
+            &ir,
+            &ir.chapters[0],
+            RenderTarget::Epub,
+            ReaderProfile::Universal,
+            "../images",
+        );
+        assert!(preview.contains("data-page=\"1\""));
+        assert!(preview.contains("data-block-id=\"p1\""));
+        assert!(!epub_html.contains("data-page="));
+        assert!(!epub_html.contains("data-block-id="));
+        assert!(epub_html.contains("role=\"doc-pagebreak\" aria-label=\"2\""));
+        assert!(epub_html.contains("role=\"doc-noteref\""));
+        assert!(epub_html.contains("role=\"doc-footnote\""));
+        assert!(!epub_html.contains("role=\"doc-endnote\""));
+        assert!(epub_html.contains("a &lt; b &amp;&amp; c &gt; d"));
+
+        let frag = render_blocks_fragment(
+            &ir.chapters[1].blocks,
+            &ir,
+            RenderTarget::Preview,
+            ReaderProfile::Universal,
+            "/api/assets",
+        );
+        assert!(frag.contains("<ruby><rb>漢</rb><rp>(</rp><rt>かん</rt><rp>)</rp>"));
+        assert!(frag.contains("<span class=\"tcy\">24</span>"));
+        assert!(frag.contains("<span class=\"em-dot\">重要</span>"));
+        assert!(frag.contains("<bdi dir=\"rtl\">سلام</bdi>"));
+        // IVS sequence preserved after 葛!
+        assert!(frag.contains("葛\u{E0101}"));
+    }
+
+    #[test]
+    fn validator_catches_corrupted_mimetype_extra_field() {
+        let ir = rich_book_ir(LangTag::En, WritingDirection::LtrHorizontal, None);
+        let mut assets = HashMap::new();
+        assets.insert("a-fig".to_string(), make_png(40, 40));
+        let mut epub = pack_epub_bytes(&ir, &assets, &PackOptions::default()).unwrap();
+
+        // Corrupt local file header extra_field_len at bytes 28..30.
+        epub[28] = 4;
+        epub[29] = 0;
+        let report = validate_epub_bytes(&epub, ReaderProfile::Universal);
+        assert!(!report.valid);
+        assert!(report.issues.iter().any(|i| i.code == "OCF-004"));
+    }
+
+    #[test]
+    fn validator_catches_broken_link_and_dangling_figure_placeholder() {
+        let mut ir = rich_book_ir(LangTag::Ko, WritingDirection::LtrHorizontal, None);
+        ir.chapters[0].blocks.push(Block::Paragraph {
+            id: "p-bad".into(),
+            content: vec![
+                Inline::Text {
+                    text: "Oops {{FIGURE:fig_99}} and ".into(),
+                },
+                Inline::Link {
+                    text: "broken".into(),
+                    href: "missing.xhtml#nope".into(),
+                },
+            ],
+            source_page: 2,
+            origin: OriginTier::VlmPrimary,
+            human_locked: false,
+        });
+        let mut assets = HashMap::new();
+        assets.insert("a-fig".to_string(), make_png(40, 40));
+
+        let epub = pack_epub_bytes(&ir, &assets, &PackOptions::default()).unwrap();
+        let report = validate_epub_bytes(&epub, ReaderProfile::Universal);
+        assert!(!report.valid);
+        assert!(report.issues.iter().any(|i| i.code == "LINK-002"));
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|i| i.code == "CJK-004" && i.message.contains("{{FIGURE:"))
+        );
+    }
+
+    fn rewrite_zip_entry(
+        epub: &[u8],
+        target: &str,
+        replace_fn: impl Fn(String) -> String,
+    ) -> Vec<u8> {
+        let mut src = zip::ZipArchive::new(Cursor::new(epub)).unwrap();
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut dst = zip::ZipWriter::new(&mut buf);
+            for i in 0..src.len() {
+                let mut f = src.by_index(i).unwrap();
+                let name = f.name().unwrap().into_owned();
+                let mut data = Vec::new();
+                std::io::Read::read_to_end(&mut f, &mut data).unwrap();
+                if name == target {
+                    let s = String::from_utf8(data).unwrap();
+                    data = replace_fn(s).into_bytes();
+                }
+                let opts = zip::write::SimpleFileOptions::default().compression_method(
+                    if name == "mimetype" {
+                        zip::CompressionMethod::Stored
+                    } else {
+                        zip::CompressionMethod::Deflated
+                    },
+                );
+                dst.start_file(&name, opts).unwrap();
+                std::io::Write::write_all(&mut dst, &data).unwrap();
+            }
+            dst.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    #[test]
+    fn validator_catches_nfd_hangul_and_kangxi_in_raw_epub() {
+        let ir = rich_book_ir(LangTag::En, WritingDirection::LtrHorizontal, None);
+        let mut assets = HashMap::new();
+        assets.insert("a-fig".to_string(), make_png(40, 40));
+        let clean = pack_epub_bytes(&ir, &assets, &PackOptions::default()).unwrap();
+
+        let bad_cjk = rewrite_zip_entry(&clean, "OEBPS/text/ch-001.xhtml", |s| {
+            s.replace(
+                "</body>",
+                "<p>\u{1112}\u{1161}\u{11AB} \u{2F00} \u{FFFD}</p></body>",
+            )
+        });
+        let report = validate_epub_bytes(&bad_cjk, ReaderProfile::Universal);
+        assert!(!report.valid);
+        assert!(report.issues.iter().any(|i| i.code == "CJK-001"));
+        assert!(report.issues.iter().any(|i| i.code == "CJK-003"));
+
+        let bad_entity = rewrite_zip_entry(&clean, "OEBPS/text/ch-001.xhtml", |s| {
+            s.replace("</body>", "<p>hello&nbsp;world</p></body>")
+        });
+        let report2 = validate_epub_bytes(&bad_entity, ReaderProfile::Universal);
+        assert!(!report2.valid);
+        assert!(report2.issues.iter().any(|i| i.code == "XML-003"));
+    }
+
+    #[test]
+    fn validator_catches_theme_violation_nested_aside_and_kindle_menclose() {
+        let ir = rich_book_ir(LangTag::En, WritingDirection::LtrHorizontal, None);
+        let mut assets = HashMap::new();
+        assets.insert("a-fig".to_string(), make_png(40, 40));
+        let clean = pack_epub_bytes(&ir, &assets, &PackOptions::default()).unwrap();
+
+        let bad_css = rewrite_zip_entry(&clean, "OEBPS/styles/unspine.css", |s| {
+            format!("{s}\nbody {{ background-color: #ffffff; color: #000000; }}\n")
+        });
+        let r_css = validate_epub_bytes(&bad_css, ReaderProfile::Universal);
+        assert!(!r_css.valid);
+        assert!(r_css.issues.iter().any(|i| i.code == "THEME-001"));
+
+        let bad_aside = rewrite_zip_entry(&clean, "OEBPS/text/ch-001.xhtml", |s| {
+            s.replace(
+                "</body>",
+                "<p>bad<aside epub:type=\"footnote\">x</aside></p></body>",
+            )
+        });
+        let r_aside = validate_epub_bytes(&bad_aside, ReaderProfile::Universal);
+        assert!(!r_aside.valid);
+        assert!(r_aside.issues.iter().any(|i| i.code == "LINK-005"));
+
+        let bad_math = rewrite_zip_entry(&clean, "OEBPS/text/ch-001.xhtml", |s| {
+            s.replace(
+                "</body>",
+                "<math xmlns=\"http://www.w3.org/1998/Math/MathML\"><menclose notation=\"box\"><mi>x</mi></menclose></math></body>",
+            )
+        });
+        let r_math = validate_epub_bytes(&bad_math, ReaderProfile::KindleFriendly);
+        assert!(!r_math.valid);
+        assert!(r_math.issues.iter().any(|i| i.code == "KINDLE-001"));
+    }
+
+    #[test]
+    fn validator_catches_broken_ncx_uid_and_webp_manifest() {
+        let ir = rich_book_ir(LangTag::En, WritingDirection::LtrHorizontal, None);
+        let mut assets = HashMap::new();
+        assets.insert("a-fig".to_string(), make_png(40, 40));
+        let clean = pack_epub_bytes(&ir, &assets, &PackOptions::default()).unwrap();
+
+        let bad_ncx = rewrite_zip_entry(&clean, "OEBPS/toc.ncx", |s| {
+            s.replace("12345678-1234-1234-1234-1234567890ab", "wrong-uid")
+        });
+        let r_ncx = validate_epub_bytes(&bad_ncx, ReaderProfile::Universal);
+        assert!(!r_ncx.valid);
+        assert!(r_ncx.issues.iter().any(|i| i.code == "NAV-006"));
+
+        // Inject raw WebP asset under StrictEpub3 (allowed), then validate under Universal (forbidden).
+        let mut ir_w = rich_book_ir(LangTag::En, WritingDirection::LtrHorizontal, None);
+        ir_w.assets = vec![make_asset(
+            "a-fig",
+            "fig1.webp",
+            "image/webp",
+            32,
+            32,
+            DarkModeHint::NaturalPhoto,
+        )];
+        let mut w_assets = HashMap::new();
+        w_assets.insert("a-fig".to_string(), make_webp(32, 32));
+        let epub_webp = pack_epub_bytes(
+            &ir_w,
+            &w_assets,
+            &PackOptions {
+                profile: ReaderProfile::StrictEpub3,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let r_webp_strict = validate_epub_bytes(&epub_webp, ReaderProfile::StrictEpub3);
+        assert!(r_webp_strict.valid, "issues: {:#?}", r_webp_strict.issues);
+        let r_webp_univ = validate_epub_bytes(&epub_webp, ReaderProfile::Universal);
+        assert!(!r_webp_univ.valid);
+        assert!(r_webp_univ.issues.iter().any(|i| i.code == "MEDIA-004"));
+    }
+
+    #[test]
+    fn normalizer_fixes_nfd_hangul_while_preserving_ivs() {
+        let raw = "\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF} 葛\u{E0101}\u{0007}";
+        let out = normalize_text_for_epub(raw);
+        assert_eq!(out, "한글 葛\u{E0101}");
+    }
+
+    #[test]
+    fn epubcheck_cli_validates_rich_multilingual_epub_when_installed() {
+        let ir = rich_book_ir(
+            LangTag::Ko,
+            WritingDirection::LtrHorizontal,
+            Some("a-cover"),
+        );
+        let mut assets = HashMap::new();
+        assets.insert("a-cover".to_string(), make_png(60, 90));
+        assets.insert("a-fig".to_string(), make_png(80, 50));
+        let epub = pack_epub_bytes(
+            &ir,
+            &assets,
+            &PackOptions {
+                profile: ReaderProfile::Universal,
+                emit_page_list: true,
+                emit_ncx: true,
+                reproducible: true,
+            },
+        )
+        .unwrap();
+
+        let tmp =
+            std::env::temp_dir().join(format!("unspine-epubcheck-{}.epub", std::process::id()));
+        std::fs::write(&tmp, &epub).unwrap();
+        let status = run_epubcheck_cli(&tmp);
+        if !matches!(status, unspine_core::EpubCheckStatus::Passed)
+            && let Ok(out) = std::process::Command::new("java")
+                .args([
+                    "-jar",
+                    "../../bench/.tools/epubcheck/epubcheck.jar",
+                    "--json",
+                    "-",
+                ])
+                .arg(&tmp)
+                .output()
+            && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
+        {
+            eprintln!(
+                "EPUBCHECK MESSAGES:\n{}",
+                serde_json::to_string_pretty(&v["messages"]).unwrap_or_default()
+            );
+        }
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            matches!(
+                status,
+                unspine_core::EpubCheckStatus::Passed
+                    | unspine_core::EpubCheckStatus::SkippedNotInstalled
+            ),
+            "epubcheck failed: {status:?}"
+        );
+    }
+}

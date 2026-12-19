@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hygiene:
+    name: Public Repo Hygiene Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Check tracked files for secrets, .env files, and private hostnames
+        env:
+          FORBIDDEN_TERMS_REGEX: ${{ secrets.FORBIDDEN_TERMS_REGEX }}
+        run: |
+          set -euo pipefail
+          failed=0
+
+          # 1. Block committed .env files (except .env.example) and private key files.
+          while IFS= read -r -d '' file; do
+            base="$(basename "$file")"
+            case "$base" in
+              .env.example) ;;
+              .env|.env.*)
+                echo "::error file=$file::Tracked .env file is forbidden"
+                failed=1
+                ;;
+              *.pem|*.key|id_rsa|id_rsa.*|id_ed25519|id_ed25519.*)
+                echo "::error file=$file::Tracked private key or certificate file is forbidden"
+                failed=1
+                ;;
+            esac
+          done < <(git ls-files -z)
+
+          # 2. Scan tracked text content for API keys, key blocks, and private hostnames.
+          secret_pattern='(liquid_[A-Za-z0-9]{16,}|sk-(proj-|ant-|or-)?[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|-----BEGIN (RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----)'
+          if git grep -nIE "$secret_pattern" -- . ':(exclude).github/workflows/ci.yml'; then
+            echo "::error::Potential API key or private key detected in tracked files"
+            failed=1
+          fi
+
+          # 3. Block non-placeholder *_API_KEY= assignments in tracked files.
+          if git grep -nIE '^[[:space:]]*(export[[:space:]]+)?[A-Z0-9_]*API_KEY[[:space:]]*=[[:space:]]*[^[:space:]#]+' \
+            -- . ':(exclude).github/workflows/ci.yml' ':(exclude).env.example'; then
+            echo "::error::Hardcoded API_KEY assignment detected in tracked files"
+            failed=1
+          fi
+
+          # 4. Block internal/private DNS suffixes in tracked URLs or configs.
+          host_pattern='https?://[A-Za-z0-9.-]+\.(internal|lan|home\.arpa|ts\.net|local)(:|/|$)'
+          if git grep -nIE "$host_pattern" -- . ':(exclude).github/workflows/ci.yml'; then
+            echo "::error::Internal/private hostname detected in tracked files"
+            failed=1
+          fi
+
+          # 5. Optional maintainer-configured blocklist for organization-specific terms.
+          if [ -n "${FORBIDDEN_TERMS_REGEX:-}" ]; then
+            if git grep -niE "$FORBIDDEN_TERMS_REGEX" -- . ':(exclude).github/workflows/ci.yml'; then
+              echo "::error::Forbidden term matched maintainer hygiene policy"
+              failed=1
+            fi
+          fi
+
+          exit "$failed"
+
+  check-test:
+    name: Format, Clippy & Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install runtime tools (Poppler + CJK fonts)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends poppler-utils fonts-noto-cjk
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace

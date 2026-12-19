@@ -1,9 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::review::{ReviewItem, VerifyReport};
-use crate::types::{
-    BboxPrecision, CostLedger, PageRoute, PageVerifyState, RegionBox,
-};
+use crate::types::{BboxPrecision, CostLedger, PageRoute, PageVerifyState, RegionBox};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

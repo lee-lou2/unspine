@@ -1,0 +1,79 @@
+{
+  "doc_id": "zh_hant_book_test",
+  "lang": "zh_hant",
+  "split": "test",
+  "pages": 1,
+  "has_tables": false,
+  "has_figures": false,
+  "noise_items": [
+    {
+      "kind": "header",
+      "text": "繁體排版基準測試",
+      "count": 1
+    },
+    {
+      "kind": "footer",
+      "regex": "第一章 ·\\s*\\d+\\s*/\\s*\\d+",
+      "count": 1
+    }
+  ],
+  "blocks": [
+    {
+      "id": "b1",
+      "kind": "heading",
+      "level": 1,
+      "text": "繁體中文書籍排版與轉換",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b2",
+      "kind": "paragraph",
+      "text": "在學習與研究領域中，繁體中文文獻的字體與語意保存極為關鍵。任何自動轉換工具都不應擅自將「體書學國語點會對經過這為說發開關問機實業無與從裡來後見長門簡」改寫為簡體字形。",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b3",
+      "kind": "blockquote",
+      "text": "「好的排版，能讓讀者在長時間閱讀後依然感到從容。」",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b4",
+      "kind": "heading",
+      "level": 2,
+      "text": "1. 全形標點與註腳",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b5",
+      "kind": "paragraph",
+      "text": "全形逗號、句號與引號應當維持原始位置，不應在漢字之間插入多餘的半形空白。2026年的測試基準專門記錄繁簡漂移數量。",
+      "page": 1,
+      "col": 0
+    }
+  ],
+  "reading_order": [
+    "b1",
+    "b2",
+    "b3",
+    "b4",
+    "b5"
+  ],
+  "critical_tokens": [
+    "2026"
+  ],
+  "tables": [],
+  "figures": [],
+  "footnotes": [
+    {
+      "id": "fn1",
+      "text": "1. 此章節為合成測試文本，不含任何受版權保護之內容。"
+    }
+  ],
+  "ruby_pairs": [],
+  "assertions": []
+}

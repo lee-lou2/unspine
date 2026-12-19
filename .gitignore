@@ -6,7 +6,9 @@
 .unspine-jobs/
 .venv*/
 bench/.venv*/
+bench/.tools/
 bench/results/raw-*
+corpus/v1/test-real/*.pdf
 bench/cache/
 *.epub
 !corpus/**/expected/*.epub

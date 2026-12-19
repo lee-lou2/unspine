@@ -1,1 +1,1308 @@
 //! Tier 0 deterministic Rust invariants (0ms, $0).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
+
+use regex::Regex;
+use unicode_normalization::UnicodeNormalization;
+use unspine_core::{
+    AnchorTrust, Block, DegradedReason, Inline, LangTag, NormBox, PageDraft, PageSignals,
+    PageVerifyState, RawTextSpan, RegionBox, RegionKind, SlotDisposition, VerifyCheck,
+};
+
+static CRIT_TOK_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?P<url>https?://[^\s<>)\x22'\[\]）」』】]+)|",
+        r"(?P<date>\d{4}[-/.]\d{1,2}[-/.]\d{1,2})|",
+        r"(?P<currency>[$€£¥₩]\s*\d[\d,]*(?:\.\d+)?)|",
+        r"(?P<percent>\d[\d,]*(?:\.\d+)?\s*(?:%|‰))|",
+        r"(?P<number>\d[\d,]*(?:\.\d+)?)|",
+        r"(?P<acronym>\b[A-Z]{2,}(?:[-_][A-Z0-9]+)*\b)"
+    ))
+    .ok()
+});
+
+static PLACEHOLDER_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"\{\{\s*(?:FIGURE|TABLE|EQ)\s*:[^}]*\}\}").ok());
+
+static PAGE_NUMBER_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)^(?:",
+        r"(?:page|p\.?|第|쪽|페이지|ページ|頁|页)?\s*\d{1,5}(?:\s*(?:/|of|-|–|—)\s*\d{1,5})?\s*(?:쪽|페이지|頁|页)?|",
+        r"[-–—·•|]\s*\d{1,5}\s*[-–—·•|]",
+        r")$"
+    ))
+    .ok()
+});
+
+/// Run all zero-cost deterministic Tier 0 verification invariants on a single page draft.
+pub fn run_tier0_checks(
+    draft: &PageDraft,
+    signals: &PageSignals,
+    expected_slots: &[RegionBox],
+) -> Vec<VerifyCheck> {
+    let all_text = collect_all_draft_text(draft);
+    let body_text = draft_plain_text(draft);
+    vec![
+        check_unicode_nfc_and_mojibake(&all_text),
+        check_crit_tok_f1(draft, signals, &body_text),
+        check_tc_sc_drift(signals, &body_text),
+        check_script_preservation(signals, &body_text),
+        check_slot_accounting_bijection(draft, signals, expected_slots, &all_text),
+        check_footnote_bijection(draft),
+        check_non_empty_content(draft, signals),
+        check_repetition_and_refusal(&body_text),
+    ]
+}
+
+/// Compute an honest 0..100 structural/invariant proxy score (NOT ground-truth CER).
+pub fn compute_proxy_score(checks: &[VerifyCheck]) -> f32 {
+    if checks.is_empty() {
+        return 0.0;
+    }
+
+    let mut weighted_sum = 0.0f32;
+    let mut weight_total = 0.0f32;
+    let mut non_empty_failed = false;
+    let mut hard_invariant_failed = false;
+
+    for c in checks {
+        let is_skipped = c.score.is_none() && c.passed && c.detail.starts_with("skipped");
+        if is_skipped {
+            continue;
+        }
+        let weight = check_weight(&c.name);
+        let value = c
+            .score
+            .map(|s| {
+                if s.is_finite() {
+                    s.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            })
+            .unwrap_or(if c.passed { 1.0 } else { 0.0 });
+        weighted_sum += value * weight;
+        weight_total += weight;
+
+        if !c.passed {
+            if c.name == "non_empty_content" {
+                non_empty_failed = true;
+            }
+            if matches!(
+                c.name.as_str(),
+                "unicode_nfc_and_mojibake" | "slot_accounting_bijection"
+            ) {
+                hard_invariant_failed = true;
+            }
+        }
+    }
+
+    if weight_total <= 0.0 {
+        return 0.0;
+    }
+
+    let mut score = (weighted_sum / weight_total) * 100.0;
+    if non_empty_failed {
+        score = score.min(20.0);
+    } else if hard_invariant_failed {
+        score = score.min(75.0);
+    }
+    score.clamp(0.0, 100.0)
+}
+
+fn check_weight(name: &str) -> f32 {
+    match name {
+        "non_empty_content" | "slot_accounting_bijection" => 2.0,
+        "unicode_nfc_and_mojibake"
+        | "crit_tok_f1"
+        | "overall_fidelity"
+        | "transcription_complete"
+        | "reading_order_correct" => 1.5,
+        _ => 1.0,
+    }
+}
+
+/// Returns true if `s` contains canonically composable NFD sequences (such as decomposed modern Hangul).
+/// Valid Old Hangul (non-composable Jamo) and Ideographic Variation Selectors (U+E0100..=U+E01EF)
+/// remain unchanged under NFC and therefore return `false`.
+pub fn has_composable_nfd(s: &str) -> bool {
+    let nfc: String = s.nfc().collect();
+    nfc != s
+}
+
+fn is_kangxi_radical(c: char) -> bool {
+    matches!(c as u32, 0x2F00..=0x2FDF)
+}
+
+fn is_suspicious_pua(c: char) -> bool {
+    matches!(
+        c as u32,
+        0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD
+    )
+}
+
+fn is_bad_control(c: char) -> bool {
+    let cp = c as u32;
+    matches!(cp, 0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x1F)
+}
+
+fn is_old_hangul_jamo(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x1113..=0x1160 | 0x1176..=0x11A7 | 0x11C3..=0x11FF | 0xA960..=0xA97C | 0xD7B0..=0xD7FB
+    )
+}
+
+fn is_ivs(c: char) -> bool {
+    matches!(c as u32, 0xE0100..=0xE01EF)
+}
+
+fn check_unicode_nfc_and_mojibake(text: &str) -> VerifyCheck {
+    let nfd = has_composable_nfd(text);
+    let mut fffd = 0usize;
+    let mut kangxi = 0usize;
+    let mut pua = 0usize;
+    let mut ctrl = 0usize;
+    let mut old_hangul = 0usize;
+    let mut ivs = 0usize;
+
+    for ch in text.chars() {
+        if ch == '\u{FFFD}' {
+            fffd += 1;
+        } else if is_kangxi_radical(ch) {
+            kangxi += 1;
+        } else if is_suspicious_pua(ch) {
+            pua += 1;
+        } else if is_bad_control(ch) {
+            ctrl += 1;
+        } else if is_old_hangul_jamo(ch) {
+            old_hangul += 1;
+        } else if is_ivs(ch) {
+            ivs += 1;
+        }
+    }
+
+    let total = text.chars().count().max(1);
+    let bad = fffd + kangxi + pua + ctrl;
+    let passed = !nfd && bad == 0;
+    let mut penalty = bad as f32 / total as f32;
+    if nfd {
+        penalty = (penalty + 0.15).min(1.0);
+    }
+    let score = if passed {
+        1.0
+    } else {
+        (1.0 - penalty).clamp(0.0, 0.94)
+    };
+
+    let mut notes = Vec::new();
+    if nfd {
+        notes.push("composable_nfd".to_string());
+    }
+    if fffd > 0 {
+        notes.push(format!("fffd={fffd}"));
+    }
+    if kangxi > 0 {
+        notes.push(format!("kangxi={kangxi}"));
+    }
+    if pua > 0 {
+        notes.push(format!("pua={pua}"));
+    }
+    if ctrl > 0 {
+        notes.push(format!("ctrl={ctrl}"));
+    }
+    if old_hangul > 0 {
+        notes.push(format!("old_hangul_preserved={old_hangul}"));
+    }
+    if ivs > 0 {
+        notes.push(format!("ivs_preserved={ivs}"));
+    }
+
+    let detail = if notes.is_empty() {
+        "clean NFC text".to_string()
+    } else {
+        notes.join(", ")
+    };
+
+    VerifyCheck {
+        name: "unicode_nfc_and_mojibake".into(),
+        tier: 0,
+        passed,
+        score: Some(score),
+        threshold: Some(1.0),
+        detail,
+    }
+}
+
+/// Extract a multiset of critical tokens (URLs, dates, currencies, percentages, numbers, acronyms).
+pub fn extract_critical_tokens(text: &str) -> BTreeMap<String, usize> {
+    let mut out = BTreeMap::new();
+    let Some(re) = CRIT_TOK_RE.as_ref() else {
+        return out;
+    };
+    for caps in re.captures_iter(text) {
+        let token = if let Some(m) = caps.name("url") {
+            m.as_str()
+                .trim_end_matches(['.', ',', ';', ':', '!', '?'])
+                .to_string()
+        } else if let Some(m) = caps.name("date") {
+            m.as_str().to_string()
+        } else if let Some(m) = caps.name("currency") {
+            normalize_numeric_token(m.as_str())
+        } else if let Some(m) = caps.name("percent") {
+            normalize_numeric_token(m.as_str())
+        } else if let Some(m) = caps.name("number") {
+            normalize_numeric_token(m.as_str())
+        } else if let Some(m) = caps.name("acronym") {
+            m.as_str().to_string()
+        } else {
+            continue;
+        };
+        if !token.is_empty() {
+            *out.entry(token).or_insert(0) += 1;
+        }
+    }
+    out
+}
+
+fn normalize_numeric_token(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_whitespace() && *c != ',')
+        .collect()
+}
+
+fn is_header_footer_bbox(b: NormBox) -> bool {
+    b.bottom <= 0.12 || b.top >= 0.88
+}
+
+fn is_header_footer_kind(kind: &str) -> bool {
+    let k = kind.to_ascii_lowercase();
+    k.contains("header") || k.contains("footer") || k.contains("page_number") || k == "folio"
+}
+
+fn normalize_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn compact_ws(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+fn looks_like_page_number(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    PAGE_NUMBER_RE
+        .as_ref()
+        .is_some_and(|re| re.is_match(trimmed))
+}
+
+fn matches_edge_spans(preview: &str, spans: &[RawTextSpan]) -> bool {
+    let cleaned = preview
+        .trim()
+        .trim_end_matches('…')
+        .trim_end_matches("...")
+        .trim();
+    let needle = normalize_ws(cleaned);
+    let needle_compact = compact_ws(cleaned);
+    if needle.is_empty() {
+        return false;
+    }
+    let needle_chars = needle.chars().count();
+
+    let mut top_parts = Vec::new();
+    let mut bot_parts = Vec::new();
+    for sp in spans {
+        let t = sp.text.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if sp.bbox.bottom <= 0.12 {
+            if normalize_ws(t) == needle {
+                return true;
+            }
+            top_parts.push(t);
+        } else if sp.bbox.top >= 0.88 {
+            if normalize_ws(t) == needle {
+                return true;
+            }
+            bot_parts.push(t);
+        }
+    }
+
+    if needle_chars < 2 {
+        return false;
+    }
+
+    for parts in [top_parts, bot_parts] {
+        if parts.is_empty() {
+            continue;
+        }
+        let joined = normalize_ws(&parts.join(" "));
+        if joined.contains(&needle) {
+            return true;
+        }
+        let joined_compact = compact_ws(&parts.join(""));
+        if !needle_compact.is_empty() && joined_compact.contains(&needle_compact) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_verified_dropped_element(
+    kind: &str,
+    text_preview: &str,
+    bbox: Option<NormBox>,
+    spans: &[RawTextSpan],
+) -> bool {
+    let k = kind.to_ascii_lowercase();
+    let is_hf_kind = is_header_footer_kind(&k);
+    match (is_hf_kind, bbox) {
+        (true, Some(b)) => is_header_footer_bbox(b),
+        (true, None) => {
+            looks_like_page_number(text_preview) || matches_edge_spans(text_preview, spans)
+        }
+        (_, Some(b)) if k == "watermark" => b.area() > 0.0,
+        _ => false,
+    }
+}
+
+fn multiset_subtract(target: &mut BTreeMap<String, usize>, drop: &BTreeMap<String, usize>) {
+    for (k, &v) in drop {
+        if let Some(entry) = target.get_mut(k) {
+            if *entry <= v {
+                target.remove(k);
+            } else {
+                *entry -= v;
+            }
+        }
+    }
+}
+
+fn check_crit_tok_f1(draft: &PageDraft, signals: &PageSignals, body_text: &str) -> VerifyCheck {
+    if draft.anchor_trust == AnchorTrust::None {
+        return VerifyCheck {
+            name: "crit_tok_f1".into(),
+            tier: 0,
+            passed: true,
+            score: None,
+            threshold: None,
+            detail: "skipped (anchor_trust=none; no trustworthy native text layer)".into(),
+        };
+    }
+
+    let mut native_tokens = extract_critical_tokens(&signals.sanitized_text);
+    // Subtract ONLY verified header/footer/page_number/watermark drops to avoid silent token laundering.
+    for el in &draft.dropped_elements {
+        if is_verified_dropped_element(&el.kind, &el.text_preview, el.bbox, &signals.spans) {
+            let dropped = extract_critical_tokens(&el.text_preview);
+            multiset_subtract(&mut native_tokens, &dropped);
+        }
+    }
+    let draft_tokens = extract_critical_tokens(body_text);
+
+    let native_total: usize = native_tokens.values().sum();
+    let draft_total: usize = draft_tokens.values().sum();
+    if native_total == 0 && draft_total == 0 {
+        return VerifyCheck {
+            name: "crit_tok_f1".into(),
+            tier: 0,
+            passed: true,
+            score: Some(1.0),
+            threshold: Some(1.0),
+            detail: "no critical tokens on page".into(),
+        };
+    }
+
+    let mut overlap = 0usize;
+    let mut missing = Vec::new();
+    let mut extra = Vec::new();
+    let keys: BTreeSet<&String> = native_tokens.keys().chain(draft_tokens.keys()).collect();
+    for k in keys {
+        let n = native_tokens.get(k).copied().unwrap_or(0);
+        let d = draft_tokens.get(k).copied().unwrap_or(0);
+        overlap += n.min(d);
+        if n > d && missing.len() < 8 {
+            missing.push(k.clone());
+        }
+        if d > n && extra.len() < 8 {
+            extra.push(k.clone());
+        }
+    }
+
+    let f1 = (2.0 * overlap as f32) / ((native_total + draft_total) as f32);
+    let threshold = match draft.anchor_trust {
+        AnchorTrust::High => 0.99,
+        AnchorTrust::Partial => 0.90,
+        AnchorTrust::None => 0.0,
+    };
+    let passed = f1 >= threshold;
+    let detail = if passed {
+        format!("overlap={overlap}/{native_total} (draft={draft_total})")
+    } else {
+        format!(
+            "f1={f1:.3} missing={missing:?} extra={extra:?} (native={native_total}, draft={draft_total})"
+        )
+    };
+
+    VerifyCheck {
+        name: "crit_tok_f1".into(),
+        tier: 0,
+        passed,
+        score: Some(f1),
+        threshold: Some(threshold),
+        detail,
+    }
+}
+
+/// Curated unambiguous Traditional <-> Simplified Chinese pairs.
+/// Intentionally excludes ambiguous pairs valid in both scripts (e.g. 后/後, 干/乾, 面/麵, 里/裡, 台/臺, 只/隻).
+const TRAD_SIMP_PAIRS: &[(char, char)] = &[
+    ('體', '体'),
+    ('國', '国'),
+    ('學', '学'),
+    ('書', '书'),
+    ('時', '时'),
+    ('經', '经'),
+    ('過', '过'),
+    ('這', '这'),
+    ('為', '为'),
+    ('說', '说'),
+    ('話', '话'),
+    ('語', '语'),
+    ('讀', '读'),
+    ('寫', '写'),
+    ('專', '专'),
+    ('業', '业'),
+    ('發', '发'),
+    ('對', '对'),
+    ('與', '与'),
+    ('從', '从'),
+    ('來', '来'),
+    ('動', '动'),
+    ('實', '实'),
+    ('現', '现'),
+    ('關', '关'),
+    ('開', '开'),
+    ('門', '门'),
+    ('問', '问'),
+    ('間', '间'),
+    ('長', '长'),
+    ('東', '东'),
+    ('車', '车'),
+    ('馬', '马'),
+    ('鳥', '鸟'),
+    ('魚', '鱼'),
+    ('風', '风'),
+    ('電', '电'),
+    ('雲', '云'),
+    ('飛', '飞'),
+    ('點', '点'),
+    ('黨', '党'),
+    ('總', '总'),
+    ('結', '结'),
+    ('線', '线'),
+    ('網', '网'),
+    ('羅', '罗'),
+    ('義', '义'),
+    ('買', '买'),
+    ('賣', '卖'),
+    ('貝', '贝'),
+    ('費', '费'),
+    ('資', '资'),
+    ('財', '财'),
+    ('轉', '转'),
+    ('輪', '轮'),
+    ('邊', '边'),
+    ('進', '进'),
+    ('遠', '远'),
+    ('選', '选'),
+    ('還', '还'),
+    ('運', '运'),
+    ('億', '亿'),
+    ('萬', '万'),
+    ('華', '华'),
+    ('廣', '广'),
+    ('廠', '厂'),
+    ('應', '应'),
+    ('慶', '庆'),
+    ('廳', '厅'),
+    ('變', '变'),
+    ('讓', '让'),
+    ('證', '证'),
+    ('議', '议'),
+    ('論', '论'),
+    ('識', '识'),
+    ('試', '试'),
+    ('該', '该'),
+    ('設', '设'),
+    ('計', '计'),
+    ('許', '许'),
+    ('記', '记'),
+    ('訪', '访'),
+    ('訴', '诉'),
+    ('評', '评'),
+    ('調', '调'),
+    ('請', '请'),
+    ('謝', '谢'),
+    ('誰', '谁'),
+    ('護', '护'),
+    ('譯', '译'),
+    ('觀', '观'),
+    ('見', '见'),
+    ('規', '规'),
+    ('覺', '觉'),
+    ('觸', '触'),
+    ('親', '亲'),
+    ('類', '类'),
+    ('顯', '显'),
+    ('題', '题'),
+    ('頭', '头'),
+    ('館', '馆'),
+    ('飯', '饭'),
+    ('飲', '饮'),
+    ('機', '机'),
+    ('構', '构'),
+    ('權', '权'),
+    ('橋', '桥'),
+    ('樹', '树'),
+    ('條', '条'),
+    ('檢', '检'),
+    ('樣', '样'),
+    ('樂', '乐'),
+    ('標', '标'),
+    ('歲', '岁'),
+    ('歸', '归'),
+    ('氣', '气'),
+    ('漢', '汉'),
+    ('濟', '济'),
+    ('無', '无'),
+    ('區', '区'),
+    ('雙', '双'),
+    ('認', '认'),
+];
+
+fn check_tc_sc_drift(signals: &PageSignals, text: &str) -> VerifyCheck {
+    let expected = signals.detected_lang;
+    if !matches!(expected, LangTag::ZhHant | LangTag::ZhHans) {
+        return VerifyCheck {
+            name: "tc_sc_drift".into(),
+            tier: 0,
+            passed: true,
+            score: None,
+            threshold: None,
+            detail: "skipped (not zh-Hans/zh-Hant)".into(),
+        };
+    }
+
+    let mut trad_hits = 0usize;
+    let mut simp_hits = 0usize;
+    let mut wrong_samples = Vec::new();
+    for ch in text.chars() {
+        for &(t, s) in TRAD_SIMP_PAIRS {
+            if ch == t {
+                trad_hits += 1;
+                if expected == LangTag::ZhHans
+                    && wrong_samples.len() < 6
+                    && !wrong_samples.contains(&ch)
+                {
+                    wrong_samples.push(ch);
+                }
+                break;
+            } else if ch == s {
+                simp_hits += 1;
+                if expected == LangTag::ZhHant
+                    && wrong_samples.len() < 6
+                    && !wrong_samples.contains(&ch)
+                {
+                    wrong_samples.push(ch);
+                }
+                break;
+            }
+        }
+    }
+
+    let total = trad_hits + simp_hits;
+    if total == 0 {
+        return VerifyCheck {
+            name: "tc_sc_drift".into(),
+            tier: 0,
+            passed: true,
+            score: Some(1.0),
+            threshold: Some(0.95),
+            detail: "no tracked TC/SC diagnostic chars".into(),
+        };
+    }
+
+    let wrong = match expected {
+        LangTag::ZhHant => simp_hits,
+        LangTag::ZhHans => trad_hits,
+        _ => 0,
+    };
+    let purity = 1.0 - (wrong as f32 / total as f32);
+    let threshold = 0.95f32;
+    let passed = wrong == 0 || purity >= threshold;
+    let detail = if passed {
+        format!("lang={expected:?} purity={purity:.3} (trad={trad_hits}, simp={simp_hits})")
+    } else {
+        format!(
+            "lang={expected:?} drift detected: purity={purity:.3} wrong={wrong}/{total} samples={wrong_samples:?}"
+        )
+    };
+
+    VerifyCheck {
+        name: "tc_sc_drift".into(),
+        tier: 0,
+        passed,
+        score: Some(purity),
+        threshold: Some(threshold),
+        detail,
+    }
+}
+
+fn check_script_preservation(signals: &PageSignals, text: &str) -> VerifyCheck {
+    let min_chars = 20usize;
+    let native_count = match signals.detected_lang {
+        LangTag::Ko => signals
+            .sanitized_text
+            .chars()
+            .filter(|&c| is_hangul(c))
+            .count(),
+        LangTag::Ja => signals
+            .sanitized_text
+            .chars()
+            .filter(|&c| is_kana(c) || is_han(c))
+            .count(),
+        LangTag::ZhHans | LangTag::ZhHant => signals
+            .sanitized_text
+            .chars()
+            .filter(|&c| is_han(c))
+            .count(),
+        _ => {
+            return VerifyCheck {
+                name: "script_preservation".into(),
+                tier: 0,
+                passed: true,
+                score: None,
+                threshold: None,
+                detail: "skipped (non-CJK page)".into(),
+            };
+        }
+    };
+    if native_count < min_chars {
+        return VerifyCheck {
+            name: "script_preservation".into(),
+            tier: 0,
+            passed: true,
+            score: None,
+            threshold: None,
+            detail: "skipped (insufficient native CJK sample)".into(),
+        };
+    }
+
+    let draft_total = text.chars().filter(|c| !c.is_whitespace()).count().max(1);
+    let native_total = signals
+        .sanitized_text
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .count()
+        .max(1);
+    let draft_target = match signals.detected_lang {
+        LangTag::Ko => text.chars().filter(|&c| is_hangul(c)).count(),
+        LangTag::Ja => text.chars().filter(|&c| is_kana(c) || is_han(c)).count(),
+        LangTag::ZhHans | LangTag::ZhHant => text.chars().filter(|&c| is_han(c)).count(),
+        _ => 0,
+    };
+
+    let native_ratio = native_count as f32 / native_total as f32;
+    let draft_ratio = draft_target as f32 / draft_total as f32;
+    let retention = (draft_ratio / native_ratio.max(0.01)).clamp(0.0, 1.0);
+    let passed = retention >= 0.70;
+
+    VerifyCheck {
+        name: "script_preservation".into(),
+        tier: 0,
+        passed,
+        score: Some(retention),
+        threshold: Some(0.70),
+        detail: format!(
+            "lang={:?} native_ratio={native_ratio:.2} draft_ratio={draft_ratio:.2} retention={retention:.2}",
+            signals.detected_lang
+        ),
+    }
+}
+
+fn is_hangul(c: char) -> bool {
+    matches!(c as u32, 0xAC00..=0xD7A3 | 0x1100..=0x11FF | 0x3130..=0x318F)
+}
+
+fn is_kana(c: char) -> bool {
+    matches!(c as u32, 0x3040..=0x30FF | 0x31F0..=0x31FF)
+}
+
+fn is_han(c: char) -> bool {
+    matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF)
+}
+
+fn is_non_decorative_slot(kind: RegionKind) -> bool {
+    matches!(
+        kind,
+        RegionKind::Figure
+            | RegionKind::Chart
+            | RegionKind::Diagram
+            | RegionKind::Table
+            | RegionKind::Formula
+    )
+}
+
+/// Find any unrendered `{{FIGURE:...}}`, `{{TABLE:...}}`, or `{{EQ:...}}` placeholders in `text`.
+pub fn find_dangling_placeholders(text: &str) -> Vec<String> {
+    let Some(re) = PLACEHOLDER_RE.as_ref() else {
+        return Vec::new();
+    };
+    re.find_iter(text).map(|m| m.as_str().to_string()).collect()
+}
+
+fn check_slot_accounting_bijection(
+    draft: &PageDraft,
+    signals: &PageSignals,
+    expected_slots: &[RegionBox],
+    all_text: &str,
+) -> VerifyCheck {
+    let accounted_ids: BTreeSet<&str> = draft
+        .slot_accounting
+        .iter()
+        .map(|s| s.slot_id.as_str())
+        .chain(draft.slot_accounting.iter().map(|s| s.region_id.as_str()))
+        .collect();
+
+    let mut missing_slots = Vec::new();
+    let mut unverified_discards = Vec::new();
+    for region in expected_slots {
+        if !is_non_decorative_slot(region.kind) {
+            continue;
+        }
+        if !accounted_ids.contains(region.id.as_str()) {
+            missing_slots.push(region.id.clone());
+            continue;
+        }
+        if let Some(entry) = draft
+            .slot_accounting
+            .iter()
+            .find(|s| s.slot_id == region.id || s.region_id == region.id)
+            && let SlotDisposition::Discarded(reason) = &entry.disposition
+        {
+            let verified_source = matches!(
+                entry.verified_by.as_str(),
+                "tier1_crop_halo" | "user_hitl" | "tier0_native"
+            );
+            if region.snapped_bbox.area() >= 0.015 && (!verified_source || reason.trim().is_empty())
+            {
+                unverified_discards.push(region.id.clone());
+            }
+        }
+    }
+
+    let dangling = find_dangling_placeholders(all_text);
+
+    // Prevent silent VLM laundering of real body paragraphs into dropped_elements.
+    let mut unverified_drops = Vec::new();
+    for el in &draft.dropped_elements {
+        if !is_verified_dropped_element(&el.kind, &el.text_preview, el.bbox, &signals.spans) {
+            unverified_drops.push(format!(
+                "{}({})",
+                el.kind,
+                truncate_chars(&el.text_preview, 18)
+            ));
+        }
+    }
+
+    // Ensure every Figure block references a live accounted slot.
+    let mut orphan_figure_blocks = Vec::new();
+    for block in &draft.blocks {
+        collect_orphan_figure_blocks(block, &draft.slot_accounting, &mut orphan_figure_blocks);
+    }
+
+    let issue_count = missing_slots.len()
+        + dangling.len()
+        + unverified_discards.len()
+        + unverified_drops.len()
+        + orphan_figure_blocks.len();
+    let passed = issue_count == 0;
+    let total_expected = expected_slots
+        .iter()
+        .filter(|r| is_non_decorative_slot(r.kind))
+        .count()
+        .max(1);
+    let score = if passed {
+        1.0
+    } else {
+        (1.0 - (issue_count as f32 / (total_expected + 2) as f32)).clamp(0.0, 0.85)
+    };
+
+    let mut parts = Vec::new();
+    if !missing_slots.is_empty() {
+        parts.push(format!("missing_slots={missing_slots:?}"));
+    }
+    if !dangling.is_empty() {
+        parts.push(format!("dangling_placeholders={dangling:?}"));
+    }
+    if !unverified_discards.is_empty() {
+        parts.push(format!("unverified_discards={unverified_discards:?}"));
+    }
+    if !unverified_drops.is_empty() {
+        parts.push(format!("unverified_dropped_elements={unverified_drops:?}"));
+    }
+    if !orphan_figure_blocks.is_empty() {
+        parts.push(format!("orphan_figure_blocks={orphan_figure_blocks:?}"));
+    }
+
+    VerifyCheck {
+        name: "slot_accounting_bijection".into(),
+        tier: 0,
+        passed,
+        score: Some(score),
+        threshold: Some(1.0),
+        detail: if parts.is_empty() {
+            "all slots accounted, zero dangling placeholders".into()
+        } else {
+            parts.join("; ")
+        },
+    }
+}
+
+fn collect_orphan_figure_blocks(
+    block: &Block,
+    ledger: &[unspine_core::SlotLedgerEntry],
+    out: &mut Vec<String>,
+) {
+    match block {
+        Block::Figure { slot_id, id, .. } => {
+            let ok = ledger.iter().any(|s| {
+                (s.slot_id == *slot_id || s.region_id == *slot_id)
+                    && matches!(
+                        s.disposition,
+                        SlotDisposition::Placed
+                            | SlotDisposition::PlacedInline
+                            | SlotDisposition::RasterFallback
+                    )
+            });
+            if !ok {
+                out.push(format!("{id}->{slot_id}"));
+            }
+        }
+        Block::Blockquote { blocks, .. } | Block::Callout { blocks, .. } => {
+            for b in blocks {
+                collect_orphan_figure_blocks(b, ledger, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn check_footnote_bijection(draft: &PageDraft) -> VerifyCheck {
+    let mut local_refs = BTreeSet::new();
+    let mut external_refs = BTreeSet::new();
+    let mut defs = BTreeSet::new();
+
+    for block in &draft.blocks {
+        collect_footnotes_in_block(block, &mut local_refs, &mut external_refs, &mut defs);
+    }
+
+    if local_refs.is_empty() && external_refs.is_empty() && defs.is_empty() {
+        return VerifyCheck {
+            name: "footnote_bijection".into(),
+            tier: 0,
+            passed: true,
+            score: Some(1.0),
+            threshold: Some(1.0),
+            detail: "no footnotes on page".into(),
+        };
+    }
+
+    let missing_defs: Vec<String> = local_refs.difference(&defs).cloned().collect();
+    let orphan_defs: Vec<String> = defs.difference(&local_refs).cloned().collect();
+
+    let deferred_missing = !missing_defs.is_empty() && draft.continues_next_page;
+    let deferred_orphans = !orphan_defs.is_empty() && draft.continues_prev_page;
+
+    let hard_missing = !missing_defs.is_empty() && !deferred_missing;
+    let hard_orphans = !orphan_defs.is_empty() && !deferred_orphans;
+    let passed = !hard_missing && !hard_orphans;
+
+    let total = (local_refs.len() + defs.len()).max(1);
+    let score = if passed && missing_defs.is_empty() && orphan_defs.is_empty() {
+        1.0
+    } else if passed {
+        0.90
+    } else {
+        let errs = usize::from(hard_missing) * missing_defs.len()
+            + usize::from(hard_orphans) * orphan_defs.len();
+        (1.0 - errs as f32 / total as f32).clamp(0.0, 0.85)
+    };
+
+    let mut notes = Vec::new();
+    if !missing_defs.is_empty() {
+        let label = if deferred_missing {
+            "open_cross_page_refs"
+        } else {
+            "missing_defs"
+        };
+        notes.push(format!("{label}={missing_defs:?}"));
+    }
+    if !orphan_defs.is_empty() {
+        let label = if deferred_orphans {
+            "continued_prev_defs"
+        } else {
+            "orphan_defs"
+        };
+        notes.push(format!("{label}={orphan_defs:?}"));
+    }
+    if !external_refs.is_empty() {
+        notes.push(format!("external_refs={}", external_refs.len()));
+    }
+
+    VerifyCheck {
+        name: "footnote_bijection".into(),
+        tier: 0,
+        passed,
+        score: Some(score),
+        threshold: Some(1.0),
+        detail: if notes.is_empty() {
+            format!("all {} footnote(s) paired", defs.len())
+        } else {
+            notes.join("; ")
+        },
+    }
+}
+
+pub(crate) fn collect_footnotes_in_block(
+    block: &Block,
+    local_refs: &mut BTreeSet<String>,
+    external_refs: &mut BTreeSet<String>,
+    defs: &mut BTreeSet<String>,
+) {
+    match block {
+        Block::Heading { content, .. } | Block::Paragraph { content, .. } => {
+            for inl in content {
+                collect_footnotes_in_inline(inl, local_refs, external_refs);
+            }
+        }
+        Block::List { items, .. } => {
+            for item in items {
+                for inl in item {
+                    collect_footnotes_in_inline(inl, local_refs, external_refs);
+                }
+            }
+        }
+        Block::Blockquote { blocks, .. } | Block::Callout { blocks, .. } => {
+            for b in blocks {
+                collect_footnotes_in_block(b, local_refs, external_refs, defs);
+            }
+        }
+        Block::Table {
+            caption,
+            headers,
+            rows,
+            ..
+        } => {
+            if let Some(cap) = caption {
+                for inl in cap {
+                    collect_footnotes_in_inline(inl, local_refs, external_refs);
+                }
+            }
+            for row in headers.iter().chain(rows.iter()) {
+                for cell in &row.cells {
+                    for inl in &cell.content {
+                        collect_footnotes_in_inline(inl, local_refs, external_refs);
+                    }
+                }
+            }
+        }
+        Block::Figure { caption, .. } => {
+            if let Some(cap) = caption {
+                for inl in cap {
+                    collect_footnotes_in_inline(inl, local_refs, external_refs);
+                }
+            }
+        }
+        Block::FootnoteDef {
+            note_id, content, ..
+        } => {
+            defs.insert(note_id.clone());
+            for inl in content {
+                collect_footnotes_in_inline(inl, local_refs, external_refs);
+            }
+        }
+        Block::CodeBlock { .. }
+        | Block::Equation { .. }
+        | Block::ThematicBreak { .. }
+        | Block::PageBreak { .. } => {}
+    }
+}
+
+fn collect_footnotes_in_inline(
+    inline: &Inline,
+    local_refs: &mut BTreeSet<String>,
+    external_refs: &mut BTreeSet<String>,
+) {
+    match inline {
+        Inline::NoteRef {
+            note_id,
+            target_href,
+            ..
+        } => {
+            if target_href
+                .as_deref()
+                .is_some_and(|h| !h.is_empty() && !h.starts_with('#'))
+            {
+                external_refs.insert(note_id.clone());
+            } else {
+                local_refs.insert(note_id.clone());
+            }
+        }
+        Inline::Strong { children }
+        | Inline::Emphasis { children }
+        | Inline::Underline { children }
+        | Inline::Strike { children }
+        | Inline::Sup { children }
+        | Inline::Sub { children }
+        | Inline::SmallCaps { children }
+        | Inline::Bidi { children, .. }
+        | Inline::Lang { children, .. } => {
+            for c in children {
+                collect_footnotes_in_inline(c, local_refs, external_refs);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn check_non_empty_content(draft: &PageDraft, signals: &PageSignals) -> VerifyCheck {
+    if signals.is_blank {
+        return VerifyCheck {
+            name: "non_empty_content".into(),
+            tier: 0,
+            passed: true,
+            score: Some(1.0),
+            threshold: Some(1.0),
+            detail: "blank source page".into(),
+        };
+    }
+
+    let is_raster_fallback = matches!(draft.degraded, Some(DegradedReason::RasterFallback))
+        || draft.verify_state == PageVerifyState::FallbackRaster;
+    let has_substantive_block = draft.blocks.iter().any(|b| match b {
+        Block::PageBreak { .. } | Block::ThematicBreak { .. } => false,
+        Block::Figure { .. } | Block::Table { .. } | Block::Equation { .. } => true,
+        other => !other.plain_text().trim().is_empty(),
+    });
+
+    let passed = has_substantive_block || is_raster_fallback;
+    VerifyCheck {
+        name: "non_empty_content".into(),
+        tier: 0,
+        passed,
+        score: Some(if passed { 1.0 } else { 0.0 }),
+        threshold: Some(1.0),
+        detail: if is_raster_fallback {
+            "preserved via RasterFallback".into()
+        } else if passed {
+            format!("{} block(s) present", draft.blocks.len())
+        } else {
+            "non-blank PDF page produced empty blocks without RasterFallback".into()
+        },
+    }
+}
+
+fn check_repetition_and_refusal(text: &str) -> VerifyCheck {
+    const REFUSAL_PATTERNS: &[&str] = &[
+        "i cannot transcribe",
+        "i'm sorry, i cannot",
+        "as an ai",
+        "죄송합니다",
+        "판독할 수 없",
+        "無法辨識",
+        "読み取れません",
+    ];
+    let lower = text.to_ascii_lowercase();
+    for pat in REFUSAL_PATTERNS {
+        if lower.contains(pat) || text.contains(pat) {
+            return VerifyCheck {
+                name: "repetition_and_refusal".into(),
+                tier: 0,
+                passed: false,
+                score: Some(0.0),
+                threshold: Some(1.0),
+                detail: format!("possible refusal phrase detected: {pat}"),
+            };
+        }
+    }
+
+    // Check for 3+ consecutive repeats of any 24-char slice (skipping markdown/ASCII rule runs).
+    let chars: Vec<char> = text.chars().collect();
+    let win = 24usize;
+    if chars.len() >= win * 3 {
+        let mut i = 0usize;
+        while i + win * 3 <= chars.len() {
+            let chunk = &chars[i..i + win];
+            let unique: BTreeSet<char> = chunk.iter().copied().collect();
+            if unique.len() >= 4
+                && chunk == &chars[i + win..i + win * 2]
+                && chunk == &chars[i + win * 2..i + win * 3]
+            {
+                let snippet: String = chunk.iter().collect();
+                return VerifyCheck {
+                    name: "repetition_and_refusal".into(),
+                    tier: 0,
+                    passed: false,
+                    score: Some(0.1),
+                    threshold: Some(1.0),
+                    detail: format!("repetition loop detected: {snippet:?}"),
+                };
+            }
+            i += 1;
+        }
+    }
+
+    VerifyCheck {
+        name: "repetition_and_refusal".into(),
+        tier: 0,
+        passed: true,
+        score: Some(1.0),
+        threshold: Some(1.0),
+        detail: "no refusal or repetition loop".into(),
+    }
+}
+
+/// Plain text extracted from `draft.blocks` (for content comparisons such as `crit_tok_f1`).
+pub fn draft_plain_text(draft: &PageDraft) -> String {
+    draft
+        .blocks
+        .iter()
+        .map(Block::plain_text)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Collects all textual strings in `draft.blocks` including metadata fields (`alt`, `title`, `rt`,
+/// `latex`, `code`) so encoding and placeholder checks cannot miss hidden fields.
+pub fn collect_all_draft_text(draft: &PageDraft) -> String {
+    let mut parts = Vec::new();
+    for block in &draft.blocks {
+        collect_all_block_text(block, &mut parts);
+    }
+    parts.join("\n")
+}
+
+pub(crate) fn collect_all_block_text(block: &Block, out: &mut Vec<String>) {
+    match block {
+        Block::Heading { content, .. }
+        | Block::Paragraph { content, .. }
+        | Block::FootnoteDef { content, .. } => {
+            for inl in content {
+                collect_all_inline_text(inl, out);
+            }
+        }
+        Block::List { items, .. } => {
+            for item in items {
+                for inl in item {
+                    collect_all_inline_text(inl, out);
+                }
+            }
+        }
+        Block::Blockquote { blocks, .. } => {
+            for b in blocks {
+                collect_all_block_text(b, out);
+            }
+        }
+        Block::Callout { title, blocks, .. } => {
+            if let Some(t) = title {
+                out.push(t.clone());
+            }
+            for b in blocks {
+                collect_all_block_text(b, out);
+            }
+        }
+        Block::CodeBlock { code, .. } => out.push(code.clone()),
+        Block::Table {
+            caption,
+            headers,
+            rows,
+            ..
+        } => {
+            if let Some(cap) = caption {
+                for inl in cap {
+                    collect_all_inline_text(inl, out);
+                }
+            }
+            for row in headers.iter().chain(rows.iter()) {
+                for cell in &row.cells {
+                    for inl in &cell.content {
+                        collect_all_inline_text(inl, out);
+                    }
+                }
+            }
+        }
+        Block::Figure { caption, alt, .. } => {
+            out.push(alt.clone());
+            if let Some(cap) = caption {
+                for inl in cap {
+                    collect_all_inline_text(inl, out);
+                }
+            }
+        }
+        Block::Equation { latex, .. } => out.push(latex.clone()),
+        Block::PageBreak { label, .. } => out.push(label.clone()),
+        Block::ThematicBreak { .. } => {}
+    }
+}
+
+fn collect_all_inline_text(inl: &Inline, out: &mut Vec<String>) {
+    match inl {
+        Inline::Text { text }
+        | Inline::Code { text }
+        | Inline::Tcy { text }
+        | Inline::EmDot { text } => {
+            out.push(text.clone());
+        }
+        Inline::Strong { children }
+        | Inline::Emphasis { children }
+        | Inline::Underline { children }
+        | Inline::Strike { children }
+        | Inline::Sup { children }
+        | Inline::Sub { children }
+        | Inline::SmallCaps { children }
+        | Inline::Bidi { children, .. }
+        | Inline::Lang { children, .. } => {
+            for c in children {
+                collect_all_inline_text(c, out);
+            }
+        }
+        Inline::Ruby { segments, .. } => {
+            for s in segments {
+                out.push(s.base.clone());
+                out.push(s.rt.clone());
+            }
+        }
+        Inline::NoteRef { label, .. } => out.push(label.clone()),
+        Inline::Link { text, .. } => out.push(text.clone()),
+        Inline::InlineFigure { alt, .. } => out.push(alt.clone()),
+        Inline::InlineMath { latex, .. } => out.push(latex.clone()),
+        Inline::PageBreak { label, .. } => out.push(label.clone()),
+    }
+}
+
+pub(crate) fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{collected}…")
+    } else {
+        collected
+    }
+}

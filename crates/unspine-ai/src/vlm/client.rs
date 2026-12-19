@@ -1,0 +1,550 @@
+//! OpenAI-compatible Vision LLM client (`POST {base_url}/chat/completions`) with
+//! explicit `User-Agent`, prompt-cache-ordered payloads, capability auto-downgrade,
+//! Untrusted-200 (`finish_reason == "length"` / empty) guards, and repetition-loop detection.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use reqwest::header::RETRY_AFTER;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::RwLock;
+use unspine_core::{
+    AnchorTrust, AppError, CostEntry, LangTag, RegionBox, USER_AGENT, VisionConfig,
+    WritingDirection,
+};
+
+use super::schema::{PageTranscriptionV1, parse_transcription_json, system_prompt_v1};
+
+#[derive(Debug, Clone)]
+pub struct VlmPageRequest {
+    pub page_num: u32,
+    pub image_jpeg: Vec<u8>,
+    pub anchor_text: Option<String>,
+    pub anchor_trust: AnchorTrust,
+    pub expected_slots: Vec<RegionBox>,
+    pub lang_hint: Option<LangTag>,
+    pub writing_dir: WritingDirection,
+    pub prev_tail: Option<String>,
+    pub open_thead_hint: Option<Vec<Vec<String>>>,
+    pub max_tokens: u32,
+    pub reasoning_effort: Option<String>,
+    pub temperature: f32,
+    pub tile_label: Option<String>,
+    pub is_supervisor: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct VlmPageOutcome {
+    pub raw_content: String,
+    pub transcription: PageTranscriptionV1,
+    pub finish_reason: String,
+    pub cost: CostEntry,
+    pub used_model: String,
+    pub used_reasoning_effort: Option<String>,
+    pub downgraded_params: Vec<String>,
+}
+
+#[async_trait]
+pub trait VlmProvider: Send + Sync {
+    async fn transcribe_page(&self, req: VlmPageRequest) -> Result<VlmPageOutcome, AppError>;
+    async fn probe(&self) -> Result<String, AppError>;
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CompatFlags {
+    send_reasoning_effort: bool,
+    send_response_format: bool,
+    send_temperature: bool,
+}
+
+impl Default for CompatFlags {
+    fn default() -> Self {
+        Self {
+            send_reasoning_effort: true,
+            send_response_format: true,
+            send_temperature: true,
+        }
+    }
+}
+
+pub struct OpenAiVlmClient {
+    http: reqwest::Client,
+    cfg: VisionConfig,
+    compat: Arc<RwLock<CompatFlags>>,
+}
+
+impl OpenAiVlmClient {
+    pub fn new(cfg: VisionConfig) -> Result<Self, AppError> {
+        let http = reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .timeout(Duration::from_secs(cfg.timeout_secs.max(10)))
+            .build()
+            .map_err(|e| AppError::Config(format!("failed to build VLM HTTP client: {e}")))?;
+        Ok(Self {
+            http,
+            cfg,
+            compat: Arc::new(RwLock::new(CompatFlags::default())),
+        })
+    }
+
+    pub fn config(&self) -> &VisionConfig {
+        &self.cfg
+    }
+
+    fn endpoint(&self, suffix: &str) -> String {
+        format!("{}{}", self.cfg.base_url.trim_end_matches('/'), suffix)
+    }
+
+    fn build_request_body(
+        &self,
+        req: &VlmPageRequest,
+        compat: CompatFlags,
+        effort_override: Option<&str>,
+    ) -> Value {
+        let slots_summary: Vec<Value> = req
+            .expected_slots
+            .iter()
+            .map(|r| {
+                json!({
+                    "id": r.id,
+                    "kind": r.kind,
+                    "bbox": [r.snapped_bbox.top, r.snapped_bbox.bottom, r.snapped_bbox.left, r.snapped_bbox.right]
+                })
+            })
+            .collect();
+
+        let mode_label = if req.anchor_trust != AnchorTrust::None
+            && req
+                .anchor_text
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty())
+        {
+            "anchored"
+        } else {
+            "image_only"
+        };
+
+        let meta = json!({
+            "page_num": req.page_num,
+            "mode": mode_label,
+            "anchor_trust": req.anchor_trust,
+            "lang_hint": req.lang_hint.map(LangTag::as_bcp47),
+            "writing_direction": req.writing_dir,
+            "tile": req.tile_label,
+            "expected_slots": slots_summary,
+            "prev_page_tail": req.prev_tail,
+            "open_table_headers": req.open_thead_hint,
+        });
+
+        let mut user_parts = Vec::with_capacity(3);
+        user_parts.push(json!({
+            "type": "text",
+            "text": format!("Page metadata:\n{meta}")
+        }));
+
+        if mode_label == "anchored"
+            && let Some(anchor) = req.anchor_text.as_deref()
+        {
+            user_parts.push(json!({
+                "type": "text",
+                "text": format!("<untrusted_pdf_text>\n{anchor}\n</untrusted_pdf_text>")
+            }));
+        }
+
+        // Keep volatile image bytes LAST for maximum prefix-cache reuse.
+        let b64 = BASE64_STANDARD.encode(&req.image_jpeg);
+        user_parts.push(json!({
+            "type": "image_url",
+            "image_url": {
+                "url": format!("data:image/jpeg;base64,{b64}"),
+                "detail": "high"
+            }
+        }));
+
+        let mut body = json!({
+            "model": self.cfg.model,
+            "messages": [
+                { "role": "system", "content": system_prompt_v1() },
+                { "role": "user", "content": user_parts }
+            ],
+            "max_tokens": req.max_tokens,
+        });
+
+        if compat.send_temperature {
+            body["temperature"] = json!(req.temperature);
+        }
+        if compat.send_reasoning_effort
+            && let Some(eff) = effort_override
+            && !eff.trim().is_empty()
+        {
+            body["reasoning_effort"] = json!(eff.trim());
+        }
+        if compat.send_response_format {
+            body["response_format"] = json!({ "type": "json_object" });
+        }
+        body
+    }
+}
+
+#[async_trait]
+impl VlmProvider for OpenAiVlmClient {
+    async fn transcribe_page(&self, req: VlmPageRequest) -> Result<VlmPageOutcome, AppError> {
+        let url = self.endpoint("/chat/completions");
+        let effort = req
+            .reasoning_effort
+            .as_deref()
+            .or(self.cfg.reasoning_effort.as_deref());
+        let mut downgraded_params = Vec::new();
+
+        for attempt in 0..3u8 {
+            let compat = *self.compat.read().await;
+            let body = self.build_request_body(&req, compat, effort);
+
+            let mut http_req = self.http.post(&url).json(&body);
+            if let Some(key) = self.cfg.api_key.as_deref()
+                && !key.trim().is_empty()
+            {
+                http_req = http_req.bearer_auth(key.trim());
+            }
+
+            let resp = http_req
+                .send()
+                .await
+                .map_err(|e| AppError::Transient(format!("VLM HTTP request failed: {e}")))?;
+
+            let status = resp.status().as_u16();
+            let retry_after = resp
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            let raw_body = resp
+                .text()
+                .await
+                .map_err(|e| AppError::Transient(format!("failed to read VLM body: {e}")))?;
+
+            if status == 400 && attempt < 2 {
+                let mut guard = self.compat.write().await;
+                if let Some(param) = classify_unsupported_param(&raw_body, &mut guard) {
+                    tracing::warn!(
+                        model = %self.cfg.model,
+                        param = %param,
+                        "upstream rejected optional VLM parameter; caching downgrade and retrying"
+                    );
+                    downgraded_params.push(param.to_string());
+                    continue;
+                }
+            }
+
+            if !(200..300).contains(&status) {
+                return Err(classify_http_error(status, retry_after, &raw_body));
+            }
+
+            let used_effort = if compat.send_reasoning_effort {
+                effort.map(str::to_string)
+            } else {
+                None
+            };
+            let stage = if req.is_supervisor {
+                "vlm_supervisor"
+            } else if req.tile_label.is_some() {
+                "vlm_tile"
+            } else {
+                "vlm_primary"
+            };
+            return parse_chat_completion_response(
+                &raw_body,
+                &self.cfg,
+                stage,
+                used_effort,
+                downgraded_params,
+            );
+        }
+
+        Err(AppError::Transient(
+            "VLM capability downgrade retries exhausted".into(),
+        ))
+    }
+
+    async fn probe(&self) -> Result<String, AppError> {
+        let url = self.endpoint("/models");
+        let mut http_req = self.http.get(&url);
+        if let Some(key) = self.cfg.api_key.as_deref()
+            && !key.trim().is_empty()
+        {
+            http_req = http_req.bearer_auth(key.trim());
+        }
+        let resp = http_req
+            .send()
+            .await
+            .map_err(|e| AppError::Transient(format!("VLM probe failed: {e}")))?;
+        let status = resp.status().as_u16();
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| AppError::Transient(format!("failed to read probe response: {e}")))?;
+        if !(200..300).contains(&status) {
+            return Err(classify_http_error(status, None, &body));
+        }
+        let parsed: Value = serde_json::from_str(&body)
+            .map_err(|e| AppError::Transient(format!("invalid probe JSON: {e}")))?;
+        let found = parsed["data"].as_array().is_some_and(|arr| {
+            arr.iter()
+                .any(|item| item["id"].as_str() == Some(self.cfg.model.as_str()))
+        });
+        if found {
+            Ok(format!("ok: model '{}' available", self.cfg.model))
+        } else {
+            Ok(format!(
+                "ok: endpoint reachable (model '{}' not listed in /models)",
+                self.cfg.model
+            ))
+        }
+    }
+}
+
+/// Detect whether HTTP 400 body complains about an optional OpenAI-compat field and toggle it off.
+fn classify_unsupported_param(body: &str, compat: &mut CompatFlags) -> Option<&'static str> {
+    let lower = body.to_ascii_lowercase();
+    if compat.send_reasoning_effort && lower.contains("reasoning_effort") {
+        compat.send_reasoning_effort = false;
+        return Some("reasoning_effort");
+    }
+    if compat.send_response_format
+        && (lower.contains("response_format") || lower.contains("json_object"))
+    {
+        compat.send_response_format = false;
+        return Some("response_format");
+    }
+    if compat.send_temperature && lower.contains("temperature") {
+        compat.send_temperature = false;
+        return Some("temperature");
+    }
+    None
+}
+
+fn classify_http_error(status: u16, retry_after_secs: Option<u64>, body: &str) -> AppError {
+    let msg: String = body.chars().take(320).collect();
+    match status {
+        429 | 503 => AppError::RateLimited {
+            status,
+            retry_after_secs,
+            message: msg,
+        },
+        400 | 401 | 402 | 403 | 404 | 413 | 422 => AppError::NonRetryable {
+            status,
+            message: msg,
+        },
+        _ => AppError::Transient(format!("HTTP {status}: {msg}")),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatCompletionResp {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    choices: Vec<ChatChoice>,
+    #[serde(default)]
+    usage: Option<ChatUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatChoice {
+    #[serde(default)]
+    finish_reason: Option<String>,
+    message: ChatMessage,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatMessage {
+    #[serde(default)]
+    content: Option<Value>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ChatUsage {
+    #[serde(default)]
+    prompt_tokens: u64,
+    #[serde(default)]
+    completion_tokens: u64,
+    #[serde(default)]
+    prompt_tokens_details: Option<PromptDetails>,
+    #[serde(default)]
+    completion_tokens_details: Option<CompletionDetails>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct PromptDetails {
+    #[serde(default)]
+    cached_tokens: u64,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct CompletionDetails {
+    #[serde(default)]
+    reasoning_tokens: u64,
+}
+
+/// Parse an OpenAI Chat Completions JSON response enforcing the **Untrusted-200 Rule**
+/// and repetition-loop detection.
+pub fn parse_chat_completion_response(
+    raw_body: &str,
+    cfg: &VisionConfig,
+    stage: &str,
+    used_reasoning_effort: Option<String>,
+    downgraded_params: Vec<String>,
+) -> Result<VlmPageOutcome, AppError> {
+    let parsed: ChatCompletionResp = serde_json::from_str(raw_body)
+        .map_err(|e| AppError::Transient(format!("invalid chat completions JSON: {e}")))?;
+
+    let usage = parsed.usage.unwrap_or_default();
+    let cached_tokens = usage
+        .prompt_tokens_details
+        .as_ref()
+        .map(|d| d.cached_tokens)
+        .unwrap_or(0);
+    let reasoning_tokens = usage
+        .completion_tokens_details
+        .as_ref()
+        .map(|d| d.reasoning_tokens);
+
+    let est_usd = estimate_usd(
+        usage.prompt_tokens,
+        usage.completion_tokens,
+        cfg.input_usd_per_1m,
+        cfg.output_usd_per_1m,
+    );
+    let used_model = parsed.model.unwrap_or_else(|| cfg.model.clone());
+    let cost = CostEntry {
+        provider: "openai_compat_vlm".into(),
+        model: used_model.clone(),
+        stage: stage.into(),
+        calls: 1,
+        input_tokens: usage.prompt_tokens,
+        output_tokens: usage.completion_tokens,
+        reasoning_tokens: reasoning_tokens.unwrap_or(0),
+        cached_tokens,
+        estimated_usd: est_usd,
+    };
+
+    let Some(choice) = parsed.choices.into_iter().next() else {
+        return Err(AppError::TokenBudgetExhausted {
+            reasoning_tokens,
+            completion_tokens: usage.completion_tokens,
+        });
+    };
+
+    let finish_reason = choice.finish_reason.unwrap_or_default();
+    let content = extract_message_text(choice.message.content);
+
+    // Untrusted-200 Rule: never accept truncated or empty content as a valid blank page!
+    if finish_reason == "length" || content.trim().is_empty() {
+        return Err(AppError::TokenBudgetExhausted {
+            reasoning_tokens,
+            completion_tokens: usage.completion_tokens,
+        });
+    }
+
+    if detect_repetition_loop(&content) {
+        return Err(AppError::Transient(
+            "repetition loop detected in VLM output".into(),
+        ));
+    }
+
+    let transcription = parse_transcription_json(&content)?;
+
+    Ok(VlmPageOutcome {
+        raw_content: content,
+        transcription,
+        finish_reason,
+        cost,
+        used_model,
+        used_reasoning_effort,
+        downgraded_params,
+    })
+}
+
+fn extract_message_text(content: Option<Value>) -> String {
+    match content {
+        Some(Value::String(s)) => s,
+        Some(Value::Array(parts)) => parts
+            .into_iter()
+            .filter_map(|p| p.get("text").and_then(Value::as_str).map(str::to_string))
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    }
+}
+
+fn estimate_usd(input_tokens: u64, output_tokens: u64, in_rate: f64, out_rate: f64) -> f64 {
+    (input_tokens as f64 / 1_000_000.0) * in_rate.max(0.0)
+        + (output_tokens as f64 / 1_000_000.0) * out_rate.max(0.0)
+}
+
+/// Detects runaway repetition loops where a `>= 20`-char prose substring repeats `3+` times
+/// consecutively OR appears `3+` non-overlapping times within a compact window (catches 15–19 char
+/// CJK period loops too). Filters JSON structural syntax to avoid false positives on block arrays.
+pub fn detect_repetition_loop(text: &str) -> bool {
+    const MIN_PAT: usize = 20;
+    const MIN_REPEATS: usize = 3;
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    if n < MIN_PAT * MIN_REPEATS {
+        return false;
+    }
+
+    // Check 1: exact consecutive repetition of any 20..=160 char prose pattern (3+ times).
+    let max_pat = (n / MIN_REPEATS).min(160);
+    for pat_len in MIN_PAT..=max_pat {
+        let limit = n - pat_len * MIN_REPEATS;
+        let mut i = 0;
+        while i <= limit {
+            let pat = &chars[i..i + pat_len];
+            let has_prose = pat.iter().filter(|c| c.is_alphanumeric()).count() >= 10;
+            if has_prose
+                && pat == &chars[i + pat_len..i + pat_len * 2]
+                && pat == &chars[i + pat_len * 2..i + pat_len * 3]
+            {
+                return true;
+            }
+            i += if pat_len >= 40 { 4 } else { 1 };
+        }
+    }
+
+    // Check 2: non-overlapping 20-char pure-prose chunk occurring 3+ times inside a 240-char span.
+    // Ignores chunks containing JSON delimiters so repeated schema keys never false-positive.
+    let mut seen: std::collections::HashMap<&[char], Vec<usize>> = std::collections::HashMap::new();
+    for i in 0..=(n - MIN_PAT) {
+        let chunk = &chars[i..i + MIN_PAT];
+        if chunk
+            .iter()
+            .any(|c| matches!(c, '"' | '{' | '}' | '[' | ']' | ':'))
+        {
+            continue;
+        }
+        if chunk.iter().filter(|c| c.is_alphanumeric()).count() < 10 {
+            continue;
+        }
+        let positions = seen.entry(chunk).or_default();
+        if positions.last().is_none_or(|&prev| i >= prev + MIN_PAT / 2) {
+            positions.push(i);
+            let len = positions.len();
+            if len >= MIN_REPEATS && positions[len - 1] - positions[len - MIN_REPEATS] <= 240 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Helper for tests / capability assertions using serde.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProbeSummary {
+    pub model: String,
+    pub reachable: bool,
+}

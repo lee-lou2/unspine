@@ -1,0 +1,47 @@
+{
+  "doc_id": "adv_ko_broken_cmap",
+  "lang": "ko",
+  "split": "dev",
+  "pages": 1,
+  "trap": "visual_clean_with_garbled_tr3_layer",
+  "blocks": [
+    {
+      "id": "b1",
+      "type": "h1",
+      "level": 1,
+      "text": "공공 보고서 요약: 디지털 전환 추진 현황",
+      "page": 1
+    },
+    {
+      "id": "b2",
+      "type": "p",
+      "text": "본 보고서는 2026년도 주요 기관의 문서 전자화 및 접근성 개선 실적을 정리한 것입니다. 총 142개 기관이 참여하였으며 평균 만족도는 91.4%로 집계되었습니다.",
+      "page": 1
+    },
+    {
+      "id": "b3",
+      "type": "p",
+      "text": "일부 한글 문서에서 폰트 매핑 손상이 발생하면 화면에는 정상 글자가 보이지만 텍스트 복사나 검색 시 전혀 다른 음절이 추출되는 문제가 발생합니다.",
+      "page": 1
+    }
+  ],
+  "critical_tokens": [
+    "2026년도",
+    "142개",
+    "91.4%"
+  ],
+  "assertions": [
+    {
+      "kind": "route",
+      "expected": "vlm_image_only"
+    },
+    {
+      "kind": "absent",
+      "text": "뛣쓁믓햔"
+    },
+    {
+      "kind": "contains",
+      "text": "91.4%"
+    }
+  ]
+}

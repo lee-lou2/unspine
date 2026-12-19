@@ -1,5 +1,481 @@
 <!DOCTYPE html>
 <html lang="en">
-<head><meta charset="utf-8"><title>unspine</title></head>
-<body><h1>unspine</h1></body>
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>unspine — PDF to EPUB Studio</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell view-hero">
+    <!-- Top Editorial Header -->
+    <header class="topbar">
+      <button id="brandBtn" class="brand" type="button" aria-label="Return to upload screen">
+        <svg class="brand-mark" viewBox="0 0 28 28" width="24" height="24" fill="none" aria-hidden="true">
+          <rect x="4" y="4" width="7" height="20" rx="2" stroke="currentColor" stroke-width="1.8"/>
+          <path d="M14 6h10M14 11h8M14 16h10M14 21h6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+          <circle cx="11" cy="14" r="2.2" fill="#4F46E5"/>
+        </svg>
+        <span class="brand-word">unspine</span>
+      </button>
+
+      <div id="topQueueSlot" class="top-queue-slot" hidden>
+        <button id="addMoreBtn" class="btn btn-subtle btn-sm" type="button">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+          <span data-i18n="addPdf">Add PDF</span>
+        </button>
+        <button id="downloadBatchBtn" class="btn btn-subtle btn-sm" type="button" hidden>
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M8 2.5v7.5m0 0-3-3m3 3 3-3M3 13h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span data-i18n="downloadAll">Download All (.zip)</span>
+        </button>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="langToggleBtn" class="btn btn-ghost btn-sm mono" type="button" title="Switch language">EN</button>
+        <button id="themeToggleBtn" class="btn btn-ghost btn-icon" type="button" aria-label="Toggle studio theme" title="Toggle theme">
+          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
+            <path d="M10 3a7 7 0 1 0 7 7 5.5 5.5 0 0 1-7-7Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+          </svg>
+        </button>
+        <button id="settingsBtn" class="btn btn-subtle btn-sm" type="button">
+          <span id="providerStatusDot" class="status-dot dot-muted" aria-hidden="true"></span>
+          <span data-i18n="settings">Settings</span>
+        </button>
+        <button id="downloadEpubBtn" class="btn btn-primary btn-sm" type="button" disabled>
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M8 2.5v7.5m0 0-3-3m3 3 3-3M3 13h10" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span data-i18n="downloadEpub">Download EPUB</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Full-viewport Drag Overlay -->
+    <div id="dragOverlay" class="drag-overlay" hidden aria-hidden="true">
+      <div class="drag-overlay-card">
+        <span class="drag-overlay-title" data-i18n="dropAnywhere">Drop PDFs to start converting</span>
+      </div>
+    </div>
+
+    <!-- Hidden shared multi-file input -->
+    <input id="fileInput" type="file" accept=".pdf,application/pdf" multiple hidden />
+
+    <!-- Stage 1: Hero / Upload Landing -->
+    <main id="heroView" class="hero-view">
+      <div class="hero-inner">
+        <p class="hero-eyebrow" data-i18n="eyebrow">Optical PDF to EPUB 3.3 Studio</p>
+        <h1 class="hero-title" data-i18n="heroTitle">Turn static PDFs into living books.</h1>
+        <p class="hero-sub" data-i18n="heroSub">Watch every page scan, crop, verify, and reflow side by side — with instant human review only where it matters.</p>
+
+        <section id="dropzone" class="dropzone" role="button" tabindex="0" aria-label="Upload PDF files">
+          <div class="mini-scanner" aria-hidden="true">
+            <div class="mini-sheet mini-sheet-back"></div>
+            <div class="mini-sheet mini-sheet-front">
+              <div class="mini-line w-60 h-title"></div>
+              <div class="mini-line w-90"></div>
+              <div class="mini-line w-85"></div>
+              <div class="mini-fig"></div>
+              <div class="mini-line w-80"></div>
+              <div class="mini-line w-70"></div>
+              <div class="mini-beam"></div>
+            </div>
+            <div class="mini-arrow">→</div>
+            <div class="mini-book">
+              <div class="mini-book-line w-65 h-title"></div>
+              <div class="mini-book-line w-90"></div>
+              <div class="mini-book-line w-85"></div>
+              <div class="mini-book-fig"></div>
+              <div class="mini-book-line w-75"></div>
+            </div>
+          </div>
+
+          <div class="dropzone-copy">
+            <strong data-i18n="dropTitle">Drop one or multiple PDFs here</strong>
+            <span data-i18n="dropHint">or click to choose files · batch supported · up to 250 MB</span>
+          </div>
+
+          <label class="dry-run-toggle" id="dryRunToggleLabel">
+            <input id="dryRunCheckbox" type="checkbox" />
+            <span data-i18n="dryRunLabel">Preflight estimate first ($0)</span>
+          </label>
+        </section>
+
+        <section class="sample-section" aria-label="Try a sample PDF">
+          <span class="sample-label" data-i18n="trySample">Try a sample — watch it scan live</span>
+          <div id="samplePills" class="sample-pills"></div>
+        </section>
+
+        <section id="heroQueue" class="hero-queue" hidden>
+          <div class="hero-queue-head">
+            <span data-i18n="recentQueue">Active Queue</span>
+            <button id="openStudioBtn" class="btn btn-subtle btn-sm" type="button" data-i18n="openStudio">Open Studio →</button>
+          </div>
+          <div id="heroQueuePills" class="queue-pills"></div>
+        </section>
+      </div>
+    </main>
+
+    <!-- Stage 2: Split-Screen Live Conversion Studio -->
+    <main id="studioView" class="studio-view" hidden>
+      <!-- Multi-File Queue Strip -->
+      <nav id="queueStrip" class="queue-strip" aria-label="Conversion queue">
+        <div id="queuePills" class="queue-pills"></div>
+      </nav>
+
+      <!-- Mobile Pane Switcher -->
+      <div class="mobile-tabs" role="tablist">
+        <button class="mobile-tab is-active" data-pane="original" role="tab" type="button" data-i18n="originalPdf">Original PDF</button>
+        <button class="mobile-tab" data-pane="epub" role="tab" type="button" data-i18n="liveEpub">Live EPUB</button>
+      </div>
+
+      <!-- Optional Banner (Preflight / Rate Limit / Job Failed / Complete) -->
+      <div id="statusBanner" class="status-banner" hidden role="status" aria-live="polite"></div>
+
+      <!-- Split Stage -->
+      <div id="splitStage" class="split-stage show-original">
+        <!-- Left Pane: Original PDF Scanner -->
+        <section class="pane pane-original" aria-label="Original PDF preview and optical scan overlay">
+          <div class="pane-head">
+            <div class="pane-title-group">
+              <span class="pane-eyebrow" data-i18n="originalPdf">Original PDF</span>
+              <span id="leftPageBadge" class="badge badge-neutral mono">p. — / —</span>
+              <span id="routeBadge" class="badge badge-indigo" hidden></span>
+            </div>
+            <div class="pane-controls">
+              <span id="scanStageLabel" class="scan-stage-label" aria-live="polite"></span>
+              <button id="jobPauseBtn" class="btn btn-ghost btn-icon" type="button" title="Pause / Resume job" aria-label="Pause or resume job">
+                <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true"><rect x="3.5" y="3" width="3" height="10" rx="1"/><rect x="9.5" y="3" width="3" height="10" rx="1"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="scanner-viewport">
+            <div class="paper-stack" id="paperStack">
+              <div class="paper-underlayer paper-underlayer-2" aria-hidden="true"></div>
+              <div class="paper-underlayer paper-underlayer-1" aria-hidden="true"></div>
+
+              <div id="pageCard" class="page-card">
+                <div id="pagePlaceholder" class="page-placeholder">
+                  <div class="skeleton-shimmer"></div>
+                  <span id="pagePlaceholderText" data-i18n="waitingPage">Rendering page…</span>
+                </div>
+                <img id="pageImage" class="page-image" alt="Original PDF page" hidden draggable="false" />
+                <div id="regionLayer" class="region-layer" aria-label="Detected regions"></div>
+                <div id="scanBeam" class="scan-beam" hidden aria-hidden="true">
+                  <div class="scan-beam-halo"></div>
+                  <div class="scan-beam-line"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="legend-bar" aria-label="Region legend">
+            <span class="legend-item"><i class="swatch swatch-text"></i><span data-i18n="legendText">Text</span></span>
+            <span class="legend-item"><i class="swatch swatch-figure"></i><span data-i18n="legendFigure">Figure</span></span>
+            <span class="legend-item"><i class="swatch swatch-table"></i><span data-i18n="legendTable">Table / Math</span></span>
+            <span class="legend-item"><i class="swatch swatch-skip"></i><span data-i18n="legendSkip">Header / Footer</span></span>
+          </div>
+        </section>
+
+        <!-- Gutter -->
+        <div id="splitGutter" class="split-gutter" aria-hidden="true"></div>
+
+        <!-- Right Pane: Live Reflowing EPUB Reader -->
+        <section class="pane pane-epub" aria-label="Live reflowing EPUB reader">
+          <div class="pane-head reader-head">
+            <div class="pane-title-group">
+              <span class="pane-eyebrow" data-i18n="liveEpub">Live EPUB</span>
+              <select id="chapterSelect" class="select-compact" aria-label="Select chapter">
+                <option value="__live__">Live Stream</option>
+              </select>
+            </div>
+            <div class="pane-controls">
+              <div class="segmented segmented-xs" role="group" aria-label="Reader theme">
+                <button class="seg-btn is-active" data-reader-theme="light" type="button" data-i18n="themeLight">Light</button>
+                <button class="seg-btn" data-reader-theme="sepia" type="button" data-i18n="themeSepia">Sepia</button>
+                <button class="seg-btn" data-reader-theme="dark" type="button" data-i18n="themeDark">Dark</button>
+              </div>
+              <div class="font-controls" role="group" aria-label="Font size">
+                <button id="fontDownBtn" class="btn btn-ghost btn-xs mono" type="button" aria-label="Decrease font size">A-</button>
+                <button id="fontUpBtn" class="btn btn-ghost btn-xs mono" type="button" aria-label="Increase font size">A+</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="readerFrameWrap" class="reader-frame-wrap" data-reader-theme="light">
+            <div id="readerEmptyState" class="reader-empty">
+              <p data-i18n="readerWaiting">Converted headings, paragraphs, tables, and cropped figures will materialize here as the scanner sweeps each page.</p>
+            </div>
+            <iframe
+              id="readerIframe"
+              class="reader-iframe"
+              title="Live EPUB Chapter Preview"
+              sandbox="allow-same-origin"
+              hidden
+            ></iframe>
+            <div id="completionSeal" class="completion-seal" hidden>
+              <div class="seal-badge">EPUB 3.3 ✓</div>
+              <div class="seal-copy">
+                <strong id="sealTitle" data-i18n="bookReady">Book assembled & verified</strong>
+                <span id="sealMeta" class="mono"></span>
+              </div>
+              <div class="seal-actions">
+                <button id="sealReportBtn" class="btn btn-subtle btn-sm" type="button" data-i18n="viewReport">Report</button>
+                <button id="sealDownloadBtn" class="btn btn-primary btn-sm" type="button" data-i18n="downloadEpub">Download EPUB</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Honest Bottom Telemetry Bar -->
+          <div class="telemetry-bar">
+            <div class="telemetry-metric" title="Automated structural & reading-flow proxy score — not ground-truth character accuracy (CER).">
+              <span class="telemetry-label" data-i18n="structureProxy">Structure Proxy</span>
+              <strong id="proxyScoreVal" class="mono">—</strong>
+            </div>
+            <div class="telemetry-divider"></div>
+            <div class="telemetry-metric">
+              <span class="telemetry-label" data-i18n="charCheck">Char Check</span>
+              <span id="charCheckBadge" class="badge badge-neutral">—</span>
+            </div>
+            <div class="telemetry-divider"></div>
+            <div class="telemetry-metric">
+              <span class="telemetry-label" data-i18n="pagesLabel">Pages</span>
+              <strong id="pageProgressVal" class="mono">0 / 0</strong>
+            </div>
+            <div class="telemetry-divider"></div>
+            <div class="telemetry-metric">
+              <span class="telemetry-label" data-i18n="costLabel">Cost</span>
+              <strong id="costVal" class="mono">$0.0000</strong>
+            </div>
+            <div class="telemetry-spacer"></div>
+            <button id="openReportBtn" class="btn btn-ghost btn-xs" type="button" data-i18n="report" hidden>Report</button>
+            <button id="reviewTrayBtn" class="btn btn-review btn-xs" type="button" hidden>
+              <span class="pulse-dot" aria-hidden="true"></span>
+              <span id="reviewTrayLabel">Needs Review (0)</span>
+            </button>
+          </div>
+        </section>
+      </div>
+
+      <!-- Bottom Filmstrip / Scrubber & Playback Bar -->
+      <footer class="filmstrip-bar">
+        <div class="playback-controls">
+          <button id="playPauseSeqBtn" class="btn btn-subtle btn-icon btn-sm" type="button" aria-label="Pause or resume playback">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor" aria-hidden="true"><rect x="3.5" y="3" width="3" height="10" rx="1"/><rect x="9.5" y="3" width="3" height="10" rx="1"/></svg>
+          </button>
+          <div class="segmented segmented-xs" role="group" aria-label="Playback speed">
+            <button class="seg-btn is-active" data-speed="auto" type="button">Auto</button>
+            <button class="seg-btn" data-speed="fast" type="button">2×</button>
+            <button class="seg-btn" data-speed="instant" type="button">Instant</button>
+          </div>
+        </div>
+
+        <div id="filmstrip" class="filmstrip" role="listbox" aria-label="Pages"></div>
+
+        <div class="filmstrip-right">
+          <label class="follow-toggle">
+            <input id="followLiveCheckbox" type="checkbox" checked />
+            <span data-i18n="followLive">Follow Live</span>
+          </label>
+        </div>
+      </footer>
+    </main>
+
+    <!-- Ghost Figure Flight Layer -->
+    <div id="fxLayer" class="fx-layer" aria-hidden="true"></div>
+
+    <!-- Human-in-the-Loop (HITL) Review Modal -->
+    <div id="reviewBackdrop" class="modal-backdrop" hidden>
+      <div id="reviewModal" class="review-modal" role="dialog" aria-modal="true" aria-labelledby="reviewTitle">
+        <header class="modal-head">
+          <div class="modal-title-group">
+            <span id="reviewSeverityBadge" class="badge badge-warn">Warn</span>
+            <h2 id="reviewTitle">Review region</h2>
+            <span id="reviewCounter" class="mono muted-text">1 / 1</span>
+          </div>
+          <div class="modal-head-actions">
+            <button id="reviewPrevBtn" class="btn btn-ghost btn-xs" type="button" aria-label="Previous review">←</button>
+            <button id="reviewNextBtn" class="btn btn-ghost btn-xs" type="button" aria-label="Next review">→</button>
+            <button id="reviewCloseBtn" class="btn btn-ghost btn-icon btn-xs" type="button" aria-label="Minimize review modal">✕</button>
+          </div>
+        </header>
+
+        <div class="review-reason-bar">
+          <span id="reviewReasonText"></span>
+          <span id="reviewConfBadge" class="badge badge-neutral mono"></span>
+        </div>
+
+        <div class="review-body">
+          <!-- Left: Zoomed PDF Halo Crop + Edge Nudge Sliders -->
+          <div class="review-col">
+            <div class="review-col-head">
+              <span data-i18n="originalCrop">Original PDF Halo Crop</span>
+              <label class="inline-check">
+                <input id="haloToggle" type="checkbox" checked />
+                <span data-i18n="showHalo">24px Halo</span>
+              </label>
+            </div>
+            <div class="crop-preview-box">
+              <img id="reviewCropImg" alt="Zoomed PDF region crop" />
+            </div>
+            <div id="cropSliders" class="crop-sliders">
+              <label><span>Top</span><input id="cropTop" type="range" min="0" max="0.98" step="0.002" /><em id="cropTopVal" class="mono">0.00</em></label>
+              <label><span>Bottom</span><input id="cropBottom" type="range" min="0.02" max="1" step="0.002" /><em id="cropBottomVal" class="mono">1.00</em></label>
+              <label><span>Left</span><input id="cropLeft" type="range" min="0" max="0.98" step="0.002" /><em id="cropLeftVal" class="mono">0.00</em></label>
+              <label><span>Right</span><input id="cropRight" type="range" min="0.02" max="1" step="0.002" /><em id="cropRightVal" class="mono">1.00</em></label>
+            </div>
+          </div>
+
+          <!-- Right: Proposed EPUB Output / Edit -->
+          <div class="review-col">
+            <div class="review-col-head">
+              <span data-i18n="proposedEpub">Proposed EPUB Output</span>
+              <span id="reviewKindBadge" class="badge badge-indigo mono"></span>
+            </div>
+            <div id="reviewProposedView" class="proposed-view"></div>
+            <textarea id="reviewEditArea" class="review-edit-area" hidden placeholder="Enter corrected text…"></textarea>
+            <div id="chapterStartFields" class="chapter-start-fields" hidden>
+              <input id="chapterTitleInput" type="text" class="input" placeholder="Chapter title" />
+              <select id="chapterLevelSelect" class="select-compact">
+                <option value="1">H1</option>
+                <option value="2">H2</option>
+                <option value="3">H3</option>
+              </select>
+            </div>
+            <div id="reviewEvidence" class="review-evidence"></div>
+          </div>
+        </div>
+
+        <footer class="modal-foot">
+          <div class="action-buttons">
+            <button id="actApproveBtn" class="btn btn-primary btn-sm" type="button"><span>Approve</span><kbd>A</kbd></button>
+            <button id="actKeepImageBtn" class="btn btn-subtle btn-sm" type="button"><span>Keep as Image</span><kbd>I</kbd></button>
+            <button id="actCropBtn" class="btn btn-subtle btn-sm" type="button"><span>Adjust Crop</span><kbd>C</kbd></button>
+            <button id="actEditBtn" class="btn btn-subtle btn-sm" type="button"><span>Edit Text</span><kbd>E</kbd></button>
+            <button id="actChapterBtn" class="btn btn-subtle btn-sm" type="button"><span>Mark Chapter</span><kbd>M</kbd></button>
+            <button id="actSkipBtn" class="btn btn-subtle btn-sm" type="button"><span>Skip</span><kbd>S</kbd></button>
+          </div>
+          <div class="auto-approve-row">
+            <button id="actAutoRestBtn" class="btn btn-ghost btn-xs" type="button" data-i18n="autoApproveSimilar">Auto-approve similar</button>
+            <span id="criticalWarnText" class="critical-warn" hidden data-i18n="criticalLocked">Critical issues cannot be auto-approved.</span>
+          </div>
+        </footer>
+      </div>
+    </div>
+
+    <!-- Settings Slide-Over Drawer -->
+    <div id="settingsBackdrop" class="drawer-backdrop" hidden>
+      <aside id="settingsDrawer" class="drawer" role="dialog" aria-modal="true" aria-label="Settings">
+        <header class="drawer-head">
+          <h2 data-i18n="settingsTitle">Engine Settings</h2>
+          <button id="settingsCloseBtn" class="btn btn-ghost btn-icon btn-xs" type="button" aria-label="Close settings">✕</button>
+        </header>
+
+        <form id="settingsForm" class="drawer-body">
+          <fieldset class="field-group">
+            <legend data-i18n="presetLabel">Quality Preset</legend>
+            <div class="preset-grid" id="presetGrid">
+              <label class="preset-card"><input type="radio" name="preset" value="fast" /><strong>Fast</strong><span>Native-first</span></label>
+              <label class="preset-card"><input type="radio" name="preset" value="balanced" /><strong>Balanced</strong><span>Best value</span></label>
+              <label class="preset-card"><input type="radio" name="preset" value="max_accuracy" /><strong>Max</strong><span>Full audit</span></label>
+            </div>
+          </fieldset>
+
+          <fieldset class="field-group">
+            <legend data-i18n="hitlLabel">Human Review Mode</legend>
+            <select id="cfgHitlMode" class="input">
+              <option value="auto">Auto (minimal pauses)</option>
+              <option value="ask_on_uncertain">Ask on Uncertain</option>
+              <option value="always_review_complex">Always Review Complex</option>
+            </select>
+          </fieldset>
+
+          <fieldset class="field-group">
+            <legend data-i18n="visionLabel">Vision LLM (OpenAI Schema)</legend>
+            <label class="field"><span data-i18n="baseUrl">Base URL</span><input id="cfgVisionBase" class="input mono" type="url" placeholder="https://api.openai.com/v1" /></label>
+            <label class="field"><span data-i18n="model">Model</span><input id="cfgVisionModel" class="input mono" type="text" placeholder="vision-model-id" /></label>
+            <label class="field">
+              <span>API Key <em id="cfgVisionKeyHint" class="key-pill mono"></em></span>
+              <input id="cfgVisionKey" class="input mono" type="password" autocomplete="off" placeholder="Write-only (leave blank to keep)" />
+            </label>
+            <div class="field-row">
+              <label class="field"><span>Reasoning</span>
+                <select id="cfgVisionEffort" class="input">
+                  <option value="">Default</option>
+                  <option value="low">low</option>
+                  <option value="medium">medium</option>
+                  <option value="high">high</option>
+                </select>
+              </label>
+              <label class="field"><span>Max Tokens</span><input id="cfgVisionMaxTokens" class="input mono" type="number" min="512" max="65536" /></label>
+            </div>
+            <div class="field-row">
+              <label class="field"><span>Concurrency</span><input id="cfgVisionConc" class="input mono" type="number" min="1" max="32" /></label>
+              <label class="field"><span>Cost Cap ($)</span><input id="cfgMaxCost" class="input mono" type="number" min="0" step="0.5" /></label>
+            </div>
+          </fieldset>
+
+          <fieldset class="field-group">
+            <legend>
+              <span data-i18n="decisionsLabel">Decisions Engine</span>
+              <span id="cfgBoxesBadge" class="badge badge-neutral mono"></span>
+            </legend>
+            <label class="field"><span data-i18n="provider">Provider</span>
+              <select id="cfgDecProvider" class="input">
+                <option value="liquid">Liquid System One (d1.3-ultra)</option>
+                <option value="openai">OpenAI Decisions (gpt-6-luna)</option>
+                <option value="openai_compat">OpenAI-Compatible JSON</option>
+                <option value="none">None (Offline Heuristics)</option>
+              </select>
+            </label>
+            <label class="field"><span data-i18n="baseUrl">Base URL</span><input id="cfgDecBase" class="input mono" type="url" /></label>
+            <label class="field"><span data-i18n="model">Model</span><input id="cfgDecModel" class="input mono" type="text" /></label>
+            <label class="field">
+              <span>API Key <em id="cfgDecKeyHint" class="key-pill mono"></em></span>
+              <input id="cfgDecKey" class="input mono" type="password" autocomplete="off" placeholder="Write-only (leave blank to keep)" />
+            </label>
+          </fieldset>
+
+          <fieldset class="field-group">
+            <legend>EPUB 3.3</legend>
+            <label class="field"><span>Reader Profile</span>
+              <select id="cfgReaderProfile" class="input">
+                <option value="universal">Universal (Apple Books / Kobo / Foliate)</option>
+                <option value="kindle_friendly">Kindle Friendly</option>
+                <option value="strict_epub3">Strict EPUB 3.3</option>
+              </select>
+            </label>
+            <label class="inline-check">
+              <input id="cfgHorizontalize" type="checkbox" />
+              <span>Convert vertical-rl CJK to horizontal</span>
+            </label>
+          </fieldset>
+
+          <div id="testResultBox" class="test-result" hidden></div>
+
+          <p class="security-note" data-i18n="securityNote">Keys are write-only and never returned by the API or stored in browser storage.</p>
+        </form>
+
+        <footer class="drawer-foot">
+          <button id="testConnBtn" class="btn btn-subtle btn-sm" type="button" data-i18n="testConnection">Test Connection</button>
+          <button id="saveSettingsBtn" class="btn btn-primary btn-sm" type="submit" form="settingsForm" data-i18n="saveSettings">Save</button>
+        </footer>
+      </aside>
+    </div>
+
+    <!-- Verification Report Slide-Over -->
+    <div id="reportBackdrop" class="drawer-backdrop" hidden>
+      <aside id="reportDrawer" class="drawer" role="dialog" aria-modal="true" aria-label="Verification report">
+        <header class="drawer-head">
+          <h2 data-i18n="reportTitle">Verification & Audit Report</h2>
+          <button id="reportCloseBtn" class="btn btn-ghost btn-icon btn-xs" type="button" aria-label="Close report">✕</button>
+        </header>
+        <div id="reportBody" class="drawer-body"></div>
+      </aside>
+    </div>
+
+    <!-- Subtle Toast Container -->
+    <div id="toastRoot" class="toast-root" aria-live="polite"></div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
 </html>

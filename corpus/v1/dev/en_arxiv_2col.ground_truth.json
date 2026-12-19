@@ -1,0 +1,161 @@
+{
+  "doc_id": "en_arxiv_2col",
+  "lang": "en",
+  "split": "dev",
+  "pages": 1,
+  "has_tables": true,
+  "has_figures": true,
+  "noise_items": [
+    {
+      "kind": "header",
+      "text": "Preprint · arXiv-style Synthetic",
+      "count": 1
+    },
+    {
+      "kind": "pagenum",
+      "regex": "Page\\s+\\d+\\s*/\\s*\\d+",
+      "count": 1
+    }
+  ],
+  "blocks": [
+    {
+      "id": "b1",
+      "kind": "heading",
+      "level": 1,
+      "text": "Adaptive Layout Segmentation for Reflowable Electronic Books",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b2",
+      "kind": "paragraph",
+      "text": "Abstract: We present a deterministic-first hybrid pipeline that routes clean born-digital pages away from heavy vision models, cutting median conversion cost by 78.5% while preserving table structure and reading order [1].",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b3",
+      "kind": "heading",
+      "level": 2,
+      "text": "1. Introduction",
+      "page": 1,
+      "col": 1
+    },
+    {
+      "id": "b4",
+      "kind": "paragraph",
+      "text": "Academic PDFs encode glyph positions rather than semantic trees. Naive linear extractors interleave columns, corrupt equations such as E = mc² + α_i, and detach figure captions from nearby references [2]. Our system scores per-font encoding health before deciding whether visual transcription is required.",
+      "page": 1,
+      "col": 1
+    },
+    {
+      "id": "b5",
+      "kind": "heading",
+      "level": 2,
+      "text": "2. Formulation",
+      "page": 1,
+      "col": 1
+    },
+    {
+      "id": "b6",
+      "kind": "paragraph",
+      "text": "Given a page divided into k blocks, the composite quality objective balances normalized edit similarity, recall-weighted Kendall tau, and tree-edit-distance table similarity. All evaluations use paired bootstrap resampling with 10,000 iterations.",
+      "page": 1,
+      "col": 2
+    },
+    {
+      "id": "b7",
+      "kind": "heading",
+      "level": 2,
+      "text": "3. Empirical Evaluation",
+      "page": 1,
+      "col": 2
+    },
+    {
+      "id": "b8",
+      "kind": "paragraph",
+      "text": "Table 1 summarizes core accuracy across multi-column documents. Hybrid-B achieves a CER of 0.031 and TEDS of 0.928 at $0.14 per 100 pages, reducing error relative to Baseline-A by over fourfold.",
+      "page": 1,
+      "col": 2
+    },
+    {
+      "id": "b9",
+      "kind": "heading",
+      "level": 2,
+      "text": "4. References",
+      "page": 1,
+      "col": 2
+    },
+    {
+      "id": "b10",
+      "kind": "paragraph",
+      "text": "[1] A. Patel and M. Kim. Deterministic Guards in Document Pipelines. 2025.",
+      "page": 1,
+      "col": 2
+    },
+    {
+      "id": "b11",
+      "kind": "paragraph",
+      "text": "[2] H. Sato. Vertical Typography Extraction Benchmarks. 2026.",
+      "page": 1,
+      "col": 2
+    }
+  ],
+  "reading_order": [
+    "b1",
+    "b2",
+    "b3",
+    "b4",
+    "b5",
+    "b6",
+    "b7",
+    "b8",
+    "b9",
+    "b10",
+    "b11"
+  ],
+  "critical_tokens": [
+    "78.5%",
+    "0.031",
+    "0.928",
+    "$0.14",
+    "10,000",
+    "[1]",
+    "[2]"
+  ],
+  "tables": [
+    {
+      "id": "t1",
+      "html": "<table><thead><tr><th>Method</th><th>CER</th><th>TEDS</th><th>Cost/100p</th></tr></thead><tbody><tr><td>Baseline-A</td><td>0.142</td><td>0.610</td><td>$0.00</td></tr><tr><td>Hybrid-B</td><td>0.031</td><td>0.928</td><td>$0.14</td></tr><tr><td>Oracle-C</td><td>0.012</td><td>0.965</td><td>$1.85</td></tr></tbody></table>",
+      "cross_page": false
+    }
+  ],
+  "figures": [
+    {
+      "id": "f1",
+      "source_kind": "vector_path",
+      "caption": "Figure 1: Validation loss converging across five training epochs.",
+      "anchor_block": "b4"
+    },
+    {
+      "id": "f2",
+      "source_kind": "vector_path",
+      "caption": "Figure 2: Median latency contribution of each pipeline stage.",
+      "anchor_block": "b8"
+    }
+  ],
+  "footnotes": [],
+  "ruby_pairs": [],
+  "assertions": [
+    {
+      "kind": "col_before",
+      "a": "b4",
+      "b": "b6"
+    },
+    {
+      "kind": "col_before",
+      "a": "b8",
+      "b": "b10"
+    }
+  ]
+}

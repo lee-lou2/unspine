@@ -16,7 +16,7 @@ edition = "2024"
 license = "MIT"
 authors = ["Seungguk Jang <lee@lou2.kr>"]
 repository = "https://github.com/lee-lou2/unspine"
-rust-version = "1.88"
+rust-version = "1.89"
 
 [workspace.dependencies]
 unspine-core = { path = "crates/unspine-core" }

@@ -1,1 +1,1899 @@
-//! PDF structural inspection (`lopdf` + `pdftotext -bbox-layout` + `pdfinfo`).
+//! PDF structural inspection (`lopdf` + `pdftotext -bbox-layout` + `pdfinfo`),
+//! per-span trust/CMap health, faux-bold deduplication, and 2-up spread detection.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+use std::process::Command;
+
+use image::DynamicImage;
+use lopdf::content::Content;
+use lopdf::{Dictionary, Document, Object, ObjectId};
+use quick_xml::events::Event;
+use quick_xml::reader::Reader;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use tracing::debug;
+use unicode_normalization::UnicodeNormalization;
+use unspine_core::cjk::{
+    CjkNormStats, FontHealthHint, NormCtx, detect_broken_cmap, detect_dominant_lang, normalize_span,
+};
+use unspine_core::{
+    AppError, CmapVerdict, ImageObjectHint, LangTag, NormBox, PageSignals, PageTextHealth,
+    PageTransform, PdfMetadata, PdfOutlineItem, RawTextSpan, SpanTrust, VectorRegionHint,
+    WritingDirection,
+};
+
+const MAX_CONTENT_DECOMPRESS_BYTES: usize = 32 * 1024 * 1024;
+const MAX_FORM_DEPTH: usize = 16;
+const MAX_PARENT_DEPTH: usize = 16;
+
+/// Detected vertical center split seam for a landscape two-up book spread scan.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct SpreadSplit {
+    pub split_x_norm: f32,
+    pub gutter_ink_ratio: f32,
+    pub confidence: f32,
+}
+
+/// Parsed page from `pdftotext -bbox-layout` XML.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BboxLayoutPage {
+    pub width_pt: f32,
+    pub height_pt: f32,
+    pub words: Vec<BboxWord>,
+}
+
+/// Parsed word entry from `pdftotext -bbox-layout` XML.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BboxWord {
+    pub text: String,
+    pub bbox: NormBox,
+    /// Raw `[xMin, yMin, xMax, yMax]` points as emitted by `pdftotext -bbox-layout`.
+    pub raw_pt: [f32; 4],
+    pub block_idx: usize,
+    pub line_idx: usize,
+}
+
+#[derive(Debug, Clone)]
+struct FontMeta {
+    name: String,
+    weight_est: u16,
+    is_italic: bool,
+    is_mono: bool,
+    missing_tounicode: bool,
+    is_embedded: bool,
+}
+
+#[derive(Debug, Clone)]
+struct StreamTextEntry {
+    bbox: NormBox,
+    font_key: Vec<u8>,
+    size_pt: f32,
+    tr_mode: u8,
+    fill_alpha: f32,
+    fill_lum: f32,
+    angle_deg: f32,
+    z_index: usize,
+}
+
+#[derive(Debug, Clone)]
+struct FilledRect {
+    bbox: NormBox,
+    alpha: f32,
+    lum: f32,
+    z_index: usize,
+}
+
+#[derive(Debug, Clone)]
+struct GraphicsState {
+    ctm: [f32; 6],
+    tr_mode: u8,
+    fill_alpha: f32,
+    fill_lum: f32,
+    font_key: Vec<u8>,
+    font_size: f32,
+    clip_box: Option<[f32; 4]>,
+}
+
+impl Default for GraphicsState {
+    fn default() -> Self {
+        Self {
+            ctm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            tr_mode: 0,
+            fill_alpha: 1.0,
+            fill_lum: 0.0,
+            font_key: Vec::new(),
+            font_size: 10.0,
+            clip_box: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PageGeom {
+    media_box: [f32; 4],   // [x0, y0, x1, y1] unrotated MediaBox
+    visible_box: [f32; 4], // [x0, y0, x1, y1] unrotated CropBox ∩ MediaBox
+    rotation_deg: u16,
+    width_pt: f32,
+    height_pt: f32,
+}
+
+impl PageGeom {
+    /// Project raw `pdftotext -bbox-layout` `[xMin, yMin, xMax, yMax]` coordinates
+    /// (which Poppler emits in rotated MediaBox frame, even with swapped `<page>` attrs on 90/270!)
+    /// into upright post-`/Rotate`, post-`/CropBox` `[0.0, 1.0]` normalized space.
+    /// Returns `None` if the word lies entirely outside `CropBox`.
+    fn pdftotext_rect_to_crop_norm(&self, r: [f32; 4]) -> Option<NormBox> {
+        let [mx0, my0, mx1, my1] = self.media_box;
+        let [cx0, cy0, cx1, cy1] = self.visible_box;
+        let (off_x, off_y, disp_w, disp_h) = match self.rotation_deg {
+            90 => (cy0 - my0, cx0 - mx0, cy1 - cy0, cx1 - cx0),
+            180 => (mx1 - cx1, cy0 - my0, cx1 - cx0, cy1 - cy0),
+            270 => (my1 - cy1, mx1 - cx1, cy1 - cy0, cx1 - cx0),
+            _ => (cx0 - mx0, my1 - cy1, cx1 - cx0, cy1 - cy0),
+        };
+        let dw = disp_w.max(1.0);
+        let dh = disp_h.max(1.0);
+        let left = (r[0] - off_x) / dw;
+        let right = (r[2] - off_x) / dw;
+        let top = (r[1] - off_y) / dh;
+        let bottom = (r[3] - off_y) / dh;
+        if right <= 0.0 || left >= 1.0 || bottom <= 0.0 || top >= 1.0 {
+            return None;
+        }
+        NormBox::try_new(top, bottom, left, right).ok()
+    }
+    fn pdf_rect_to_norm(&self, rect: [f32; 4]) -> Option<NormBox> {
+        let corners = [
+            (rect[0], rect[1]),
+            (rect[2], rect[1]),
+            (rect[2], rect[3]),
+            (rect[0], rect[3]),
+        ];
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for (px, py) in corners {
+            let (nx, ny) = self.pdf_point_to_norm(px, py);
+            min_x = min_x.min(nx);
+            max_x = max_x.max(nx);
+            min_y = min_y.min(ny);
+            max_y = max_y.max(ny);
+        }
+        NormBox::try_new(min_y, max_y, min_x, max_x).ok()
+    }
+
+    /// Map unrotated PDF user-space point (bottom-left origin) to displayed top-left `[0, 1]`.
+    fn pdf_point_to_norm(&self, x: f32, y: f32) -> (f32, f32) {
+        let vx = (self.visible_box[2] - self.visible_box[0]).max(1.0);
+        let vy = (self.visible_box[3] - self.visible_box[1]).max(1.0);
+        let ux = ((x - self.visible_box[0]) / vx).clamp(0.0, 1.0);
+        let uy = ((y - self.visible_box[1]) / vy).clamp(0.0, 1.0);
+        match self.rotation_deg {
+            90 => (uy, ux),
+            180 => (1.0 - ux, uy),
+            270 => (1.0 - uy, 1.0 - ux),
+            _ => (ux, 1.0 - uy),
+        }
+    }
+}
+
+/// Inspect a PDF combining `pdfinfo`, `lopdf`, and `pdftotext -bbox-layout`.
+pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), AppError> {
+    if !pdf_path.exists() {
+        return Err(AppError::InvalidPdf(format!(
+            "file does not exist: {}",
+            pdf_path.display()
+        )));
+    }
+
+    let pdfinfo_meta = run_pdfinfo(pdf_path);
+    let lopdf_doc = Document::load(pdf_path).ok();
+
+    if lopdf_doc.is_none() && pdfinfo_meta.is_none() {
+        return Err(AppError::InvalidPdf(format!(
+            "neither lopdf nor pdfinfo could open {}",
+            pdf_path.display()
+        )));
+    }
+
+    let mut metadata = PdfMetadata::default();
+    if let Some(ref info) = pdfinfo_meta {
+        metadata.title = info.title.clone();
+        metadata.author = info.author.clone();
+        metadata.subject = info.subject.clone();
+        metadata.page_count = info.page_count;
+    }
+
+    let mut pages_by_num: BTreeMap<u32, ObjectId> = BTreeMap::new();
+    if let Some(ref doc) = lopdf_doc {
+        merge_lopdf_metadata(doc, &mut metadata);
+        pages_by_num = doc.get_pages();
+        if metadata.page_count == 0 {
+            metadata.page_count = pages_by_num.len() as u32;
+        }
+    }
+
+    let bbox_pages = run_pdftotext_bbox_layout(pdf_path).unwrap_or_default();
+    if metadata.page_count == 0 {
+        metadata.page_count = bbox_pages.len() as u32;
+    }
+    if metadata.page_count == 0 {
+        return Err(AppError::InvalidPdf("PDF reports zero pages".into()));
+    }
+
+    let cid_literal_re = Regex::new(r"\(cid:\d+\)").ok();
+    let mut all_signals = Vec::with_capacity(metadata.page_count as usize);
+
+    for page_num in 1..=metadata.page_count {
+        let mut geom = PageGeom {
+            media_box: [0.0, 0.0, 595.0, 842.0],
+            visible_box: [0.0, 0.0, 595.0, 842.0],
+            rotation_deg: 0,
+            width_pt: 595.0,
+            height_pt: 842.0,
+        };
+        let mut has_lopdf_geom = false;
+        let mut font_map: HashMap<Vec<u8>, FontMeta> = HashMap::new();
+        let mut text_entries: Vec<StreamTextEntry> = Vec::new();
+        let mut filled_rects: Vec<FilledRect> = Vec::new();
+        let mut images: Vec<ImageObjectHint> = Vec::new();
+        let mut vectors: Vec<VectorRegionHint> = Vec::new();
+        let mut total_text_ops = 0usize;
+        let mut tr3_text_ops = 0usize;
+        let mut missing_tu_ops = 0usize;
+        let mut vector_op_count = 0u32;
+
+        if let (Some(doc), Some(&page_id)) = (lopdf_doc.as_ref(), pages_by_num.get(&page_num)) {
+            if let Some(g) = extract_page_geom(doc, page_id) {
+                geom = g;
+                has_lopdf_geom = true;
+            }
+            font_map = extract_page_fonts(doc, page_id);
+            if font_map.values().any(|f| f.is_embedded) {
+                metadata.has_embedded_fonts = true;
+            }
+            let mut visited_forms = HashSet::new();
+            let mut z_counter = 0usize;
+            let mut raw_vec_boxes: Vec<(NormBox, u32, bool)> = Vec::new();
+            walk_page_content(
+                doc,
+                page_id,
+                &geom,
+                &font_map,
+                &mut visited_forms,
+                0,
+                GraphicsState::default(),
+                &mut z_counter,
+                &mut text_entries,
+                &mut filled_rects,
+                &mut images,
+                &mut raw_vec_boxes,
+                &mut total_text_ops,
+                &mut tr3_text_ops,
+                &mut missing_tu_ops,
+                &mut vector_op_count,
+            );
+            vectors = cluster_vector_regions(raw_vec_boxes);
+        }
+
+        let bbox_page = bbox_pages.get((page_num - 1) as usize);
+        if !has_lopdf_geom
+            && let Some(bp) = bbox_page
+            && bp.width_pt > 1.0
+            && bp.height_pt > 1.0
+        {
+            geom.width_pt = bp.width_pt;
+            geom.height_pt = bp.height_pt;
+            geom.media_box = [0.0, 0.0, bp.width_pt, bp.height_pt];
+            geom.visible_box = geom.media_box;
+        }
+
+        let mut spans: Vec<RawTextSpan> = Vec::new();
+        if let Some(bp) = bbox_page {
+            for w in &bp.words {
+                let Some(word_bbox) = (if has_lopdf_geom {
+                    geom.pdftotext_rect_to_crop_norm(w.raw_pt)
+                } else {
+                    Some(w.bbox)
+                }) else {
+                    // Word lies outside CropBox (printer marks / bleed / slug).
+                    continue;
+                };
+                let matched = match_stream_entry(&word_bbox, &text_entries);
+                let default_tr = if total_text_ops > 0 && tr3_text_ops == total_text_ops {
+                    3
+                } else {
+                    0
+                };
+                let (font_meta, size_pt, tr_mode, fill_alpha, fill_lum, angle_deg, z_idx) =
+                    match matched {
+                        Some(entry) => (
+                            font_map.get(&entry.font_key),
+                            entry.size_pt,
+                            entry.tr_mode,
+                            entry.fill_alpha,
+                            entry.fill_lum,
+                            entry.angle_deg,
+                            entry.z_index,
+                        ),
+                        None => (
+                            None,
+                            estimate_size_pt(&word_bbox, geom.height_pt),
+                            default_tr,
+                            1.0,
+                            0.0,
+                            0.0,
+                            0,
+                        ),
+                    };
+
+                // Detect invisible alpha, white-on-white text (unless painted on a darker fill behind it),
+                // or text buried under a higher-z opaque whiteout/blackout redaction rectangle.
+                let has_dark_backdrop = filled_rects.iter().any(|r| {
+                    r.z_index < z_idx
+                        && r.alpha >= 0.5
+                        && r.lum < 0.70
+                        && containment(&word_bbox, &r.bbox) >= 0.80
+                });
+                let white_on_white = fill_lum >= 0.98 && !has_dark_backdrop;
+                let is_occluded = fill_alpha < 0.05
+                    || white_on_white
+                    || filled_rects.iter().any(|r| {
+                        r.z_index > z_idx
+                            && r.alpha >= 0.85
+                            && (r.lum >= 0.96 || r.lum <= 0.12)
+                            && containment(&word_bbox, &r.bbox) >= 0.80
+                    });
+
+                spans.push(RawTextSpan {
+                    text: w.text.clone(),
+                    bbox: word_bbox,
+                    font_name: font_meta
+                        .map(|f| f.name.clone())
+                        .unwrap_or_else(|| "unknown".into()),
+                    size_pt,
+                    weight_est: font_meta.map(|f| f.weight_est).unwrap_or(400),
+                    is_italic: font_meta.is_some_and(|f| f.is_italic),
+                    is_mono: font_meta.is_some_and(|f| f.is_mono),
+                    angle_deg,
+                    tr_mode,
+                    fill_alpha,
+                    is_occluded,
+                    trust: SpanTrust::Clean,
+                });
+            }
+        }
+
+        let spans = dedup_faux_bold(spans);
+
+        // Compute rough language sample before CJK normalization.
+        let raw_concat: String = spans
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let detected_lang = detect_dominant_lang(&raw_concat);
+        let norm_ctx = NormCtx {
+            lang_hint: detected_lang,
+            preserve_ivs: true,
+            preserve_old_hangul: true,
+        };
+
+        let mut agg_stats = CjkNormStats::default();
+        let mut total_chars = 0usize;
+        let mut kangxi_chars = 0usize;
+        let mut pua_chars = 0usize;
+        let mut cid_literal_chars = 0usize;
+        let mut old_hangul_seen = false;
+        let mut tainted_chars = 0usize;
+        let mut tr3_chars = 0usize;
+        let mut sanitized_parts: Vec<String> = Vec::new();
+        let mut final_spans: Vec<RawTextSpan> = Vec::with_capacity(spans.len());
+
+        let font_missing_tu: HashMap<String, bool> = font_map
+            .values()
+            .map(|f| (f.name.clone(), f.missing_tounicode))
+            .collect();
+
+        for mut span in spans {
+            let (norm_text, stats) = normalize_span(&span.text, &norm_ctx);
+            let span_chars = norm_text.chars().count().max(1);
+            let span_kangxi = count_kangxi(&span.text);
+            let span_pua = count_pua(&norm_text);
+            let span_cid_lit = cid_literal_re
+                .as_ref()
+                .map(|re| re.find_iter(&span.text).count())
+                .unwrap_or(0);
+            let span_old_hangul = has_old_hangul(&norm_text);
+            let missing_tu = font_missing_tu
+                .get(&span.font_name)
+                .copied()
+                .unwrap_or(false);
+
+            total_chars += span_chars;
+            kangxi_chars += span_kangxi;
+            pua_chars += span_pua;
+            cid_literal_chars += span_cid_lit * 6;
+            old_hangul_seen |= span_old_hangul || stats.old_hangul_detected > 0;
+            agg_stats.nfd_repaired += stats.nfd_repaired;
+            agg_stats.compat_jamo_repaired += stats.compat_jamo_repaired;
+            agg_stats.kangxi_mapped += stats.kangxi_mapped;
+            agg_stats.ivs_preserved += stats.ivs_preserved;
+            agg_stats.ligatures_expanded += stats.ligatures_expanded;
+            agg_stats.old_hangul_detected += stats.old_hangul_detected;
+            agg_stats.suspicious_pua += span_pua as u32 + stats.suspicious_pua;
+            agg_stats.fffd_count += stats.fffd_count;
+
+            let fffd_ratio = stats.fffd_count as f32 / span_chars as f32;
+            let pua_ratio = span_pua as f32 / span_chars as f32;
+
+            let span_verdict = detect_broken_cmap(
+                &CjkNormStats {
+                    suspicious_pua: span_pua as u32,
+                    ..stats.clone()
+                },
+                &FontHealthHint {
+                    missing_tounicode: missing_tu,
+                    tr3_ratio: if span.tr_mode == 3 { 1.0 } else { 0.0 },
+                    extractor_disagreement: 0.0,
+                },
+                &norm_text,
+                detected_lang,
+            );
+
+            span.trust = if span.tr_mode == 3 {
+                tr3_chars += span_chars;
+                SpanTrust::LegacyOcrTr3
+            } else if span.is_occluded {
+                SpanTrust::Occluded
+            } else if missing_tu
+                || span_cid_lit > 0
+                || fffd_ratio > 0.05
+                || (pua_ratio > 0.05 && span_chars > 1)
+                || span_verdict == CmapVerdict::BrokenCMap
+            {
+                tainted_chars += span_chars;
+                SpanTrust::TaintedCMap
+            } else if span_kangxi > 0 {
+                SpanTrust::NeedsKangxiMap
+            } else if stats.nfd_repaired > 0 {
+                SpanTrust::RecoverableNfd
+            } else {
+                SpanTrust::Clean
+            };
+
+            if matches!(
+                span.trust,
+                SpanTrust::Clean | SpanTrust::RecoverableNfd | SpanTrust::NeedsKangxiMap
+            ) {
+                sanitized_parts.push(norm_text);
+            }
+            final_spans.push(span);
+        }
+
+        let denom = total_chars.max(1) as f32;
+        let tr3_stream_ratio = if total_text_ops > 0 {
+            tr3_text_ops as f32 / total_text_ops as f32
+        } else {
+            0.0
+        };
+        let tr3_invisible_ratio = (tr3_chars as f32 / denom).max(tr3_stream_ratio);
+        let missing_tu_ratio = if total_text_ops > 0 {
+            missing_tu_ops as f32 / total_text_ops as f32
+        } else {
+            0.0
+        };
+        let tainted_span_ratio = (tainted_chars as f32 / denom).clamp(0.0, 1.0);
+        let cid_unmapped_ratio =
+            ((cid_literal_chars as f32 / denom) + missing_tu_ratio).clamp(0.0, 1.0);
+
+        let page_verdict = if tr3_invisible_ratio > 0.5 {
+            CmapVerdict::InvisibleOcr
+        } else if cid_unmapped_ratio > 0.15
+            || (agg_stats.fffd_count as f32 / denom) > 0.01
+            || (pua_chars as f32 / denom) > 0.04
+            || tainted_span_ratio > 0.35
+        {
+            CmapVerdict::BrokenCMap
+        } else if tainted_span_ratio > 0.01 || missing_tu_ratio > 0.01 {
+            CmapVerdict::PartialTaint
+        } else if agg_stats.nfd_repaired > 0 {
+            CmapVerdict::RecoverableNfd
+        } else {
+            CmapVerdict::Clean
+        };
+
+        let mut notes = Vec::new();
+        if missing_tu_ratio > 0.0 {
+            notes.push(format!(
+                "missing_tounicode_ops={:.1}%",
+                missing_tu_ratio * 100.0
+            ));
+        }
+        if tr3_invisible_ratio > 0.05 {
+            notes.push(format!("tr3_invisible={:.1}%", tr3_invisible_ratio * 100.0));
+        }
+        if kangxi_chars > 0 {
+            notes.push(format!("kangxi_chars={kangxi_chars}"));
+        }
+        if old_hangul_seen {
+            notes.push("old_hangul_detected".into());
+        }
+
+        let text_health = PageTextHealth {
+            verdict: Some(page_verdict),
+            char_count: total_chars,
+            fffd_ratio: agg_stats.fffd_count as f32 / denom,
+            pua_ratio: pua_chars as f32 / denom,
+            cid_unmapped_ratio,
+            kangxi_ratio: kangxi_chars as f32 / denom,
+            tr3_invisible_ratio,
+            nfd_repaired_count: agg_stats.nfd_repaired,
+            old_hangul_detected: old_hangul_seen,
+            tainted_span_ratio,
+            ks_x_1001_ratio: None,
+            notes,
+        };
+
+        let sanitized_text = sanitized_parts.join(" ");
+        let final_lang = if sanitized_text.is_empty() {
+            detected_lang
+        } else {
+            detect_dominant_lang(&sanitized_text)
+        };
+        let writing_direction = detect_writing_direction(&final_spans, final_lang);
+        let likely_two_column = detect_two_column(&final_spans);
+        let image_coverage_pct = estimate_image_coverage_pct(&images);
+        let is_blank = sanitized_text.trim().is_empty()
+            && images.is_empty()
+            && vector_op_count < 3
+            && tr3_invisible_ratio < 0.05;
+
+        all_signals.push(PageSignals {
+            page_num,
+            transform: PageTransform {
+                page_index: page_num,
+                source_pdf_page: page_num,
+                spread_half: None,
+                width_pt: geom.width_pt,
+                height_pt: geom.height_pt,
+                rotation_deg: geom.rotation_deg,
+                deskew_deg: 0.0,
+            },
+            spans: final_spans,
+            sanitized_text,
+            text_health,
+            images,
+            vectors,
+            image_coverage_pct,
+            detected_lang: final_lang,
+            writing_direction,
+            likely_two_column,
+            is_blank,
+        });
+    }
+
+    Ok((metadata, all_signals))
+}
+
+/// Parse `pdftotext -bbox-layout` XHTML output into structured pages and normalized words.
+/// Handles XML character references (`Event::GeneralRef`) produced by `quick-xml` 0.42+.
+pub fn parse_bbox_layout_xml(xml: &str) -> Result<Vec<BboxLayoutPage>, AppError> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+
+    let mut pages = Vec::new();
+    let mut cur_page: Option<BboxLayoutPage> = None;
+    let mut block_idx = 0usize;
+    let mut line_idx = 0usize;
+    let mut cur_word_box: Option<(NormBox, [f32; 4])> = None;
+    let mut cur_word_text = String::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) => match e.local_name().as_ref() {
+                "page" => {
+                    let mut w = 0.0f32;
+                    let mut h = 0.0f32;
+                    for attr in e.attributes().flatten() {
+                        match attr.key.local_name().as_ref() {
+                            "width" => {
+                                if let Ok(v) =
+                                    attr.normalized_value(quick_xml::XmlVersion::Explicit1_0)
+                                {
+                                    w = v.parse::<f32>().unwrap_or(0.0);
+                                }
+                            }
+                            "height" => {
+                                if let Ok(v) =
+                                    attr.normalized_value(quick_xml::XmlVersion::Explicit1_0)
+                                {
+                                    h = v.parse::<f32>().unwrap_or(0.0);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    block_idx = 0;
+                    line_idx = 0;
+                    cur_page = Some(BboxLayoutPage {
+                        width_pt: w,
+                        height_pt: h,
+                        words: Vec::new(),
+                    });
+                }
+                "block" => {
+                    block_idx += 1;
+                }
+                "line" => {
+                    line_idx += 1;
+                }
+                "word" => {
+                    if let Some(ref pg) = cur_page
+                        && pg.width_pt > 0.0
+                        && pg.height_pt > 0.0
+                    {
+                        let (mut xmin, mut ymin, mut xmax, mut ymax) =
+                            (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                        for attr in e.attributes().flatten() {
+                            let val = attr
+                                .normalized_value(quick_xml::XmlVersion::Explicit1_0)
+                                .ok()
+                                .and_then(|s| s.parse::<f32>().ok());
+                            let Some(v) = val else { continue };
+                            match attr.key.local_name().as_ref() {
+                                "xMin" => xmin = v,
+                                "yMin" => ymin = v,
+                                "xMax" => xmax = v,
+                                "yMax" => ymax = v,
+                                _ => {}
+                            }
+                        }
+                        let left = xmin / pg.width_pt;
+                        let right = xmax / pg.width_pt;
+                        let top = ymin / pg.height_pt;
+                        let bottom = ymax / pg.height_pt;
+                        cur_word_box = NormBox::try_new(top, bottom, left, right)
+                            .ok()
+                            .map(|b| (b, [xmin, ymin, xmax, ymax]));
+                        cur_word_text.clear();
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Text(e)) if cur_word_box.is_some() => {
+                cur_word_text.push_str(e.as_ref());
+            }
+            Ok(Event::GeneralRef(e)) if cur_word_box.is_some() => {
+                if let Some(ch) = decode_xml_entity(e.as_ref()) {
+                    cur_word_text.push_str(&ch);
+                }
+            }
+            Ok(Event::End(ref e)) => match e.local_name().as_ref() {
+                "word" => {
+                    if let (Some((bbox, raw_pt)), Some(pg)) =
+                        (cur_word_box.take(), cur_page.as_mut())
+                    {
+                        let text = cur_word_text.trim().to_string();
+                        if !text.is_empty() {
+                            pg.words.push(BboxWord {
+                                text,
+                                bbox,
+                                raw_pt,
+                                block_idx,
+                                line_idx,
+                            });
+                        }
+                    }
+                    cur_word_text.clear();
+                }
+                "page" => {
+                    if let Some(pg) = cur_page.take() {
+                        pages.push(pg);
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Eof) => break,
+            Err(e) => {
+                return Err(AppError::InvalidPdf(format!(
+                    "failed to parse pdftotext bbox-layout XML: {e}"
+                )));
+            }
+            _ => {}
+        }
+    }
+
+    Ok(pages)
+}
+
+fn decode_xml_entity(name: &str) -> Option<String> {
+    match name {
+        "amp" => Some("&".into()),
+        "lt" => Some("<".into()),
+        "gt" => Some(">".into()),
+        "quot" => Some("\"".into()),
+        "apos" => Some("'".into()),
+        other => {
+            if let Some(hex) = other
+                .strip_prefix("#x")
+                .or_else(|| other.strip_prefix("#X"))
+            {
+                let code = u32::from_str_radix(hex, 16).ok()?;
+                char::from_u32(code).map(|c| c.to_string())
+            } else if let Some(dec) = other.strip_prefix('#') {
+                let code = dec.parse::<u32>().ok()?;
+                char::from_u32(code).map(|c| c.to_string())
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Collapse faux-bold / drop-shadow duplicate spans shifted by `|dx|, |dy| <= 0.003`
+/// (or overlapping `IoU >= 0.85` with identical normalized text), setting `weight_est >= 700`.
+pub fn dedup_faux_bold(spans: Vec<RawTextSpan>) -> Vec<RawTextSpan> {
+    let mut kept: Vec<RawTextSpan> = Vec::with_capacity(spans.len());
+    for span in spans {
+        let norm_new: String = span.text.nfc().collect();
+        let mut merged = false;
+        for existing in kept.iter_mut().rev().take(24) {
+            if existing.text.nfc().collect::<String>() != norm_new {
+                continue;
+            }
+            let dx = (existing.bbox.left - span.bbox.left).abs();
+            let dy = (existing.bbox.top - span.bbox.top).abs();
+            if (dx <= 0.003 && dy <= 0.003) || existing.bbox.iou(&span.bbox) >= 0.85 {
+                existing.weight_est = existing.weight_est.max(700);
+                merged = true;
+                break;
+            }
+        }
+        if !merged {
+            kept.push(span);
+        }
+    }
+    kept
+}
+
+/// Detect landscape two-up book spreads (`w/h >= 1.18`) with a clear central ink valley
+/// in `[0.43w, 0.57w]` flanked by visible ink on both halves.
+pub fn detect_two_up_spread(img: &DynamicImage) -> Option<SpreadSplit> {
+    let gray = img.to_luma8();
+    let (w, h) = gray.dimensions();
+    if w < 100 || h < 100 {
+        return None;
+    }
+    let aspect = w as f32 / h as f32;
+    if aspect < 1.18 {
+        return None;
+    }
+
+    // Estimate background median luminance from border pixels.
+    let mut border_samples = Vec::new();
+    let step_x = (w / 40).max(1);
+    let step_y = (h / 40).max(1);
+    for x in (0..w).step_by(step_x as usize) {
+        border_samples.push(gray.get_pixel(x, 0)[0]);
+        border_samples.push(gray.get_pixel(x, h - 1)[0]);
+    }
+    for y in (0..h).step_by(step_y as usize) {
+        border_samples.push(gray.get_pixel(0, y)[0]);
+        border_samples.push(gray.get_pixel(w - 1, y)[0]);
+    }
+    border_samples.sort_unstable();
+    let bg = border_samples[border_samples.len() / 2] as i32;
+    let ink_tol = 28i32;
+
+    let y0 = ((h as f32 * 0.06) as u32).min(h.saturating_sub(1));
+    let y1 = ((h as f32 * 0.94) as u32).max(y0 + 1).min(h);
+    let band_h = (y1 - y0).max(1) as f32;
+
+    let col_ink = |x: u32| -> f32 {
+        let mut ink = 0u32;
+        for y in y0..y1 {
+            let lum = gray.get_pixel(x, y)[0] as i32;
+            if (lum - bg).abs() > ink_tol {
+                ink += 1;
+            }
+        }
+        ink as f32 / band_h
+    };
+
+    // Confirm real content exists on both halves so blank scans don't false-split.
+    let sample_half_ink = |x0_f: f32, x1_f: f32| -> f32 {
+        let sx0 = (w as f32 * x0_f) as u32;
+        let sx1 = (w as f32 * x1_f) as u32;
+        let step = ((sx1.saturating_sub(sx0)) / 32).max(1);
+        let mut sum = 0.0f32;
+        let mut cnt = 0u32;
+        let mut x = sx0;
+        while x < sx1 {
+            sum += col_ink(x);
+            cnt += 1;
+            x += step;
+        }
+        if cnt == 0 { 0.0 } else { sum / cnt as f32 }
+    };
+
+    let left_ink = sample_half_ink(0.05, 0.40);
+    let right_ink = sample_half_ink(0.60, 0.95);
+    if left_ink < 0.004 || right_ink < 0.004 {
+        return None;
+    }
+
+    let cx0 = ((w as f32 * 0.43) as u32).max(1);
+    let cx1 = ((w as f32 * 0.57) as u32).min(w.saturating_sub(2));
+    if cx0 >= cx1 {
+        return None;
+    }
+
+    let center_vals: Vec<f32> = (cx0..=cx1).map(col_ink).collect();
+    let mut best_idx = 0usize;
+    let mut best_score = f32::INFINITY;
+    let mid_x = (w as f32 * 0.5) - cx0 as f32;
+    for i in 0..center_vals.len() {
+        let lo = i.saturating_sub(1);
+        let hi = (i + 1).min(center_vals.len() - 1);
+        let smooth = (center_vals[lo] + center_vals[i] + center_vals[hi]) / 3.0;
+        // Gentle tie-break toward exact center.
+        let dist_pen = ((i as f32 - mid_x).abs() / w as f32) * 0.015;
+        let score = smooth + dist_pen;
+        if score < best_score {
+            best_score = score;
+            best_idx = i;
+        }
+    }
+
+    let gutter_ink_ratio = center_vals[best_idx];
+    if gutter_ink_ratio > 0.06 {
+        return None;
+    }
+
+    let split_x_norm = (cx0 as usize + best_idx) as f32 / w as f32;
+    let valley_contrast =
+        (1.0 - gutter_ink_ratio / (left_ink.min(right_ink).max(0.01))).clamp(0.0, 1.0);
+    let aspect_bonus = ((aspect - 1.18) / 0.4).clamp(0.0, 1.0) * 0.25;
+    let confidence = (0.55 + valley_contrast * 0.20 + aspect_bonus).clamp(0.0, 0.99);
+
+    Some(SpreadSplit {
+        split_x_norm,
+        gutter_ink_ratio,
+        confidence,
+    })
+}
+
+struct PdfInfoMeta {
+    title: Option<String>,
+    author: Option<String>,
+    subject: Option<String>,
+    page_count: u32,
+}
+
+fn run_pdfinfo(pdf_path: &Path) -> Option<PdfInfoMeta> {
+    let out = Command::new("pdfinfo")
+        .arg("-isodates")
+        .arg(pdf_path)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut meta = PdfInfoMeta {
+        title: None,
+        author: None,
+        subject: None,
+        page_count: 0,
+    };
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let val = v.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match k.trim() {
+            "Title" => meta.title = Some(val.to_string()),
+            "Author" => meta.author = Some(val.to_string()),
+            "Subject" => meta.subject = Some(val.to_string()),
+            "Pages" => meta.page_count = val.parse::<u32>().unwrap_or(0),
+            _ => {}
+        }
+    }
+    Some(meta)
+}
+
+fn run_pdftotext_bbox_layout(pdf_path: &Path) -> Result<Vec<BboxLayoutPage>, AppError> {
+    let out = Command::new("pdftotext")
+        .args(["-bbox-layout", "-enc", "UTF-8"])
+        .arg(pdf_path)
+        .arg("-")
+        .output()
+        .map_err(|e| AppError::InvalidPdf(format!("failed to invoke pdftotext: {e}")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        debug!("pdftotext -bbox-layout failed: {}", stderr.trim());
+        return Err(AppError::InvalidPdf(format!(
+            "pdftotext failed: {}",
+            stderr.trim()
+        )));
+    }
+    let xml = String::from_utf8_lossy(&out.stdout);
+    parse_bbox_layout_xml(&xml)
+}
+
+fn merge_lopdf_metadata(doc: &Document, metadata: &mut PdfMetadata) {
+    if let Ok(info_id) = doc.trailer.get(b"Info").and_then(Object::as_reference)
+        && let Ok(dict) = doc.get_dictionary(info_id)
+    {
+        if metadata.title.is_none() {
+            metadata.title = decode_pdf_string_field(dict, b"Title");
+        }
+        if metadata.author.is_none() {
+            metadata.author = decode_pdf_string_field(dict, b"Author");
+        }
+        if metadata.subject.is_none() {
+            metadata.subject = decode_pdf_string_field(dict, b"Subject");
+        }
+    }
+    if let Ok(catalog) = doc.catalog() {
+        metadata.language = decode_pdf_string_field(catalog, b"Lang");
+    }
+    if let Ok(toc) = doc.get_toc() {
+        metadata.outline = toc
+            .toc
+            .into_iter()
+            .filter_map(|item| {
+                let title = item.title.trim().to_string();
+                if title.is_empty() {
+                    return None;
+                }
+                Some(PdfOutlineItem {
+                    title,
+                    level: item.level.min(255) as u8,
+                    page_num: item.page.max(1) as u32,
+                })
+            })
+            .collect();
+    }
+}
+
+fn decode_pdf_string_field(dict: &Dictionary, key: &[u8]) -> Option<String> {
+    let bytes = dict.get(key).ok()?.as_str().ok()?;
+    let decoded = if bytes.starts_with(&[0xFE, 0xFF]) {
+        let u16s: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    } else if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        String::from_utf8_lossy(&bytes[3..]).into_owned()
+    } else {
+        match std::str::from_utf8(bytes) {
+            Ok(s) => s.to_string(),
+            Err(_) => bytes.iter().map(|&b| b as char).collect(),
+        }
+    };
+    let trimmed = decoded.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn extract_page_geom(doc: &Document, page_id: ObjectId) -> Option<PageGeom> {
+    let mb = find_inherited_rect(doc, page_id, b"MediaBox")?;
+    let cb = find_inherited_rect(doc, page_id, b"CropBox");
+    let visible = match cb {
+        Some(c) => {
+            let x0 = c[0].max(mb[0]);
+            let y0 = c[1].max(mb[1]);
+            let x1 = c[2].min(mb[2]);
+            let y1 = c[3].min(mb[3]);
+            if x1 > x0 && y1 > y0 {
+                [x0, y0, x1, y1]
+            } else {
+                mb
+            }
+        }
+        None => mb,
+    };
+    let rot = find_inherited_int(doc, page_id, b"Rotate")
+        .unwrap_or(0)
+        .rem_euclid(360) as u16;
+    let rot_norm = match rot {
+        90 | 180 | 270 => rot,
+        _ => 0,
+    };
+    let mut w = (visible[2] - visible[0]).abs().max(1.0);
+    let mut h = (visible[3] - visible[1]).abs().max(1.0);
+    if rot_norm == 90 || rot_norm == 270 {
+        std::mem::swap(&mut w, &mut h);
+    }
+    Some(PageGeom {
+        media_box: mb,
+        visible_box: visible,
+        rotation_deg: rot_norm,
+        width_pt: w,
+        height_pt: h,
+    })
+}
+
+fn find_inherited_rect(doc: &Document, start_id: ObjectId, key: &[u8]) -> Option<[f32; 4]> {
+    let mut cur = Some(start_id);
+    for _ in 0..MAX_PARENT_DEPTH {
+        let id = cur?;
+        let dict = doc.get_dictionary(id).ok()?;
+        if let Ok(obj) = dict.get(key)
+            && let Some(rect) = obj_to_rect(doc, obj)
+        {
+            return Some(rect);
+        }
+        cur = dict.get(b"Parent").and_then(Object::as_reference).ok();
+    }
+    None
+}
+
+fn find_inherited_int(doc: &Document, start_id: ObjectId, key: &[u8]) -> Option<i64> {
+    let mut cur = Some(start_id);
+    for _ in 0..MAX_PARENT_DEPTH {
+        let id = cur?;
+        let dict = doc.get_dictionary(id).ok()?;
+        if let Ok(v) = dict.get(key).and_then(Object::as_i64) {
+            return Some(v);
+        }
+        cur = dict.get(b"Parent").and_then(Object::as_reference).ok();
+    }
+    None
+}
+
+fn obj_to_rect(doc: &Document, obj: &Object) -> Option<[f32; 4]> {
+    let arr = match obj {
+        Object::Array(a) => a,
+        Object::Reference(id) => doc.get_object(*id).ok()?.as_array().ok()?,
+        _ => return None,
+    };
+    if arr.len() < 4 {
+        return None;
+    }
+    let vals: Option<Vec<f32>> = arr.iter().take(4).map(obj_as_f32).collect();
+    let v = vals?;
+    Some([
+        v[0].min(v[2]),
+        v[1].min(v[3]),
+        v[0].max(v[2]),
+        v[1].max(v[3]),
+    ])
+}
+
+fn obj_as_f32(obj: &Object) -> Option<f32> {
+    match obj {
+        Object::Real(r) => Some(*r as f32),
+        Object::Integer(i) => Some(*i as f32),
+        _ => None,
+    }
+}
+
+fn extract_page_fonts(doc: &Document, page_id: ObjectId) -> HashMap<Vec<u8>, FontMeta> {
+    let mut map = HashMap::new();
+    let Ok(fonts) = doc.get_page_fonts(page_id) else {
+        return map;
+    };
+    for (key, dict) in fonts {
+        let base_raw = dict
+            .get(b"BaseFont")
+            .and_then(Object::as_name)
+            .map(|n| String::from_utf8_lossy(n).into_owned())
+            .unwrap_or_else(|_| "unknown".into());
+        let name = strip_subset_prefix(&base_raw).to_string();
+        let subtype = dict
+            .get(b"Subtype")
+            .and_then(Object::as_name)
+            .map(|n| n.to_vec())
+            .unwrap_or_default();
+        let is_type0 = subtype == b"Type0";
+        let has_tounicode = dict.has(b"ToUnicode");
+        let encoding_identity = dict
+            .get(b"Encoding")
+            .and_then(Object::as_name)
+            .is_ok_and(|e| e == b"Identity-H" || e == b"Identity-V");
+        let has_std_encoding = dict
+            .get(b"Encoding")
+            .and_then(Object::as_name)
+            .is_ok_and(|e| {
+                e == b"WinAnsiEncoding" || e == b"MacRomanEncoding" || e == b"StandardEncoding"
+            });
+        let missing_tounicode = (is_type0 && encoding_identity && !has_tounicode)
+            || (!is_type0 && !has_tounicode && !has_std_encoding && dict.has(b"Encoding"));
+
+        let (is_embedded, stem_v, flags) = extract_font_descriptor_hints(doc, dict, is_type0);
+        let lower = name.to_ascii_lowercase();
+        let is_bold = lower.contains("bold")
+            || lower.contains("heavy")
+            || lower.contains("black")
+            || lower.contains("semibold")
+            || lower.contains("-w6")
+            || lower.contains("-w7")
+            || lower.contains("-w8")
+            || stem_v.is_some_and(|v| v >= 110.0);
+        let is_italic = lower.contains("italic")
+            || lower.contains("oblique")
+            || lower.contains("slant")
+            || (flags & 0x40) != 0;
+        let is_mono = lower.contains("mono")
+            || lower.contains("courier")
+            || lower.contains("consolas")
+            || lower.contains("menlo")
+            || lower.contains("monaco")
+            || lower.contains("d2coding")
+            || lower.contains("inconsolata")
+            || (flags & 0x01) != 0;
+
+        map.insert(
+            key,
+            FontMeta {
+                name,
+                weight_est: if is_bold { 700 } else { 400 },
+                is_italic,
+                is_mono,
+                missing_tounicode,
+                is_embedded,
+            },
+        );
+    }
+    map
+}
+
+fn strip_subset_prefix(name: &str) -> &str {
+    if name.len() > 7
+        && name.as_bytes()[6] == b'+'
+        && name.as_bytes()[..6].iter().all(|b| b.is_ascii_uppercase())
+    {
+        &name[7..]
+    } else {
+        name
+    }
+}
+
+fn extract_font_descriptor_hints(
+    doc: &Document,
+    font_dict: &Dictionary,
+    is_type0: bool,
+) -> (bool, Option<f32>, i64) {
+    let target_dict = if is_type0 {
+        font_dict
+            .get(b"DescendantFonts")
+            .ok()
+            .and_then(|o| match o {
+                Object::Array(a) => a.first(),
+                Object::Reference(id) => doc
+                    .get_object(*id)
+                    .ok()
+                    .and_then(|x| x.as_array().ok())
+                    .and_then(|a| a.first()),
+                _ => None,
+            })
+            .and_then(|o| match o {
+                Object::Reference(id) => doc.get_dictionary(*id).ok(),
+                Object::Dictionary(d) => Some(d),
+                _ => None,
+            })
+    } else {
+        Some(font_dict)
+    };
+    let Some(fd_owner) = target_dict else {
+        return (false, None, 0);
+    };
+    let desc = fd_owner.get(b"FontDescriptor").ok().and_then(|o| match o {
+        Object::Reference(id) => doc.get_dictionary(*id).ok(),
+        Object::Dictionary(d) => Some(d),
+        _ => None,
+    });
+    let Some(d) = desc else {
+        return (false, None, 0);
+    };
+    let embedded = d.has(b"FontFile") || d.has(b"FontFile2") || d.has(b"FontFile3");
+    let stem_v = d.get(b"StemV").ok().and_then(obj_as_f32);
+    let flags = d.get(b"Flags").and_then(Object::as_i64).unwrap_or(0);
+    (embedded, stem_v, flags)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_page_content(
+    doc: &Document,
+    page_id: ObjectId,
+    geom: &PageGeom,
+    font_map: &HashMap<Vec<u8>, FontMeta>,
+    visited_forms: &mut HashSet<ObjectId>,
+    depth: usize,
+    init_state: GraphicsState,
+    z_counter: &mut usize,
+    text_entries: &mut Vec<StreamTextEntry>,
+    filled_rects: &mut Vec<FilledRect>,
+    images: &mut Vec<ImageObjectHint>,
+    raw_vec_boxes: &mut Vec<(NormBox, u32, bool)>,
+    total_text_ops: &mut usize,
+    tr3_text_ops: &mut usize,
+    missing_tu_ops: &mut usize,
+    vector_op_count: &mut u32,
+) {
+    let raw_bytes = match doc.get_page_content_with_limit(page_id, MAX_CONTENT_DECOMPRESS_BYTES) {
+        Ok(b) => b,
+        Err(_) => return,
+    };
+    let resources = doc.get_page_resources(page_id).ok().and_then(|r| r.0);
+    walk_content_bytes(
+        doc,
+        &raw_bytes,
+        resources,
+        geom,
+        font_map,
+        visited_forms,
+        depth,
+        init_state,
+        z_counter,
+        text_entries,
+        filled_rects,
+        images,
+        raw_vec_boxes,
+        total_text_ops,
+        tr3_text_ops,
+        missing_tu_ops,
+        vector_op_count,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_content_bytes(
+    doc: &Document,
+    raw_bytes: &[u8],
+    resources: Option<&Dictionary>,
+    geom: &PageGeom,
+    font_map: &HashMap<Vec<u8>, FontMeta>,
+    visited_forms: &mut HashSet<ObjectId>,
+    depth: usize,
+    init_state: GraphicsState,
+    z_counter: &mut usize,
+    text_entries: &mut Vec<StreamTextEntry>,
+    filled_rects: &mut Vec<FilledRect>,
+    images: &mut Vec<ImageObjectHint>,
+    raw_vec_boxes: &mut Vec<(NormBox, u32, bool)>,
+    total_text_ops: &mut usize,
+    tr3_text_ops: &mut usize,
+    missing_tu_ops: &mut usize,
+    vector_op_count: &mut u32,
+) {
+    if depth > MAX_FORM_DEPTH {
+        return;
+    }
+    let Ok(content) = Content::decode(raw_bytes) else {
+        return;
+    };
+
+    let mut stack: Vec<GraphicsState> = Vec::new();
+    let mut gs = init_state;
+    let mut text_mat = [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut line_mat = [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut leading = 0.0f32;
+    let mut cur_path_bbox: Option<[f32; 4]> = None;
+    let mut cur_path_ops = 0u32;
+    let mut cur_path_has_rect = false;
+    let mut pending_clip = false;
+
+    for op in content.operations {
+        match op.operator.as_str() {
+            "q" => stack.push(gs.clone()),
+            "Q" => {
+                if let Some(prev) = stack.pop() {
+                    gs = prev;
+                }
+            }
+            "cm" if op.operands.len() >= 6 => {
+                if let Some(m) = operands_to_mat(&op.operands) {
+                    gs.ctm = mat_mul(m, gs.ctm);
+                }
+            }
+            "gs" if !op.operands.is_empty() => {
+                if let (Some(res), Ok(name)) = (resources, op.operands[0].as_name())
+                    && let Some(alpha) = lookup_extgstate_ca(doc, res, name)
+                {
+                    gs.fill_alpha = alpha;
+                }
+            }
+            "g" if !op.operands.is_empty() => {
+                if let Some(v) = obj_as_f32(&op.operands[0]) {
+                    gs.fill_lum = v.clamp(0.0, 1.0);
+                }
+            }
+            "rg" if op.operands.len() >= 3 => {
+                if let (Some(r), Some(g), Some(b)) = (
+                    obj_as_f32(&op.operands[0]),
+                    obj_as_f32(&op.operands[1]),
+                    obj_as_f32(&op.operands[2]),
+                ) {
+                    gs.fill_lum = (0.299 * r + 0.587 * g + 0.114 * b).clamp(0.0, 1.0);
+                }
+            }
+            "k" if op.operands.len() >= 4 => {
+                if let (Some(c), Some(m), Some(y), Some(k)) = (
+                    obj_as_f32(&op.operands[0]),
+                    obj_as_f32(&op.operands[1]),
+                    obj_as_f32(&op.operands[2]),
+                    obj_as_f32(&op.operands[3]),
+                ) {
+                    let r = (1.0 - c) * (1.0 - k);
+                    let g = (1.0 - m) * (1.0 - k);
+                    let b = (1.0 - y) * (1.0 - k);
+                    gs.fill_lum = (0.299 * r + 0.587 * g + 0.114 * b).clamp(0.0, 1.0);
+                }
+            }
+            "BT" => {
+                text_mat = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+                line_mat = text_mat;
+            }
+            "Tf" if op.operands.len() >= 2 => {
+                if let Ok(name) = op.operands[0].as_name() {
+                    gs.font_key = name.to_vec();
+                }
+                if let Some(sz) = obj_as_f32(&op.operands[1]) {
+                    gs.font_size = sz.abs().max(1.0);
+                }
+            }
+            "Tr" if !op.operands.is_empty() => {
+                if let Ok(mode) = op.operands[0].as_i64() {
+                    gs.tr_mode = mode.clamp(0, 7) as u8;
+                }
+            }
+            "TL" if !op.operands.is_empty() => {
+                if let Some(v) = obj_as_f32(&op.operands[0]) {
+                    leading = v;
+                }
+            }
+            "Tm" if op.operands.len() >= 6 => {
+                if let Some(m) = operands_to_mat(&op.operands) {
+                    text_mat = m;
+                    line_mat = m;
+                }
+            }
+            "Td" if op.operands.len() >= 2 => {
+                if let (Some(tx), Some(ty)) =
+                    (obj_as_f32(&op.operands[0]), obj_as_f32(&op.operands[1]))
+                {
+                    line_mat = mat_mul([1.0, 0.0, 0.0, 1.0, tx, ty], line_mat);
+                    text_mat = line_mat;
+                }
+            }
+            "TD" if op.operands.len() >= 2 => {
+                if let (Some(tx), Some(ty)) =
+                    (obj_as_f32(&op.operands[0]), obj_as_f32(&op.operands[1]))
+                {
+                    leading = -ty;
+                    line_mat = mat_mul([1.0, 0.0, 0.0, 1.0, tx, ty], line_mat);
+                    text_mat = line_mat;
+                }
+            }
+            "T*" => {
+                line_mat = mat_mul([1.0, 0.0, 0.0, 1.0, 0.0, -leading], line_mat);
+                text_mat = line_mat;
+            }
+            "Tj" | "TJ" | "'" | "\"" => {
+                if op.operator == "'" || op.operator == "\"" {
+                    line_mat = mat_mul([1.0, 0.0, 0.0, 1.0, 0.0, -leading], line_mat);
+                    text_mat = line_mat;
+                }
+                *total_text_ops += 1;
+                if gs.tr_mode == 3 {
+                    *tr3_text_ops += 1;
+                }
+                if font_map
+                    .get(&gs.font_key)
+                    .is_some_and(|f| f.missing_tounicode)
+                {
+                    *missing_tu_ops += 1;
+                }
+                *z_counter += 1;
+                let combined = mat_mul(text_mat, gs.ctm);
+                let eff_sz = (gs.font_size
+                    * (combined[0] * combined[0] + combined[1] * combined[1]).sqrt())
+                .abs()
+                .clamp(1.0, 300.0);
+                let angle_deg = combined[1].atan2(combined[0]).to_degrees();
+                let glyph_units = estimate_text_op_glyph_units(&op.operands);
+                let est_w = (eff_sz * (glyph_units.max(1.0) * 0.58)).max(eff_sz * 2.0);
+                let rect = [
+                    combined[4],
+                    combined[5] - eff_sz * 0.25,
+                    combined[4] + est_w,
+                    combined[5] + eff_sz,
+                ];
+                if let Some(bbox) = geom.pdf_rect_to_norm(rect) {
+                    text_entries.push(StreamTextEntry {
+                        bbox,
+                        font_key: gs.font_key.clone(),
+                        size_pt: eff_sz,
+                        tr_mode: gs.tr_mode,
+                        fill_alpha: gs.fill_alpha,
+                        fill_lum: gs.fill_lum,
+                        angle_deg,
+                        z_index: *z_counter,
+                    });
+                }
+            }
+            "m" | "l" if op.operands.len() >= 2 => {
+                if let (Some(x), Some(y)) =
+                    (obj_as_f32(&op.operands[0]), obj_as_f32(&op.operands[1]))
+                {
+                    let (px, py) = apply_ctm(x, y, gs.ctm);
+                    expand_rect(&mut cur_path_bbox, px, py);
+                    cur_path_ops += 1;
+                }
+            }
+            "c" | "v" | "y" if op.operands.len() >= 4 => {
+                let mut i = 0;
+                while i + 1 < op.operands.len() {
+                    if let (Some(x), Some(y)) =
+                        (obj_as_f32(&op.operands[i]), obj_as_f32(&op.operands[i + 1]))
+                    {
+                        let (px, py) = apply_ctm(x, y, gs.ctm);
+                        expand_rect(&mut cur_path_bbox, px, py);
+                    }
+                    i += 2;
+                }
+                cur_path_ops += 1;
+            }
+            "re" if op.operands.len() >= 4 => {
+                if let (Some(x), Some(y), Some(w), Some(h)) = (
+                    obj_as_f32(&op.operands[0]),
+                    obj_as_f32(&op.operands[1]),
+                    obj_as_f32(&op.operands[2]),
+                    obj_as_f32(&op.operands[3]),
+                ) {
+                    let rect = transform_rect([x, y, x + w, y + h], gs.ctm);
+                    expand_rect(&mut cur_path_bbox, rect[0], rect[1]);
+                    expand_rect(&mut cur_path_bbox, rect[2], rect[3]);
+                    cur_path_ops += 1;
+                    cur_path_has_rect = true;
+                }
+            }
+            "W" | "W*" => {
+                pending_clip = true;
+            }
+            "n" => {
+                if pending_clip && let Some(pb) = cur_path_bbox {
+                    gs.clip_box = Some(match gs.clip_box {
+                        Some(cb) => intersect_rect(cb, pb),
+                        None => pb,
+                    });
+                }
+                cur_path_bbox = None;
+                cur_path_ops = 0;
+                cur_path_has_rect = false;
+                pending_clip = false;
+            }
+            "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" => {
+                *z_counter += 1;
+                *vector_op_count += cur_path_ops.max(1);
+                let is_fill = matches!(
+                    op.operator.as_str(),
+                    "f" | "F" | "f*" | "B" | "B*" | "b" | "b*"
+                );
+                if let Some(pb) = cur_path_bbox {
+                    let clipped = match gs.clip_box {
+                        Some(cb) => intersect_rect(pb, cb),
+                        None => pb,
+                    };
+                    if let Some(norm) = geom.pdf_rect_to_norm(clipped) {
+                        if is_fill && cur_path_has_rect && norm.area() < 0.90 {
+                            filled_rects.push(FilledRect {
+                                bbox: norm,
+                                alpha: gs.fill_alpha,
+                                lum: gs.fill_lum,
+                                z_index: *z_counter,
+                            });
+                        }
+                        if norm.area() >= 0.002 && norm.area() < 0.92 {
+                            raw_vec_boxes.push((norm, cur_path_ops.max(1), cur_path_has_rect));
+                        }
+                    }
+                    if pending_clip {
+                        gs.clip_box = Some(clipped);
+                    }
+                }
+                cur_path_bbox = None;
+                cur_path_ops = 0;
+                cur_path_has_rect = false;
+                pending_clip = false;
+            }
+            "Do" if !op.operands.is_empty() => {
+                *z_counter += 1;
+                if let (Some(res), Ok(name)) = (resources, op.operands[0].as_name())
+                    && let Some((obj_id, xobj)) = lookup_xobject(doc, res, name)
+                {
+                    let subtype = xobj
+                        .dict
+                        .get(b"Subtype")
+                        .and_then(Object::as_name)
+                        .unwrap_or_default();
+                    if subtype == b"Image" {
+                        let raw_rect = transform_rect([0.0, 0.0, 1.0, 1.0], gs.ctm);
+                        let clipped = match gs.clip_box {
+                            Some(cb) => intersect_rect(raw_rect, cb),
+                            None => raw_rect,
+                        };
+                        if let Some(norm) = geom.pdf_rect_to_norm(clipped)
+                            && norm.width() >= 0.005
+                            && norm.height() >= 0.005
+                        {
+                            let pw = xobj
+                                .dict
+                                .get(b"Width")
+                                .and_then(Object::as_i64)
+                                .unwrap_or(0) as u32;
+                            let ph = xobj
+                                .dict
+                                .get(b"Height")
+                                .and_then(Object::as_i64)
+                                .unwrap_or(0) as u32;
+                            let has_alpha = xobj.dict.has(b"SMask") || xobj.dict.has(b"Mask");
+                            images.push(ImageObjectHint {
+                                id: format!("img_{}", images.len() + 1),
+                                bbox: norm,
+                                pixel_width: pw,
+                                pixel_height: ph,
+                                has_alpha,
+                            });
+                        }
+                    } else if subtype == b"Form" && visited_forms.insert(obj_id) {
+                        let form_bytes = xobj
+                            .decompressed_content()
+                            .ok()
+                            .unwrap_or_else(|| xobj.content.clone());
+                        let mut next_gs = gs.clone();
+                        if let Ok(m_obj) = xobj.dict.get(b"Matrix")
+                            && let Some(arr) = m_obj.as_array().ok()
+                            && let Some(m) = operands_to_mat(arr)
+                        {
+                            next_gs.ctm = mat_mul(m, next_gs.ctm);
+                        }
+                        let form_res = xobj
+                            .dict
+                            .get(b"Resources")
+                            .ok()
+                            .and_then(|o| match o {
+                                Object::Reference(id) => doc.get_dictionary(*id).ok(),
+                                Object::Dictionary(d) => Some(d),
+                                _ => None,
+                            })
+                            .or(resources);
+                        walk_content_bytes(
+                            doc,
+                            &form_bytes,
+                            form_res,
+                            geom,
+                            font_map,
+                            visited_forms,
+                            depth + 1,
+                            next_gs,
+                            z_counter,
+                            text_entries,
+                            filled_rects,
+                            images,
+                            raw_vec_boxes,
+                            total_text_ops,
+                            tr3_text_ops,
+                            missing_tu_ops,
+                            vector_op_count,
+                        );
+                        visited_forms.remove(&obj_id);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn lookup_extgstate_ca(doc: &Document, res: &Dictionary, name: &[u8]) -> Option<f32> {
+    let gs_dict = res.get(b"ExtGState").ok().and_then(|o| match o {
+        Object::Reference(id) => doc.get_dictionary(*id).ok(),
+        Object::Dictionary(d) => Some(d),
+        _ => None,
+    })?;
+    let entry = gs_dict.get(name).ok().and_then(|o| match o {
+        Object::Reference(id) => doc.get_dictionary(*id).ok(),
+        Object::Dictionary(d) => Some(d),
+        _ => None,
+    })?;
+    entry
+        .get(b"ca")
+        .ok()
+        .and_then(obj_as_f32)
+        .map(|v| v.clamp(0.0, 1.0))
+}
+
+fn lookup_xobject<'a>(
+    doc: &'a Document,
+    res: &'a Dictionary,
+    name: &[u8],
+) -> Option<(ObjectId, &'a lopdf::Stream)> {
+    let xobjs = res.get(b"XObject").ok().and_then(|o| match o {
+        Object::Reference(id) => doc.get_dictionary(*id).ok(),
+        Object::Dictionary(d) => Some(d),
+        _ => None,
+    })?;
+    let id = xobjs.get(name).and_then(Object::as_reference).ok()?;
+    let stream = doc.get_object(id).ok()?.as_stream().ok()?;
+    Some((id, stream))
+}
+
+fn estimate_text_op_glyph_units(operands: &[Object]) -> f32 {
+    let mut bytes = 0usize;
+    for op in operands {
+        match op {
+            Object::String(s, _) => bytes += s.len(),
+            Object::Array(arr) => {
+                for item in arr {
+                    if let Object::String(s, _) = item {
+                        bytes += s.len();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    bytes as f32
+}
+
+fn operands_to_mat(ops: &[Object]) -> Option<[f32; 6]> {
+    if ops.len() < 6 {
+        return None;
+    }
+    Some([
+        obj_as_f32(&ops[0])?,
+        obj_as_f32(&ops[1])?,
+        obj_as_f32(&ops[2])?,
+        obj_as_f32(&ops[3])?,
+        obj_as_f32(&ops[4])?,
+        obj_as_f32(&ops[5])?,
+    ])
+}
+
+fn mat_mul(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
+    [
+        a[0] * b[0] + a[1] * b[2],
+        a[0] * b[1] + a[1] * b[3],
+        a[2] * b[0] + a[3] * b[2],
+        a[2] * b[1] + a[3] * b[3],
+        a[4] * b[0] + a[5] * b[2] + b[4],
+        a[4] * b[1] + a[5] * b[3] + b[5],
+    ]
+}
+
+fn apply_ctm(x: f32, y: f32, m: [f32; 6]) -> (f32, f32) {
+    (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
+}
+
+fn transform_rect(r: [f32; 4], m: [f32; 6]) -> [f32; 4] {
+    let pts = [
+        apply_ctm(r[0], r[1], m),
+        apply_ctm(r[2], r[1], m),
+        apply_ctm(r[2], r[3], m),
+        apply_ctm(r[0], r[3], m),
+    ];
+    let min_x = pts.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
+    let max_x = pts.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max);
+    let min_y = pts.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
+    let max_y = pts.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
+    [min_x, min_y, max_x, max_y]
+}
+
+fn intersect_rect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let x0 = a[0].max(b[0]);
+    let y0 = a[1].max(b[1]);
+    let x1 = a[2].min(b[2]);
+    let y1 = a[3].min(b[3]);
+    if x1 > x0 && y1 > y0 {
+        [x0, y0, x1, y1]
+    } else {
+        a
+    }
+}
+
+fn expand_rect(target: &mut Option<[f32; 4]>, x: f32, y: f32) {
+    match target {
+        Some(r) => {
+            r[0] = r[0].min(x);
+            r[1] = r[1].min(y);
+            r[2] = r[2].max(x);
+            r[3] = r[3].max(y);
+        }
+        None => *target = Some([x, y, x, y]),
+    }
+}
+
+fn cluster_vector_regions(raw: Vec<(NormBox, u32, bool)>) -> Vec<VectorRegionHint> {
+    let mut clusters: Vec<(NormBox, u32, usize)> = Vec::new();
+    for (bbox, ops, is_rect) in raw {
+        let mut merged = false;
+        for c in &mut clusters {
+            if c.0.iou(&bbox) > 0.05 || boxes_close(&c.0, &bbox, 0.015) {
+                c.0 = c.0.union(&bbox);
+                c.1 += ops;
+                c.2 += usize::from(is_rect);
+                merged = true;
+                break;
+            }
+        }
+        if !merged {
+            clusters.push((bbox, ops, usize::from(is_rect)));
+        }
+    }
+    clusters
+        .into_iter()
+        .filter(|(b, ops, _)| *ops >= 4 && b.area() >= 0.004 && b.area() < 0.90)
+        .enumerate()
+        .map(|(idx, (bbox, op_count, rect_count))| VectorRegionHint {
+            id: format!("vec_{}", idx + 1),
+            bbox,
+            op_count,
+            looks_like_table_grid: rect_count >= 4 || (op_count >= 12 && bbox.width() > 0.35),
+            looks_like_callout: (1..=2).contains(&rect_count)
+                && op_count <= 8
+                && bbox.area() > 0.02,
+        })
+        .collect()
+}
+
+fn boxes_close(a: &NormBox, b: &NormBox, tol: f32) -> bool {
+    a.left - tol <= b.right
+        && b.left - tol <= a.right
+        && a.top - tol <= b.bottom
+        && b.top - tol <= a.bottom
+}
+
+fn match_stream_entry<'a>(
+    word: &NormBox,
+    entries: &'a [StreamTextEntry],
+) -> Option<&'a StreamTextEntry> {
+    let cx = (word.left + word.right) * 0.5;
+    let cy = (word.top + word.bottom) * 0.5;
+    entries
+        .iter()
+        .filter_map(|e| {
+            let iou = word.iou(&e.bbox);
+            let inside = cx >= e.bbox.left - 0.015
+                && cx <= e.bbox.right + 0.015
+                && cy >= e.bbox.top - 0.015
+                && cy <= e.bbox.bottom + 0.015;
+            if iou > 0.0 || inside {
+                let d2 = {
+                    let ecx = (e.bbox.left + e.bbox.right) * 0.5;
+                    let ecy = (e.bbox.top + e.bbox.bottom) * 0.5;
+                    (cx - ecx) * (cx - ecx) + (cy - ecy) * (cy - ecy)
+                };
+                Some((e, iou, inside, d2))
+            } else {
+                None
+            }
+        })
+        .max_by(|a, b| {
+            a.1.total_cmp(&b.1)
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| b.3.total_cmp(&a.3))
+        })
+        .map(|(e, _, _, _)| e)
+}
+
+fn containment(inner: &NormBox, outer: &NormBox) -> f32 {
+    let il = inner.left.max(outer.left);
+    let ir = inner.right.min(outer.right);
+    let it = inner.top.max(outer.top);
+    let ib = inner.bottom.min(outer.bottom);
+    let inter = (ir - il).max(0.0) * (ib - it).max(0.0);
+    let area = inner.area();
+    if area <= 0.0 { 0.0 } else { inter / area }
+}
+
+fn estimate_size_pt(bbox: &NormBox, page_h_pt: f32) -> f32 {
+    (bbox.height() * page_h_pt * 0.85).clamp(4.0, 96.0)
+}
+
+fn count_kangxi(s: &str) -> usize {
+    s.chars()
+        .filter(|&c| matches!(c as u32, 0x2E80..=0x2FDF))
+        .count()
+}
+
+fn count_pua(s: &str) -> usize {
+    s.chars()
+        .filter(|&c| {
+            matches!(
+                c as u32,
+                0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD
+            )
+        })
+        .count()
+}
+
+fn has_old_hangul(s: &str) -> bool {
+    s.chars()
+        .any(|c| matches!(c as u32, 0x1100..=0x11FF | 0xA960..=0xA97F | 0xD7B0..=0xD7FF))
+}
+
+fn detect_writing_direction(spans: &[RawTextSpan], lang: LangTag) -> WritingDirection {
+    if !matches!(
+        lang,
+        LangTag::Ja | LangTag::ZhHant | LangTag::ZhHans | LangTag::Mixed
+    ) {
+        return WritingDirection::LtrHorizontal;
+    }
+    let mut vertical_hits = 0usize;
+    let mut horiz_hits = 0usize;
+    for s in spans {
+        if s.text.chars().count() >= 2 {
+            if (s.angle_deg.abs() - 90.0).abs() < 15.0 || s.bbox.height() > s.bbox.width() * 2.2 {
+                vertical_hits += 1;
+            } else if s.bbox.width() > s.bbox.height() * 1.4 {
+                horiz_hits += 1;
+            }
+        }
+    }
+    if vertical_hits >= 3 && vertical_hits > horiz_hits {
+        WritingDirection::VerticalRl
+    } else {
+        WritingDirection::LtrHorizontal
+    }
+}
+
+fn detect_two_column(spans: &[RawTextSpan]) -> bool {
+    const BINS: usize = 40;
+    let mut hist = [0u32; BINS];
+    let mut total_body = 0u32;
+
+    for s in spans {
+        // Ignore running headers/footers and wide spanning headings/abstracts.
+        if s.bbox.top < 0.08 || s.bbox.bottom > 0.92 || s.bbox.width() > 0.55 {
+            continue;
+        }
+        if matches!(s.trust, SpanTrust::LegacyOcrTr3 | SpanTrust::Occluded) {
+            continue;
+        }
+        let cx = ((s.bbox.left + s.bbox.right) * 0.5).clamp(0.0, 0.9999);
+        let bin = (cx * BINS as f32) as usize;
+        hist[bin.min(BINS - 1)] += 1;
+        total_body += 1;
+    }
+    if total_body < 18 {
+        return false;
+    }
+
+    let left_mass: u32 = hist[2..18].iter().sum();
+    let right_mass: u32 = hist[22..38].iter().sum();
+    let peak = *hist.iter().max().unwrap_or(&0);
+    if peak == 0 || left_mass < total_body / 4 || right_mass < total_body / 4 {
+        return false;
+    }
+    let min_center = *hist[17..23].iter().min().unwrap_or(&peak);
+    (min_center as f32) <= (peak as f32 * 0.15)
+}
+
+fn estimate_image_coverage_pct(images: &[ImageObjectHint]) -> f32 {
+    let mut total = 0.0f32;
+    for (i, img) in images.iter().enumerate() {
+        let dup = images[..i]
+            .iter()
+            .any(|prev| prev.bbox.iou(&img.bbox) >= 0.80);
+        if !dup {
+            total += img.bbox.area();
+        }
+    }
+    (total * 100.0).clamp(0.0, 100.0)
+}

@@ -1,0 +1,124 @@
+{
+  "doc_id": "real_zh_hant_gov_scan",
+  "lang": "zh_hant",
+  "split": "test-real",
+  "pages": 1,
+  "has_tables": false,
+  "has_figures": false,
+  "noise_items": [],
+  "blocks": [
+    {
+      "id": "b1",
+      "kind": "heading",
+      "level": 1,
+      "text": "重新概念化人工智慧治理：公共行政理論視角下的二十五治理座標、三種行政權力功能性移轉、三項結構效應、四條治理鏈與七項治理審計",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b2",
+      "kind": "paragraph",
+      "text": "Reconceptualizing AI Governance: Twenty-Five Governance Coordinates, Three Functional Transfers of Administrative Power, Three Structural Effects, Four Governance Chains, and Seven Governance Audits",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b3",
+      "kind": "paragraph",
+      "text": "版本：V1｜性質：理論架構工作論文｜日期：2026-10-01｜相關論文：WP 001、WP 014 / 作者｜盧建旭 Lancelot Lu",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b4",
+      "kind": "heading",
+      "level": 2,
+      "text": "摘要",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b5",
+      "kind": "paragraph",
+      "text": "人工智慧，特別是生成式人工智慧，進入政府的服務交付、政策形成與內部行政後，既有公共行政研究已分別討論人工裁量、演算法問責、偏見、透明性與政策框定，但仍缺少一套能同時定位 AI 介入位置、追蹤治理正當性並辨識制度斷裂的共同分析程序。本文採概念建構與問題化文獻回顧取徑，提出以二十五治理座標、三種行政權力功能性移轉、三項結構效應、四條治理鏈及七項治理審計組成的 AI 鑲嵌式壓力測試（以下簡稱「25-3-3-4-7」）。",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b6",
+      "kind": "paragraph",
+      "text": "分析程序依序包含八步：以五分析層次×五分析單位定位案例；辨識 P1 情境建構與事實認定、P2 行政裁量與價值判斷及 P3 公權力決定之實質影響力三種功能性移轉；辨識跨座標移動、邊界消解與權威重構三項結構效應；沿情境建構、權威、理由與責任四條治理鏈追蹤正當性；以資料代表性、理由說明、責任歸屬、隱私與資安、裁量邊界、組織能力及民主課責七項治理審計查核證據；進行異質案例壓力測試；辨識重複出現且無法被既有理論吸收的斷裂模式；最後進行後設異例判斷，評估典範重構是否獲得支持。本文以 AFST、SyRI 與 Robodebt 三個政府自動化決策案例，以及我國行政院生成式 AI 使用指引，進行文件型示範壓力測試。",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b7",
+      "kind": "paragraph",
+      "text": "本文的主要理論增補是將政策框定研究所處理的問題定義與資料選擇，轉化為問責程序最前端的「情境建構鏈」，再與其餘的權威、理由及責任三鏈串接。示範分析顯示，AI 系統可能使問題界定先於正式決定而被技術性框定，並造成權威、理由與責任位置分離。",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b8",
+      "kind": "paragraph",
+      "text": "本文的貢獻是提出一套可供比較案例使用的概念程序，而非宣稱已完成實證驗證。其外部效度、審計判準與典範重構主張，仍須由後續實證研究檢驗。",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b9",
+      "kind": "paragraph",
+      "text": "關鍵詞：人工智慧治理；公共行政理論；二十五治理座標；行政權力功能性移轉；結構效應；治理鏈；治理審計",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b10",
+      "kind": "heading",
+      "level": 2,
+      "text": "壹、緒論（Introduction）",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b11",
+      "kind": "heading",
+      "level": 3,
+      "text": "一、研究背景：生成式 AI 帶來的數位政府新浪潮",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b12",
+      "kind": "paragraph",
+      "text": "近年來，生成式 AI（Generative AI）憑藉其處理非結構化文本、進行語意推論與自動生成內容的能力，正快速改寫數位政府（Digital Government）的技術基礎。相較於過往著重結構化資料風險預測的傳統 AI 應用，生成式 AI 進一步深入公文書、法規文本",
+      "page": 1,
+      "col": 0
+    }
+  ],
+  "reading_order": [
+    "b1",
+    "b2",
+    "b3",
+    "b4",
+    "b5",
+    "b6",
+    "b7",
+    "b8",
+    "b9",
+    "b10",
+    "b11",
+    "b12"
+  ],
+  "critical_tokens": [
+    "2026-10-01",
+    "25-3-3-4-7",
+    "001",
+    "014"
+  ],
+  "tables": [],
+  "figures": [],
+  "footnotes": [],
+  "ruby_pairs": [],
+  "assertions": []
+}

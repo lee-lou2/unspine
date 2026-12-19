@@ -1,0 +1,77 @@
+{
+  "doc_id": "real_en_olmocr_scan",
+  "lang": "en",
+  "split": "test-real",
+  "pages": 1,
+  "has_tables": false,
+  "has_figures": true,
+  "noise_items": [
+    {
+      "kind": "watermark",
+      "text": "arXiv:2502.18443v3",
+      "count": 1
+    }
+  ],
+  "blocks": [
+    {
+      "id": "b1",
+      "kind": "heading",
+      "level": 1,
+      "text": "olmOCR: Unlocking Trillions of Tokens in PDFs with Vision Language Models",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b2",
+      "kind": "paragraph",
+      "text": "Jake Poznanski, Aman Rangapur, Jon Borchardt, Jason Dunkelberger, Regan Huff, Daniel Lin, Christopher Wilhelm, Kyle Lo, Luca Soldaini / Allen Institute for AI, Seattle, USA",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b3",
+      "kind": "heading",
+      "level": 2,
+      "text": "Abstract",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b4",
+      "kind": "paragraph",
+      "text": "PDF documents have the potential to provide trillions of novel, high-quality tokens for training language models. However, these documents come in a diversity of types with differing formats and visual layouts that pose a challenge when attempting to extract and faithfully represent the underlying content for language model use. Traditional open source tools often produce lower quality extractions compared to vision language models (VLMs), but reliance on the best VLMs can be prohibitively costly (e.g., over $6,240 USD per million PDF pages for GPT-4o) or infeasible if the PDFs cannot be sent to proprietary APIs. We present olmOCR, an open-source toolkit for processing PDFs into clean, linearized plain text in natural reading order while preserving structured content like sections, tables, lists, equations, and more. Our toolkit runs a fine-tuned 7B vision language model (VLM) trained on olmOCR-mix-0225, a sample of 260,000 pages from over 100,000 crawled PDFs with diverse properties, including graphics, handwritten text and poor quality scans. olmOCR is optimized for large-scale batch processing, able to scale flexibly to different hardware setups and can convert a million PDF pages for only $176 USD. To aid comparison with existing systems, we also introduce olmOCR-Bench, a curated set of 1,400 PDFs capturing many content types that remain challenging even for the best tools and VLMs, including formulas, tables, tiny fonts, old scans, and more. We find olmOCR outperforms even top VLMs including GPT-4o, Gemini Flash 2 and Qwen-2.5-VL. We openly release all components of olmOCR: our fine-tuned VLM model, training code and data, an efficient inference pipeline that supports vLLM and SGLang backends, and benchmark olmOCR-Bench.",
+      "page": 1,
+      "col": 0
+    }
+  ],
+  "reading_order": [
+    "b1",
+    "b2",
+    "b3",
+    "b4"
+  ],
+  "critical_tokens": [
+    "$6,240",
+    "$176",
+    "260,000",
+    "100,000",
+    "1,400"
+  ],
+  "tables": [],
+  "figures": [
+    {
+      "id": "f1",
+      "source_kind": "mixed",
+      "caption": "Prompt with document anchoring / Original PDF file / Generated Markdown file",
+      "anchor_block": "b2"
+    }
+  ],
+  "footnotes": [],
+  "ruby_pairs": [],
+  "assertions": [
+    {
+      "kind": "absent",
+      "text": "arXiv:2502.18443v3"
+    }
+  ]
+}

@@ -1,5 +1,15 @@
 //! Pure deterministic CJK & multilingual text hygiene, line-joining, cross-page stitching,
 //! and broken-CMap detection. Owned by `arch-cjk-edge`.
+//!
+//! Pipeline ordering (called by `unspine-pdf`, `unspine-providers`, `unspine-epub`, `unspine-eval`):
+//! 1. Faux-bold / drop-shadow deduplication (upstream in `unspine-pdf` using glyph bboxes)
+//! 2. Control & invisible hygiene (ZWJ, IVS/SVS after Han preserved; `U+3164` stripped in words)
+//! 3. Kangxi Radicals (all 214) + safe CJK Compatibility Ideographs (excluding JIS/legal protected range)
+//! 4. Hangul Compat Jamo context repair + canonical NFC (NO blind NFKC; Old Hangul preserved)
+//! 5. Typographic ligatures + vertical presentation forms (`U+FE10..=FE19`, `U+FE30..=FE4F`)
+//! 6. Script- and geometry-aware line-break joining (`join_lines`)
+//! 7. Cross-page paragraph stitching (`score_cross_page`)
+//! 8. Per-font / per-span broken-CMap plausibility detection (`detect_broken_cmap`)
 
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
@@ -58,60 +68,653 @@ pub struct FontHealthHint {
     pub extractor_disagreement: f32,
 }
 
-/// Day-0 baseline implementation; `arch-cjk-edge` replaces with full 8-step normalizer.
-pub fn normalize_span(raw: &str, _ctx: &NormCtx) -> (String, CjkNormStats) {
-    let nfc: String = raw.nfc().collect();
-    let stats = CjkNormStats {
-        nfd_repaired: u32::from(nfc != raw),
-        fffd_count: nfc.chars().filter(|&c| c == '\u{FFFD}').count() as u32,
-        ..Default::default()
-    };
-    (nfc, stats)
-}
+/// Exact Unicode 15.0 mapping for all 214 contiguous Kangxi Radicals (`U+2F00..=U+2FD5`)
+/// to their corresponding Unified CJK Ideographs.
+const KANGXI_TO_UNIFIED: [u32; 214] = [
+    0x4E00, 0x4E28, 0x4E36, 0x4E3F, 0x4E59, 0x4E85, 0x4E8C, 0x4EA0, 0x4EBA, 0x513F, 0x5165, 0x516B,
+    0x5182, 0x5196, 0x51AB, 0x51E0, 0x51F5, 0x5200, 0x529B, 0x52F9, 0x5315, 0x531A, 0x5338, 0x5341,
+    0x535C, 0x5369, 0x5382, 0x53B6, 0x53C8, 0x53E3, 0x56D7, 0x571F, 0x58EB, 0x5902, 0x590A, 0x5915,
+    0x5927, 0x5973, 0x5B50, 0x5B80, 0x5BF8, 0x5C0F, 0x5C22, 0x5C38, 0x5C6E, 0x5C71, 0x5DDB, 0x5DE5,
+    0x5DF1, 0x5DFE, 0x5E72, 0x5E7A, 0x5E7F, 0x5EF4, 0x5EFE, 0x5F0B, 0x5F13, 0x5F50, 0x5F61, 0x5F73,
+    0x5FC3, 0x6208, 0x6236, 0x624B, 0x652F, 0x6534, 0x6587, 0x6597, 0x65A4, 0x65B9, 0x65E0, 0x65E5,
+    0x66F0, 0x6708, 0x6728, 0x6B20, 0x6B62, 0x6B79, 0x6BB3, 0x6BCB, 0x6BD4, 0x6BDB, 0x6C0F, 0x6C14,
+    0x6C34, 0x706B, 0x722A, 0x7236, 0x723B, 0x723F, 0x7247, 0x7259, 0x725B, 0x72AC, 0x7384, 0x7389,
+    0x74DC, 0x74E6, 0x7518, 0x751F, 0x7528, 0x7530, 0x758B, 0x7592, 0x7676, 0x767D, 0x76AE, 0x76BF,
+    0x76EE, 0x77DB, 0x77E2, 0x77F3, 0x793A, 0x79B8, 0x79BE, 0x7A74, 0x7ACB, 0x7AF9, 0x7C73, 0x7CF8,
+    0x7F36, 0x7F51, 0x7F8A, 0x7FBD, 0x8001, 0x800C, 0x8012, 0x8033, 0x807F, 0x8089, 0x81E3, 0x81EA,
+    0x81F3, 0x81FC, 0x820C, 0x821B, 0x821F, 0x826E, 0x8272, 0x8278, 0x864D, 0x866B, 0x8840, 0x884C,
+    0x8863, 0x897E, 0x898B, 0x89D2, 0x8A00, 0x8C37, 0x8C46, 0x8C55, 0x8C78, 0x8C9D, 0x8D64, 0x8D70,
+    0x8DB3, 0x8EAB, 0x8ECA, 0x8F9B, 0x8FB0, 0x8FB5, 0x9091, 0x9149, 0x91C6, 0x91CC, 0x91D1, 0x9577,
+    0x9580, 0x961C, 0x96B6, 0x96B9, 0x96E8, 0x9751, 0x975E, 0x9762, 0x9769, 0x97CB, 0x97ED, 0x97F3,
+    0x9801, 0x98A8, 0x98DB, 0x98DF, 0x9996, 0x9999, 0x99AC, 0x9AA8, 0x9AD8, 0x9ADF, 0x9B25, 0x9B2F,
+    0x9B32, 0x9B3C, 0x9B5A, 0x9CE5, 0x9E75, 0x9E7F, 0x9EA5, 0x9EBB, 0x9EC3, 0x9ECD, 0x9ED1, 0x9EF9,
+    0x9EFD, 0x9F0E, 0x9F13, 0x9F20, 0x9F3B, 0x9F4A, 0x9F52, 0x9F8D, 0x9F9C, 0x9FA0,
+];
 
-pub fn join_lines(prev: &LineBoundary, next: &LineBoundary, lang: LangTag) -> JoinDecision {
-    if prev.text.ends_with('\u{00AD}') {
-        return JoinDecision::StripHyphen;
-    }
-    if prev.text.ends_with('-') {
-        return JoinDecision::StripHyphen;
-    }
-    match lang {
-        LangTag::Ja | LangTag::ZhHans | LangTag::ZhHant => JoinDecision::NoSpace,
-        _ => {
-            if prev.text.is_empty() || next.text.is_empty() {
-                JoinDecision::NoSpace
-            } else {
-                JoinDecision::Space
+/// KS X 1001 common 2,350 Hangul syllables bitset indexed by `(cp - 0xAC00)`.
+/// Total modern Hangul syllables = 11,172 bits = 175 x u64.
+const KSX1001_HANGUL_BITS: [u64; 175] = [
+    0x1303B0113EFF0793,
+    0x0593000011102801,
+    0x3B019703B0111E7B,
+    0x306B959300A01112,
+    0x113032011102B051,
+    0xB879300A011102B0,
+    0x0080001030011306,
+    0x93000011100B0113,
+    0x0593000000102B03,
+    0x3B011323B051746B,
+    0x7000000000001030,
+    0x111029001303B011,
+    0xB015300000012180,
+    0x020000303001030E,
+    0x1300000010230111,
+    0x0113030010106B81,
+    0x0000010030111013,
+    0x3000000022B85530,
+    0x113AFB079702B011,
+    0x00000021011303B0,
+    0x03B011383B0D1B00,
+    0x1300000111330113,
+    0x00000100111C2B05,
+    0x2A011300B0111000,
+    0x1010000102B01930,
+    0x1030030111000000,
+    0x0011146B07130230,
+    0x8FB8F9742B051300,
+    0x00000000103B0113,
+    0x01134AB0D9700000,
+    0x000011030011103B,
+    0x100001112AB15930,
+    0x00100B0111010000,
+    0x0000102B01130000,
+    0x02A0111020000101,
+    0x0102B05930210111,
+    0x011307B019300000,
+    0x00000003B011383B,
+    0x383B0D1300000000,
+    0x000010000103B011,
+    0x0010102001130000,
+    0x0000011000000100,
+    0x0002181130000000,
+    0x0111000000100000,
+    0x0B01930000000023,
+    0x302B011100301110,
+    0x01303B0113C7B011,
+    0xB011300000000280,
+    0x03B011302B011383,
+    0x1102B011300A0011,
+    0x0111010000002000,
+    0x2B011302A011102B,
+    0x3000000101000010,
+    0x11302B0113029011,
+    0xB0113000000066B0,
+    0x07B0113A6B07D302,
+    0x1300000000200103,
+    0x011303B011386B05,
+    0x2B051B00000010B8,
+    0x1000000003000110,
+    0x79700A011102A011,
+    0x0000100A0111A2B0,
+    0x0090111000011100,
+    0x9300000000090111,
+    0x011322B0F9F2BB05,
+    0x000000002001323B,
+    0x303B019306B05930,
+    0x117000001123A011,
+    0x00001010001102B0,
+    0x0000011003011301,
+    0x01010010162B0793,
+    0x0111020011300000,
+    0x00000000B0113029,
+    0x383B05130EB05130,
+    0x000001000303B011,
+    0x0000103901930000,
+    0x000000003B000302,
+    0x0000000000230113,
+    0x0001000000100000,
+    0x0000000290113020,
+    0x1000000000000000,
+    0x0000030111020000,
+    0xB079B02B01130000,
+    0x02B011303B011323,
+    0x1343B0D9F0210111,
+    0x011103B011303B01,
+    0x20011322B0517020,
+    0x300B011101901110,
+    0x0016AB019302B011,
+    0xB011302101130100,
+    0x02B0313029010302,
+    0x1B42B81930000000,
+    0x0000033011383301,
+    0x3305130000000020,
+    0x0000000000001110,
+    0x0130230593000001,
+    0x3011101000010100,
+    0x0230113000000100,
+    0x1100000010100001,
+    0x8513020000000000,
+    0x2B01130010111003,
+    0x303B011363B87730,
+    0x7B30020111A2B091,
+    0xF0D1702B011357F0,
+    0x0AB971301B0111E3,
+    0x13029001303B0113,
+    0x071302B011302B01,
+    0x230113033011302B,
+    0x30AB011302B01130,
+    0x7130090111FEB411,
+    0xB011307B05D347B8,
+    0x0000111021015303,
+    0x1102B011306B0513,
+    0x0513000000103301,
+    0x30000102A01038EB,
+    0x3020001302B01110,
+    0x001010000102B071,
+    0x1011100B01130000,
+    0x000000002B011300,
+    0x1303B095366B0593,
+    0x0000020001103B01,
+    0x20000103B0113000,
+    0x3000000001000010,
+    0x00101001030AB011,
+    0x0000000301110100,
+    0x0300001023011302,
+    0x0100000010000000,
+    0x0000029000100000,
+    0x7B01538630113000,
+    0x0021015103B01130,
+    0x11303B0113000000,
+    0x00011010001102B0,
+    0x020011102B011302,
+    0x0102B01110000000,
+    0x000102B011300100,
+    0x2B01110000011010,
+    0x002B011302101110,
+    0x11302B0393000000,
+    0x0000303B011302B0,
+    0x03B0193000000002,
+    0x0103B011102B0113,
+    0x011302B011300000,
+    0x0001010200001021,
+    0x102B011300000010,
+    0x1130200001020011,
+    0x30113001011102B0,
+    0x02B0113000000002,
+    0x0103B011303B0313,
+    0x0513000000002000,
+    0x10001102B011303B,
+    0x142B011300000110,
+    0x0110000001000001,
+    0xB011300000010280,
+    0x0000001010000102,
+    0x9302101110230113,
+    0x0113003011100B05,
+    0x3B011323B051702B,
+    0x3000000000000030,
+    0x11102B011303B011,
+    0xB011300A01010330,
+    0x0000000020000102,
+    0x9300A01110000011,
+    0x0000020000102B05,
+    0x2901110090111000,
+    0x3000000000B01110,
+    0x11302B211302B011,
+    0x00000020000103B0,
+    0x02B011302B051300,
+    0x13002011103B0113,
+    0x0013028011322B21,
+    0x0A011102A0113028,
+    0x3021011102921130,
+    0x11302B0113020011,
+    0x3011122B03D30290,
+    0x000000002B011302,
+];
+
+/// Modern English compound prefixes that should keep their hyphen when wrapped across lines.
+/// Ambiguous Latin prefixes (`pre`, `re`, `co`, `pro`, `sub`) are intentionally excluded so
+/// words like `pre-\nvious`, `re-\nsult`, and `pro-\ngram` de-hyphenate cleanly.
+const KEEP_HYPHEN_PREFIXES: &[&str] = &[
+    "self", "well", "non", "multi", "cross", "half", "high", "low", "real", "long", "short",
+    "full", "open", "end", "all", "zero", "vice", "quasi", "pseudo", "free", "two", "three",
+    "four", "five",
+];
+
+/// Korean bound particles and common unit suffixes that attach directly to preceding Latin/digits
+/// or narrow-column wrapped Hangul without an ASCII space.
+const KO_BOUND_SUFFIXES: &[&str] = &[
+    "에서",
+    "에게",
+    "으로",
+    "까지",
+    "부터",
+    "처럼",
+    "보다",
+    "이다",
+    "입니다",
+    "퍼센트",
+    "달러",
+    "은",
+    "는",
+    "이",
+    "가",
+    "을",
+    "를",
+    "의",
+    "에",
+    "로",
+    "와",
+    "과",
+    "도",
+    "만",
+    "년",
+    "월",
+    "일",
+    "시",
+    "분",
+    "초",
+    "명",
+    "개",
+    "건",
+    "원",
+    "배",
+    "쪽",
+    "장",
+    "권",
+    "회",
+    "차",
+    "층",
+    "번",
+    "살",
+    "세",
+    "호",
+    "위",
+    "점",
+    "대",
+];
+
+const KO_CONNECTIVE_ENDINGS: &[&str] = &[
+    "지만", "는데", "은데", "한데", "하여", "해서", "되어", "되는", "하는", "같은", "위한", "대한",
+    "관한", "따라", "통해", "에서", "으로", "고", "며", "의", "에", "을", "를", "로", "와", "과",
+];
+
+/// Full 8-step deterministic normalization pass on a single extracted or transcribed span.
+pub fn normalize_span(raw: &str, ctx: &NormCtx) -> (String, CjkNormStats) {
+    let mut stats = CjkNormStats::default();
+    let chars: Vec<char> = raw.chars().collect();
+    let mut stage: Vec<char> = Vec::with_capacity(chars.len());
+    let mut protected: Vec<bool> = Vec::with_capacity(chars.len());
+
+    // Step 2: Control & invisible hygiene + IVS/SVS protection.
+    // Step 3: Kangxi Radicals (214) + unambiguous radicals + safe CJK Compatibility Ideographs.
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        let cp = ch as u32;
+
+        // Strip illegal XML/C0 controls and body BOM.
+        if matches!(cp, 0x0000..=0x0008 | 0x000B..=0x000C | 0x000E..=0x001F | 0x007F | 0xFEFF) {
+            i += 1;
+            continue;
+        }
+        // Strip zero-width / directional marks except ZWJ (U+200D).
+        if matches!(cp, 0x200B..=0x200C | 0x200E..=0x200F) {
+            i += 1;
+            continue;
+        }
+        // Strip Hangul Filler (U+3164) layout artifact inside or adjacent to words.
+        if cp == 0x3164 {
+            i += 1;
+            continue;
+        }
+        // Variation selectors: preserve IVS/SVS immediately following Han when requested;
+        // also preserve emoji presentation selectors U+FE0E/FE0F after non-ASCII symbols.
+        if is_variation_selector(cp) {
+            let prev = stage.last().copied();
+            if let Some(p) = prev {
+                if ctx.preserve_ivs && is_han(p) {
+                    // Mark preceding Han as protected so canonical NFC won't fold it.
+                    if let Some(flag) = protected.last_mut() {
+                        *flag = true;
+                    }
+                    stage.push(ch);
+                    protected.push(true);
+                    stats.ivs_preserved += 1;
+                    i += 1;
+                    continue;
+                }
+                if matches!(cp, 0xFE0E | 0xFE0F) && !p.is_ascii() && !p.is_whitespace() {
+                    stage.push(ch);
+                    protected.push(true);
+                    i += 1;
+                    continue;
+                }
+            }
+            // Orphaned or disabled variation selector: drop cleanly.
+            i += 1;
+            continue;
+        }
+
+        // Check whether next char is an active variation selector protecting this Han ideograph.
+        let followed_by_vs = ctx.preserve_ivs
+            && is_han(ch)
+            && chars
+                .get(i + 1)
+                .is_some_and(|&n| is_variation_selector(n as u32));
+
+        // Step 3a: All 214 Kangxi Radicals (U+2F00..=U+2FD5) -> Unified CJK Ideograph.
+        if (0x2F00..=0x2FD5).contains(&cp)
+            && !followed_by_vs
+            && let Some(mapped) = char::from_u32(KANGXI_TO_UNIFIED[(cp - 0x2F00) as usize])
+        {
+            stage.push(mapped);
+            protected.push(false);
+            stats.kangxi_mapped += 1;
+            i += 1;
+            continue;
+        }
+        // Step 3b: Unambiguous CJK Radicals Supplement single-ideograph mappings.
+        if let Some(mapped) = map_radical_supplement(cp)
+            && !followed_by_vs
+        {
+            stage.push(mapped);
+            protected.push(false);
+            stats.kangxi_mapped += 1;
+            i += 1;
+            continue;
+        }
+        // Step 3c: Safe CJK Compatibility Ideographs (U+F900..=U+FAFF),
+        // explicitly preserving JIS/legal range U+FA0E..=U+FA2D, U+FA6B..=U+FA6D, and IVS-followed chars.
+        if (0xF900..=0xFAFF).contains(&cp) {
+            if is_protected_compat_ideograph(cp) || followed_by_vs {
+                stage.push(ch);
+                protected.push(true);
+                i += 1;
+                continue;
+            }
+            if let Some(mapped) = ch.nfc().next()
+                && mapped != ch
+            {
+                stage.push(mapped);
+                protected.push(false);
+                stats.kangxi_mapped += 1;
+                i += 1;
+                continue;
             }
         }
+
+        stage.push(ch);
+        protected.push(followed_by_vs);
+        i += 1;
     }
+
+    // Step 4a: Context-sensitive Hangul Compatibility Jamo (U+3131..=U+318E) repair.
+    let (repaired, compat_count) = repair_compat_jamo(&stage, &protected);
+    stats.compat_jamo_repaired = compat_count;
+
+    // Step 4b: Canonical NFC on non-protected segments ONLY (never folds protected compat/IVS!).
+    let mut after_nfc = String::with_capacity(raw.len());
+    let mut seg = String::new();
+    for (ch, is_prot) in repaired {
+        if is_prot {
+            flush_nfc_segment(&mut seg, &mut after_nfc, &mut stats);
+            after_nfc.push(ch);
+        } else {
+            seg.push(ch);
+        }
+    }
+    flush_nfc_segment(&mut seg, &mut after_nfc, &mut stats);
+
+    // Step 4c: Detect surviving Old Hangul conjoining jamo clusters.
+    if ctx.preserve_old_hangul {
+        stats.old_hangul_detected = count_old_hangul_clusters(&after_nfc);
+    }
+
+    // Step 5: Typographic ligatures + vertical presentation forms.
+    let mut out = String::with_capacity(after_nfc.len());
+    for ch in after_nfc.chars() {
+        if let Some(expanded) = expand_ligature(ch) {
+            out.push_str(expanded);
+            stats.ligatures_expanded += 1;
+            continue;
+        }
+        if let Some(horiz) = normalize_vertical_form(ch) {
+            out.push(horiz);
+            continue;
+        }
+        out.push(ch);
+    }
+
+    // Step 6: Diagnostics (FFFD and suspicious PUA, exempting a single leading bullet PUA).
+    stats.fffd_count = out.chars().filter(|&c| c == '\u{FFFD}').count() as u32;
+    stats.suspicious_pua = count_suspicious_pua(&out);
+
+    (out, stats)
 }
 
+/// Returns `true` if `s` contains any sequence that canonical NFC would collapse,
+/// while skipping protected JIS/legal compatibility ideographs (`U+FA0E..=FA2D`, `U+FA6B..=FA6D`)
+/// and Han characters followed by variation selectors. Genuine Old Hangul (`옛한글`) returns `false`.
+pub fn has_composable_nfd(s: &str) -> bool {
+    let chars: Vec<char> = s.chars().collect();
+    let mut seg = String::new();
+    for i in 0..chars.len() {
+        let ch = chars[i];
+        let cp = ch as u32;
+        let followed_by_vs = is_han(ch)
+            && chars
+                .get(i + 1)
+                .is_some_and(|&n| is_variation_selector(n as u32));
+        if is_protected_compat_ideograph(cp) || followed_by_vs || is_variation_selector(cp) {
+            if segment_has_nfc_diff(&seg) {
+                return true;
+            }
+            seg.clear();
+        } else {
+            seg.push(ch);
+        }
+    }
+    segment_has_nfc_diff(&seg)
+}
+
+/// Counts Kangxi Radicals (`U+2F00..=U+2FD5`) present in `s`.
+pub fn count_kangxi_radicals(s: &str) -> usize {
+    s.chars()
+        .filter(|&c| (0x2F00..=0x2FD5).contains(&(c as u32)))
+        .count()
+}
+
+/// Script- and geometry-aware line-break joining across EN, KO, JA, ZH, and mixed prose.
+pub fn join_lines(prev: &LineBoundary, next: &LineBoundary, lang: LangTag) -> JoinDecision {
+    let prev_trim = prev.text.trim_end_matches(['\r', '\n']);
+    let next_trim = next.text.trim_start_matches(['\r', '\n']);
+    if prev_trim.is_empty() || next_trim.is_empty() {
+        return JoinDecision::NoSpace;
+    }
+
+    // Soft hyphen always strips and joins seamlessly.
+    if prev_trim.ends_with('\u{00AD}') {
+        return JoinDecision::StripHyphen;
+    }
+
+    let prev_no_sp = prev_trim.trim_end();
+    let next_no_sp = next_trim.trim_start();
+    let (Some(last_ch), Some(first_ch)) = (prev_no_sp.chars().last(), next_no_sp.chars().next())
+    else {
+        return JoinDecision::NoSpace;
+    };
+
+    // Never insert space after CJK opening punctuation or before CJK closing punctuation.
+    if is_cjk_open_punct(last_ch) || is_cjk_close_punct(first_ch) {
+        return JoinDecision::NoSpace;
+    }
+
+    // Explicit non-breaking hyphen keeps the hyphen across line wraps.
+    if last_ch == '\u{2011}' {
+        return JoinDecision::KeepHyphen;
+    }
+
+    // Hyphenated Latin/alphanumeric EOL wrap.
+    if last_ch == '-' || last_ch == '\u{2010}' {
+        return decide_hyphen_join(prev_no_sp, next_no_sp);
+    }
+
+    // Ideographic space at EOL is dropped with zero space in CJK contexts.
+    if prev_trim.ends_with('\u{3000}')
+        && (is_cjk_ideograph_or_kana(last_ch) || is_cjk_ideograph_or_kana(first_ch))
+    {
+        return JoinDecision::NoSpace;
+    }
+
+    let prev_cjk_nk = is_cjk_ideograph_or_kana(last_ch);
+    let next_cjk_nk = is_cjk_ideograph_or_kana(first_ch);
+    let prev_hangul = is_hangul_syllable_or_jamo(last_ch);
+    let next_hangul = is_hangul_syllable_or_jamo(first_ch);
+
+    // JA / ZH Han/Kana <-> Han/Kana: strictly zero space.
+    if prev_cjk_nk && next_cjk_nk {
+        return JoinDecision::NoSpace;
+    }
+
+    // Mixed CJK (non-Korean) <-> Latin/Digit: zero space by default.
+    if matches!(lang, LangTag::Ja | LangTag::ZhHans | LangTag::ZhHant)
+        && ((prev_cjk_nk && first_ch.is_ascii_alphanumeric())
+            || (last_ch.is_ascii_alphanumeric() && next_cjk_nk))
+    {
+        return JoinDecision::NoSpace;
+    }
+
+    // Korean mixed Latin/Digit <-> Hangul bound particle or unit suffix.
+    if matches!(lang, LangTag::Ko | LangTag::Mixed)
+        && (last_ch.is_ascii_alphanumeric() || is_hangul_syllable_or_jamo(last_ch))
+        && next_hangul
+        && starts_with_ko_bound_suffix(next_no_sp)
+    {
+        if last_ch.is_ascii_alphanumeric() {
+            return JoinDecision::NoSpace;
+        }
+        // Hangul -> Hangul narrow justified wrap splitting a particle/ending.
+        if prev.fill_ratio >= 0.94 {
+            return JoinDecision::NoSpace;
+        }
+    }
+
+    // Korean Hangul <-> Hangul geometry-aware eojeol vs mid-word wrap.
+    if prev_hangul && next_hangul {
+        if prev.fill_ratio >= 0.94
+            && (starts_with_ko_bound_suffix(next_no_sp)
+                || looks_like_mid_word_ko_split(prev_no_sp, next_no_sp))
+        {
+            return JoinDecision::NoSpace;
+        }
+        if prev.fill_ratio >= 0.85 && prev.fill_ratio < 0.94 {
+            return JoinDecision::AskDecisions;
+        }
+        return JoinDecision::Space;
+    }
+
+    // Fallback by document language for remaining CJK/Latin mixes.
+    if matches!(lang, LangTag::Ja | LangTag::ZhHans | LangTag::ZhHant)
+        && (prev_cjk_nk || next_cjk_nk)
+    {
+        return JoinDecision::NoSpace;
+    }
+
+    JoinDecision::Space
+}
+
+/// Deterministic cross-page paragraph continuation scorer.
+/// Returns `Join` / `Split` for high-confidence boundaries, or `Uncertain(score)` in `[0.30, 0.70]`.
 pub fn score_cross_page(tail: &LineBoundary, head: &LineBoundary) -> StitchScore {
     if head.is_heading_or_list || tail.is_heading_or_list {
         return StitchScore::Split;
     }
-    let trimmed = tail.text.trim_end();
-    if trimmed.ends_with(['-', ',', '、', '，']) {
-        return StitchScore::Join;
-    }
-    if trimmed.ends_with(['.', '!', '?', '。', '！', '？']) && head.has_indent {
+    let tail_trim = tail.text.trim_end();
+    let head_trim = head.text.trim_start();
+    if tail_trim.is_empty() || head_trim.is_empty() {
         return StitchScore::Split;
     }
-    StitchScore::Uncertain(0.5)
+
+    // Scene breaks never merge into the following page.
+    if is_scene_break(tail_trim) || is_scene_break(head_trim) {
+        return StitchScore::Split;
+    }
+
+    let term = ends_with_terminal_punct(tail_trim);
+    if term && head.has_indent {
+        return StitchScore::Split;
+    }
+
+    // Strong YES: explicit continuation punctuation, unclosed bracket/quote, or Korean connective.
+    if tail_trim.ends_with([
+        '-', '\u{00AD}', '\u{2010}', '\u{2011}', ',', '、', '，', ';', '；', ':', '：', '—', '–',
+        '(', '（', '[', '「', '『', '“', '‘',
+    ]) || has_unclosed_opener(tail_trim)
+    {
+        return StitchScore::Join;
+    }
+
+    if !term && !head.has_indent && ends_with_ko_connective(tail_trim) {
+        return StitchScore::Join;
+    }
+
+    let starts_lower_or_close = head_trim
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || is_cjk_close_punct(c));
+    let starts_ko_bound = starts_with_ko_bound_suffix(head_trim);
+
+    if !term
+        && !head.has_indent
+        && tail.fill_ratio >= 0.92
+        && (starts_lower_or_close || starts_ko_bound)
+    {
+        return StitchScore::Join;
+    }
+
+    // Calibrated soft score for ambiguous page seams.
+    let mut score: f32 = 0.50;
+    if !term {
+        score += 0.20;
+    } else {
+        score -= 0.25;
+    }
+    if tail.fill_ratio >= 0.90 {
+        score += 0.15;
+    } else if tail.fill_ratio > 0.0 && tail.fill_ratio < 0.70 {
+        score -= 0.10;
+    }
+    if head.has_indent {
+        score -= 0.20;
+    } else {
+        score += 0.05;
+    }
+    if starts_lower_or_close || starts_ko_bound {
+        score += 0.15;
+    }
+    let score = score.clamp(0.0, 1.0);
+    if score > 0.70 {
+        StitchScore::Join
+    } else if score < 0.30 {
+        StitchScore::Split
+    } else {
+        StitchScore::Uncertain(score)
+    }
 }
 
+/// Multi-signal broken-CMap / invisible-OCR / NFD verdict with Old Hangul & rare-Hanja safeguards.
 pub fn detect_broken_cmap(
     stats: &CjkNormStats,
     health: &FontHealthHint,
     sample: &str,
-    _lang: LangTag,
+    lang: LangTag,
 ) -> CmapVerdict {
     if health.tr3_ratio > 0.5 {
         return CmapVerdict::InvisibleOcr;
     }
-    let len = sample.chars().count().max(1) as f32;
+
+    let char_count = sample.chars().count();
+    let len = char_count.max(1) as f32;
     if health.missing_tounicode
         || (stats.fffd_count as f32 / len) > 0.005
         || (stats.suspicious_pua as f32 / len) > 0.02
@@ -119,7 +722,39 @@ pub fn detect_broken_cmap(
     {
         return CmapVerdict::BrokenCMap;
     }
-    if stats.nfd_repaired > 0 {
+
+    // Script-coherence checks (only on substantial samples to avoid false positives on short headers).
+    if char_count >= 40 {
+        let (hangul_syl, ksx_ok, han, kana, ascii_alpha, ascii_vowels, ascii_sym) =
+            script_plausibility_counts(sample);
+
+        // Korean KS X 1001 check — skipped when genuine Old Hangul is present.
+        if stats.old_hangul_detected == 0
+            && hangul_syl >= 20
+            && (ksx_ok as f32 / hangul_syl as f32) < 0.70
+        {
+            return CmapVerdict::BrokenCMap;
+        }
+
+        // Japanese with >= 200 Han ideographs and zero kana signals corrupted decoding or wrong lang.
+        if lang == LangTag::Ja && han >= 200 && kana == 0 {
+            return CmapVerdict::BrokenCMap;
+        }
+
+        // English/Latin gibberish check (shifted ASCII CMap with valid UTF-8).
+        if lang == LangTag::En && ascii_alpha >= 40 {
+            let vowel_ratio = ascii_vowels as f32 / ascii_alpha as f32;
+            let sym_ratio = ascii_sym as f32 / len;
+            if !(0.12..=0.68).contains(&vowel_ratio) || sym_ratio > 0.35 {
+                return CmapVerdict::BrokenCMap;
+            }
+        }
+    }
+
+    if stats.suspicious_pua > 0 || stats.fffd_count > 0 || health.tr3_ratio > 0.05 {
+        return CmapVerdict::PartialTaint;
+    }
+    if stats.nfd_repaired > 0 || stats.compat_jamo_repaired > 0 {
         return CmapVerdict::RecoverableNfd;
     }
     CmapVerdict::Clean
@@ -132,9 +767,13 @@ pub fn detect_dominant_lang(text: &str) -> LangTag {
     let mut latin = 0usize;
     for ch in text.chars() {
         match ch as u32 {
-            0xAC00..=0xD7A3 | 0x1100..=0x11FF | 0x3130..=0x318F => ko += 1,
+            0xAC00..=0xD7A3
+            | 0x1100..=0x11FF
+            | 0x3130..=0x318F
+            | 0xA960..=0xA97F
+            | 0xD7B0..=0xD7FF => ko += 1,
             0x3040..=0x30FF | 0x31F0..=0x31FF => ja_kana += 1,
-            0x4E00..=0x9FFF | 0x3400..=0x4DBF => han += 1,
+            0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x2F00..=0x2FD5 => han += 1,
             0x0041..=0x005A | 0x0061..=0x007A => latin += 1,
             _ => {}
         }
@@ -148,5 +787,784 @@ pub fn detect_dominant_lang(text: &str) -> LangTag {
         LangTag::ZhHans
     } else {
         LangTag::En
+    }
+}
+
+// ---------- Internal helpers ----------
+
+fn is_variation_selector(cp: u32) -> bool {
+    (0xFE00..=0xFE0F).contains(&cp) || (0xE0100..=0xE01EF).contains(&cp)
+}
+
+fn is_han(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2A6DF
+            | 0x2A700..=0x2B73F
+            | 0x2B740..=0x2B81F
+            | 0x2B820..=0x2CEAF
+            | 0x2CEB0..=0x2EBEF
+            | 0x30000..=0x3134F
+            | 0x31350..=0x323AF
+    )
+}
+
+/// Protected Japanese/legal compatibility ideographs that MUST NOT be folded by NFC.
+fn is_protected_compat_ideograph(cp: u32) -> bool {
+    (0xFA0E..=0xFA2D).contains(&cp) || (0xFA6B..=0xFA6D).contains(&cp)
+}
+
+fn map_radical_supplement(cp: u32) -> Option<char> {
+    match cp {
+        0x2E9F => Some('\u{6BCD}'), // ⺟ -> 母
+        0x2EF3 => Some('\u{9F9F}'), // ⻳ -> 龟
+        _ => None,
+    }
+}
+
+fn expand_ligature(ch: char) -> Option<&'static str> {
+    match ch {
+        '\u{FB00}' => Some("ff"),
+        '\u{FB01}' => Some("fi"),
+        '\u{FB02}' => Some("fl"),
+        '\u{FB03}' => Some("ffi"),
+        '\u{FB04}' => Some("ffl"),
+        '\u{FB05}' => Some("st"),
+        '\u{FB06}' => Some("st"),
+        _ => None,
+    }
+}
+
+/// Normalize vertical presentation forms (`U+FE10..=U+FE19`, `U+FE30..=U+FE4F`) back to
+/// standard horizontal Unicode equivalents so CSS `writing-mode: vertical-rl` rotates them cleanly.
+/// Sesame emphasis dots `U+FE45`/`U+FE46` are preserved verbatim.
+fn normalize_vertical_form(ch: char) -> Option<char> {
+    match ch {
+        '\u{FE10}' => Some('，'),
+        '\u{FE11}' => Some('、'),
+        '\u{FE12}' => Some('。'),
+        '\u{FE13}' => Some('：'),
+        '\u{FE14}' => Some('；'),
+        '\u{FE15}' => Some('！'),
+        '\u{FE16}' => Some('？'),
+        '\u{FE17}' => Some('〖'),
+        '\u{FE18}' => Some('〗'),
+        '\u{FE19}' => Some('…'),
+        '\u{FE30}' => Some('‥'),
+        '\u{FE31}' => Some('—'),
+        '\u{FE32}' => Some('–'),
+        '\u{FE33}' | '\u{FE34}' | '\u{FE4D}'..='\u{FE4F}' => Some('_'),
+        '\u{FE35}' => Some('（'),
+        '\u{FE36}' => Some('）'),
+        '\u{FE37}' => Some('{'),
+        '\u{FE38}' => Some('}'),
+        '\u{FE39}' => Some('〔'),
+        '\u{FE3A}' => Some('〕'),
+        '\u{FE3B}' => Some('【'),
+        '\u{FE3C}' => Some('】'),
+        '\u{FE3D}' => Some('《'),
+        '\u{FE3E}' => Some('》'),
+        '\u{FE3F}' => Some('〈'),
+        '\u{FE40}' => Some('〉'),
+        '\u{FE41}' => Some('「'),
+        '\u{FE42}' => Some('」'),
+        '\u{FE43}' => Some('『'),
+        '\u{FE44}' => Some('』'),
+        '\u{FE47}' => Some('['),
+        '\u{FE48}' => Some(']'),
+        _ => None,
+    }
+}
+
+fn compat_jamo_to_l(cp: u32) -> Option<u32> {
+    const L: [u32; 19] = [
+        0x3131, 0x3132, 0x3134, 0x3137, 0x3138, 0x3139, 0x3141, 0x3142, 0x3143, 0x3145, 0x3146,
+        0x3147, 0x3148, 0x3149, 0x314A, 0x314B, 0x314C, 0x314D, 0x314E,
+    ];
+    L.iter().position(|&x| x == cp).map(|i| i as u32)
+}
+
+fn compat_jamo_to_v(cp: u32) -> Option<u32> {
+    if (0x314F..=0x3163).contains(&cp) {
+        Some(cp - 0x314F)
+    } else {
+        None
+    }
+}
+
+fn compat_jamo_to_t(cp: u32) -> Option<u32> {
+    const T: [u32; 27] = [
+        0x3131, 0x3132, 0x3133, 0x3134, 0x3135, 0x3136, 0x3137, 0x3139, 0x313A, 0x313B, 0x313C,
+        0x313D, 0x313E, 0x313F, 0x3140, 0x3141, 0x3142, 0x3144, 0x3145, 0x3146, 0x3147, 0x3148,
+        0x314A, 0x314B, 0x314C, 0x314D, 0x314E,
+    ];
+    T.iter().position(|&x| x == cp).map(|i| i as u32 + 1)
+}
+
+/// Converts Hangul Compatibility Jamo (`U+3131..=U+318E`) runs into precomposed syllables
+/// ONLY when they form complete valid `[L][V][T?]` syllables and are either adjacent to Hangul
+/// or contain `>= 2` consecutive syllables (preserves standalone `ㅋㅋ`, `ㅇㅇ`, `ㄱ-ㅎ`).
+fn repair_compat_jamo(chars: &[char], protected: &[bool]) -> (Vec<(char, bool)>, u32) {
+    let mut out = Vec::with_capacity(chars.len());
+    let mut repaired = 0u32;
+    let mut i = 0;
+
+    while i < chars.len() {
+        let cp = chars[i] as u32;
+        if !protected[i] && compat_jamo_to_l(cp).is_some() {
+            // Try to consume a maximal sequence of valid `[L][V][T?]` compatibility syllables.
+            let start = i;
+            let mut syls: Vec<char> = Vec::new();
+            let mut cur = i;
+            while cur + 1 < chars.len() && !protected[cur] && !protected[cur + 1] {
+                let (Some(l), Some(v)) = (
+                    compat_jamo_to_l(chars[cur] as u32),
+                    compat_jamo_to_v(chars[cur + 1] as u32),
+                ) else {
+                    break;
+                };
+                cur += 2;
+                let mut t = 0u32;
+                if cur < chars.len()
+                    && !protected[cur]
+                    && let Some(t_cand) = compat_jamo_to_t(chars[cur] as u32)
+                {
+                    // Lookahead: if next char after `t_cand` is a vowel, leave it as next onset.
+                    let next_is_v = chars
+                        .get(cur + 1)
+                        .is_some_and(|&nc| compat_jamo_to_v(nc as u32).is_some());
+                    if !next_is_v {
+                        t = t_cand;
+                        cur += 1;
+                    }
+                }
+                if let Some(s) = char::from_u32(0xAC00 + (l * 21 + v) * 28 + t) {
+                    syls.push(s);
+                } else {
+                    break;
+                }
+            }
+
+            if !syls.is_empty() {
+                let prev_is_hangul = start > 0 && is_hangul_syllable_or_jamo(chars[start - 1]);
+                let next_is_hangul = cur < chars.len() && is_hangul_syllable_or_jamo(chars[cur]);
+                if syls.len() >= 2 || prev_is_hangul || next_is_hangul {
+                    repaired += syls.len() as u32;
+                    for s in syls {
+                        out.push((s, false));
+                    }
+                    i = cur;
+                    continue;
+                }
+            }
+        }
+        out.push((chars[i], protected[i]));
+        i += 1;
+    }
+
+    (out, repaired)
+}
+
+fn flush_nfc_segment(seg: &mut String, out: &mut String, stats: &mut CjkNormStats) {
+    if seg.is_empty() {
+        return;
+    }
+    let nfc: String = seg.nfc().collect();
+    if nfc != *seg {
+        // Estimate repaired cluster count from collapsed scalar difference (floor 1).
+        let diff = seg
+            .chars()
+            .count()
+            .saturating_sub(nfc.chars().count())
+            .max(1);
+        stats.nfd_repaired += diff as u32;
+    }
+    out.push_str(&nfc);
+    seg.clear();
+}
+
+fn segment_has_nfc_diff(seg: &str) -> bool {
+    if seg.is_empty() {
+        return false;
+    }
+    !seg.chars().eq(seg.nfc())
+}
+
+/// Counts Old Hangul (*옛한글*) conjoining jamo clusters surviving post-NFC.
+fn count_old_hangul_clusters(s: &str) -> u32 {
+    let mut clusters = 0u32;
+    let mut in_run = false;
+    let mut saw_archaic = false;
+    for ch in s.chars() {
+        let cp = ch as u32;
+        let is_jamo = matches!(cp, 0x1100..=0x11FF | 0xA960..=0xA97F | 0xD7B0..=0xD7FF);
+        let is_archaic = matches!(
+            cp,
+            0x1113..=0x115E | 0x1176..=0x11A7 | 0x11C3..=0x11FF | 0xA960..=0xA97F | 0xD7B0..=0xD7FF
+        );
+        if is_jamo {
+            in_run = true;
+            if is_archaic {
+                saw_archaic = true;
+            }
+        } else if in_run {
+            if saw_archaic {
+                clusters += 1;
+            }
+            in_run = false;
+            saw_archaic = false;
+        }
+    }
+    if in_run && saw_archaic {
+        clusters += 1;
+    }
+    clusters
+}
+
+fn is_pua(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD
+    )
+}
+
+fn count_suspicious_pua(s: &str) -> u32 {
+    let chars: Vec<char> = s.chars().collect();
+    let mut count = 0u32;
+    for (idx, &ch) in chars.iter().enumerate() {
+        if !is_pua(ch) {
+            continue;
+        }
+        // Exempt a lone leading bullet glyph followed by ASCII/ideographic whitespace.
+        if idx == 0 && chars.get(1).is_some_and(|c| c.is_whitespace()) {
+            continue;
+        }
+        count += 1;
+    }
+    count
+}
+
+fn is_ksx1001_syllable(ch: char) -> bool {
+    let cp = ch as u32;
+    if !(0xAC00..=0xD7A3).contains(&cp) {
+        return false;
+    }
+    let idx = (cp - 0xAC00) as usize;
+    let word = idx / 64;
+    let bit = idx % 64;
+    word < KSX1001_HANGUL_BITS.len() && (KSX1001_HANGUL_BITS[word] & (1u64 << bit)) != 0
+}
+
+fn script_plausibility_counts(s: &str) -> (usize, usize, usize, usize, usize, usize, usize) {
+    let mut hangul_syl = 0usize;
+    let mut ksx_ok = 0usize;
+    let mut han = 0usize;
+    let mut kana = 0usize;
+    let mut ascii_alpha = 0usize;
+    let mut ascii_vowels = 0usize;
+    let mut ascii_sym = 0usize;
+
+    for ch in s.chars() {
+        let cp = ch as u32;
+        if (0xAC00..=0xD7A3).contains(&cp) {
+            hangul_syl += 1;
+            if is_ksx1001_syllable(ch) {
+                ksx_ok += 1;
+            }
+        } else if is_han(ch) {
+            han += 1;
+        } else if matches!(cp, 0x3040..=0x30FF | 0x31F0..=0x31FF) {
+            kana += 1;
+        } else if ch.is_ascii_alphabetic() {
+            ascii_alpha += 1;
+            if matches!(ch.to_ascii_lowercase(), 'a' | 'e' | 'i' | 'o' | 'u' | 'y') {
+                ascii_vowels += 1;
+            }
+        } else if ch.is_ascii_graphic() && !ch.is_ascii_digit() {
+            ascii_sym += 1;
+        }
+    }
+    (
+        hangul_syl,
+        ksx_ok,
+        han,
+        kana,
+        ascii_alpha,
+        ascii_vowels,
+        ascii_sym,
+    )
+}
+
+fn is_cjk_ideograph_or_kana(ch: char) -> bool {
+    is_han(ch)
+        || matches!(
+            ch as u32,
+            0x2F00..=0x2FD5 | 0x3040..=0x30FF | 0x31F0..=0x31FF | 0x3105..=0x312F
+        )
+}
+
+fn is_hangul_syllable_or_jamo(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0xAC00..=0xD7A3 | 0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xD7B0..=0xD7FF
+    )
+}
+
+fn is_cjk_open_punct(ch: char) -> bool {
+    matches!(ch, '（' | '「' | '『' | '【' | '《' | '〈' | '〔' | '〖')
+}
+
+fn is_cjk_close_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        '。' | '、'
+            | '，'
+            | '．'
+            | '：'
+            | '；'
+            | '！'
+            | '？'
+            | '）'
+            | '」'
+            | '』'
+            | '】'
+            | '》'
+            | '〉'
+            | '〕'
+            | '〗'
+    )
+}
+
+fn decide_hyphen_join(prev_no_sp: &str, next_no_sp: &str) -> JoinDecision {
+    let before_hyphen = prev_no_sp
+        .trim_end_matches(['-', '\u{2010}'])
+        .rsplit(|c: char| !c.is_alphanumeric())
+        .next()
+        .unwrap_or("");
+    if before_hyphen.is_empty() {
+        return JoinDecision::StripHyphen;
+    }
+
+    // Acronyms / numeric prefixes like `UTF-8`, `HTTP-2`, `X-Ray`, `TCP-IP`.
+    let all_upper_or_digit = before_hyphen
+        .chars()
+        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        && before_hyphen.len() <= 6;
+    if all_upper_or_digit {
+        return JoinDecision::KeepHyphen;
+    }
+
+    let lower = before_hyphen.to_ascii_lowercase();
+    if KEEP_HYPHEN_PREFIXES.contains(&lower.as_str()) {
+        return JoinDecision::KeepHyphen;
+    }
+
+    // `ex-` before a capitalized/noun word (`ex-president`) keeps hyphen, unlike `ex-ample`.
+    if lower == "ex"
+        && next_no_sp
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase())
+    {
+        return JoinDecision::KeepHyphen;
+    }
+
+    JoinDecision::StripHyphen
+}
+
+fn starts_with_ko_bound_suffix(s: &str) -> bool {
+    for &suf in KO_BOUND_SUFFIXES {
+        if let Some(rest) = s.strip_prefix(suf)
+            && (rest.is_empty()
+                || rest.chars().next().is_some_and(|c| {
+                    c.is_whitespace() || c.is_ascii_punctuation() || is_cjk_close_punct(c)
+                }))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn looks_like_mid_word_ko_split(prev_no_sp: &str, next_no_sp: &str) -> bool {
+    let next_first_tok = next_no_sp.split_whitespace().next().unwrap_or("");
+    let next_syllables = next_first_tok
+        .chars()
+        .take_while(|&c| is_hangul_syllable_or_jamo(c))
+        .count();
+    let prev_last_tok = prev_no_sp.split_whitespace().last().unwrap_or("");
+    // Single-syllable continuation fragment like `래밍` after `프로그` (non-empty stem + short tail).
+    prev_last_tok.chars().count() >= 2
+        && matches!(next_syllables, 1 | 2)
+        && next_first_tok
+            .chars()
+            .next()
+            .is_some_and(is_hangul_syllable_or_jamo)
+}
+
+fn ends_with_terminal_punct(s: &str) -> bool {
+    if s.ends_with(['.', '!', '?', '。', '！', '？']) {
+        return true;
+    }
+    // Closing quote preceded immediately by terminal punctuation (e.g. `했다."` or `終わる。」`).
+    let mut it = s.chars().rev();
+    if let (Some(last), Some(prev)) = (it.next(), it.next())
+        && matches!(last, '"' | '\'' | '”' | '’' | '」' | '』' | ')' | '）')
+        && matches!(prev, '.' | '!' | '?' | '。' | '！' | '？')
+    {
+        return true;
+    }
+    false
+}
+
+fn ends_with_ko_connective(s: &str) -> bool {
+    for &end in KO_CONNECTIVE_ENDINGS {
+        if let Some(prefix) = s.strip_suffix(end)
+            && prefix
+                .chars()
+                .last()
+                .is_some_and(|c| is_hangul_syllable_or_jamo(c) || c.is_ascii_alphanumeric())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_unclosed_opener(s: &str) -> bool {
+    let mut paren = 0i32;
+    let mut corner = 0i32;
+    let mut dbl_corner = 0i32;
+    let mut curly = 0i32;
+    for ch in s.chars() {
+        match ch {
+            '(' | '（' => paren += 1,
+            ')' | '）' => paren -= 1,
+            '「' => corner += 1,
+            '」' => corner -= 1,
+            '『' => dbl_corner += 1,
+            '』' => dbl_corner -= 1,
+            '“' => curly += 1,
+            '”' => curly -= 1,
+            _ => {}
+        }
+    }
+    paren > 0 || corner > 0 || dbl_corner > 0 || curly > 0
+}
+
+fn is_scene_break(s: &str) -> bool {
+    let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    !compact.is_empty()
+        && compact
+            .chars()
+            .all(|c| matches!(c, '*' | '-' | '◇' | '◆' | '※' | '•' | '·'))
+        && compact.chars().count() >= 3
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn default_ctx(lang: LangTag) -> NormCtx {
+        NormCtx {
+            lang_hint: lang,
+            preserve_ivs: true,
+            preserve_old_hangul: true,
+        }
+    }
+
+    #[test]
+    fn normalizes_macos_hangul_nfd_and_detects_recoverable() {
+        let nfd = "\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF} 테스트";
+        assert!(has_composable_nfd(nfd));
+        let (out, stats) = normalize_span(nfd, &default_ctx(LangTag::Ko));
+        assert_eq!(out, "한글 테스트");
+        assert!(stats.nfd_repaired > 0);
+        assert!(!has_composable_nfd(&out));
+        let verdict = detect_broken_cmap(&stats, &FontHealthHint::default(), &out, LangTag::Ko);
+        assert_eq!(verdict, CmapVerdict::RecoverableNfd);
+    }
+
+    #[test]
+    fn preserves_old_hangul_and_avoids_false_nfd_or_broken_cmap() {
+        // ᄒᆞᆫ글 using archaic vowel U+119E (arae-a) + modern NFC 글.
+        let old = "\u{1112}\u{119E}\u{11AB}글 訓民正音";
+        assert!(!has_composable_nfd(old));
+        let (out, stats) = normalize_span(old, &default_ctx(LangTag::Ko));
+        assert_eq!(out, old);
+        assert_eq!(stats.old_hangul_detected, 1);
+        assert_eq!(stats.nfd_repaired, 0);
+        let verdict = detect_broken_cmap(&stats, &FontHealthHint::default(), &out, LangTag::Ko);
+        assert_eq!(verdict, CmapVerdict::Clean);
+    }
+
+    #[test]
+    fn repairs_compat_jamo_words_but_skips_slang_and_labels() {
+        let ctx = default_ctx(LangTag::Ko);
+        let (out1, st1) = normalize_span("ㅎㅏㄴㄱㅡㄹ", &ctx);
+        assert_eq!(out1, "한글");
+        assert_eq!(st1.compat_jamo_repaired, 2);
+
+        let (out2, st2) = normalize_span("재미있다 ㅋㅋ ㄱ-ㅎ", &ctx);
+        assert_eq!(out2, "재미있다 ㅋㅋ ㄱ-ㅎ");
+        assert_eq!(st2.compat_jamo_repaired, 0);
+    }
+
+    #[test]
+    fn maps_all_214_kangxi_radicals_and_protects_jis_compat() {
+        // ⼀ (U+2F00) -> 一, ⼈ (U+2F08) -> 人, ⼤ (U+2F24) -> 大, ⻳ (U+2EF3) -> 龟
+        let raw = "\u{2F00}\u{2F08}\u{2F24}\u{2EF3} \u{FA10} \u{FA6B} \u{F900}";
+        assert_eq!(count_kangxi_radicals(raw), 3);
+        let (out, stats) = normalize_span(raw, &default_ctx(LangTag::ZhHans));
+        assert_eq!(count_kangxi_radicals(&out), 0);
+        assert!(out.starts_with("一人大龟"));
+        // Protected U+FA10 and U+FA6B remain untouched; safe U+F900 (豈) maps to U+8C48.
+        assert!(out.contains('\u{FA10}'));
+        assert!(out.contains('\u{FA6B}'));
+        assert!(!out.contains('\u{F900}'));
+        assert_eq!(stats.kangxi_mapped, 5);
+    }
+
+    #[test]
+    fn preserves_japanese_ivs_legal_names_and_strips_orphans() {
+        // 葛󠄁 (U+845B + U+E0100) and 辻󠄂 (U+8FBB + U+E0101), plus orphan IVS and ZWSP/filler/BOM.
+        let raw = "\u{FEFF}葛\u{E0100}城市\u{200B}辻\u{E0101}\u{3164}太郎\u{200D}A\u{E0100}";
+        let (out, stats) = normalize_span(raw, &default_ctx(LangTag::Ja));
+        assert_eq!(out, "葛\u{E0100}城市辻\u{E0101}太郎\u{200D}A");
+        assert_eq!(stats.ivs_preserved, 2);
+    }
+
+    #[test]
+    fn expands_ligatures_and_normalizes_vertical_forms() {
+        let raw = "\u{FB01}nd \u{FB02}ow e\u{FB03}cient \u{FE41}東京\u{FE42}\u{FE12}";
+        let (out, stats) = normalize_span(raw, &default_ctx(LangTag::Ja));
+        assert_eq!(out, "find flow efficient 「東京」。");
+        assert_eq!(stats.ligatures_expanded, 3);
+    }
+
+    #[test]
+    fn normalizes_japanese_voiced_kana_nfd() {
+        let raw = "か\u{3099}は\u{309A}";
+        assert!(has_composable_nfd(raw));
+        let (out, stats) = normalize_span(raw, &default_ctx(LangTag::Ja));
+        assert_eq!(out, "がぱ");
+        assert!(stats.nfd_repaired > 0);
+    }
+
+    #[test]
+    fn joins_lines_across_en_ko_ja_zh_and_mixed() {
+        let lb = |text: &str, fill_ratio: f32| LineBoundary {
+            text: text.into(),
+            fill_ratio,
+            ..Default::default()
+        };
+
+        // English de-hyphenation vs compound prefixes vs ambiguous prefixes.
+        assert_eq!(
+            join_lines(&lb("algo-", 0.95), &lb("rithm", 0.5), LangTag::En),
+            JoinDecision::StripHyphen
+        );
+        assert_eq!(
+            join_lines(&lb("pre-", 0.95), &lb("vious", 0.5), LangTag::En),
+            JoinDecision::StripHyphen
+        );
+        assert_eq!(
+            join_lines(&lb("pro-", 0.95), &lb("gram", 0.5), LangTag::En),
+            JoinDecision::StripHyphen
+        );
+        assert_eq!(
+            join_lines(&lb("self-", 0.95), &lb("driving", 0.5), LangTag::En),
+            JoinDecision::KeepHyphen
+        );
+        assert_eq!(
+            join_lines(&lb("UTF-", 0.95), &lb("8", 0.5), LangTag::En),
+            JoinDecision::KeepHyphen
+        );
+        assert_eq!(
+            join_lines(
+                &lb("architec\u{00AD}", 0.95),
+                &lb("tural", 0.5),
+                LangTag::En
+            ),
+            JoinDecision::StripHyphen
+        );
+        assert_eq!(
+            join_lines(&lb("React", 0.7), &lb("Native", 0.5), LangTag::En),
+            JoinDecision::Space
+        );
+
+        // JA/ZH zero-space joins + CJK punctuation protection.
+        assert_eq!(
+            join_lines(&lb("東京", 0.95), &lb("都", 0.5), LangTag::Ja),
+            JoinDecision::NoSpace
+        );
+        assert_eq!(
+            join_lines(&lb("日本語", 0.95), &lb("API", 0.5), LangTag::Ja),
+            JoinDecision::NoSpace
+        );
+        assert_eq!(
+            join_lines(&lb("中文", 0.95), &lb("文本", 0.5), LangTag::ZhHans),
+            JoinDecision::NoSpace
+        );
+        assert_eq!(
+            join_lines(&lb("「", 0.9), &lb("안녕", 0.5), LangTag::Ko),
+            JoinDecision::NoSpace
+        );
+        assert_eq!(
+            join_lines(&lb("안녕", 0.9), &lb("。」", 0.5), LangTag::Ko),
+            JoinDecision::NoSpace
+        );
+
+        // Korean eojeol vs narrow-col mid-word wrap vs bound particle after Latin/digit.
+        assert_eq!(
+            join_lines(&lb("나는", 0.70), &lb("학교에", 0.5), LangTag::Ko),
+            JoinDecision::Space
+        );
+        assert_eq!(
+            join_lines(&lb("프로그", 0.96), &lb("래밍", 0.5), LangTag::Ko),
+            JoinDecision::NoSpace
+        );
+        assert_eq!(
+            join_lines(&lb("API", 0.92), &lb("를", 0.5), LangTag::Ko),
+            JoinDecision::NoSpace
+        );
+        assert_eq!(
+            join_lines(&lb("2026", 0.92), &lb("년", 0.5), LangTag::Ko),
+            JoinDecision::NoSpace
+        );
+        assert_eq!(
+            join_lines(&lb("새로운", 0.70), &lb("React", 0.5), LangTag::Ko),
+            JoinDecision::Space
+        );
+    }
+
+    #[test]
+    fn scores_cross_page_continuations_accurately() {
+        let mk = |text: &str, fill_ratio: f32, has_indent: bool, is_hl: bool| LineBoundary {
+            text: text.into(),
+            fill_ratio,
+            has_indent,
+            is_heading_or_list: is_hl,
+        };
+        assert_eq!(
+            score_cross_page(
+                &mk("because of the", 0.95, false, false),
+                &mk("distributed system.", 0.5, false, false)
+            ),
+            StitchScore::Join
+        );
+        assert_eq!(
+            score_cross_page(
+                &mk("이 연구는 기존 방식을 개선하여", 0.90, false, false),
+                &mk("새로운 결과를 제시한다.", 0.5, false, false)
+            ),
+            StitchScore::Join
+        );
+        assert_eq!(
+            score_cross_page(
+                &mk("결과는 다음과 같다.", 0.65, false, false),
+                &mk("다음 장에서는", 0.5, true, false)
+            ),
+            StitchScore::Split
+        );
+        assert_eq!(
+            score_cross_page(
+                &mk("본문 끝", 0.8, false, false),
+                &mk("제2장", 0.3, false, true)
+            ),
+            StitchScore::Split
+        );
+        assert_eq!(
+            score_cross_page(
+                &mk("문장 끝.", 0.8, false, false),
+                &mk("* * *", 0.2, false, false)
+            ),
+            StitchScore::Split
+        );
+    }
+
+    #[test]
+    fn detects_broken_cmap_invisible_ocr_and_script_gibberish() {
+        let tr3 = FontHealthHint {
+            tr3_ratio: 0.85,
+            ..Default::default()
+        };
+        assert_eq!(
+            detect_broken_cmap(&CjkNormStats::default(), &tr3, "anything", LangTag::Ko),
+            CmapVerdict::InvisibleOcr
+        );
+
+        let missing = FontHealthHint {
+            missing_tounicode: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            detect_broken_cmap(&CjkNormStats::default(), &missing, "text", LangTag::Ko),
+            CmapVerdict::BrokenCMap
+        );
+
+        // Rare non-KS X 1001 Hangul syllables mimicking a shifted HWP CMap (valid UTF-8, 0 FFFD!).
+        let shifted_ko =
+            "뛣쓁믓햔꼇삻뙨퓐붹엺롑늻튐쯓봂궽섑뻦홯덺뒕좻묾곖앸뜡휪뿯쑗먕꽓뇧컔롚퉻쇁듼몜긿쒄";
+        assert_eq!(
+            detect_broken_cmap(
+                &CjkNormStats::default(),
+                &FontHealthHint::default(),
+                shifted_ko,
+                LangTag::Ko
+            ),
+            CmapVerdict::BrokenCMap
+        );
+
+        // Clean Korean passes cleanly.
+        let clean_ko = "한국어 문서는 어절 단위 줄바꿈과 정확한 유니코드 정규화가 반드시 필요합니다. 이 문장은 정상적인 한글 음절로 구성되어 있습니다.";
+        assert_eq!(
+            detect_broken_cmap(
+                &CjkNormStats::default(),
+                &FontHealthHint::default(),
+                clean_ko,
+                LangTag::Ko
+            ),
+            CmapVerdict::Clean
+        );
+
+        // Japanese text with 210 Han chars and zero kana flags BrokenCMap.
+        let ja_no_kana: String = std::iter::repeat_n('漢', 210).collect();
+        assert_eq!(
+            detect_broken_cmap(
+                &CjkNormStats::default(),
+                &FontHealthHint::default(),
+                &ja_no_kana,
+                LangTag::Ja
+            ),
+            CmapVerdict::BrokenCMap
+        );
+
+        // Shifted ASCII Latin gibberish with near-zero vowels flags BrokenCMap.
+        let gib = "bcdfghjklmnpqrstvwxz bcdfghjklmnpqrstvwxz bcdfghjklmnpqrstvwxz";
+        assert_eq!(
+            detect_broken_cmap(
+                &CjkNormStats::default(),
+                &FontHealthHint::default(),
+                gib,
+                LangTag::En
+            ),
+            CmapVerdict::BrokenCMap
+        );
+
+        // Single leading PUA bullet is exempted; repeated inline PUA triggers PartialTaint/BrokenCMap.
+        let (bullet_out, bullet_st) =
+            normalize_span("\u{E001} 정상 항목입니다.", &default_ctx(LangTag::Ko));
+        assert_eq!(bullet_st.suspicious_pua, 0);
+        assert_eq!(bullet_out, "\u{E001} 정상 항목입니다.");
+
+        // Kangxi-heavy text still detects Chinese as dominant language.
+        assert_eq!(
+            detect_dominant_lang("\u{2F00}\u{2F08}\u{2F24}\u{2F29}"),
+            LangTag::ZhHans
+        );
     }
 }

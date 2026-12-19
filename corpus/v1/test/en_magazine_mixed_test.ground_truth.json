@@ -1,0 +1,82 @@
+{
+  "doc_id": "en_magazine_mixed_test",
+  "lang": "en",
+  "split": "test",
+  "pages": 1,
+  "has_tables": false,
+  "has_figures": true,
+  "noise_items": [
+    {
+      "kind": "header",
+      "text": "Field Journal Magazine",
+      "count": 1
+    },
+    {
+      "kind": "footer",
+      "regex": "Issue 19 ·\\s*\\d+\\s*/\\s*\\d+",
+      "count": 1
+    }
+  ],
+  "blocks": [
+    {
+      "id": "b1",
+      "kind": "heading",
+      "level": 1,
+      "text": "Designing Calm Reading Environments",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b2",
+      "kind": "paragraph",
+      "text": "Long-form reading thrives when typography adapts gracefully to screen width instead of shrinking rigid print margins onto pocket devices. Over 61.5% of surveyed readers preferred reflowable EPUB3 for commute reading.",
+      "page": 1,
+      "col": 1
+    },
+    {
+      "id": "b3",
+      "kind": "callout",
+      "text": "Sidebar: Three Golden Rules — Keep line lengths near 60 characters, preserve high contrast in dark mode, and never break a sentence across a floating sidebar.",
+      "page": 1,
+      "col": 1
+    },
+    {
+      "id": "b4",
+      "kind": "paragraph",
+      "text": "Modern magazines mix hero headlines, pull quotes, two-column narratives, and three-column digests. Extracting them cleanly requires knowing when a shaded box is tangential commentary versus core prose.",
+      "page": 1,
+      "col": 2
+    },
+    {
+      "id": "b5",
+      "kind": "paragraph",
+      "text": "Field tests conducted in 2026 show that isolating sidebars boosts reading-order accuracy by 28.4 points compared to naive left-to-right scanning.",
+      "page": 1,
+      "col": 2
+    }
+  ],
+  "reading_order": [
+    "b1",
+    "b2",
+    "b3",
+    "b4",
+    "b5"
+  ],
+  "critical_tokens": [
+    "61.5%",
+    "2026",
+    "28.4"
+  ],
+  "tables": [],
+  "figures": [
+    {
+      "id": "f1",
+      "source_kind": "vector_path",
+      "caption": "Figure 1: Commuter format preference from our synthetic survey.",
+      "anchor_block": "b5"
+    }
+  ],
+  "footnotes": [],
+  "ruby_pairs": [],
+  "assertions": []
+}

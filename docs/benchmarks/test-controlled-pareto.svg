@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 400" width="880" height="400" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif">
+<rect width="880" height="400" fill="#ffffff" rx="10" stroke="#e5e7eb"/>
+<text x="28" y="34" font-size="16" font-weight="700" fill="#111827">unspine Benchmark — Quality vs Cost &amp; Latency Pareto Frontier</text>
+<text x="28" y="52" font-size="11" fill="#6b7280">Core Extraction Score (M1–M5 / 90, higher is better) · Failed docs scored 0.0</text>
+<rect x="58" y="82" width="355" height="245" fill="#f9fafb" stroke="#d1d5db"/>
+<line x1="58" y1="327.0" x2="413.0" y2="327.0" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="50.0" y="330.0" text-anchor="end" font-size="10" fill="#6b7280">0</text>
+<line x1="58" y1="245.3" x2="413.0" y2="245.3" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="50.0" y="248.3" text-anchor="end" font-size="10" fill="#6b7280">30</text>
+<line x1="58" y1="163.7" x2="413.0" y2="163.7" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="50.0" y="166.7" text-anchor="end" font-size="10" fill="#6b7280">60</text>
+<line x1="58" y1="82.0" x2="413.0" y2="82.0" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="50.0" y="85.0" text-anchor="end" font-size="10" fill="#6b7280">90</text>
+<text x="58.0" y="343.0" text-anchor="middle" font-size="10" fill="#6b7280">$0.00</text>
+<text x="235.5" y="343.0" text-anchor="middle" font-size="10" fill="#6b7280">$0.03</text>
+<text x="413.0" y="343.0" text-anchor="middle" font-size="10" fill="#6b7280">$0.06</text>
+<text x="235.5" y="361.0" text-anchor="middle" font-size="11" font-weight="600" fill="#374151">API Cost ($ / run)</text>
+<circle cx="58.0" cy="107.0" r="6.5" fill="#1f6feb" stroke="#111827" stroke-width="1.8"/>
+<text x="67.0" y="102.0" text-anchor="start" font-size="10" fill="#111827">unspine (80.8)</text>
+<circle cx="58.0" cy="116.6" r="6.5" fill="#d9480f" stroke="#ffffff" stroke-width="1.8"/>
+<text x="67.0" y="111.6" text-anchor="start" font-size="10" fill="#111827">raw_vlm (77.3)</text>
+<circle cx="58.0" cy="117.5" r="6.5" fill="#2b8a3e" stroke="#ffffff" stroke-width="1.8"/>
+<text x="67.0" y="112.5" text-anchor="start" font-size="10" fill="#111827">mineru_standard (77.0)</text>
+<circle cx="58.0" cy="133.2" r="6.5" fill="#6741d9" stroke="#ffffff" stroke-width="1.8"/>
+<text x="67.0" y="128.2" text-anchor="start" font-size="10" fill="#111827">pdf_craft (71.2)</text>
+<circle cx="58.0" cy="139.6" r="6.5" fill="#0b7285" stroke="#ffffff" stroke-width="1.8"/>
+<text x="67.0" y="134.6" text-anchor="start" font-size="10" fill="#111827">marker (68.8)</text>
+<circle cx="58.0" cy="150.1" r="6.5" fill="#c2255c" stroke="#ffffff" stroke-width="1.8"/>
+<text x="67.0" y="145.1" text-anchor="start" font-size="10" fill="#111827">mineru_flash (65.0)</text>
+<circle cx="58.0" cy="166.1" r="6.5" fill="#5c7cfa" stroke="#ffffff" stroke-width="1.8"/>
+<text x="67.0" y="161.1" text-anchor="start" font-size="10" fill="#111827">docling (59.1)</text>
+<circle cx="58.0" cy="193.9" r="6.5" fill="#e67700" stroke="#ffffff" stroke-width="1.8"/>
+<text x="67.0" y="188.9" text-anchor="start" font-size="10" fill="#111827">pymupdf4llm (48.9)</text>
+<circle cx="58.0" cy="223.9" r="6.5" fill="#1f6feb" stroke="#ffffff" stroke-width="1.8"/>
+<text x="67.0" y="218.9" text-anchor="start" font-size="10" fill="#111827">pdftotext_pandoc (37.9)</text>
+<rect x="488" y="82" width="355" height="245" fill="#f9fafb" stroke="#d1d5db"/>
+<line x1="488" y1="327.0" x2="843.0" y2="327.0" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="480.0" y="330.0" text-anchor="end" font-size="10" fill="#6b7280">0</text>
+<line x1="488" y1="245.3" x2="843.0" y2="245.3" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="480.0" y="248.3" text-anchor="end" font-size="10" fill="#6b7280">30</text>
+<line x1="488" y1="163.7" x2="843.0" y2="163.7" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="480.0" y="166.7" text-anchor="end" font-size="10" fill="#6b7280">60</text>
+<line x1="488" y1="82.0" x2="843.0" y2="82.0" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="480.0" y="85.0" text-anchor="end" font-size="10" fill="#6b7280">90</text>
+<text x="488.0" y="343.0" text-anchor="middle" font-size="10" fill="#6b7280">0.0s</text>
+<text x="665.5" y="343.0" text-anchor="middle" font-size="10" fill="#6b7280">13.6s</text>
+<text x="843.0" y="343.0" text-anchor="middle" font-size="10" fill="#6b7280">27.1s</text>
+<text x="665.5" y="361.0" text-anchor="middle" font-size="11" font-weight="600" fill="#374151">Warm Latency (s / doc)</text>
+<polyline points="488.6,223.9 493.4,193.9 517.8,139.6 559.5,117.5 595.0,116.6 703.7,107.0" fill="none" stroke="#111827" stroke-width="1.6" stroke-dasharray="5,4" opacity="0.75"/>
+<circle cx="703.7" cy="107.0" r="6.5" fill="#1f6feb" stroke="#111827" stroke-width="1.8"/>
+<text x="712.7" y="102.0" text-anchor="start" font-size="10" fill="#111827">unspine (80.8)</text>
+<circle cx="595.0" cy="116.6" r="6.5" fill="#d9480f" stroke="#111827" stroke-width="1.8"/>
+<text x="604.0" y="111.6" text-anchor="start" font-size="10" fill="#111827">raw_vlm (77.3)</text>
+<circle cx="559.5" cy="117.5" r="6.5" fill="#2b8a3e" stroke="#111827" stroke-width="1.8"/>
+<text x="568.5" y="112.5" text-anchor="start" font-size="10" fill="#111827">mineru_standard (77.0)</text>
+<circle cx="796.7" cy="133.2" r="6.5" fill="#6741d9" stroke="#ffffff" stroke-width="1.8"/>
+<text x="787.7" y="128.2" text-anchor="end" font-size="10" fill="#111827">pdf_craft (71.2)</text>
+<circle cx="517.8" cy="139.6" r="6.5" fill="#0b7285" stroke="#111827" stroke-width="1.8"/>
+<text x="526.8" y="134.6" text-anchor="start" font-size="10" fill="#111827">marker (68.8)</text>
+<circle cx="524.1" cy="150.1" r="6.5" fill="#c2255c" stroke="#ffffff" stroke-width="1.8"/>
+<text x="533.1" y="145.1" text-anchor="start" font-size="10" fill="#111827">mineru_flash (65.0)</text>
+<circle cx="556.0" cy="166.1" r="6.5" fill="#5c7cfa" stroke="#ffffff" stroke-width="1.8"/>
+<text x="565.0" y="161.1" text-anchor="start" font-size="10" fill="#111827">docling (59.1)</text>
+<circle cx="493.4" cy="193.9" r="6.5" fill="#e67700" stroke="#111827" stroke-width="1.8"/>
+<text x="502.4" y="188.9" text-anchor="start" font-size="10" fill="#111827">pymupdf4llm (48.9)</text>
+<circle cx="488.6" cy="223.9" r="6.5" fill="#1f6feb" stroke="#111827" stroke-width="1.8"/>
+<text x="497.6" y="218.9" text-anchor="start" font-size="10" fill="#111827">pdftotext_pandoc (37.9)</text>
+<circle cx="28.0" cy="372.0" r="5" fill="#1f6feb"/>
+<text x="38.0" y="376.0" font-size="11" fill="#374151">unspine [muse-ember-1.1]</text>
+<circle cx="255.0" cy="372.0" r="5" fill="#d9480f"/>
+<text x="265.0" y="376.0" font-size="11" fill="#374151">raw_vlm [muse-ember-1.1]</text>
+<circle cx="482.0" cy="372.0" r="5" fill="#2b8a3e"/>
+<text x="492.0" y="376.0" font-size="11" fill="#374151">mineru_standard [MinerU2.5-Pro-2605-1.2B-GGUF]</text>
+</svg>

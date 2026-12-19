@@ -1,1 +1,1144 @@
-//! Single-renderer BookIr -> XHTML5 chapter renderer (Preview & Epub targets).
+//! Single-renderer `BookIr -> XHTML5` chapter renderer for both Axum Preview and EPUB 3.3 export.
+
+use std::collections::{HashMap, HashSet};
+use unicode_normalization::UnicodeNormalization;
+use unspine_core::{
+    AssetEntry, Block, BookIr, CalloutKind, Chapter, DarkModeHint, FigurePlacement, Inline,
+    NoteKind, ReaderProfile, TableRenderMode, TableRow, WritingDirection,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderTarget {
+    Preview,
+    Epub,
+}
+
+/// Collected TOC entry extracted from a chapter during rendering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TocHeading {
+    pub id: String,
+    pub level: u8,
+    pub title: String,
+}
+
+/// Collected pagebreak anchor extracted from a chapter during rendering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageBreakAnchor {
+    pub id: String,
+    pub original_page: u32,
+    pub label: String,
+}
+
+/// Internal render result capturing both XHTML and extracted structural indices so
+/// `pack.rs` gets guaranteed 1:1 ID parity for `nav.xhtml` and `toc.ncx`.
+pub(crate) struct RenderedChapter {
+    pub xhtml: String,
+    pub headings: Vec<TocHeading>,
+    pub page_breaks: Vec<PageBreakAnchor>,
+    pub has_svg: bool,
+    pub has_mathml: bool,
+}
+
+struct RenderCtx<'a> {
+    ir: &'a BookIr,
+    target: RenderTarget,
+    profile: ReaderProfile,
+    asset_url_prefix: &'a str,
+    emit_ruby_rb: bool,
+    used_ids: HashSet<String>,
+    /// Maps normalized `note_id` -> emitted backlink `ref-*` element ID (first occurrence).
+    noteref_first_ids: HashMap<String, String>,
+    /// Maps normalized `note_id` -> emitted `<aside id="...">` DOM ID.
+    note_dom_ids: HashMap<String, String>,
+    deferred_footnotes: Vec<Block>,
+    headings: Vec<TocHeading>,
+    page_breaks: Vec<PageBreakAnchor>,
+    has_svg: bool,
+    has_mathml: bool,
+}
+
+impl<'a> RenderCtx<'a> {
+    fn new(
+        ir: &'a BookIr,
+        target: RenderTarget,
+        profile: ReaderProfile,
+        asset_url_prefix: &'a str,
+    ) -> Self {
+        Self {
+            ir,
+            target,
+            profile,
+            asset_url_prefix,
+            emit_ruby_rb: true,
+            used_ids: HashSet::new(),
+            noteref_first_ids: HashMap::new(),
+            note_dom_ids: HashMap::new(),
+            deferred_footnotes: Vec::new(),
+            headings: Vec::new(),
+            page_breaks: Vec::new(),
+            has_svg: false,
+            has_mathml: false,
+        }
+    }
+
+    fn alloc_id(&mut self, raw: &str, fallback: &str) -> String {
+        let base = sanitize_id(raw, fallback);
+        if self.used_ids.insert(base.clone()) {
+            return base;
+        }
+        let mut n = 2usize;
+        loop {
+            let candidate = format!("{base}-{n}");
+            if self.used_ids.insert(candidate.clone()) {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+
+    fn note_dom_id(&mut self, note_id: &str) -> String {
+        if let Some(existing) = self.note_dom_ids.get(note_id) {
+            return existing.clone();
+        }
+        let id = self.alloc_id(&format!("fn-{note_id}"), "fn-note");
+        self.note_dom_ids.insert(note_id.to_string(), id.clone());
+        id
+    }
+
+    fn preview_attrs(&self, page: u32, block_id: &str) -> String {
+        if self.target == RenderTarget::Preview {
+            format!(
+                " data-page=\"{page}\" data-block-id=\"{}\"",
+                escape_xml_attr(block_id)
+            )
+        } else {
+            String::new()
+        }
+    }
+
+    fn asset_src(&self, asset: &AssetEntry) -> String {
+        join_asset_url(self.asset_url_prefix, &asset.filename)
+    }
+
+    fn img_class_for_hint(hint: DarkModeHint) -> Option<&'static str> {
+        match hint {
+            DarkModeHint::NaturalPhoto => None,
+            DarkModeHint::AddLightPlate => Some("dark-plate"),
+            DarkModeHint::LineArtInvert => Some("dark-invert"),
+        }
+    }
+}
+
+/// Render a full chapter as valid EPUB 3.3 XHTML5 (or preview XHTML with sync hooks).
+pub fn render_chapter_xhtml(
+    ir: &BookIr,
+    chapter: &Chapter,
+    target: RenderTarget,
+    profile: ReaderProfile,
+    asset_url_prefix: &str,
+) -> String {
+    render_chapter_internal(ir, chapter, target, profile, asset_url_prefix, true).xhtml
+}
+
+/// Render a slice of blocks as an XHTML fragment (used for live streaming page preview).
+pub fn render_blocks_fragment(
+    blocks: &[Block],
+    ir: &BookIr,
+    target: RenderTarget,
+    profile: ReaderProfile,
+    asset_url_prefix: &str,
+) -> String {
+    let mut ctx = RenderCtx::new(ir, target, profile, asset_url_prefix);
+    let mut body = String::new();
+    for block in blocks {
+        render_block(&mut ctx, block, &mut body, false);
+    }
+    if !ctx.deferred_footnotes.is_empty() {
+        let notes = std::mem::take(&mut ctx.deferred_footnotes);
+        render_footnotes_section(&mut ctx, &notes, &mut body);
+    }
+    body
+}
+
+pub(crate) fn render_chapter_internal(
+    ir: &BookIr,
+    chapter: &Chapter,
+    target: RenderTarget,
+    profile: ReaderProfile,
+    asset_url_prefix: &str,
+    emit_ruby_rb: bool,
+) -> RenderedChapter {
+    let mut ctx = RenderCtx::new(ir, target, profile, asset_url_prefix);
+    ctx.emit_ruby_rb = emit_ruby_rb;
+
+    let lang = chapter
+        .language
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| ir.metadata.language.as_bcp47());
+    let dir = chapter
+        .writing_direction
+        .unwrap_or(ir.metadata.writing_direction);
+
+    // Pre-register chapter footnote definitions so `noteref` hrefs resolve deterministically.
+    for fn_block in &chapter.footnotes {
+        if let Block::FootnoteDef { note_id, .. } = fn_block {
+            ctx.note_dom_id(note_id);
+        }
+    }
+    for b in &chapter.blocks {
+        preregister_footnotes(&mut ctx, b);
+    }
+
+    let mut body = String::with_capacity(4096);
+    for block in &chapter.blocks {
+        render_block(&mut ctx, block, &mut body, false);
+    }
+
+    // Emit chapter footnotes + any FootnoteDef blocks collected inline from chapter.blocks.
+    let mut all_notes = Vec::with_capacity(chapter.footnotes.len() + ctx.deferred_footnotes.len());
+    let mut seen_note_ids = HashSet::new();
+    for note in std::mem::take(&mut ctx.deferred_footnotes)
+        .into_iter()
+        .chain(chapter.footnotes.iter().cloned())
+    {
+        if let Block::FootnoteDef {
+            ref note_id,
+            note_kind,
+            ..
+        } = note
+        {
+            if note_kind == NoteKind::Marginalia {
+                render_marginalia(&mut ctx, &note, &mut body);
+            } else if seen_note_ids.insert(note_id.clone()) {
+                all_notes.push(note);
+            }
+        }
+    }
+    if !all_notes.is_empty() {
+        render_footnotes_section(&mut ctx, &all_notes, &mut body);
+    }
+
+    let html_dir = match dir {
+        WritingDirection::RtlHorizontal => " dir=\"rtl\"",
+        WritingDirection::LtrHorizontal | WritingDirection::VerticalRl => "",
+    };
+    let html_class = if dir == WritingDirection::VerticalRl {
+        " class=\"vertical-rl\""
+    } else {
+        ""
+    };
+    let body_class = if dir == WritingDirection::VerticalRl {
+        " class=\"vertical-rl\""
+    } else {
+        ""
+    };
+    let stylesheet_link = if target == RenderTarget::Epub {
+        "\n    <link rel=\"stylesheet\" type=\"text/css\" href=\"../styles/unspine.css\"/>"
+    } else {
+        ""
+    };
+    let title_clean = normalize_text_for_epub(&chapter.title);
+
+    let xhtml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE html>\n\
+         <html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\" xml:lang=\"{lang_esc}\" lang=\"{lang_esc}\"{html_dir}{html_class}>\n\
+         <head>\n\
+           <meta charset=\"utf-8\"/>\n\
+           <title>{title_esc}</title>{stylesheet_link}\n\
+         </head>\n\
+         <body{body_class}>\n\
+           <section epub:type=\"bodymatter chapter\">\n\
+         {body}\
+           </section>\n\
+         </body>\n\
+         </html>\n",
+        lang_esc = escape_xml_attr(lang),
+        title_esc = escape_xml_text(&title_clean),
+    );
+
+    RenderedChapter {
+        xhtml,
+        headings: ctx.headings,
+        page_breaks: ctx.page_breaks,
+        has_svg: ctx.has_svg,
+        has_mathml: ctx.has_mathml,
+    }
+}
+
+/// Render a Kindle-safe responsive SVG cover page (`OEBPS/text/cover.xhtml`).
+pub(crate) fn render_cover_xhtml(
+    ir: &BookIr,
+    cover: &AssetEntry,
+    asset_url_prefix: &str,
+) -> String {
+    let lang = ir.metadata.language.as_bcp47();
+    let title = normalize_text_for_epub(&ir.metadata.title);
+    let w = cover.width_px.max(1);
+    let h = cover.height_px.max(1);
+    let href = join_asset_url(asset_url_prefix, &cover.filename);
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE html>\n\
+         <html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\" xml:lang=\"{lang_esc}\" lang=\"{lang_esc}\">\n\
+         <head>\n\
+           <meta charset=\"utf-8\"/>\n\
+           <title>{title_esc}</title>\n\
+           <link rel=\"stylesheet\" type=\"text/css\" href=\"../styles/unspine.css\"/>\n\
+         </head>\n\
+         <body epub:type=\"cover\">\n\
+           <section>\n\
+             <svg class=\"cover-svg\" role=\"img\" aria-label=\"{title_attr}\" xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" version=\"1.1\" width=\"100%\" height=\"100%\" viewBox=\"0 0 {w} {h}\" preserveAspectRatio=\"xMidYMid meet\">\n\
+               <image width=\"{w}\" height=\"{h}\" xlink:href=\"{href_esc}\"/>\n\
+             </svg>\n\
+           </section>\n\
+         </body>\n\
+         </html>\n",
+        lang_esc = escape_xml_attr(lang),
+        title_esc = escape_xml_text(&title),
+        title_attr = escape_xml_attr(&title),
+        href_esc = escape_xml_attr(&href),
+    )
+}
+
+fn preregister_footnotes(ctx: &mut RenderCtx<'_>, block: &Block) {
+    match block {
+        Block::FootnoteDef { note_id, .. } => {
+            ctx.note_dom_id(note_id);
+        }
+        Block::Blockquote { blocks, .. } | Block::Callout { blocks, .. } => {
+            for b in blocks {
+                preregister_footnotes(ctx, b);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn render_block(ctx: &mut RenderCtx<'_>, block: &Block, out: &mut String, inside_aside: bool) {
+    match block {
+        Block::Heading {
+            id,
+            level,
+            content,
+            source_page,
+            ..
+        } => {
+            let lv = (*level).clamp(1, 6);
+            let dom_id = ctx.alloc_id(id, "heading");
+            let pattrs = ctx.preview_attrs(*source_page, id);
+            let title_plain = normalize_text_for_epub(
+                &content.iter().map(Inline::plain_text).collect::<String>(),
+            );
+            ctx.headings.push(TocHeading {
+                id: dom_id.clone(),
+                level: lv,
+                title: title_plain.trim().to_string(),
+            });
+            out.push_str(&format!("<h{lv} id=\"{dom_id}\"{pattrs}>"));
+            render_inlines(ctx, content, out);
+            out.push_str(&format!("</h{lv}>\n"));
+        }
+        Block::Paragraph {
+            id,
+            content,
+            source_page,
+            ..
+        } => {
+            let dom_id = ctx.alloc_id(id, "p");
+            let pattrs = ctx.preview_attrs(*source_page, id);
+            out.push_str(&format!("<p id=\"{dom_id}\" class=\"prose\"{pattrs}>"));
+            render_inlines(ctx, content, out);
+            out.push_str("</p>\n");
+        }
+        Block::List {
+            id,
+            ordered,
+            items,
+            source_page,
+            ..
+        } => {
+            let tag = if *ordered { "ol" } else { "ul" };
+            let dom_id = ctx.alloc_id(id, "list");
+            let pattrs = ctx.preview_attrs(*source_page, id);
+            out.push_str(&format!("<{tag} id=\"{dom_id}\"{pattrs}>\n"));
+            for item in items {
+                out.push_str("  <li>");
+                render_inlines(ctx, item, out);
+                out.push_str("</li>\n");
+            }
+            out.push_str(&format!("</{tag}>\n"));
+        }
+        Block::Blockquote {
+            id,
+            blocks,
+            source_page,
+        } => {
+            let dom_id = ctx.alloc_id(id, "bq");
+            let pattrs = ctx.preview_attrs(*source_page, id);
+            out.push_str(&format!("<blockquote id=\"{dom_id}\"{pattrs}>\n"));
+            for b in blocks {
+                render_block(ctx, b, out, inside_aside);
+            }
+            out.push_str("</blockquote>\n");
+        }
+        Block::CodeBlock {
+            id,
+            language,
+            code,
+            source_page,
+        } => {
+            let dom_id = ctx.alloc_id(id, "code");
+            let pattrs = ctx.preview_attrs(*source_page, id);
+            let clean_code = normalize_text_for_epub(code);
+            let class_attr = language
+                .as_deref()
+                .map(|l| sanitize_id(l, "text"))
+                .filter(|l| !l.is_empty())
+                .map(|l| format!(" class=\"language-{l}\""))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "<pre id=\"{dom_id}\"{pattrs}><code{class_attr}>{}</code></pre>\n",
+                escape_xml_text(&clean_code)
+            ));
+        }
+        Block::Table {
+            id,
+            caption,
+            headers,
+            rows,
+            render_mode,
+            fallback_asset_id,
+            source_page,
+        } => {
+            render_table(
+                ctx,
+                id,
+                caption.as_deref(),
+                headers,
+                rows,
+                *render_mode,
+                fallback_asset_id.as_deref(),
+                *source_page,
+                out,
+            );
+        }
+        Block::Figure {
+            id,
+            asset_id,
+            alt,
+            caption,
+            placement,
+            source_page,
+            ..
+        } => {
+            render_figure(
+                ctx,
+                id,
+                asset_id,
+                alt,
+                caption.as_deref(),
+                *placement,
+                *source_page,
+                out,
+            );
+        }
+        Block::Equation {
+            id,
+            latex,
+            fallback_asset_id,
+            source_page,
+        } => {
+            render_equation(
+                ctx,
+                id,
+                latex,
+                fallback_asset_id.as_deref(),
+                *source_page,
+                out,
+            );
+        }
+        Block::Callout {
+            id,
+            callout_kind,
+            title,
+            blocks,
+            source_page,
+        } => {
+            let dom_id = ctx.alloc_id(id, "callout");
+            let pattrs = ctx.preview_attrs(*source_page, id);
+            let (css_class, epub_type, aria_role) = match callout_kind {
+                CalloutKind::Note => ("callout callout-note", "sidebar", Some("note")),
+                CalloutKind::Tip => ("callout callout-tip", "tip", Some("note")),
+                CalloutKind::Warning => ("callout callout-warning", "warning", Some("note")),
+                CalloutKind::Sidebar => {
+                    ("callout callout-sidebar", "sidebar", Some("complementary"))
+                }
+                CalloutKind::PullQuote => ("callout callout-pull-quote", "pullquote", None),
+            };
+            let role_attr = aria_role
+                .map(|r| format!(" role=\"{r}\""))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "<aside id=\"{dom_id}\" class=\"{css_class}\" epub:type=\"{epub_type}\"{role_attr}{pattrs}>\n"
+            ));
+            if let Some(t) = title.as_deref().filter(|s| !s.trim().is_empty()) {
+                let clean_t = normalize_text_for_epub(t);
+                out.push_str(&format!(
+                    "  <p class=\"callout-title\">{}</p>\n",
+                    escape_xml_text(&clean_t)
+                ));
+            }
+            for b in blocks {
+                render_block(ctx, b, out, true);
+            }
+            out.push_str("</aside>\n");
+        }
+        Block::FootnoteDef { note_kind, .. } => {
+            if *note_kind == NoteKind::Marginalia && !inside_aside {
+                render_marginalia(ctx, block, out);
+            } else {
+                // Always defer footnotes to chapter-end <section class="footnotes"> so
+                // <aside epub:type="footnote"> is never nested inside <p> or interrupts prose.
+                ctx.deferred_footnotes.push(block.clone());
+            }
+        }
+        Block::ThematicBreak { id, source_page } => {
+            let dom_id = ctx.alloc_id(id, "hr");
+            let pattrs = ctx.preview_attrs(*source_page, id);
+            out.push_str(&format!(
+                "<hr id=\"{dom_id}\" class=\"scene-break\"{pattrs}/>\n"
+            ));
+        }
+        Block::PageBreak {
+            id,
+            original_page,
+            label,
+        } => {
+            emit_page_break(ctx, id, *original_page, label, out);
+            out.push('\n');
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_table(
+    ctx: &mut RenderCtx<'_>,
+    id: &str,
+    caption: Option<&[Inline]>,
+    headers: &[TableRow],
+    rows: &[TableRow],
+    render_mode: TableRenderMode,
+    fallback_asset_id: Option<&str>,
+    source_page: u32,
+    out: &mut String,
+) {
+    let dom_id = ctx.alloc_id(id, "tbl");
+    let pattrs = ctx.preview_attrs(source_page, id);
+
+    let fallback_asset = fallback_asset_id
+        .and_then(|aid| ctx.ir.find_asset(aid))
+        .cloned();
+    if render_mode == TableRenderMode::ImageWithAccessibleFallback
+        && let Some(asset) = fallback_asset
+    {
+        let src = ctx.asset_src(&asset);
+        let alt_text = caption
+            .map(|c| normalize_text_for_epub(&c.iter().map(Inline::plain_text).collect::<String>()))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("Table from page {source_page}"));
+        let cls = match asset.dark_mode_hint {
+            DarkModeHint::LineArtInvert => " class=\"dark-invert\"",
+            DarkModeHint::AddLightPlate | DarkModeHint::NaturalPhoto => " class=\"dark-plate\"",
+        };
+        out.push_str(&format!(
+            "<figure id=\"{dom_id}\" class=\"table-wrap\"{pattrs}>\n  <img src=\"{}\" alt=\"{}\"{cls}/>\n",
+            escape_xml_attr(&src),
+            escape_xml_attr(&alt_text),
+        ));
+        if let Some(cap) = caption {
+            out.push_str("  <figcaption>");
+            render_inlines(ctx, cap, out);
+            out.push_str("</figcaption>\n");
+        }
+        if !headers.is_empty() || !rows.is_empty() {
+            out.push_str(
+                "  <details class=\"table-fallback-text\">\n    <summary>Table text</summary>\n",
+            );
+            render_html_table_inner(ctx, None, headers, rows, true, out);
+            out.push_str("  </details>\n");
+        }
+        out.push_str("</figure>\n");
+        return;
+    }
+
+    let compact = render_mode == TableRenderMode::CompactHtml
+        || (render_mode == TableRenderMode::ImageWithAccessibleFallback);
+    out.push_str(&format!(
+        "<figure id=\"{dom_id}\" class=\"table-wrap\"{pattrs}>\n"
+    ));
+    render_html_table_inner(ctx, caption, headers, rows, compact, out);
+    out.push_str("</figure>\n");
+}
+
+fn render_html_table_inner(
+    ctx: &mut RenderCtx<'_>,
+    caption: Option<&[Inline]>,
+    headers: &[TableRow],
+    rows: &[TableRow],
+    compact: bool,
+    out: &mut String,
+) {
+    let cls = if compact { " class=\"compact\"" } else { "" };
+    out.push_str(&format!("  <table{cls}>\n"));
+    if let Some(cap) = caption {
+        out.push_str("    <caption>");
+        render_inlines(ctx, cap, out);
+        out.push_str("</caption>\n");
+    }
+    if !headers.is_empty() {
+        out.push_str("    <thead>\n");
+        for row in headers {
+            render_table_row(ctx, row, true, out);
+        }
+        out.push_str("    </thead>\n");
+    }
+    if !rows.is_empty() {
+        out.push_str("    <tbody>\n");
+        for row in rows {
+            render_table_row(ctx, row, false, out);
+        }
+        out.push_str("    </tbody>\n");
+    }
+    out.push_str("  </table>\n");
+}
+
+fn render_table_row(ctx: &mut RenderCtx<'_>, row: &TableRow, in_head: bool, out: &mut String) {
+    out.push_str("      <tr>");
+    for cell in &row.cells {
+        let is_th = in_head || cell.is_header;
+        let tag = if is_th { "th" } else { "td" };
+        let scope = if in_head {
+            " scope=\"col\""
+        } else if cell.is_header {
+            " scope=\"row\""
+        } else {
+            ""
+        };
+        let colspan = if cell.colspan > 1 {
+            format!(" colspan=\"{}\"", cell.colspan)
+        } else {
+            String::new()
+        };
+        let rowspan = if cell.rowspan > 1 {
+            format!(" rowspan=\"{}\"", cell.rowspan)
+        } else {
+            String::new()
+        };
+        out.push_str(&format!("<{tag}{scope}{colspan}{rowspan}>"));
+        render_inlines(ctx, &cell.content, out);
+        out.push_str(&format!("</{tag}>"));
+    }
+    out.push_str("</tr>\n");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_figure(
+    ctx: &mut RenderCtx<'_>,
+    id: &str,
+    asset_id: &str,
+    alt: &str,
+    caption: Option<&[Inline]>,
+    placement: FigurePlacement,
+    source_page: u32,
+    out: &mut String,
+) {
+    let dom_id = ctx.alloc_id(id, "fig");
+    let pattrs = ctx.preview_attrs(source_page, id);
+    let clean_alt = normalize_text_for_epub(alt);
+    let alt_attrs = if clean_alt.trim().is_empty() {
+        " alt=\"\" role=\"presentation\"".to_string()
+    } else {
+        format!(" alt=\"{}\"", escape_xml_attr(clean_alt.trim()))
+    };
+
+    let Some(asset) = ctx.ir.find_asset(asset_id).cloned() else {
+        // Never emit a dangling broken <img>; preserve accessible fallback description.
+        out.push_str(&format!(
+            "<figure id=\"{dom_id}\"{pattrs}>\n  <figcaption>[{}]</figcaption>\n</figure>\n",
+            escape_xml_text(if clean_alt.trim().is_empty() {
+                asset_id
+            } else {
+                clean_alt.trim()
+            })
+        ));
+        return;
+    };
+
+    let src = ctx.asset_src(&asset);
+    let hint_cls = RenderCtx::img_class_for_hint(asset.dark_mode_hint)
+        .map(|c| format!(" class=\"{c}\""))
+        .unwrap_or_default();
+
+    if placement == FigurePlacement::InlineIcon {
+        out.push_str(&format!(
+            "<span id=\"{dom_id}\" class=\"inline-figure\"{pattrs}><img src=\"{}\"{alt_attrs} class=\"inline-icon\"/></span>\n",
+            escape_xml_attr(&src),
+        ));
+        return;
+    }
+
+    let fig_cls = if placement == FigurePlacement::FullWidth {
+        "figure figure-full"
+    } else {
+        "figure"
+    };
+    out.push_str(&format!(
+        "<figure id=\"{dom_id}\" class=\"{fig_cls}\"{pattrs}>\n  <img src=\"{}\"{alt_attrs}{hint_cls}/>\n",
+        escape_xml_attr(&src),
+    ));
+    if let Some(cap) = caption {
+        out.push_str("  <figcaption>");
+        render_inlines(ctx, cap, out);
+        out.push_str("</figcaption>\n");
+    }
+    out.push_str("</figure>\n");
+}
+
+fn render_equation(
+    ctx: &mut RenderCtx<'_>,
+    id: &str,
+    latex: &str,
+    fallback_asset_id: Option<&str>,
+    source_page: u32,
+    out: &mut String,
+) {
+    let dom_id = ctx.alloc_id(id, "eq");
+    let pattrs = ctx.preview_attrs(source_page, id);
+    let clean_latex = normalize_text_for_epub(latex);
+
+    // Kindle-safe and universal: prefer verified cropped raster asset over unverified MathML.
+    // Never emit raw `<menclose>` or unvalidated XML fragments.
+    if let Some(asset) = fallback_asset_id
+        .and_then(|aid| ctx.ir.find_asset(aid))
+        .cloned()
+    {
+        let src = ctx.asset_src(&asset);
+        let alt_text = if clean_latex.trim().is_empty() {
+            "Mathematical equation"
+        } else {
+            clean_latex.trim()
+        };
+        let cls = match (ctx.profile, asset.dark_mode_hint) {
+            (ReaderProfile::KindleFriendly, _) => "eq-img",
+            (_, DarkModeHint::AddLightPlate) => "eq-img dark-plate",
+            _ => "eq-img dark-invert",
+        };
+        out.push_str(&format!(
+            "<div id=\"{dom_id}\" class=\"equation\"{pattrs}><img class=\"{cls}\" src=\"{}\" alt=\"{}\"/></div>\n",
+            escape_xml_attr(&src),
+            escape_xml_attr(alt_text),
+        ));
+    } else {
+        out.push_str(&format!(
+            "<div id=\"{dom_id}\" class=\"equation\"{pattrs}><span class=\"math-fallback\">{}</span></div>\n",
+            escape_xml_text(&clean_latex),
+        ));
+    }
+}
+
+fn render_marginalia(ctx: &mut RenderCtx<'_>, block: &Block, out: &mut String) {
+    if let Block::FootnoteDef {
+        id,
+        note_id,
+        label,
+        content,
+        source_page,
+        ..
+    } = block
+    {
+        let dom_id = ctx.note_dom_id(note_id);
+        let pattrs = ctx.preview_attrs(*source_page, id);
+        let clean_label = normalize_text_for_epub(label);
+        out.push_str(&format!(
+            "<aside id=\"{dom_id}\" class=\"margin-note\" epub:type=\"sidebar\"{pattrs}><p>"
+        ));
+        if !clean_label.trim().is_empty() {
+            out.push_str(&format!(
+                "<strong>{}</strong> ",
+                escape_xml_text(&clean_label)
+            ));
+        }
+        render_inlines(ctx, content, out);
+        out.push_str("</p></aside>\n");
+    }
+}
+
+fn render_footnotes_section(ctx: &mut RenderCtx<'_>, notes: &[Block], out: &mut String) {
+    out.push_str("<section class=\"footnotes\" epub:type=\"footnotes\" role=\"doc-endnotes\">\n");
+    for note in notes {
+        if let Block::FootnoteDef {
+            id,
+            note_id,
+            label,
+            content,
+            source_page,
+            ..
+        } = note
+        {
+            let dom_id = ctx.note_dom_id(note_id);
+            let pattrs = ctx.preview_attrs(*source_page, id);
+            let clean_label = normalize_text_for_epub(label);
+            let aria = format!("Return to reference {}", clean_label.trim());
+            out.push_str(&format!(
+                "  <aside id=\"{dom_id}\" class=\"footnote\" epub:type=\"footnote\" role=\"doc-footnote\"{pattrs}><p>"
+            ));
+            if let Some(ref_id) = ctx.noteref_first_ids.get(note_id).cloned() {
+                out.push_str(&format!(
+                    "<a href=\"#{ref_id}\" role=\"doc-backlink\" aria-label=\"{}\">{}</a> ",
+                    escape_xml_attr(&aria),
+                    escape_xml_text(if clean_label.trim().is_empty() {
+                        "↩"
+                    } else {
+                        clean_label.trim()
+                    }),
+                ));
+            } else if !clean_label.trim().is_empty() {
+                out.push_str(&format!(
+                    "<span>{}</span> ",
+                    escape_xml_text(clean_label.trim())
+                ));
+            }
+            render_inlines(ctx, content, out);
+            out.push_str("</p></aside>\n");
+        }
+    }
+    out.push_str("</section>\n");
+}
+
+fn emit_page_break(
+    ctx: &mut RenderCtx<'_>,
+    raw_id: &str,
+    original_page: u32,
+    raw_label: &str,
+    out: &mut String,
+) {
+    let bare = strip_page_prefix(&normalize_text_for_epub(raw_label), original_page);
+    let fallback_id = format!("page-{original_page}");
+    let target_id = if raw_id.trim().is_empty() {
+        fallback_id.as_str()
+    } else {
+        raw_id
+    };
+    let dom_id = ctx.alloc_id(target_id, &fallback_id);
+    ctx.page_breaks.push(PageBreakAnchor {
+        id: dom_id.clone(),
+        original_page,
+        label: bare.clone(),
+    });
+    let pattrs = if ctx.target == RenderTarget::Preview {
+        format!(" data-page=\"{original_page}\"")
+    } else {
+        String::new()
+    };
+    out.push_str(&format!(
+        "<span id=\"{dom_id}\" class=\"pagebreak-hidden\" epub:type=\"pagebreak\" role=\"doc-pagebreak\" aria-label=\"{}\"{pattrs}></span>",
+        escape_xml_attr(&bare),
+    ));
+}
+
+fn render_inlines(ctx: &mut RenderCtx<'_>, inlines: &[Inline], out: &mut String) {
+    for inline in inlines {
+        match inline {
+            Inline::Text { text } => {
+                out.push_str(&escape_xml_text(&normalize_text_for_epub(text)));
+            }
+            Inline::Strong { children } => {
+                out.push_str("<strong>");
+                render_inlines(ctx, children, out);
+                out.push_str("</strong>");
+            }
+            Inline::Emphasis { children } => {
+                out.push_str("<em>");
+                render_inlines(ctx, children, out);
+                out.push_str("</em>");
+            }
+            Inline::Underline { children } => {
+                out.push_str("<span class=\"underline\">");
+                render_inlines(ctx, children, out);
+                out.push_str("</span>");
+            }
+            Inline::Strike { children } => {
+                out.push_str("<s>");
+                render_inlines(ctx, children, out);
+                out.push_str("</s>");
+            }
+            Inline::Code { text } => {
+                out.push_str("<code>");
+                out.push_str(&escape_xml_text(&normalize_text_for_epub(text)));
+                out.push_str("</code>");
+            }
+            Inline::Sup { children } => {
+                out.push_str("<sup>");
+                render_inlines(ctx, children, out);
+                out.push_str("</sup>");
+            }
+            Inline::Sub { children } => {
+                out.push_str("<sub>");
+                render_inlines(ctx, children, out);
+                out.push_str("</sub>");
+            }
+            Inline::SmallCaps { children } => {
+                out.push_str("<span class=\"small-caps\">");
+                render_inlines(ctx, children, out);
+                out.push_str("</span>");
+            }
+            Inline::Ruby { segments, emit_rp } => {
+                out.push_str("<ruby>");
+                for seg in segments {
+                    let base = escape_xml_text(&normalize_text_for_epub(&seg.base));
+                    let rt = escape_xml_text(&normalize_text_for_epub(&seg.rt));
+                    if ctx.emit_ruby_rb {
+                        out.push_str(&format!("<rb>{base}</rb>"));
+                    } else {
+                        out.push_str(&base);
+                    }
+                    if *emit_rp {
+                        out.push_str(&format!("<rp>(</rp><rt>{rt}</rt><rp>)</rp>"));
+                    } else {
+                        out.push_str(&format!("<rt>{rt}</rt>"));
+                    }
+                }
+                out.push_str("</ruby>");
+            }
+            Inline::Tcy { text } => {
+                out.push_str(&format!(
+                    "<span class=\"tcy\">{}</span>",
+                    escape_xml_text(&normalize_text_for_epub(text))
+                ));
+            }
+            Inline::EmDot { text } => {
+                out.push_str(&format!(
+                    "<span class=\"em-dot\">{}</span>",
+                    escape_xml_text(&normalize_text_for_epub(text))
+                ));
+            }
+            Inline::Bidi { rtl, children } => {
+                let dir = if *rtl { "rtl" } else { "ltr" };
+                out.push_str(&format!("<bdi dir=\"{dir}\">"));
+                render_inlines(ctx, children, out);
+                out.push_str("</bdi>");
+            }
+            Inline::Lang { lang, children } => {
+                let l = escape_xml_attr(lang);
+                out.push_str(&format!("<span xml:lang=\"{l}\" lang=\"{l}\">"));
+                render_inlines(ctx, children, out);
+                out.push_str("</span>");
+            }
+            Inline::NoteRef {
+                note_id,
+                label,
+                target_href,
+            } => {
+                let ref_id = ctx.alloc_id(&format!("ref-fn-{note_id}"), "ref-fn");
+                ctx.noteref_first_ids
+                    .entry(note_id.clone())
+                    .or_insert_with(|| ref_id.clone());
+                let href = match target_href.as_deref().filter(|s| !s.trim().is_empty()) {
+                    Some(h) => escape_xml_attr(h),
+                    None => {
+                        let dom_id = ctx.note_dom_id(note_id);
+                        format!("#{dom_id}")
+                    }
+                };
+                out.push_str(&format!(
+                    "<a id=\"{ref_id}\" class=\"noteref\" epub:type=\"noteref\" role=\"doc-noteref\" href=\"{href}\">{}</a>",
+                    escape_xml_text(&normalize_text_for_epub(label))
+                ));
+            }
+            Inline::Link { text, href } => {
+                let clean_text = escape_xml_text(&normalize_text_for_epub(text));
+                if is_safe_href(href) {
+                    out.push_str(&format!(
+                        "<a href=\"{}\">{clean_text}</a>",
+                        escape_xml_attr(href.trim())
+                    ));
+                } else {
+                    out.push_str(&clean_text);
+                }
+            }
+            Inline::InlineFigure { asset_id, alt } => {
+                let clean_alt = normalize_text_for_epub(alt);
+                if let Some(asset) = ctx.ir.find_asset(asset_id).cloned() {
+                    let src = ctx.asset_src(&asset);
+                    let alt_attr = if clean_alt.trim().is_empty() {
+                        " alt=\"\" role=\"presentation\"".to_string()
+                    } else {
+                        format!(" alt=\"{}\"", escape_xml_attr(clean_alt.trim()))
+                    };
+                    out.push_str(&format!(
+                        "<img class=\"inline-icon\" src=\"{}\"{alt_attr}/>",
+                        escape_xml_attr(&src)
+                    ));
+                } else {
+                    out.push_str(&escape_xml_text(&clean_alt));
+                }
+            }
+            Inline::InlineMath {
+                latex,
+                fallback_asset_id,
+            } => {
+                let clean_latex = normalize_text_for_epub(latex);
+                if let Some(asset) = fallback_asset_id
+                    .as_deref()
+                    .and_then(|aid| ctx.ir.find_asset(aid))
+                    .cloned()
+                {
+                    let src = ctx.asset_src(&asset);
+                    out.push_str(&format!(
+                        "<img class=\"inline-icon\" src=\"{}\" alt=\"{}\"/>",
+                        escape_xml_attr(&src),
+                        escape_xml_attr(clean_latex.trim()),
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "<span class=\"math-fallback\">{}</span>",
+                        escape_xml_text(&clean_latex),
+                    ));
+                }
+            }
+            Inline::PageBreak {
+                id,
+                original_page,
+                label,
+            } => {
+                emit_page_break(ctx, id, *original_page, label, out);
+            }
+        }
+    }
+}
+
+/// Normalize text to Unicode NFC while stripping illegal XML 1.0 control characters.
+/// Preserves IVS (`U+E0100..=U+E01EF`), SVS (`U+FE00..=U+FE0F`), and non-composable Old Hangul.
+pub fn normalize_text_for_epub(s: &str) -> String {
+    s.nfc()
+        .filter(|&c| {
+            let code = c as u32;
+            matches!(c, '\t' | '\n' | '\r')
+                || (0x20..=0xD7FF).contains(&code)
+                || (0xE000..=0xFFFD).contains(&code)
+                || (0x10000..=0x10FFFF).contains(&code)
+        })
+        .collect()
+}
+
+/// Escape text node content using ONLY XML predefined entities (zero HTML named entities).
+pub fn escape_xml_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Escape XML attribute value (double-quoted) using ONLY XML predefined entities.
+pub fn escape_xml_attr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Convert arbitrary string into an XML-safe NCName ID (`[A-Za-z_][A-Za-z0-9._-]*`).
+pub fn sanitize_id(raw: &str, fallback: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
+            out.push(ch);
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches(|c| c == '-' || c == '.');
+    if trimmed.is_empty() {
+        return fallback.to_string();
+    }
+    if trimmed.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+        trimmed.to_string()
+    } else {
+        format!("id-{trimmed}")
+    }
+}
+
+/// Strip leading `"page"`, `"pg."`, `"p."` labels so `aria-label` contains only the bare folio.
+pub(crate) fn strip_page_prefix(label: &str, original_page: u32) -> String {
+    let t = label.trim();
+    let lower = t.to_ascii_lowercase();
+    let stripped = if lower.starts_with("page") {
+        t[4..].trim_start_matches(|c: char| c.is_whitespace() || c == '.' || c == ':')
+    } else if lower.starts_with("pg") {
+        t[2..].trim_start_matches(|c: char| c.is_whitespace() || c == '.' || c == ':')
+    } else if lower.starts_with("p.") {
+        t[2..].trim_start()
+    } else if let Some(rest) = lower.strip_prefix('p')
+        && rest.starts_with(|c: char| c.is_ascii_digit() || c.is_whitespace())
+    {
+        t[1..].trim_start()
+    } else {
+        t
+    };
+    if stripped.is_empty() {
+        original_page.to_string()
+    } else {
+        stripped.to_string()
+    }
+}
+
+pub(crate) fn join_asset_url(prefix: &str, filename: &str) -> String {
+    let clean_name = filename.trim_start_matches("./").trim_start_matches('/');
+    let encoded = percent_encode_path(clean_name);
+    let p = prefix.trim_end_matches('/');
+    if p.is_empty() {
+        encoded
+    } else {
+        format!("{p}/{encoded}")
+    }
+}
+
+fn percent_encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'-' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn is_safe_href(href: &str) -> bool {
+    let t = href.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if t.starts_with('#') || !t.contains(':') {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
+}

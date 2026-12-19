@@ -1,0 +1,100 @@
+{
+  "doc_id": "ko_headers_footnotes_test",
+  "lang": "ko",
+  "split": "test",
+  "pages": 2,
+  "has_tables": false,
+  "has_figures": true,
+  "noise_items": [
+    {
+      "kind": "header",
+      "text": "디지털 접근성 연구 시리즈",
+      "count": 2
+    },
+    {
+      "kind": "footer",
+      "regex": "정책 보고서 제4권 ·\\s*\\d+\\s*/\\s*\\d+",
+      "count": 2
+    }
+  ],
+  "blocks": [
+    {
+      "id": "b1",
+      "kind": "heading",
+      "level": 1,
+      "text": "디지털 출판 접근성 정책 연구",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b2",
+      "kind": "paragraph",
+      "text": "공공 문서와 학술 자료의 전자책 전환은 시각장애인 및 모바일 독자의 접근성을 크게 높인다. 특히 각주와 머리말이 본문 문장을 가로지르지 않도록 분리해야 한다.",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b3",
+      "kind": "heading",
+      "level": 2,
+      "text": "1. 각주 및 페이지 경계",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b4",
+      "kind": "paragraph",
+      "text": "독립적인 각주 연결은 전자책 단말기에서 팝업 주석으로 동작해야 하며, 본문 검색 품질을 해치지 않아야 한다. 2026년 기준 조사 대상의 58.7%가 모바일 리더로 문서를 읽는다.",
+      "page": 1,
+      "col": 0
+    },
+    {
+      "id": "b5",
+      "kind": "heading",
+      "level": 2,
+      "text": "2. 그림과 캡션 결합",
+      "page": 2,
+      "col": 0
+    },
+    {
+      "id": "b6",
+      "kind": "paragraph",
+      "text": "아래 그림은 지난 5년간 이용률 상승 추세를 요약한다. 변환기가 캡션을 그림과 떨어뜨려 장 끝에 몰아두면 독자는 맥락을 놓치게 된다.",
+      "page": 2,
+      "col": 0
+    }
+  ],
+  "reading_order": [
+    "b1",
+    "b2",
+    "b3",
+    "b4",
+    "b5",
+    "b6"
+  ],
+  "critical_tokens": [
+    "2026",
+    "58.7%"
+  ],
+  "tables": [],
+  "figures": [
+    {
+      "id": "f1",
+      "source_kind": "vector_path",
+      "caption": "그림 1. 연도별 전자책 이용률 추이",
+      "anchor_block": "b6"
+    }
+  ],
+  "footnotes": [
+    {
+      "id": "fn1",
+      "text": "1) 표본은 가상으로 구성된 테스트 데이터이며 실제 통계가 아니다."
+    },
+    {
+      "id": "fn2",
+      "text": "2) 각주는 반드시 본문 문단 외부의 별도 주석 영역으로 배치한다."
+    }
+  ],
+  "ruby_pairs": [],
+  "assertions": []
+}

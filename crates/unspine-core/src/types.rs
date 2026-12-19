@@ -72,7 +72,12 @@ impl NormBox {
         let y2 = (self.bottom * img_h as f32).ceil().min(img_h as f32) as u32;
         let w = x2.saturating_sub(x).max(1);
         let h = y2.saturating_sub(y).max(1);
-        (x.min(img_w.saturating_sub(1)), y.min(img_h.saturating_sub(1)), w, h)
+        (
+            x.min(img_w.saturating_sub(1)),
+            y.min(img_h.saturating_sub(1)),
+            w,
+            h,
+        )
     }
 }
 
@@ -216,7 +221,9 @@ pub enum LangTag {
     #[default]
     En,
     Ja,
+    #[serde(alias = "zh-Hans", alias = "zh-hans", alias = "zh")]
     ZhHans,
+    #[serde(alias = "zh-Hant", alias = "zh-hant")]
     ZhHant,
     Mixed,
 }
