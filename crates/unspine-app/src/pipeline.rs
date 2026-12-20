@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{Mutex, RwLock, broadcast};
 use unspine_ai::cache::DiskCache;
-use unspine_ai::decisions::planner::PagePlanner;
+use unspine_ai::decisions::planner::{
+    PagePlanner, is_full_page_scan_box, is_scanned_or_image_page,
+};
 use unspine_ai::decisions::{
     Answer, DecisionImage, DecisionRequest, DecisionsProvider, Question, build_decisions_provider,
 };
@@ -2714,18 +2716,32 @@ async fn process_physical_page(
         }
     };
 
-    // In replay mode without boxes, surface any detected native image objects as visual regions
-    // so the animated scanner demonstrates real bounding boxes and crops.
+    // In replay mode without boxes, surface any detected native embedded image objects as visual
+    // regions (skipping full-page scan rasters on scanned / image-only pages).
     if ctx.is_replay && plan.regions.is_empty() && !sig.images.is_empty() {
-        for (idx, img_hint) in sig.images.iter().take(4).enumerate() {
+        let suppress_full_page =
+            is_scanned_or_image_page(&sig) || plan.route == PageRoute::VlmImageOnly;
+        let mut fig_idx = 0usize;
+        for img_hint in &sig.images {
+            if fig_idx >= 4 {
+                break;
+            }
+            let area = img_hint.bbox.area();
+            if area < 0.0005
+                || (area >= 0.88 && sig.text_health.char_count >= 30)
+                || (suppress_full_page && is_full_page_scan_box(img_hint.bbox))
+            {
+                continue;
+            }
+            fig_idx += 1;
             plan.regions.push(RegionBox {
-                id: format!("p{page_num:04}_fig_{:02}", idx + 1),
+                id: format!("p{page_num:04}_fig_{fig_idx:02}"),
                 kind: RegionKind::Figure,
                 raw_bbox: Some(img_hint.bbox),
                 snapped_bbox: img_hint.bbox,
                 caption_bbox: None,
                 precision: unspine_core::BboxPrecision::Snapped,
-                reading_order: idx as u16 + 1,
+                reading_order: fig_idx as u16,
                 confidence: 0.91,
                 source: unspine_core::BoxSource::NativeObject,
                 anomalies: Vec::new(),
@@ -2733,6 +2749,7 @@ async fn process_physical_page(
         }
         plan.has_figures = !plan.regions.is_empty();
     }
+    prune_full_page_scan_figures(&mut plan, &sig);
 
     if plan_cost.calls > 0 || plan_cost.estimated_usd > 0.0 {
         record_cost(
@@ -2886,6 +2903,9 @@ async fn process_physical_page(
             )
             .collect();
 
+        let suppress_full_page_fig =
+            is_scanned_or_image_page(&sig) || plan.route == PageRoute::VlmImageOnly;
+        let mut dropped_full_page_ids: HashSet<String> = HashSet::new();
         for region in &mut plan.regions {
             if !matches!(
                 region.kind,
@@ -2901,6 +2921,19 @@ async fn process_physical_page(
                 ctx.cfg.epub.photo_codec,
             ) {
                 Ok(cropped) => {
+                    if suppress_full_page_fig
+                        && region.kind == RegionKind::Figure
+                        && is_full_page_scan_box(cropped.snapped_bbox)
+                    {
+                        tracing::debug!(
+                            page_num,
+                            region_id = %region.id,
+                            area = cropped.snapped_bbox.area(),
+                            "suppressing full-page scan raster snapped figure slot"
+                        );
+                        dropped_full_page_ids.insert(region.id.clone());
+                        continue;
+                    }
                     region.snapped_bbox = cropped.snapped_bbox;
                     region.anomalies = cropped.anomalies.clone();
                     region.precision = unspine_core::BboxPrecision::Snapped;
@@ -2937,6 +2970,16 @@ async fn process_physical_page(
                     );
                 }
             }
+        }
+        if !dropped_full_page_ids.is_empty() {
+            plan.regions
+                .retain(|r| !dropped_full_page_ids.contains(&r.id));
+            plan.has_figures = plan.regions.iter().any(|r| {
+                matches!(
+                    r.kind,
+                    RegionKind::Figure | RegionKind::Chart | RegionKind::Diagram
+                )
+            });
         }
 
         let mut lp_plan = plan.clone();
@@ -3887,6 +3930,23 @@ async fn register_asset(
         },
     );
     Ok(id)
+}
+
+fn prune_full_page_scan_figures(plan: &mut PagePlan, sig: &PageSignals) {
+    if !(is_scanned_or_image_page(sig) || plan.route == PageRoute::VlmImageOnly) {
+        return;
+    }
+    let before = plan.regions.len();
+    plan.regions
+        .retain(|r| !(r.kind == RegionKind::Figure && is_full_page_scan_box(r.snapped_bbox)));
+    if plan.regions.len() != before {
+        plan.has_figures = plan.regions.iter().any(|r| {
+            matches!(
+                r.kind,
+                RegionKind::Figure | RegionKind::Chart | RegionKind::Diagram
+            )
+        });
+    }
 }
 
 fn sanitize_asset_id(raw: &str) -> String {
@@ -8469,5 +8529,292 @@ mod tests {
             mk("$120", 0.30, 0.50, 0.56),
         ];
         assert!(!is_spotless_digital_prose(&tbl_sig));
+    }
+
+    #[tokio::test]
+    async fn text_only_png_jpeg_and_scanned_pdf_produce_zero_figure_slots_and_zero_reviews() {
+        use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
+        use unspine_ai::decisions::{
+            DecisionResponse, DecisionsProvider, ProviderCapabilities, RawDetectedBox,
+        };
+
+        struct FullPageBoxMockDecisions {
+            boxes: Vec<RawDetectedBox>,
+        }
+
+        #[async_trait]
+        impl DecisionsProvider for FullPageBoxMockDecisions {
+            fn id(&self) -> &'static str {
+                "mock_liquid"
+            }
+
+            fn model(&self) -> &str {
+                "mock-d1.3"
+            }
+
+            fn capabilities(&self) -> ProviderCapabilities {
+                ProviderCapabilities {
+                    boxes: true,
+                    multi_label: false,
+                    multi_image: true,
+                    calibrated: true,
+                    max_questions: 32,
+                    max_body_bytes: 16_000_000,
+                    max_images_with_boxes: 1,
+                }
+            }
+
+            async fn probe(&self) -> Result<String, AppError> {
+                Ok("ok".into())
+            }
+
+            async fn decide(&self, _req: DecisionRequest) -> Result<DecisionResponse, AppError> {
+                let mut answers = BTreeMap::new();
+                answers.insert(
+                    "layout_type".into(),
+                    Answer::Choice {
+                        choice: "text_only".into(),
+                        probabilities: BTreeMap::from([("text_only".into(), 0.94)]),
+                        confidence: 0.94,
+                    },
+                );
+                answers.insert(
+                    "column_layout".into(),
+                    Answer::Choice {
+                        choice: "single".into(),
+                        probabilities: BTreeMap::from([("single".into(), 0.98)]),
+                        confidence: 0.98,
+                    },
+                );
+                answers.insert(
+                    "writing_direction".into(),
+                    Answer::Choice {
+                        choice: "ltr_horizontal".into(),
+                        probabilities: BTreeMap::from([("ltr_horizontal".into(), 0.99)]),
+                        confidence: 0.99,
+                    },
+                );
+                answers.insert(
+                    "has_readable_text".into(),
+                    Answer::Noul { probability: 0.99 },
+                );
+                answers.insert("has_figures".into(), Answer::Noul { probability: 0.05 });
+                answers.insert("has_tables".into(), Answer::Noul { probability: 0.01 });
+                answers.insert("has_math".into(), Answer::Noul { probability: 0.01 });
+                answers.insert("has_footnotes".into(), Answer::Noul { probability: 0.02 });
+                answers.insert(
+                    "is_chapter_break".into(),
+                    Answer::Noul { probability: 0.05 },
+                );
+                answers.insert(
+                    "continues_prev_page".into(),
+                    Answer::Noul { probability: 0.02 },
+                );
+                answers.insert(
+                    "native_text_trust".into(),
+                    Answer::Score {
+                        score: 0.0,
+                        confidence: 0.95,
+                    },
+                );
+                answers.insert(
+                    "human_review_risk".into(),
+                    Answer::Score {
+                        score: 0.4,
+                        confidence: 0.95,
+                    },
+                );
+                answers.insert(
+                    "figure_boxes".into(),
+                    Answer::Boxes {
+                        boxes: self.boxes.clone(),
+                        at_least: false,
+                    },
+                );
+                Ok(DecisionResponse {
+                    provider: "mock_liquid".into(),
+                    model: "mock-d1.3".into(),
+                    answers,
+                    cost: CostEntry::default(),
+                })
+            }
+        }
+
+        let encode_page_img = |fmt: ImageFormat| -> Vec<u8> {
+            let img = DynamicImage::ImageRgb8(RgbImage::from_pixel(
+                827,
+                1169,
+                Rgb([252, 252, 250]),
+            ));
+            let mut cur = Cursor::new(Vec::new());
+            img.write_to(&mut cur, fmt).expect("encode image");
+            cur.into_inner()
+        };
+
+        let planner = PagePlanner::new();
+        let mock_full_box = FullPageBoxMockDecisions {
+            boxes: vec![RawDetectedBox {
+                bbox: NormBox::from([0.06, 0.97, 0.09, 0.91]),
+                found: 0.95,
+                confidence: 0.92,
+            }],
+        };
+
+        // 1. Text-only PNG and JPEG uploads: full-page raster + full-page Figure box -> 0 Figure slots & 0 HITL reviews.
+        for (name, fmt) in [
+            ("text_page.png", ImageFormat::Png),
+            ("text_page.jpg", ImageFormat::Jpeg),
+        ] {
+            let img_bytes = encode_page_img(fmt);
+            let pdf_bytes = pack_images_to_pdf(&[(name.into(), img_bytes.clone())]).expect("pack");
+            let tmp = tempfile::NamedTempFile::new().expect("tempfile");
+            std::fs::write(tmp.path(), &pdf_bytes).expect("write pdf");
+            let (_, signals) = inspect_pdf(tmp.path()).expect("inspect packed image pdf");
+            assert_eq!(signals.len(), 1);
+            let sig = &signals[0];
+            assert_eq!(sig.text_health.char_count, 0);
+            assert_eq!(sig.images.len(), 1);
+
+            let (mut plan, _) = planner
+                .plan_page(&mock_full_box, sig, &img_bytes, Preset::Balanced, None)
+                .await
+                .expect("plan");
+            prune_full_page_scan_figures(&mut plan, sig);
+
+            assert_eq!(plan.route, PageRoute::VlmImageOnly, "for {name}");
+            let fig_slots: Vec<_> = plan
+                .regions
+                .iter()
+                .filter(|r| r.kind == RegionKind::Figure)
+                .collect();
+            assert!(
+                fig_slots.is_empty(),
+                "{name} must produce 0 Figure slots, got {fig_slots:?}"
+            );
+
+            // Simulate accurate VLM Korean transcription with 0 figures -> Tier 0 + HITL = 0 reviews!
+            let draft = PageDraft {
+                page_num: 1,
+                revision: 1,
+                route: PageRoute::VlmImageOnly,
+                anchor_trust: AnchorTrust::None,
+                verify_state: PageVerifyState::Provisional,
+                human_locked: false,
+                writing_direction: WritingDirection::LtrHorizontal,
+                printed_folio: None,
+                is_chapter_break: false,
+                continues_prev_page: false,
+                continues_next_page: false,
+                blocks: vec![Block::Paragraph {
+                    id: "p0001_b001".into(),
+                    content: vec![Inline::Text {
+                        text: "정확하게 전사된 한국어 본문 문단입니다.".into(),
+                    }],
+                    source_page: 1,
+                    origin: OriginTier::VlmPrimary,
+                    human_locked: false,
+                }],
+                slot_accounting: Vec::new(),
+                dropped_elements: Vec::new(),
+                anchor_discrepancies: Vec::new(),
+                degraded: None,
+            };
+            let checks = run_tier0_checks(&draft, sig, &plan.regions);
+            assert!(
+                checks.iter().all(|c| c.passed),
+                "{name} Tier 0 checks must all pass: {checks:?}"
+            );
+            let reviews =
+                build_review_items("job_test", &draft, &checks, &plan.regions, HitlMode::AskOnUncertain);
+            assert!(
+                reviews.is_empty(),
+                "{name} must produce 0 HITL reviews, got {reviews:?}"
+            );
+        }
+
+        // 2. Scanned page with a genuine embedded sub-figure (0.25..0.55 x 0.15..0.85, area 0.21)
+        //    preserves that Figure slot while still suppressing any full-page scan box!
+        let sub_fig = NormBox::from([0.25, 0.55, 0.15, 0.85]);
+        let mock_mixed = FullPageBoxMockDecisions {
+            boxes: vec![
+                RawDetectedBox {
+                    bbox: NormBox::from([0.06, 0.97, 0.09, 0.91]),
+                    found: 0.90,
+                    confidence: 0.88,
+                },
+                RawDetectedBox {
+                    bbox: sub_fig,
+                    found: 0.94,
+                    confidence: 0.92,
+                },
+            ],
+        };
+        let png_bytes = encode_page_img(ImageFormat::Png);
+        let pdf_bytes = pack_images_to_pdf(&[("scan_with_fig.png".into(), png_bytes.clone())])
+            .expect("pack");
+        let tmp = tempfile::NamedTempFile::new().expect("tempfile");
+        std::fs::write(tmp.path(), &pdf_bytes).expect("write pdf");
+        let (_, signals) = inspect_pdf(tmp.path()).expect("inspect");
+        let sig = &signals[0];
+
+        let (mut plan_sub, _) = planner
+            .plan_page(&mock_mixed, sig, &png_bytes, Preset::Balanced, None)
+            .await
+            .expect("plan sub");
+        prune_full_page_scan_figures(&mut plan_sub, sig);
+        assert_eq!(plan_sub.regions.len(), 1);
+        assert_eq!(plan_sub.regions[0].kind, RegionKind::Figure);
+        assert_eq!(plan_sub.regions[0].snapped_bbox, sub_fig);
+
+        // 3. Direct pipeline defense-in-depth: prune_full_page_scan_figures strips a full-page
+        //    Figure region on a scanned/VlmImageOnly plan while keeping genuine sub-figures.
+        let mut raw_plan = PagePlan {
+            page_num: 1,
+            route: PageRoute::VlmImageOnly,
+            anchor_trust: AnchorTrust::None,
+            writing_direction: WritingDirection::LtrHorizontal,
+            column_layout: unspine_core::ColumnLayout::Single,
+            is_chapter_break: false,
+            chapter_title_hint: None,
+            printed_folio: None,
+            has_figures: true,
+            has_tables: false,
+            has_math: false,
+            has_footnotes: false,
+            needs_human_review: false,
+            review_reason: None,
+            confidence: 0.95,
+            regions: vec![
+                RegionBox {
+                    id: "p0001_fig_01".into(),
+                    kind: RegionKind::Figure,
+                    raw_bbox: Some(NormBox::from([0.06, 0.97, 0.09, 0.91])),
+                    snapped_bbox: NormBox::from([0.06, 0.97, 0.09, 0.91]),
+                    caption_bbox: None,
+                    precision: unspine_core::BboxPrecision::Snapped,
+                    reading_order: 0,
+                    confidence: 0.9,
+                    source: unspine_core::BoxSource::LiquidBox,
+                    anomalies: Vec::new(),
+                },
+                RegionBox {
+                    id: "p0001_fig_02".into(),
+                    kind: RegionKind::Figure,
+                    raw_bbox: Some(sub_fig),
+                    snapped_bbox: sub_fig,
+                    caption_bbox: None,
+                    precision: unspine_core::BboxPrecision::Snapped,
+                    reading_order: 1,
+                    confidence: 0.9,
+                    source: unspine_core::BoxSource::LiquidBox,
+                    anomalies: Vec::new(),
+                },
+            ],
+            seam_hint: unspine_core::SeamHint::default(),
+        };
+        prune_full_page_scan_figures(&mut raw_plan, sig);
+        assert_eq!(raw_plan.regions.len(), 1);
+        assert_eq!(raw_plan.regions[0].id, "p0001_fig_02");
+        assert!(raw_plan.has_figures);
     }
 }

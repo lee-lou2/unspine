@@ -387,11 +387,12 @@ pub(crate) async fn submit_jobs(
         }
 
         let raw_label = raw_name.as_deref().unwrap_or("document.pdf");
+        let display_label = raw_name.as_deref().unwrap_or("upload");
         let bytes = match field.bytes().await {
             Ok(b) => b,
             Err(err) => {
                 let msg = err.to_string();
-                let safe_name = sanitize_upload_filename(raw_label, false);
+                let safe_name = sanitize_display_filename(display_label);
                 if is_body_limit_error(&msg) {
                     return (
                         StatusCode::PAYLOAD_TOO_LARGE,
@@ -412,12 +413,12 @@ pub(crate) async fn submit_jobs(
         };
 
         if bytes.is_empty() {
-            let safe_name = sanitize_upload_filename(raw_label, false);
+            let safe_name = sanitize_display_filename(display_label);
             return bad_request("empty_file", format!("uploaded file '{safe_name}' is empty"));
         }
 
         if max_file_bytes > 0 && bytes.len() as u64 > max_file_bytes {
-            let safe_name = sanitize_upload_filename(raw_label, false);
+            let safe_name = sanitize_display_filename(display_label);
             return (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 Json(ErrorEnvelope {
@@ -464,11 +465,18 @@ pub(crate) async fn submit_jobs(
             }
             image_files.push((filename, bytes.to_vec()));
         } else {
-            let filename = sanitize_upload_filename(raw_label, false);
-            return ApiError(AppError::InvalidPdf(format!(
-                "'{filename}' is not a valid PDF or supported image (PNG, JPEG, WebP, GIF, BMP, TIFF)"
-            )))
-            .into_response();
+            let filename = sanitize_display_filename(display_label);
+            let code = if filename.to_ascii_lowercase().ends_with(".pdf") {
+                "invalid_pdf"
+            } else {
+                "invalid_file"
+            };
+            return bad_request(
+                code,
+                format!(
+                    "'{filename}' is not a valid PDF or supported image (PNG, JPEG, WebP, GIF, BMP, TIFF)"
+                ),
+            );
         }
     }
 
@@ -549,6 +557,21 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &s[..end]
+}
+
+/// Sanitize an uploaded filename for error messages without appending any internal extension.
+fn sanitize_display_filename(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("upload").trim();
+    let cleaned: String = base
+        .chars()
+        .filter(|c| !c.is_control() && *c != '"' && *c != '\'')
+        .collect();
+    let truncated = truncate_utf8_bytes(&cleaned, MAX_FILENAME_BYTES);
+    if truncated.is_empty() || truncated == "." || truncated == ".." {
+        "upload".to_string()
+    } else {
+        truncated.to_string()
+    }
 }
 
 fn sanitize_upload_filename(raw: &str, is_image: bool) -> String {

@@ -679,6 +679,37 @@ mod tests {
             "{bad_resp}"
         );
         assert!(bad_resp.contains("invalid_pdf"));
+        assert!(bad_resp.contains("'fake.pdf'"));
+        assert!(!bad_resp.contains("fake.pdf.pdf"));
+
+        // Invalid non-PDF (e.g. fake.png) must NOT expose an internal '.pdf' suffix and returns 'invalid_file'.
+        let bad_png_body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"files[]\"; filename=\"fake.png\"\r\nContent-Type: image/png\r\n\r\nNOT_A_PNG\r\n--{boundary}--\r\n"
+        );
+        let bad_png_req = format!(
+            "POST /api/jobs HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_png_body}",
+            bad_png_body.len()
+        );
+        let bad_png_resp = raw_request_bytes(addr, bad_png_req.as_bytes()).await;
+        assert!(
+            bad_png_resp.starts_with("HTTP/1.1 400 Bad Request"),
+            "{bad_png_resp}"
+        );
+        let bad_png_json = extract_json_body(&bad_png_resp);
+        assert_eq!(
+            bad_png_json["error"]["code"].as_str(),
+            Some("invalid_file"),
+            "{bad_png_resp}"
+        );
+        let bad_png_msg = bad_png_json["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            bad_png_msg.contains("'fake.png'"),
+            "expected 'fake.png' in message: {bad_png_msg}"
+        );
+        assert!(
+            !bad_png_msg.contains("fake.png.pdf"),
+            "must not leak internal '.pdf' suffix: {bad_png_msg}"
+        );
 
         let good_body = format!(
             "--{boundary}\r\nContent-Disposition: form-data; name=\"files[]\"; filename=\"ok.pdf\"\r\nContent-Type: application/pdf\r\n\r\n%PDF-1.7\n%%EOF\r\n--{boundary}--\r\n"
