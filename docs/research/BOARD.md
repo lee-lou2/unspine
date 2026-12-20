@@ -1,19 +1,22 @@
 # Mission 2 Research & Architecture Redesign Board
 
-> **Last Updated:** 2026-12-20 11:30 KST  
-> **Current Phase:** `Phase 1 (Step 1A/1B) — P1-0 Prod Patch Pushed, Ruler v2.0 Frozen, Running Live BASE-v2 & E1/E6`  
-> **P1-0 Prod Patch SHA (advice-18):** `bbcd797` (`182/182` tests, `0` clippy warnings, live 100-DPI KO PNG smoke: `0` reviews, EPUBCheck `0` errors, `fake.png` → `400 invalid_file`)
+> **Last Updated:** 2026-12-20 12:18 KST  
+> **Current Phase:** `Phase 1 (P1-1 Privacy Patch Pushed; Rebuilding Non-Circular v2.1 GT + Authentic Real Scans)`  
+> **운영 SHA:** `d4affe8` *(P1-0 deployed & verified; rollback `7447df3`)*  
+> **P1-1 Privacy Patch SHA (`advice-22` #1):** `e695b71` *(isolated runtime patch: public-mode job-scoped `<job_dir>/cache` + startup/reaper global cache eviction + bomb PNG `400 invalid_file`)*
 
 ## Gate Status
 
 GATE-0: APPROVED_CONDITIONAL
 GATE-1: PENDING
 GATE-2: PENDING
-배포 요청: bbcd797
+운영 SHA: d4affe8
+배포 요청: e695b71
+- **P1-1 검증 (`e695b71`)**: `cargo test --workspace` **191/191 PASS** (incl. `public_mode_zero_retention_isolates_cache_and_wipes_all_secrets_after_ttl`, `public_mode_startup_and_reaper_sweep_legacy_global_cache`, `image_bomb_upload_returns_http_400_invalid_file_with_clean_filename`), `cargo clippy --workspace --all-targets -- -D warnings` **0 warnings**, OSS hygiene `0` matches.
 
 - **Frozen Ruler (`eval-ruler-v2.0`)**: SHA-256 `31830e94b6f596a08a31940259d2eb04c05308a070ee9fdb6b2bb295fde66e36` (Rust + Python byte-identical; `docs/research/p1_ruler_and_splits.md`). Re-scoring `v1/test-book` benefited `mineru_standard (+1.11)` & `pdf_craft (+1.04)` MORE than `unspine (+0.58)`, verifying tool neutrality.
-- **Frozen `dev-A` / `dev-B` Split**: SHA-256 `d3f97e546a99d49d7acd1f1f6896cad44710db19c10f6206a863654bea8241f9` (`corpus/v2/dev_split.json`: `dev-A` = 16 tuning books / 160p; `dev-B` = 8 GATE-1 holdout books / 84p with **4 KO + 4 `real_public`**).
-- **Sealed Test v2**: `corpus/v2/FROZEN_V2.sha256` (`48/48 OK`), global hard cap `<= 3` total runs across all candidate IDs (`0` runs recorded).
+- **Frozen `dev-A` / `dev-B` Split**: SHA-256 `d3f97e546a99d49d7acd1f1f6896cad44710db19c10f6206a863654bea8241f9` (`corpus/v2/dev_split.json`, expanding with 4–6 authentic real scans in `P1-2A`).
+- **Sealed Test v2 → v2.1**: `FROZEN_V2.sha256` (`48/48 OK`, `0` sealed evals); `P1-2B` (100% blind dedicated worker) is rebuilding non-circular `real_public` GT to re-seal as `FROZEN_V2.1.sha256` + Neon XHigh 30p+ independent audit. Global hard cap `<= 3` total runs enforced.
 
 ---
 
@@ -21,8 +24,8 @@ GATE-2: PENDING
 
 - **Spend Log:** `bench/spend.jsonl` (enforced via `bench/research/api_client.py` with `fcntl.flock`)
 - **Hard Caps:** **$25.00 USD** cumulative / **$8.00 USD** per UTC day
-- **Cumulative Spend:** `$1.3908 / $25.00` (`156` calls, `0` errors; remaining `$23.6092`)
-- **Today (UTC) Spend:** `$1.3908 / $8.00` (remaining `$6.6092`; Phase 1 approved cap `$6.50`)
+- **Cumulative Spend:** `$1.8485 / $25.00` (`184` calls, `0` errors; remaining `$23.1515`)
+- **Today (UTC) Spend:** `$1.8485 / $8.00` (remaining `$6.1515`; Phase 1 approved cap `$6.50`)
 - **Available Runtime Vision Ladder:** `muse-ember-1.1`, `muse-spark-1.3`, `muse-wonder-1.0`, `muse-wonder-full-1.0`, plus `d1.3-ultra` (prefix configured exclusively via `UNSPINE_VISION_MODEL` env)
 - **Strict Policy:** Helium / Neon XHigh are used strictly as researchers, visual auditors, GT labelers, and dev-only oracle upper-bound / judge — **never** as per-page runtime inference backends.
 
@@ -56,7 +59,10 @@ GATE-2: PENDING
 | `T1-C7` | T1-ORACLE | Higher resolution `220 DPI` improves dense KO/table pages (`n=6`) | `dpi=220` (`ember` & `spark`) | `ember`: `-1.25 [-3.51, -0.05]` (**SIG_LOWER**); `spark`: `64.01` (2 length exhaustions) | `$0.0600` | **REJECT (keep 150 DPI)** |
 | `T1-C8` | T1-ORACLE | Causal test: `max_tokens=16384` solves giant table truncation (`odb_zh_hant_0da5ee88_p1`) | `max_tokens=6144 -> 16384` | `ember_16k`: `fin=stop`, `TblGrid 0.8939`, `CT 0.9889` (`$0.0054`); `spark_16k`: **`TblGrid 0.9743`**, **`CT 0.9945`** (`$0.0111`) | `$0.0165` | **ADOPT (compact schema + 16k cap)** |
 | `T1-16K-R` | T1-16K-RETEST | De-confounded re-test of `medium` effort & `220 DPI` at `max_tokens=16384` (`n=8`, `0/32` truncations) | `16384` cap, `low` vs `medium`, `150` vs `220` DPI | `R1` (`ember low 150`) `90.70` vs `R2` (`med`) `70.50` (`TIED`, `JSON 75%`) vs `R3` (`220`) `70.55` (`TIED`); on valid `dpi6` `5/6` pages tied (`97.42/97.43/97.44`); caught real JSON bug = **spurious extra `}`** (`5/5`) | `$0.1494` | **CONFIRMED REJECT global `medium`/`220 DPI`; fix extra-`}` repair in E1** |
-| `P1-0` | Prod Patch (`advice-18`) | Suppress full-page scan/image `Figure` slot + clean `invalid_file` error (`bbcd797`) | `planner.rs`, `pipeline.rs`, `handlers.rs` | `182/182` tests, `0` clippy warns; live 100-DPI KO PNG: `0` reviews, `slot_ledger_ok=true`, EPUBCheck `0/0`, `fake.png` → `400 invalid_file` | `$0.0012` | **PUSHED (`bbcd797`) — 배포 요청** |
+| `P1-0` | Prod Patch (`advice-18`) | Suppress full-page scan/image `Figure` slot + clean `invalid_file` error (`bbcd797` / deployed `d4affe8`) | `planner.rs`, `pipeline.rs`, `handlers.rs` | `182/182` tests, `0` clippy warns; live prod smoke: 100-DPI KO PNG `0` reviews, EPUBCheck `0/0`, `fake.png` → `400 invalid_file` | `$0.0012` | **DEPLOYED (`d4affe8`)** |
+| `P1-1` | Privacy Patch (`advice-22` #1) | Zero-retention public-mode cache (`<job_dir>/cache`, startup+reaper purge) + bomb PNG `400 invalid_file` (`e695b71`) | `cache.rs`, `pipeline.rs`, `handlers.rs`, `server/mod.rs` | `191/191` tests, `0` clippy warns; verified `0` bytes of VLM/Decisions transcript left after TTL across `data_dir` & `cache_dir` | `$0.0000` | **PUSHED (`e695b71`) — 배포 요청** |
+| `P1-SCAN-REV` | `advice-21` Audit | Regression check (`eb8b160` vs `d4affe8`) + 14-item visual classification on `travel_scan` p1–3 | Read-only audit (`p1_scan_review_audit.md`) | `16 -> 14` reviews (`0` P1-0 regression, `-59.6%` Tier-1 cost); `2/14` (14.3%) true fix, **`7/14` (50.0%) pure false-alarm trigger**, `5/14` (35.7%) model-arbitrable | `$0.0162` | **PRUNE bad triggers before E5** |
+| `BASE-v2-LIVE` | Baseline (`d4affe8`) | Live AI baseline on `corpus/v2/dev` (24 books / 244p) + 10 Golden EPUBs (`ruler 31830e94`) | `p1_base_v2_live.md`, `golden_manifest.json` | **`synthetic_exact` (16b): `84.24`** (TOC `0.431`, Stitch `88.3%`, HF `1.7%`, NES `0.965`, Media `100%`); `real_public` *(pre-v2.1 GT, non-gating)*: `62.01` (`1` timeout on `phwr_workforce`); **`253.1` rev/100p** (`577/228p`); 10/10 Goldens EPUBCheck PASS | `$0.4415` | **Baseline locked** *(re-score `real_public` @ `$0` after `P1-2A`)* |
 
 ---
 
