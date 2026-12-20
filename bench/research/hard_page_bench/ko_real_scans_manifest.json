@@ -1,0 +1,495 @@
+{
+  "benchmark": "hard_page_bench_ko_real_scans",
+  "version": "1.0",
+  "exp_id": "P1-A4-KO-REAL-SCANS-DPI",
+  "purpose": "Authentic 0-char real-world Korean scan probe for Phase 1 re-test of ember vs spark vs wonder across 150/200/300 DPI (advice-23 A4).",
+  "policy": "corpus/v2/dev/ authentic real scans ONLY; zero corpus/v2/test/ files; zero cleanly-rasterized digital PDFs.",
+  "recommended_matrix": {
+    "models": [
+      "muse-ember-1.1",
+      "muse-spark-1.3",
+      "muse-wonder-1.0"
+    ],
+    "dpi_levels": [
+      150,
+      200,
+      300
+    ],
+    "effort": "low",
+    "max_tokens": 16384
+  },
+  "counts": {
+    "total_pages": 6,
+    "authentic_real_scan_books": 3,
+    "native_text_chars_all_pages": 0,
+    "by_gt_method": {
+      "visual_non_circular_v2.1": 4,
+      "wikisource_human_proofread_v2.1": 2
+    }
+  },
+  "pages": [
+    {
+      "page_id": "ko_real_pm_wp_p1",
+      "bucket": "ko_authentic_real_scan",
+      "lang": "ko",
+      "writing_dir": "horizontal-tb",
+      "source_rel": "v2/dev/v2d_real_ko_pm_whitepaper_scan.pdf",
+      "corpus_gt_rel": "v2/dev/v2d_real_ko_pm_whitepaper_scan.truth.json",
+      "page_num": 1,
+      "split_origin": "dev_A",
+      "mode": "scan",
+      "source_kind": "authentic_real_scan",
+      "native_text_len": 0,
+      "dpi_ladder": [
+        150,
+        200,
+        300
+      ],
+      "tags": [
+        "ko",
+        "authentic_real_scan",
+        "gov_whitepaper",
+        "boxed_summary",
+        "running_hf",
+        "scanner_noise"
+      ],
+      "oracle_source": "visual_non_circular_v2.1",
+      "audit_notes": "2007 National Assembly Library flatbed scan (0 native chars): chapter H1, boxed 3-paragraph summary, numbered H2, 2 body paragraphs, dotted running header & shaded footer.",
+      "corpus_blocks": [
+        {
+          "kind": "heading",
+          "text": "제 1장 개요"
+        },
+        {
+          "kind": "paragraph",
+          "text": "'04.2월 일제강제동원 피해자들이 제기한 소송에서 한일수교회담 문서를 공개하라는 판결을 계기로 일제강제동원 피해문제가 사회문제로 부각되었다. 위 재판의 판결에 따라 이듬해인 05.1월 정부는 '대한민국과 일본국 간의 재산 및 청구권에 관한 문제의 해결과 경제협력에 관한 협정' 관련 문서 5권을 1차로 공개하였고, 같은 해 8월에 156권을 전부 공개하였다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "또한 정부는 '한일수교회담 문서공개 등 대책기획단'의 설치 및 운영에 관한 규정(대통령 훈령 제138호)을 제정, 공포하여 '05.1.14일 한일수교회담문서공개등대책기획단을 설립한 후, 자문기구 성격인 민·관공동위원회를 구성하였다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "이후 한일대책기획단은 차관회의 등 수차례 회의와 피해자 단체의 의견수렴 등과 같은 2년여에 걸친 활동의 결과를 바탕으로 일제강점하 국외 강제동원 희생자들의 아픔을 치유하기 위한 인도적 차원의 정부지원 지원 대책을 마련하였다."
+        },
+        {
+          "kind": "heading",
+          "text": "1. 한일 수교회담 문서공개 경위"
+        },
+        {
+          "kind": "paragraph",
+          "text": "한일수교회담 외교문서 공개는 '91년부터 일본정부를 상대로 제기한 피해보상소송에서 일본 법원이 한일협정을 이유로 보상청구권을 인정하지 않는 판결을 연거푸 내리자 '02.9월 일제강제동원 희생자 유족단체가 정부를 상대로 한일협정의 구체적 내용 확인을 요구하면서 시작되었다. 이들은 일제 피해에 대한 보상권인 개인 청구권이 묵살되는 이유를 파악하기 위해 외교통상부에 한일수교회담 외교문서 공개를 요구했으나 외교통상부는 “북·일수교교섭을 진행 중인 일본이 한일협정 문서 공개를 꺼린다.\"는 이유를 들어 정보공개를 거부하였다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "일제강제동원 희생자 유족단체는 일제강점 피해자 99명 명의로 '02.10월 한일수교회담 외교문서 공개 거부가 부당하다며 정보공개 거부처분 취소청구소송을 서울행정법원에 냈으며, 서울행정법원은 '04.2.13일 「청구권협정」 관련 문서 57권 중 5권을 공개하라는 원고 일부 승소 판결을 내렸다."
+        }
+      ],
+      "corpus_tables": [],
+      "oracle_blocks": [
+        {
+          "kind": "heading",
+          "text": "제 1장 개요"
+        },
+        {
+          "kind": "paragraph",
+          "text": "'04.2월 일제강제동원 피해자들이 제기한 소송에서 한일수교회담 문서를 공개하라는 판결을 계기로 일제강제동원 피해문제가 사회문제로 부각되었다. 위 재판의 판결에 따라 이듬해인 05.1월 정부는 '대한민국과 일본국 간의 재산 및 청구권에 관한 문제의 해결과 경제협력에 관한 협정' 관련 문서 5권을 1차로 공개하였고, 같은 해 8월에 156권을 전부 공개하였다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "또한 정부는 '한일수교회담 문서공개 등 대책기획단'의 설치 및 운영에 관한 규정(대통령 훈령 제138호)을 제정, 공포하여 '05.1.14일 한일수교회담문서공개등대책기획단을 설립한 후, 자문기구 성격인 민·관공동위원회를 구성하였다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "이후 한일대책기획단은 차관회의 등 수차례 회의와 피해자 단체의 의견수렴 등과 같은 2년여에 걸친 활동의 결과를 바탕으로 일제강점하 국외 강제동원 희생자들의 아픔을 치유하기 위한 인도적 차원의 정부지원 지원 대책을 마련하였다."
+        },
+        {
+          "kind": "heading",
+          "text": "1. 한일 수교회담 문서공개 경위"
+        },
+        {
+          "kind": "paragraph",
+          "text": "한일수교회담 외교문서 공개는 '91년부터 일본정부를 상대로 제기한 피해보상소송에서 일본 법원이 한일협정을 이유로 보상청구권을 인정하지 않는 판결을 연거푸 내리자 '02.9월 일제강제동원 희생자 유족단체가 정부를 상대로 한일협정의 구체적 내용 확인을 요구하면서 시작되었다. 이들은 일제 피해에 대한 보상권인 개인 청구권이 묵살되는 이유를 파악하기 위해 외교통상부에 한일수교회담 외교문서 공개를 요구했으나 외교통상부는 “북·일수교교섭을 진행 중인 일본이 한일협정 문서 공개를 꺼린다.\"는 이유를 들어 정보공개를 거부하였다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "일제강제동원 희생자 유족단체는 일제강점 피해자 99명 명의로 '02.10월 한일수교회담 외교문서 공개 거부가 부당하다며 정보공개 거부처분 취소청구소송을 서울행정법원에 냈으며, 서울행정법원은 '04.2.13일 「청구권협정」 관련 문서 57권 중 5권을 공개하라는 원고 일부 승소 판결을 내렸다."
+        }
+      ],
+      "oracle_tables": []
+    },
+    {
+      "page_id": "ko_real_pm_wp_p4",
+      "bucket": "ko_authentic_real_scan",
+      "lang": "ko",
+      "writing_dir": "horizontal-tb",
+      "source_rel": "v2/dev/v2d_real_ko_pm_whitepaper_scan.pdf",
+      "corpus_gt_rel": "v2/dev/v2d_real_ko_pm_whitepaper_scan.truth.json",
+      "page_num": 4,
+      "split_origin": "dev_A",
+      "mode": "scan",
+      "source_kind": "authentic_real_scan",
+      "native_text_len": 0,
+      "dpi_ladder": [
+        150,
+        200,
+        300
+      ],
+      "tags": [
+        "ko",
+        "authentic_real_scan",
+        "gov_whitepaper",
+        "dense_prose",
+        "numeric_dates",
+        "running_hf"
+      ],
+      "oracle_source": "visual_non_circular_v2.1",
+      "audit_notes": "2007 flatbed scan (0 native chars): numbered H2 + 6 dense prose paragraphs with dates, statute numbers, corner quotes, and speckles.",
+      "corpus_blocks": [
+        {
+          "kind": "heading",
+          "text": "2. 한일수교회담문서공개등대책기획단 설립"
+        },
+        {
+          "kind": "paragraph",
+          "text": "대한민국과 일본국간의 수교회담에 관한 문서공개 시 피해자들의 민원 제기, 보상 요구와 언론보도 등에 의한 집중적인 부각이 예상되었다. 이에 대한 민원대응 및 종합적인 정부대책을 마련하기 위하여 대한민국과 일본국간 수교회담 문서공개 등에 관한 기관의 설치가 필요하였다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "따라서 '04.9월 이후 재경부·행자부 등 관계부처 차관으로 「문서공개 T/F」 (주재 : 청와대 시민사회수석)를 구성하고, 7차 회의를 개최하여 정부의 대응방안을 논의하였다. 동 T/F의 논의결과를 종합하여 '04.11.26일 국무총리 소속으로 「문서공개 대책 기획단」을 설치하는 후속대책을 대통령께 보고하였다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "이에 정부는 \"한일수교회담 문서공개 등 대책기획단의 설치 및 운영에 관한 규정 (대통령훈령 제138호)\"에 대하여 '05.1.7일 대통령 결재를 받아 이에 따라 문서공개와 관련된 민원 대응방안을 마련하는 등 정부의 종합적인 대책을 수립하기 위하여 「대책기획단」을 설치·운영키로 하였다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "'한일수교회담문서공개등대책기획단'은 국무조정실, 행정자치부, 재정경제부, 보건복지부, 국가보훈처, 기획예산처, 외교통상부 등 7개 관련부처에서 파견된 총 8명(2~3) 급 1명, 4급 2명, 5급 5명)으로 구성하고, 대책기획단장은 국무조정실 기획차장과 외교부 차관이 공동단장을 맡아 운영하고, 서울시 종로구 수송동 소재 이마빌딩에 사무실을 확보하였다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "아울러 외교통상부 내에도 아태국장을 단장으로 하는 「한일수교회담 문서공개 등 전담심사반」을 별도로 구성하여 문서공개와 관련된 법률적·외교적 제반문제를 검토하였으며, 향후 문서공개와 관련하여 「대책기획단」과 「문서공개 심사단」이 유기적으로 협조를 하였다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "한일수교회담문서공개등대책기획단은 종합대책 수립의 기본방향을 정하고 후속대책을 수립, 관련 지원법안 마련함으로서 '06.9.25일 국회에 지원법안을 제출하였으며, 설립목적이 완료되어 '07.11.1일자로 훈령 폐지로 한일수교회담문서공개등대책기획단이 종료하게 되었다."
+        }
+      ],
+      "corpus_tables": [],
+      "oracle_blocks": [
+        {
+          "kind": "heading",
+          "text": "2. 한일수교회담문서공개등대책기획단 설립"
+        },
+        {
+          "kind": "paragraph",
+          "text": "대한민국과 일본국간의 수교회담에 관한 문서공개 시 피해자들의 민원 제기, 보상 요구와 언론보도 등에 의한 집중적인 부각이 예상되었다. 이에 대한 민원대응 및 종합적인 정부대책을 마련하기 위하여 대한민국과 일본국간 수교회담 문서공개 등에 관한 기관의 설치가 필요하였다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "따라서 '04.9월 이후 재경부·행자부 등 관계부처 차관으로 「문서공개 T/F」 (주재 : 청와대 시민사회수석)를 구성하고, 7차 회의를 개최하여 정부의 대응방안을 논의하였다. 동 T/F의 논의결과를 종합하여 '04.11.26일 국무총리 소속으로 「문서공개 대책 기획단」을 설치하는 후속대책을 대통령께 보고하였다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "이에 정부는 \"한일수교회담 문서공개 등 대책기획단의 설치 및 운영에 관한 규정 (대통령훈령 제138호)\"에 대하여 '05.1.7일 대통령 결재를 받아 이에 따라 문서공개와 관련된 민원 대응방안을 마련하는 등 정부의 종합적인 대책을 수립하기 위하여 「대책기획단」을 설치·운영키로 하였다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "'한일수교회담문서공개등대책기획단'은 국무조정실, 행정자치부, 재정경제부, 보건복지부, 국가보훈처, 기획예산처, 외교통상부 등 7개 관련부처에서 파견된 총 8명(2~3) 급 1명, 4급 2명, 5급 5명)으로 구성하고, 대책기획단장은 국무조정실 기획차장과 외교부 차관이 공동단장을 맡아 운영하고, 서울시 종로구 수송동 소재 이마빌딩에 사무실을 확보하였다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "아울러 외교통상부 내에도 아태국장을 단장으로 하는 「한일수교회담 문서공개 등 전담심사반」을 별도로 구성하여 문서공개와 관련된 법률적·외교적 제반문제를 검토하였으며, 향후 문서공개와 관련하여 「대책기획단」과 「문서공개 심사단」이 유기적으로 협조를 하였다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "한일수교회담문서공개등대책기획단은 종합대책 수립의 기본방향을 정하고 후속대책을 수립, 관련 지원법안 마련함으로서 '06.9.25일 국회에 지원법안을 제출하였으며, 설립목적이 완료되어 '07.11.1일자로 훈령 폐지로 한일수교회담문서공개등대책기획단이 종료하게 되었다."
+        }
+      ],
+      "oracle_tables": []
+    },
+    {
+      "page_id": "ko_real_althusius_p1",
+      "bucket": "ko_authentic_real_scan",
+      "lang": "ko",
+      "writing_dir": "horizontal-tb",
+      "source_rel": "v2/dev/v2d_real_ko_althusius_scan.pdf",
+      "corpus_gt_rel": "v2/dev/v2d_real_ko_althusius_scan.truth.json",
+      "page_num": 1,
+      "split_origin": "dev_B",
+      "mode": "scan",
+      "source_kind": "authentic_real_scan",
+      "native_text_len": 0,
+      "dpi_ladder": [
+        150,
+        200,
+        300
+      ],
+      "tags": [
+        "ko",
+        "authentic_real_scan",
+        "vintage_typeset",
+        "hanja_mixed",
+        "german_citations",
+        "heavy_footnotes",
+        "library_stamp",
+        "skew"
+      ],
+      "oracle_source": "visual_non_circular_v2.1",
+      "audit_notes": "SNU Library Canon scan (0 native chars): skewed vintage typeset Korean+Hanja+German prose, 3 long footnotes, bottom SNU library ink stamp.",
+      "corpus_blocks": [
+        {
+          "kind": "heading",
+          "text": "I. 문제의 제기"
+        },
+        {
+          "kind": "paragraph",
+          "text": "19세기말 독일의 저명한 단체법 (Genossenschaftsrecht) 연구가인 Otto von Gierke (1841~1921)는 그의 저서 『요하네스 알투지우스와 자연법상의 국가이론의 발전: 法體系史에 대한 공훈』 (Johannes Althusius und die Entwicklung der naturrechtlichen Staatstheorien: Zugleich ein Beitrag zur Geschichte der Rechtssystematik) (Breslau 1880, 1929 & Aalen 1958)에서 지난 5 세기간에 독일의 지성이 서구 정신과학사(Geisteswissenschaftsgeschichte) 에 기여한 바가 소홀히 취급되어 왔음을 지적하면서 알투지우스를 위요한 독일 정치사상가 및 법사상가들의 역할을 강조하였다.(1) 그래서 알투지우스는 기에르케에 의해서 서구 정치사상사 上에 재차 소개되기 전까지 무려 2세기 半 동안이나 망각의 세계에 묻혀 있었다. (2)"
+        },
+        {
+          "kind": "paragraph",
+          "text": "그런데 기에르케는 상술한 저서에서 알투지우스를 서구 근대 최초의 자연법 사상과 사회계약론에 토대를 둔 國家學(Staatswissenschaft)의 수립자요, 또한 J.J. Rousseau의 선구자로서 서구 근대 최초의 국민주권론자이며 민주주의자라고 격찬하였는데(3) 이러한 기에르케의 알투지우스 국가론에 대한 분석"
+        }
+      ],
+      "corpus_tables": [],
+      "oracle_blocks": [
+        {
+          "kind": "heading",
+          "text": "I. 문제의 제기"
+        },
+        {
+          "kind": "paragraph",
+          "text": "19세기말 독일의 저명한 단체법 (Genossenschaftsrecht) 연구가인 Otto von Gierke (1841~1921)는 그의 저서 『요하네스 알투지우스와 자연법상의 국가이론의 발전: 法體系史에 대한 공훈』 (Johannes Althusius und die Entwicklung der naturrechtlichen Staatstheorien: Zugleich ein Beitrag zur Geschichte der Rechtssystematik) (Breslau 1880, 1929 & Aalen 1958)에서 지난 5 세기간에 독일의 지성이 서구 정신과학사(Geisteswissenschaftsgeschichte) 에 기여한 바가 소홀히 취급되어 왔음을 지적하면서 알투지우스를 위요한 독일 정치사상가 및 법사상가들의 역할을 강조하였다.(1) 그래서 알투지우스는 기에르케에 의해서 서구 정치사상사 上에 재차 소개되기 전까지 무려 2세기 半 동안이나 망각의 세계에 묻혀 있었다. (2)"
+        },
+        {
+          "kind": "paragraph",
+          "text": "그런데 기에르케는 상술한 저서에서 알투지우스를 서구 근대 최초의 자연법 사상과 사회계약론에 토대를 둔 國家學(Staatswissenschaft)의 수립자요, 또한 J.J. Rousseau의 선구자로서 서구 근대 최초의 국민주권론자이며 민주주의자라고 격찬하였는데(3) 이러한 기에르케의 알투지우스 국가론에 대한 분석"
+        }
+      ],
+      "oracle_tables": []
+    },
+    {
+      "page_id": "ko_real_althusius_p10",
+      "bucket": "ko_authentic_real_scan",
+      "lang": "ko",
+      "writing_dir": "horizontal-tb",
+      "source_rel": "v2/dev/v2d_real_ko_althusius_scan.pdf",
+      "corpus_gt_rel": "v2/dev/v2d_real_ko_althusius_scan.truth.json",
+      "page_num": 10,
+      "split_origin": "dev_B",
+      "mode": "scan",
+      "source_kind": "authentic_real_scan",
+      "native_text_len": 0,
+      "dpi_ladder": [
+        150,
+        200,
+        300
+      ],
+      "tags": [
+        "ko",
+        "authentic_real_scan",
+        "faded_heading",
+        "hanja_mixed",
+        "latin_french_quotes",
+        "heavy_footnotes",
+        "library_stamp"
+      ],
+      "oracle_source": "visual_non_circular_v2.1",
+      "audit_notes": "SNU Library Canon scan (0 native chars): heavily faded Ch. II heading, Korean+Hanja+German+French+Latin quotes, 7 bottom footnotes, SNU library stamp — prime 150 vs 200 vs 300 DPI stress page.",
+      "corpus_blocks": [
+        {
+          "kind": "heading",
+          "text": "II. 근대 국가론과 법이론의 배경"
+        },
+        {
+          "kind": "heading",
+          "text": "1. 서구 근대의 '國家性'(Staatlichkeit) 형성의 이론적 토대"
+        },
+        {
+          "kind": "paragraph",
+          "text": "알투지우스가 생존하였던 16세기중엽~17세기초의 유럽은 휴머니즘사상(45)과  唯名論(Nominalismus)(46) 및 세속화(Säkularisierung)(47)의 조류로 인하여 보편적인 교황권력(Papstum)과 성직자 정치(Hierokratie) 및 제국이념(Reichsidee)이 쇠퇴하고(48) 종래의 문화양식이 변화(49)되는 가운데 集權化된 세속국가 내지 세속적인 ‘國家性’(Staatlichkeit)(50) — ‘국가의 상태나 지위’라는 의미를 지닌 國家性의 본질을 장 보당은 그의 『국가론』(1576)에서 ‘국가의 절대적이고 영속적인 힘’(la puissance absolue & perpetuelle d'une Republique), 또는 ‘시민과 臣民속에서 법의 구속을 벗어나 있는 최고의 권한’(summa in cives ac subditos legibusque soluta potestas), 즉 ‘主權’(souveraineté, 또는 Majestas)(51)이라는 말로 표현했지만 — 이 형성되는 시기였다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "다시 말해서 이 시기는 敎權과 이와 결탁한 帝權이 군립하였던 종교적 내지 황제지배적 질서 대신에 세속 군주권을 중심으로 한 국가권력(일명 主權)과 神法으로 부터 일탈한 세속화된 자연법(Profanes Naturrecht)과 실정법이 지배하는 이른 바 세속국가"
+        }
+      ],
+      "corpus_tables": [],
+      "oracle_blocks": [
+        {
+          "kind": "heading",
+          "text": "II. 근대 국가론과 법이론의 배경"
+        },
+        {
+          "kind": "heading",
+          "text": "1. 서구 근대의 '國家性'(Staatlichkeit) 형성의 이론적 토대"
+        },
+        {
+          "kind": "paragraph",
+          "text": "알투지우스가 생존하였던 16세기중엽~17세기초의 유럽은 휴머니즘사상(45)과  唯名論(Nominalismus)(46) 및 세속화(Säkularisierung)(47)의 조류로 인하여 보편적인 교황권력(Papstum)과 성직자 정치(Hierokratie) 및 제국이념(Reichsidee)이 쇠퇴하고(48) 종래의 문화양식이 변화(49)되는 가운데 集權化된 세속국가 내지 세속적인 ‘國家性’(Staatlichkeit)(50) — ‘국가의 상태나 지위’라는 의미를 지닌 國家性의 본질을 장 보당은 그의 『국가론』(1576)에서 ‘국가의 절대적이고 영속적인 힘’(la puissance absolue & perpetuelle d'une Republique), 또는 ‘시민과 臣民속에서 법의 구속을 벗어나 있는 최고의 권한’(summa in cives ac subditos legibusque soluta potestas), 즉 ‘主權’(souveraineté, 또는 Majestas)(51)이라는 말로 표현했지만 — 이 형성되는 시기였다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "다시 말해서 이 시기는 敎權과 이와 결탁한 帝權이 군립하였던 종교적 내지 황제지배적 질서 대신에 세속 군주권을 중심으로 한 국가권력(일명 主權)과 神法으로 부터 일탈한 세속화된 자연법(Profanes Naturrecht)과 실정법이 지배하는 이른 바 세속국가"
+        }
+      ],
+      "oracle_tables": []
+    },
+    {
+      "page_id": "ko_real_butterfly_ws_p1",
+      "bucket": "ko_authentic_real_scan",
+      "lang": "ko",
+      "writing_dir": "horizontal-tb",
+      "source_rel": "v2/dev/v2d_real_ko_butterfly_ws_scan.pdf",
+      "corpus_gt_rel": "v2/dev/v2d_real_ko_butterfly_ws_scan.truth.json",
+      "page_num": 1,
+      "split_origin": "dev_A",
+      "mode": "scan",
+      "source_kind": "authentic_real_scan",
+      "native_text_len": 0,
+      "dpi_ladder": [
+        150,
+        200,
+        300
+      ],
+      "tags": [
+        "ko",
+        "authentic_real_scan",
+        "wikisource_q3",
+        "1947_degraded_ink",
+        "hanja_mixed",
+        "latin_binomials"
+      ],
+      "oracle_source": "wikisource_human_proofread_v2.1",
+      "audit_notes": "1947 Seok Joo-myung monograph scan (0 native chars): degraded faded ink & speckles, Korean+Hanja+Latin scientific names; human-proofread Korean Wikisource q>=3 GT visually audited.",
+      "corpus_blocks": [
+        {
+          "kind": "heading",
+          "text": "朝鮮나비이름의由來記"
+        },
+        {
+          "kind": "paragraph",
+          "text": "朝鮮나비의 朝鮮이름은 主로 筆者가 制定하야 1947年1月5日에 朝鮮生物學會를 通過시킨것인데 學術的이고 자세한것은 國立科學博物館 動物學部硏究報告 第2卷第1號에 밀고 여기는 새로 制定된 朝鮮이름들을 가나다의順으로 排列하야 通用的으로 記錄해보기로 하겠는데 便宜를爲하야 學名(拉典名)은 附하였다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "가락지장사 (Aphantopus hyperantus) —— 英名 Ringlet에서 由來한것으로 前後兩翅 裏面外側에 排列된 環紋列은 이 나비의 朝鮮名과 잘 어울린다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "까마귀부전 (Strymon) —— 日本名에서 由來된것으로 이屬의 生態와 形態로보아 적당한 이름이다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "각씨멧노랑나비 (Gonepteryx m e haguru aspasia) —— 멧노랑나비와 비슷하야 同屬에屬하는 唯一의種이다. 이種類는 翅脈도 細弱하고 色彩도 薄弱하니 각씨멧노랑나비라고 하여서 적당할듯하다."
+        }
+      ],
+      "corpus_tables": [],
+      "oracle_blocks": [
+        {
+          "kind": "heading",
+          "text": "朝鮮나비이름의由來記"
+        },
+        {
+          "kind": "paragraph",
+          "text": "朝鮮나비의 朝鮮이름은 主로 筆者가 制定하야 1947年1月5日에 朝鮮生物學會를 通過시킨것인데 學術的이고 자세한것은 國立科學博物館 動物學部硏究報告 第2卷第1號에 밀고 여기는 새로 制定된 朝鮮이름들을 가나다의順으로 排列하야 通用的으로 記錄해보기로 하겠는데 便宜를爲하야 學名(拉典名)은 附하였다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "가락지장사 (Aphantopus hyperantus) —— 英名 Ringlet에서 由來한것으로 前後兩翅 裏面外側에 排列된 環紋列은 이 나비의 朝鮮名과 잘 어울린다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "까마귀부전 (Strymon) —— 日本名에서 由來된것으로 이屬의 生態와 形態로보아 적당한 이름이다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "각씨멧노랑나비 (Gonepteryx m e haguru aspasia) —— 멧노랑나비와 비슷하야 同屬에屬하는 唯一의種이다. 이種類는 翅脈도 細弱하고 色彩도 薄弱하니 각씨멧노랑나비라고 하여서 적당할듯하다."
+        }
+      ],
+      "oracle_tables": []
+    },
+    {
+      "page_id": "ko_real_butterfly_ws_p5",
+      "bucket": "ko_authentic_real_scan",
+      "lang": "ko",
+      "writing_dir": "horizontal-tb",
+      "source_rel": "v2/dev/v2d_real_ko_butterfly_ws_scan.pdf",
+      "corpus_gt_rel": "v2/dev/v2d_real_ko_butterfly_ws_scan.truth.json",
+      "page_num": 5,
+      "split_origin": "dev_A",
+      "mode": "scan",
+      "source_kind": "authentic_real_scan",
+      "native_text_len": 0,
+      "dpi_ladder": [
+        150,
+        200,
+        300
+      ],
+      "tags": [
+        "ko",
+        "authentic_real_scan",
+        "wikisource_q3",
+        "1947_degraded_ink",
+        "hanja_mixed",
+        "latin_binomials"
+      ],
+      "oracle_source": "wikisource_human_proofread_v2.1",
+      "audit_notes": "1947 Seok Joo-myung monograph scan (0 native chars): 6 degraded ink entries mixing Korean, dense traditional Hanja, and Latin taxonomy; ideal 150 vs 200 vs 300 DPI readability probe.",
+      "corpus_blocks": [
+        {
+          "kind": "paragraph",
+          "text": "第一 작은種類이니 꼬마를 붙인것이다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "공작나비 (Nymphalis io) —— 學名에서보다 英名이나 日本名에있는 孔雀을따는것이 이種類를 잘 表現한 이름이라고 할수가있겠다. 이 나비의 圓紋은 누구에게나 孔雀을 聯想시키기때문이다. 그러니 이와 비슷한 무늬를가진 Precis almana asterie는 其産地로보아 남방공작나비라고 부르게하였다. 學名의 asterie의 星의 뜻은 잘 않 맞는 表現이다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "꽃팔랑나비 (Hesperia florinda) —— 學名과 一致한 이름이요 高山에올라 高山植物의꽃이 많이 핀곳에서 잡을수가있으니 꽃에 因緣많은 나비이다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "관모산지옥나비 (Erebia rossii ero) —— 日本名에서 由來한것인데 冠帽山에서 처음으로 趙福成氏가 採集하였고 其後도 잡혔대야 其附近서 몇마리 잡혔을 뿐이다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "구름표범나비 (Argynnis anad i omene) —— 日本名에서 由來된 이름으로 後翅裏面 雲狀色彩에 아주 적합한 이름이다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "굴뚝나비 —— Eumenis dryas의 種名인 동시에 屬名이다. 뱀눈나비科에서는 朝鮮에서 가장 豊産하는種類로 夏節만되면 배추흰나비에 못지않게 많은것이다. 日"
+        }
+      ],
+      "corpus_tables": [],
+      "oracle_blocks": [
+        {
+          "kind": "paragraph",
+          "text": "第一 작은種類이니 꼬마를 붙인것이다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "공작나비 (Nymphalis io) —— 學名에서보다 英名이나 日本名에있는 孔雀을따는것이 이種類를 잘 表現한 이름이라고 할수가있겠다. 이 나비의 圓紋은 누구에게나 孔雀을 聯想시키기때문이다. 그러니 이와 비슷한 무늬를가진 Precis almana asterie는 其産地로보아 남방공작나비라고 부르게하였다. 學名의 asterie의 星의 뜻은 잘 않 맞는 表現이다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "꽃팔랑나비 (Hesperia florinda) —— 學名과 一致한 이름이요 高山에올라 高山植物의꽃이 많이 핀곳에서 잡을수가있으니 꽃에 因緣많은 나비이다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "관모산지옥나비 (Erebia rossii ero) —— 日本名에서 由來한것인데 冠帽山에서 처음으로 趙福成氏가 採集하였고 其後도 잡혔대야 其附近서 몇마리 잡혔을 뿐이다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "구름표범나비 (Argynnis anad i omene) —— 日本名에서 由來된 이름으로 後翅裏面 雲狀色彩에 아주 적합한 이름이다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "굴뚝나비 —— Eumenis dryas의 種名인 동시에 屬名이다. 뱀눈나비科에서는 朝鮮에서 가장 豊産하는種類로 夏節만되면 배추흰나비에 못지않게 많은것이다. 日"
+        }
+      ],
+      "oracle_tables": []
+    }
+  ]
+}
