@@ -24,6 +24,11 @@ use crate::vlm::schema::{
 pub const BOOK_EDITOR_MAX_TOKENS: u32 = 8192;
 pub const BOOK_EDITOR_REASONING_EFFORT: &str = "low";
 pub const SKELETON_TOKEN_CAP: usize = 28_000;
+/// Books whose full-book structural skeleton exceeds this token threshold automatically
+/// partition into overlapping page windows so every LLM call stays strictly `< 26K` tokens.
+pub const CHUNKED_SKELETON_TOKEN_THRESHOLD: usize = 26_000;
+pub const BOOK_EDITOR_WINDOW_PAGES: usize = 120;
+pub const BOOK_EDITOR_WINDOW_OVERLAP: usize = 8;
 pub const MIN_BODY_INVARIANCE: f64 = 0.995;
 pub const MAX_HF_CHARS: usize = 120;
 pub const EDGE_BAND_FRAC: f32 = 0.12;
@@ -1171,7 +1176,494 @@ pub fn apply_book_edit_plan(
     }
 }
 
-/// Execute the full opt-in Book Editor pass: skeleton -> SHA-256 disk cache -> single LLM call ->
+/// A single overlapping page window produced when a large book (`> 26K` skeleton tokens)
+/// is partitioned for chunked `BookEditor` execution.
+#[derive(Debug, Clone)]
+pub struct SkeletonWindow {
+    /// Inclusive start index into `drafts`.
+    pub start_idx: usize,
+    /// Exclusive end index into `drafts`.
+    pub end_idx: usize,
+    /// Inclusive authoritative ownership start index for overlap deduplication.
+    pub own_start_idx: usize,
+    /// Exclusive authoritative ownership end index for overlap deduplication.
+    pub own_end_idx: usize,
+    /// Compact window skeleton strictly below `CHUNKED_SKELETON_TOKEN_THRESHOLD`.
+    pub built: BuiltSkeleton,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_skeleton_slice(
+    title: &str,
+    lang: LangTag,
+    pdf_outline: &[PdfOutlineItem],
+    slice_drafts: &[PageDraft],
+    total_book_pages: u32,
+    block_geoms: &HashMap<String, BlockGeom>,
+    hf_counts: &HashMap<String, HashSet<u32>>,
+    token_cap: usize,
+) -> BuiltSkeleton {
+    let mut next_alias = 1usize;
+    let mut alias_to_real = HashMap::new();
+    let mut real_to_alias = HashMap::new();
+    for draft in slice_drafts {
+        for blk in &draft.blocks {
+            if is_structural_break(blk) {
+                continue;
+            }
+            let real = blk.id().to_string();
+            if let std::collections::hash_map::Entry::Vacant(e) = real_to_alias.entry(real) {
+                let alias = format!("b{next_alias}");
+                next_alias += 1;
+                alias_to_real.insert(alias.clone(), e.key().clone());
+                e.insert(alias);
+            }
+        }
+    }
+
+    let min_page = slice_drafts.first().map(|d| d.page_num).unwrap_or(1);
+    let max_page = slice_drafts.last().map(|d| d.page_num).unwrap_or(min_page);
+    let slice_outline: Vec<PdfOutlineItem> = pdf_outline
+        .iter()
+        .filter(|o| o.page_num >= min_page && o.page_num <= max_page)
+        .cloned()
+        .collect();
+
+    let tiers: &[(usize, usize, usize, usize, usize)] = &[
+        (140, 120, 100, 100, 128),
+        (80, 96, 80, 64, 96),
+        (48, 64, 64, 48, 64),
+        (32, 48, 48, 32, 48),
+        (24, 36, 36, 24, 32),
+    ];
+
+    let mut chosen: Option<(BookSkeleton, String, usize)> = None;
+    for &(seam_cap, heading_cap, tbl_cap, edge_cap, outline_cap) in tiers {
+        let mut skeleton = assemble_skeleton_with_caps(
+            title,
+            lang,
+            &slice_outline,
+            slice_drafts,
+            &real_to_alias,
+            block_geoms,
+            hf_counts,
+            seam_cap,
+            heading_cap,
+            tbl_cap,
+            edge_cap,
+            outline_cap,
+        );
+        skeleton.meta.total_pages = total_book_pages;
+        let json = serde_json::to_string(&skeleton).unwrap_or_else(|_| "{}".into());
+        let est = estimate_tokens(&json);
+        chosen = Some((skeleton, json, est));
+        if est <= token_cap {
+            break;
+        }
+    }
+
+    let (skeleton, json, estimated_tokens) = chosen.expect("tiers non-empty");
+    BuiltSkeleton {
+        skeleton,
+        json,
+        estimated_tokens,
+        alias_to_real,
+        block_geoms: block_geoms.clone(),
+    }
+}
+
+/// Partition a large book (`> 26K` estimated skeleton tokens) into overlapping page windows
+/// (`120p` default with `8p` overlap, adaptively shrunk on ultra-dense windows) so EVERY window
+/// stays strictly below `CHUNKED_SKELETON_TOKEN_THRESHOLD` (`26,000` tokens) while preserving
+/// book-wide running header/footer frequency counts.
+pub fn partition_book_skeleton_windows(
+    title: &str,
+    lang: LangTag,
+    pdf_outline: &[PdfOutlineItem],
+    drafts: &[PageDraft],
+    signals: &[PageSignals],
+) -> Vec<SkeletonWindow> {
+    if drafts.is_empty() {
+        return Vec::new();
+    }
+    let block_geoms = build_block_geom_index(drafts, signals);
+    let hf_counts = collect_hf_page_counts(drafts);
+    let total = drafts.len();
+    let total_u32 = total as u32;
+    let strict_cap = CHUNKED_SKELETON_TOKEN_THRESHOLD.saturating_sub(1);
+
+    let mut windows: Vec<SkeletonWindow> = Vec::new();
+    let mut start = 0usize;
+    while start < total {
+        let mut len = BOOK_EDITOR_WINDOW_PAGES.min(total - start);
+        let built = loop {
+            let candidate = build_skeleton_slice(
+                title,
+                lang,
+                pdf_outline,
+                &drafts[start..start + len],
+                total_u32,
+                &block_geoms,
+                &hf_counts,
+                strict_cap,
+            );
+            if candidate.estimated_tokens < CHUNKED_SKELETON_TOKEN_THRESHOLD || len <= 8 {
+                break candidate;
+            }
+            len = (len / 2).max(8);
+        };
+        let end = start + len;
+        windows.push(SkeletonWindow {
+            start_idx: start,
+            end_idx: end,
+            own_start_idx: start,
+            own_end_idx: end,
+            built,
+        });
+        if end >= total {
+            break;
+        }
+        let overlap = BOOK_EDITOR_WINDOW_OVERLAP.min(len.saturating_sub(1));
+        start = end.saturating_sub(overlap);
+    }
+
+    // Assign disjoint authoritative ownership ranges by splitting each overlap at its midpoint.
+    for i in 1..windows.len() {
+        let prev_end = windows[i - 1].end_idx;
+        let cur_start = windows[i].start_idx;
+        let split = cur_start + prev_end.saturating_sub(cur_start) / 2;
+        windows[i - 1].own_end_idx = split;
+        windows[i].own_start_idx = split;
+    }
+    if let Some(first) = windows.first_mut() {
+        first.own_start_idx = 0;
+    }
+    if let Some(last) = windows.last_mut() {
+        last.own_end_idx = total;
+    }
+    windows
+}
+
+fn resolve_plan_aliases(
+    plan: &BookEditPlan,
+    alias_to_real: &HashMap<String, String>,
+) -> BookEditPlan {
+    let ops = plan
+        .ops
+        .iter()
+        .map(|op| match op {
+            BookEditOp::SetHeading { block_id, level } => BookEditOp::SetHeading {
+                block_id: resolve_block_id(block_id, alias_to_real),
+                level: *level,
+            },
+            BookEditOp::DemoteHeadingToParagraph { block_id } => {
+                BookEditOp::DemoteHeadingToParagraph {
+                    block_id: resolve_block_id(block_id, alias_to_real),
+                }
+            }
+            BookEditOp::SetSeam {
+                from_page,
+                to_page,
+                action,
+            } => BookEditOp::SetSeam {
+                from_page: *from_page,
+                to_page: *to_page,
+                action: *action,
+            },
+            BookEditOp::RemoveRunningHF { block_ids, reason } => BookEditOp::RemoveRunningHF {
+                block_ids: block_ids
+                    .iter()
+                    .map(|id| resolve_block_id(id, alias_to_real))
+                    .collect(),
+                reason: reason.clone(),
+            },
+            BookEditOp::MergeTables {
+                first_block_id,
+                second_block_id,
+            } => BookEditOp::MergeTables {
+                first_block_id: resolve_block_id(first_block_id, alias_to_real),
+                second_block_id: resolve_block_id(second_block_id, alias_to_real),
+            },
+        })
+        .collect();
+    BookEditPlan {
+        schema_version: plan.schema_version,
+        ops,
+    }
+}
+
+/// Deterministically merge alias-resolved `BookEditPlan`s emitted across overlapping page windows,
+/// deduplicating overlap ops by page order and authoritative window ownership before running the
+/// global `O(N)` invariance verifier and atomic rollback.
+pub fn merge_window_edit_plans(
+    drafts: &[PageDraft],
+    window_plans: &[(usize, usize, BookEditPlan)],
+) -> BookEditPlan {
+    let mut block_order: HashMap<String, (usize, usize)> = HashMap::new();
+    let mut page_num_to_idx: HashMap<u32, usize> = HashMap::new();
+    for (p_idx, d) in drafts.iter().enumerate() {
+        page_num_to_idx.insert(d.page_num, p_idx);
+        for (b_idx, blk) in d.blocks.iter().enumerate() {
+            if !is_structural_break(blk) {
+                block_order
+                    .entry(blk.id().to_string())
+                    .or_insert((p_idx, b_idx));
+            }
+        }
+    }
+
+    let owns_page = |own_start: usize, own_end: usize, p_idx: Option<usize>| -> bool {
+        p_idx.is_some_and(|p| p >= own_start && p < own_end)
+    };
+
+    // 1. Heading ops (`SetHeading` / `DemoteHeadingToParagraph`), keyed by real `block_id`.
+    let mut heading_ops: HashMap<String, (bool, (usize, usize), BookEditOp)> = HashMap::new();
+    // 2. Running H/F removals: track owning preference per `block_id` and preserve page order.
+    let mut hf_entries: HashMap<String, (bool, (usize, usize), String)> = HashMap::new();
+    // 3. Table merges keyed by `(first_block_id, second_block_id)`.
+    let mut table_merges: HashMap<(String, String), (bool, (usize, usize))> = HashMap::new();
+    // 4. Cross-page seams keyed by `(from_page, to_page)`.
+    let mut seams: HashMap<(u32, u32), (bool, SeamAction)> = HashMap::new();
+
+    for (own_start, own_end, plan) in window_plans {
+        for op in &plan.ops {
+            match op {
+                BookEditOp::SetHeading { block_id, .. }
+                | BookEditOp::DemoteHeadingToParagraph { block_id } => {
+                    let ord = block_order
+                        .get(block_id)
+                        .copied()
+                        .unwrap_or((usize::MAX, usize::MAX));
+                    let is_owner = owns_page(*own_start, *own_end, (ord.0 != usize::MAX).then_some(ord.0));
+                    match heading_ops.get(block_id) {
+                        Some((prev_owner, _, _)) if *prev_owner && !is_owner => {}
+                        Some((prev_owner, _, _)) if *prev_owner == is_owner => {}
+                        _ => {
+                            heading_ops.insert(block_id.clone(), (is_owner, ord, op.clone()));
+                        }
+                    }
+                }
+                BookEditOp::RemoveRunningHF { block_ids, reason } => {
+                    for rid in block_ids {
+                        let ord = block_order
+                            .get(rid)
+                            .copied()
+                            .unwrap_or((usize::MAX, usize::MAX));
+                        let is_owner = owns_page(
+                            *own_start,
+                            *own_end,
+                            (ord.0 != usize::MAX).then_some(ord.0),
+                        );
+                        match hf_entries.get(rid) {
+                            Some((prev_owner, _, _)) if *prev_owner && !is_owner => {}
+                            Some((prev_owner, _, _)) if *prev_owner == is_owner => {}
+                            _ => {
+                                hf_entries.insert(rid.clone(), (is_owner, ord, reason.clone()));
+                            }
+                        }
+                    }
+                }
+                BookEditOp::MergeTables {
+                    first_block_id,
+                    second_block_id,
+                } => {
+                    let ord = block_order
+                        .get(first_block_id)
+                        .copied()
+                        .unwrap_or((usize::MAX, usize::MAX));
+                    let is_owner = owns_page(
+                        *own_start,
+                        *own_end,
+                        (ord.0 != usize::MAX).then_some(ord.0),
+                    );
+                    let key = (first_block_id.clone(), second_block_id.clone());
+                    match table_merges.get(&key) {
+                        Some((prev_owner, _)) if *prev_owner && !is_owner => {}
+                        Some((prev_owner, _)) if *prev_owner == is_owner => {}
+                        _ => {
+                            table_merges.insert(key, (is_owner, ord));
+                        }
+                    }
+                }
+                BookEditOp::SetSeam {
+                    from_page,
+                    to_page,
+                    action,
+                } => {
+                    let p_idx = page_num_to_idx.get(from_page).copied();
+                    let is_owner = owns_page(*own_start, *own_end, p_idx);
+                    let key = (*from_page, *to_page);
+                    match seams.get(&key) {
+                        Some((prev_owner, _)) if *prev_owner && !is_owner => {}
+                        Some((prev_owner, _)) if *prev_owner == is_owner => {}
+                        _ => {
+                            seams.insert(key, (is_owner, *action));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut ops: Vec<BookEditOp> = Vec::new();
+
+    let mut sorted_headings: Vec<((usize, usize), String, BookEditOp)> = heading_ops
+        .into_iter()
+        .map(|(id, (_, ord, op))| (ord, id, op))
+        .collect();
+    sorted_headings.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    ops.extend(sorted_headings.into_iter().map(|(_, _, op)| op));
+
+    // Group `RemoveRunningHF` deterministically by reason while preserving ascending page order.
+    let mut sorted_hf: Vec<((usize, usize), String, String)> = hf_entries
+        .into_iter()
+        .map(|(id, (_, ord, reason))| (ord, id, reason))
+        .collect();
+    sorted_hf.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut reason_order: Vec<String> = Vec::new();
+    let mut by_reason: HashMap<String, Vec<String>> = HashMap::new();
+    for (_, id, reason) in sorted_hf {
+        if !by_reason.contains_key(&reason) {
+            reason_order.push(reason.clone());
+        }
+        by_reason.entry(reason).or_default().push(id);
+    }
+    for reason in reason_order {
+        if let Some(block_ids) = by_reason.remove(&reason)
+            && !block_ids.is_empty()
+        {
+            ops.push(BookEditOp::RemoveRunningHF { block_ids, reason });
+        }
+    }
+
+    let mut sorted_tables: Vec<((usize, usize), String, String)> = table_merges
+        .into_iter()
+        .map(|((a, b), (_, ord))| (ord, a, b))
+        .collect();
+    sorted_tables.sort_by(|x, y| {
+        x.0.cmp(&y.0)
+            .then_with(|| x.1.cmp(&y.1))
+            .then_with(|| x.2.cmp(&y.2))
+    });
+    for (_, first_block_id, second_block_id) in sorted_tables {
+        ops.push(BookEditOp::MergeTables {
+            first_block_id,
+            second_block_id,
+        });
+    }
+
+    let mut sorted_seams: Vec<(u32, u32, SeamAction)> = seams
+        .into_iter()
+        .map(|((f, t), (_, act))| (f, t, act))
+        .collect();
+    sorted_seams.sort_by_key(|&(f, t, _)| (f, t));
+    for (from_page, to_page, action) in sorted_seams {
+        ops.push(BookEditOp::SetSeam {
+            from_page,
+            to_page,
+            action,
+        });
+    }
+
+    BookEditPlan {
+        schema_version: 1,
+        ops,
+    }
+}
+
+struct WindowExecOk {
+    plan: BookEditPlan,
+    cache_hit: bool,
+    cost: CostEntry,
+    in_tok: u64,
+    out_tok: u64,
+    reas_tok: u64,
+    cached_tok: u64,
+    est_usd: f64,
+}
+
+async fn execute_single_editor_window(
+    llm: &dyn BookEditorLlm,
+    cache: Option<&DiskCache>,
+    cache_namespace: &[u8],
+    model: &str,
+    built_json: &str,
+) -> Result<WindowExecOk, Box<(String, Option<CostEntry>)>> {
+    let cache_key =
+        DiskCache::compute_key(&[cache_namespace, model.as_bytes(), built_json.as_bytes()]);
+    if let Some(c) = cache
+        && let Ok(Some(hit)) = c.get::<CachedBookEditorEntry>(&cache_key)
+    {
+        let zero_cost = CostEntry {
+            provider: "openai_compat_vlm".into(),
+            model: hit.model.clone(),
+            stage: "book_editor_cache".into(),
+            calls: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            reasoning_tokens: 0,
+            cached_tokens: hit.original_cost.input_tokens,
+            estimated_usd: 0.0,
+        };
+        return Ok(WindowExecOk {
+            plan: hit.plan,
+            cache_hit: true,
+            cost: zero_cost,
+            in_tok: 0,
+            out_tok: 0,
+            reas_tok: 0,
+            cached_tok: hit.original_cost.input_tokens,
+            est_usd: 0.0,
+        });
+    }
+
+    let req = TextJsonRequest {
+        system_prompt: book_editor_system_prompt().to_string(),
+        user_prompt: format!("Book structural skeleton JSON:\n{built_json}"),
+        max_tokens: BOOK_EDITOR_MAX_TOKENS,
+        reasoning_effort: Some(BOOK_EDITOR_REASONING_EFFORT.to_string()),
+        temperature: 0.0,
+        stage: "book_editor".to_string(),
+    };
+    let outcome = llm.complete_book_editor(&req).await.map_err(|mut err| {
+        let billed = err.take_billed_cost();
+        Box::new((format!("llm_error: {err}"), billed))
+    })?;
+
+    let plan = parse_book_edit_plan_json(&outcome.raw_content).map_err(|err| {
+        Box::new((
+            format!("invalid_dsl_json: {err}"),
+            Some(outcome.cost.clone()),
+        ))
+    })?;
+
+    if let Some(c) = cache {
+        let entry = CachedBookEditorEntry {
+            model: outcome.used_model.clone(),
+            raw_content: outcome.raw_content,
+            plan: plan.clone(),
+            original_cost: outcome.cost.clone(),
+        };
+        if let Err(err) = c.put(&cache_key, &entry) {
+            tracing::warn!(error = %err, "failed to persist book_editor cache entry");
+        }
+    }
+
+    let c = outcome.cost;
+    Ok(WindowExecOk {
+        plan,
+        cache_hit: false,
+        cost: c.clone(),
+        in_tok: c.input_tokens,
+        out_tok: c.output_tokens,
+        reas_tok: c.reasoning_tokens,
+        cached_tok: c.cached_tokens,
+        est_usd: c.estimated_usd,
+    })
+}
+
+/// Execute the full Book Editor pass: skeleton -> SHA-256 disk cache -> single LLM call (or
+/// overlapping `< 26K`-token page windows when full skeleton exceeds `26,000` tokens) ->
 /// stack-aware JSON parse -> `O(N)` invariance-verified transactional apply with atomic rollback.
 pub async fn run_book_editor(
     llm: &dyn BookEditorLlm,
@@ -1184,144 +1676,194 @@ pub async fn run_book_editor(
 ) -> BookEditorResult {
     let model = llm.model_id().to_string();
     let built = build_book_skeleton(title, lang, pdf_outline, drafts, signals);
-    let cache_key =
-        DiskCache::compute_key(&[b"book_editor_v1", model.as_bytes(), built.json.as_bytes()]);
 
-    let (plan, cache_hit, cost_to_record, in_tok, out_tok, reas_tok, cached_tok, est_usd) =
-        if let Some(c) = cache
-            && let Ok(Some(hit)) = c.get::<CachedBookEditorEntry>(&cache_key)
+    // Single-shot path for books `<= 26,000` estimated tokens (100% cache-key compatible!).
+    if built.estimated_tokens <= CHUNKED_SKELETON_TOKEN_THRESHOLD {
+        match execute_single_editor_window(llm, cache, b"book_editor_v1", &model, &built.json).await
         {
-            let zero_cost = CostEntry {
-                provider: "openai_compat_vlm".into(),
-                model: hit.model.clone(),
-                stage: "book_editor_cache".into(),
-                calls: 0,
-                input_tokens: 0,
-                output_tokens: 0,
-                reasoning_tokens: 0,
-                cached_tokens: hit.original_cost.input_tokens,
-                estimated_usd: 0.0,
-            };
-            (
-                hit.plan,
-                true,
-                Some(zero_cost),
-                0,
-                0,
-                0,
-                hit.original_cost.input_tokens,
-                0.0,
-            )
-        } else {
-            let req = TextJsonRequest {
-                system_prompt: book_editor_system_prompt().to_string(),
-                user_prompt: format!("Book structural skeleton JSON:\n{}", built.json),
-                max_tokens: BOOK_EDITOR_MAX_TOKENS,
-                reasoning_effort: Some(BOOK_EDITOR_REASONING_EFFORT.to_string()),
-                temperature: 0.0,
-                stage: "book_editor".to_string(),
-            };
-            let outcome = match llm.complete_book_editor(&req).await {
-                Ok(out) => out,
-                Err(mut err) => {
-                    let billed = err.take_billed_cost();
-                    let (it, ot, rt, ct, usd) = billed
-                        .as_ref()
-                        .map(|c| {
-                            (
-                                c.input_tokens,
-                                c.output_tokens,
-                                c.reasoning_tokens,
-                                c.cached_tokens,
-                                c.estimated_usd,
-                            )
-                        })
-                        .unwrap_or((0, 0, 0, 0, 0.0));
-                    return BookEditorResult {
-                        drafts_modified: false,
-                        seam_overrides: HashMap::new(),
-                        telemetry: BookEditorTelemetry {
-                            model,
-                            cache_hit: false,
-                            skeleton_tokens_est: built.estimated_tokens,
-                            ops_total: 0,
-                            ops_applied: 0,
-                            ops_rejected: 0,
-                            invariance_score: 1.0,
-                            rolled_back: true,
-                            rollback_reason: Some(format!("llm_error: {err}")),
-                            input_tokens: it,
-                            output_tokens: ot,
-                            reasoning_tokens: rt,
-                            cached_tokens: ct,
-                            estimated_usd: usd,
-                        },
-                        cost_to_record: billed,
-                    };
-                }
-            };
-
-            let plan = match parse_book_edit_plan_json(&outcome.raw_content) {
-                Ok(p) => p,
-                Err(err) => {
-                    let c = outcome.cost;
-                    return BookEditorResult {
-                        drafts_modified: false,
-                        seam_overrides: HashMap::new(),
-                        telemetry: BookEditorTelemetry {
-                            model: outcome.used_model,
-                            cache_hit: false,
-                            skeleton_tokens_est: built.estimated_tokens,
-                            ops_total: 0,
-                            ops_applied: 0,
-                            ops_rejected: 0,
-                            invariance_score: 1.0,
-                            rolled_back: true,
-                            rollback_reason: Some(format!("invalid_dsl_json: {err}")),
-                            input_tokens: c.input_tokens,
-                            output_tokens: c.output_tokens,
-                            reasoning_tokens: c.reasoning_tokens,
-                            cached_tokens: c.cached_tokens,
-                            estimated_usd: c.estimated_usd,
-                        },
-                        cost_to_record: Some(c),
-                    };
-                }
-            };
-
-            if let Some(c) = cache {
-                let entry = CachedBookEditorEntry {
-                    model: outcome.used_model.clone(),
-                    raw_content: outcome.raw_content,
-                    plan: plan.clone(),
-                    original_cost: outcome.cost.clone(),
+            Ok(w) => {
+                let applied = apply_book_edit_plan(
+                    drafts,
+                    &w.plan,
+                    &built.alias_to_real,
+                    &built.block_geoms,
+                );
+                return BookEditorResult {
+                    drafts_modified: applied.committed && applied.ops_applied > 0,
+                    seam_overrides: applied.seam_overrides,
+                    telemetry: BookEditorTelemetry {
+                        model,
+                        cache_hit: w.cache_hit,
+                        skeleton_tokens_est: built.estimated_tokens,
+                        ops_total: applied.ops_total,
+                        ops_applied: applied.ops_applied,
+                        ops_rejected: applied.ops_rejected,
+                        invariance_score: applied.invariance_score,
+                        rolled_back: applied.rolled_back,
+                        rollback_reason: applied.rollback_reason,
+                        input_tokens: w.in_tok,
+                        output_tokens: w.out_tok,
+                        reasoning_tokens: w.reas_tok,
+                        cached_tokens: w.cached_tok,
+                        estimated_usd: w.est_usd,
+                    },
+                    cost_to_record: Some(w.cost),
                 };
-                if let Err(err) = c.put(&cache_key, &entry) {
-                    tracing::warn!(error = %err, "failed to persist book_editor cache entry");
-                }
             }
+            Err(boxed) => {
+                let (reason, billed) = *boxed;
+                let (it, ot, rt, ct, usd) = billed
+                    .as_ref()
+                    .map(|c| {
+                        (
+                            c.input_tokens,
+                            c.output_tokens,
+                            c.reasoning_tokens,
+                            c.cached_tokens,
+                            c.estimated_usd,
+                        )
+                    })
+                    .unwrap_or((0, 0, 0, 0, 0.0));
+                return BookEditorResult {
+                    drafts_modified: false,
+                    seam_overrides: HashMap::new(),
+                    telemetry: BookEditorTelemetry {
+                        model,
+                        cache_hit: false,
+                        skeleton_tokens_est: built.estimated_tokens,
+                        ops_total: 0,
+                        ops_applied: 0,
+                        ops_rejected: 0,
+                        invariance_score: 1.0,
+                        rolled_back: true,
+                        rollback_reason: Some(reason),
+                        input_tokens: it,
+                        output_tokens: ot,
+                        reasoning_tokens: rt,
+                        cached_tokens: ct,
+                        estimated_usd: usd,
+                    },
+                    cost_to_record: billed,
+                };
+            }
+        }
+    }
 
-            let c = outcome.cost;
-            (
-                plan,
-                false,
-                Some(c.clone()),
-                c.input_tokens,
-                c.output_tokens,
-                c.reasoning_tokens,
-                c.cached_tokens,
-                c.estimated_usd,
-            )
-        };
+    // Chunked overlapping window path for mega-books (`> 26K` estimated tokens, e.g. 300p+).
+    let windows = partition_book_skeleton_windows(title, lang, pdf_outline, drafts, signals);
+    let max_window_tokens = windows
+        .iter()
+        .map(|w| w.built.estimated_tokens)
+        .max()
+        .unwrap_or(0);
+    tracing::info!(
+        total_pages = drafts.len(),
+        full_skeleton_tokens_est = built.estimated_tokens,
+        window_count = windows.len(),
+        max_window_tokens,
+        "book_editor skeleton exceeded 26K cap; running overlapping chunked windows"
+    );
 
-    let applied = apply_book_edit_plan(drafts, &plan, &built.alias_to_real, &built.block_geoms);
+    let mut all_cache_hit = !windows.is_empty();
+    let mut agg_cost = CostEntry {
+        provider: "openai_compat_vlm".into(),
+        model: model.clone(),
+        stage: "book_editor".into(),
+        calls: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        reasoning_tokens: 0,
+        cached_tokens: 0,
+        estimated_usd: 0.0,
+    };
+    let mut in_tok = 0u64;
+    let mut out_tok = 0u64;
+    let mut reas_tok = 0u64;
+    let mut cached_tok = 0u64;
+    let mut est_usd = 0.0f64;
+    let mut resolved_windows: Vec<(usize, usize, BookEditPlan)> = Vec::with_capacity(windows.len());
+
+    for (win_idx, win) in windows.iter().enumerate() {
+        match execute_single_editor_window(
+            llm,
+            cache,
+            b"book_editor_v1_win",
+            &model,
+            &win.built.json,
+        )
+        .await
+        {
+            Ok(w) => {
+                all_cache_hit &= w.cache_hit;
+                agg_cost.calls += w.cost.calls;
+                agg_cost.input_tokens += w.cost.input_tokens;
+                agg_cost.output_tokens += w.cost.output_tokens;
+                agg_cost.reasoning_tokens += w.cost.reasoning_tokens;
+                agg_cost.cached_tokens += w.cost.cached_tokens;
+                agg_cost.estimated_usd += w.cost.estimated_usd;
+                in_tok += w.in_tok;
+                out_tok += w.out_tok;
+                reas_tok += w.reas_tok;
+                cached_tok += w.cached_tok;
+                est_usd += w.est_usd;
+                let resolved = resolve_plan_aliases(&w.plan, &win.built.alias_to_real);
+                resolved_windows.push((win.own_start_idx, win.own_end_idx, resolved));
+            }
+            Err(boxed) => {
+                let (reason, billed) = *boxed;
+                if let Some(c) = billed {
+                    agg_cost.calls += c.calls;
+                    agg_cost.input_tokens += c.input_tokens;
+                    agg_cost.output_tokens += c.output_tokens;
+                    agg_cost.reasoning_tokens += c.reasoning_tokens;
+                    agg_cost.cached_tokens += c.cached_tokens;
+                    agg_cost.estimated_usd += c.estimated_usd;
+                    in_tok += c.input_tokens;
+                    out_tok += c.output_tokens;
+                    reas_tok += c.reasoning_tokens;
+                    cached_tok += c.cached_tokens;
+                    est_usd += c.estimated_usd;
+                }
+                let cost_opt = (agg_cost.calls > 0 || agg_cost.cached_tokens > 0)
+                    .then_some(agg_cost);
+                return BookEditorResult {
+                    drafts_modified: false,
+                    seam_overrides: HashMap::new(),
+                    telemetry: BookEditorTelemetry {
+                        model,
+                        cache_hit: false,
+                        skeleton_tokens_est: max_window_tokens,
+                        ops_total: 0,
+                        ops_applied: 0,
+                        ops_rejected: 0,
+                        invariance_score: 1.0,
+                        rolled_back: true,
+                        rollback_reason: Some(format!("window_{win_idx}_{reason}")),
+                        input_tokens: in_tok,
+                        output_tokens: out_tok,
+                        reasoning_tokens: reas_tok,
+                        cached_tokens: cached_tok,
+                        estimated_usd: est_usd,
+                    },
+                    cost_to_record: cost_opt,
+                };
+            }
+        }
+    }
+
+    if all_cache_hit {
+        agg_cost.stage = "book_editor_cache".into();
+    }
+    let merged_plan = merge_window_edit_plans(drafts, &resolved_windows);
+    let empty_aliases = HashMap::new();
+    let applied = apply_book_edit_plan(drafts, &merged_plan, &empty_aliases, &built.block_geoms);
     BookEditorResult {
         drafts_modified: applied.committed && applied.ops_applied > 0,
         seam_overrides: applied.seam_overrides,
         telemetry: BookEditorTelemetry {
             model,
-            cache_hit,
-            skeleton_tokens_est: built.estimated_tokens,
+            cache_hit: all_cache_hit,
+            skeleton_tokens_est: max_window_tokens,
             ops_total: applied.ops_total,
             ops_applied: applied.ops_applied,
             ops_rejected: applied.ops_rejected,
@@ -1334,7 +1876,7 @@ pub async fn run_book_editor(
             cached_tokens: cached_tok,
             estimated_usd: est_usd,
         },
-        cost_to_record,
+        cost_to_record: Some(agg_cost),
     }
 }
 
@@ -2951,5 +3493,227 @@ mod tests {
             panic!("expected merged table on page 2");
         };
         assert_eq!(rows.len(), 4);
+    }
+
+    struct ChunkedMockEditor {
+        calls: std::sync::Mutex<Vec<usize>>,
+        corrupt_overlap: bool,
+    }
+
+    #[async_trait]
+    impl BookEditorLlm for ChunkedMockEditor {
+        fn model_id(&self) -> &str {
+            "mock/muse-ember-1.1"
+        }
+
+        async fn complete_book_editor(
+            &self,
+            req: &TextJsonRequest,
+        ) -> Result<TextJsonOutcome, AppError> {
+            let skel_json = req
+                .user_prompt
+                .strip_prefix("Book structural skeleton JSON:\n")
+                .expect("prompt prefix");
+            let est = estimate_tokens(skel_json);
+            assert!(
+                est < CHUNKED_SKELETON_TOKEN_THRESHOLD,
+                "every chunked BookEditor window must be strictly < 26K tokens, got {est}"
+            );
+            self.calls.lock().unwrap().push(est);
+
+            let skel: BookSkeleton = serde_json::from_str(skel_json).expect("valid window json");
+            let mut ops: Vec<BookEditOp> = Vec::new();
+            let mut hf_ids: Vec<String> = Vec::new();
+            for page in &skel.pages {
+                if let Some(h) = page.h.first()
+                    && page.p % 35 == 1
+                {
+                    ops.push(BookEditOp::SetHeading {
+                        block_id: h.id.clone(),
+                        level: if self.corrupt_overlap { 9 } else { 1 },
+                    });
+                }
+                for edge in &page.edge {
+                    if edge.t.contains("標準ガイドライン") {
+                        hf_ids.push(edge.id.clone());
+                    }
+                }
+            }
+            if !hf_ids.is_empty() {
+                ops.push(BookEditOp::RemoveRunningHF {
+                    block_ids: hf_ids,
+                    reason: "running_header".into(),
+                });
+            }
+            // Emit a seam op in the overlap region when page 116->117 is visible.
+            if skel.pages.iter().any(|p| p.p == 116) && skel.pages.iter().any(|p| p.p == 117) {
+                ops.push(BookEditOp::SetSeam {
+                    from_page: 116,
+                    to_page: 117,
+                    action: SeamAction::Merge,
+                });
+            }
+
+            let plan = BookEditPlan {
+                schema_version: 1,
+                ops,
+            };
+            let raw = serde_json::to_string(&plan).unwrap();
+            Ok(TextJsonOutcome {
+                raw_content: raw,
+                finish_reason: "stop".into(),
+                used_model: self.model_id().into(),
+                used_reasoning_effort: Some(BOOK_EDITOR_REASONING_EFFORT.into()),
+                downgraded_params: Vec::new(),
+                cost: CostEntry {
+                    provider: "mock".into(),
+                    model: self.model_id().into(),
+                    stage: "book_editor".into(),
+                    calls: 1,
+                    input_tokens: est as u64,
+                    output_tokens: 120,
+                    reasoning_tokens: 40,
+                    cached_tokens: 0,
+                    estimated_usd: 0.001,
+                },
+            })
+        }
+    }
+
+    fn synthetic_dense_350p_book() -> Vec<PageDraft> {
+        (1..=350u32)
+            .map(|p| {
+                let mut blocks = vec![para(
+                    &format!("p{p:04}_hf"),
+                    p,
+                    "デジタル庁標準ガイドライン仕様書 2026",
+                )];
+                if p == 117 {
+                    blocks.push(para(
+                        &format!("p{p:04}_cont"),
+                        p,
+                        "継続的な検証と監査プロセスを通じて高い信頼性を維持する。",
+                    ));
+                }
+                blocks.extend([
+                    heading(
+                        &format!("p{p:04}_h1"),
+                        p,
+                        2,
+                        &format!("第{p}節 システム基盤およびデータ連携仕様の詳細要件"),
+                    ),
+                    heading(
+                        &format!("p{p:04}_h2"),
+                        p,
+                        3,
+                        &format!("{p}.1 認証・認可および監査ログの運用基準と検証手順"),
+                    ),
+                    heading(
+                        &format!("p{p:04}_h3"),
+                        p,
+                        3,
+                        &format!("{p}.2 可用性設計と障害復旧時の切替フロー定義"),
+                    ),
+                ]);
+                let body_text = if p == 116 {
+                    "本仕様書におけるデータ連携基盤は相互運用性を確保するため標準化されたインターフェースを採用し"
+                } else {
+                    "本仕様書におけるデータ連携基盤は相互運用性を確保するため標準化されたインターフェースを採用する。"
+                };
+                blocks.push(para(&format!("p{p:04}_body"), p, body_text));
+                draft(p, blocks)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn chunked_350p_book_editor_keeps_every_window_under_26k_and_merges_globally() {
+        let mut drafts = synthetic_dense_350p_book();
+        let full = build_book_skeleton("Dense 350p Spec", LangTag::Ja, &[], &drafts, &[]);
+        assert!(
+            full.estimated_tokens > CHUNKED_SKELETON_TOKEN_THRESHOLD,
+            "350p dense CJK book must exceed 26K threshold, got {}",
+            full.estimated_tokens
+        );
+
+        let windows =
+            partition_book_skeleton_windows("Dense 350p Spec", LangTag::Ja, &[], &drafts, &[]);
+        assert!(
+            windows.len() >= 3,
+            "expected >= 3 overlapping windows for 350p book, got {}",
+            windows.len()
+        );
+        for (i, w) in windows.iter().enumerate() {
+            assert!(
+                w.built.estimated_tokens < CHUNKED_SKELETON_TOKEN_THRESHOLD,
+                "window {i} exceeded 26K cap: {}",
+                w.built.estimated_tokens
+            );
+            if i > 0 {
+                assert!(
+                    w.start_idx < windows[i - 1].end_idx,
+                    "adjacent windows {i}-1 and {i} must overlap"
+                );
+                assert_eq!(
+                    w.own_start_idx,
+                    windows[i - 1].own_end_idx,
+                    "ownership ranges must be contiguous and disjoint"
+                );
+            }
+        }
+        assert_eq!(windows.first().unwrap().own_start_idx, 0);
+        assert_eq!(windows.last().unwrap().own_end_idx, 350);
+
+        let mock = ChunkedMockEditor {
+            calls: std::sync::Mutex::new(Vec::new()),
+            corrupt_overlap: false,
+        };
+        let res = run_book_editor(
+            &mock,
+            None,
+            "Dense 350p Spec",
+            LangTag::Ja,
+            &[],
+            &mut drafts,
+            &[],
+        )
+        .await;
+        assert!(res.drafts_modified);
+        assert!(!res.telemetry.rolled_back, "{:?}", res.telemetry);
+        assert!((res.telemetry.invariance_score - 1.0).abs() < 1e-6);
+        assert!(res.telemetry.skeleton_tokens_est < CHUNKED_SKELETON_TOKEN_THRESHOLD);
+        assert_eq!(mock.calls.lock().unwrap().len(), windows.len());
+        assert_eq!(res.seam_overrides.get(&(116, 117)), Some(&SeamAction::Merge));
+        // Running header removed cleanly across all 350 pages without duplicating overlap drops.
+        assert!(drafts.iter().all(|d| !d.blocks.iter().any(|b| b.id().ends_with("_hf"))));
+        // Promoted headings on page 1, 36, ..., 316 committed globally.
+        assert!(matches!(
+            drafts[0].blocks[0],
+            Block::Heading { level: 1, .. }
+        ));
+
+        // Verify atomic rollback when merged ops violate global validity (>20% hard rejections).
+        let mut rollback_drafts = synthetic_dense_350p_book();
+        let before = rollback_drafts.clone();
+        let bad_mock = ChunkedMockEditor {
+            calls: std::sync::Mutex::new(Vec::new()),
+            corrupt_overlap: true,
+        };
+        let bad_res = run_book_editor(
+            &bad_mock,
+            None,
+            "Dense 350p Spec",
+            LangTag::Ja,
+            &[],
+            &mut rollback_drafts,
+            &[],
+        )
+        .await;
+        assert!(bad_res.telemetry.rolled_back);
+        assert!(!bad_res.drafts_modified);
+        assert_eq!(
+            serde_json::to_string(&rollback_drafts).unwrap(),
+            serde_json::to_string(&before).unwrap()
+        );
     }
 }

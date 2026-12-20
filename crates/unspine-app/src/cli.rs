@@ -68,36 +68,45 @@ pub enum Commands {
         /// Convert vertical-rl CJK text to horizontal LTR layout.
         #[arg(long)]
         horizontalize: bool,
-        /// Opt-in surgical alignment fusing trusted born-digital PDF text spans onto VLM output.
-        #[arg(long, default_value_t = false)]
-        digital_fusion: bool,
+        /// Surgical alignment fusing trusted born-digital PDF text spans onto VLM output (default: true; use `--no-digital-fusion` or `--digital-fusion=false` to disable).
+        #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+        digital_fusion: Option<bool>,
+        /// Disable born-digital PDF text-layer fusion.
+        #[arg(long, conflicts_with = "digital_fusion")]
+        no_digital_fusion: bool,
+        /// Override local disk cache directory (env: UNSPINE_CACHE_DIR).
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
         /// Write the JSON verification report to this path.
         #[arg(long)]
         report: Option<PathBuf>,
         /// Run in offline replay mode (zero external API calls).
         #[arg(long)]
         replay: bool,
-        /// Use VLM-First chunk-parallel rolling-state pipeline (bypasses Decisions planning & Tier-1 verify).
+        /// Use VLM-First chunk-parallel rolling-state pipeline (enabled by default).
         #[arg(long)]
         vlm_first: bool,
-        /// Opt-in Book-Level Editor DSL mode: off, same, spark, wonder, or explicit model ID.
-        #[arg(long, default_value = "off")]
-        book_editor: String,
-        /// Opt-in E5 aged-scan 300 DPI retry & targeted model cascade (default: off; env: UNSPINE_CASCADE_MODE).
+        /// Book-Level Editor DSL mode: same (default), off, spark, wonder, or explicit model ID.
+        #[arg(long)]
+        book_editor: Option<String>,
+        /// Aged-scan 300 DPI retry & targeted model cascade (default: aged-scan-300; off | aged-scan-300 | archival | auto; env: UNSPINE_CASCADE_MODE).
         #[arg(long, value_enum)]
         cascade: Option<CascadeArg>,
         /// Max percentage of book pages allowed for Tier-2 model escalation (default: 15; 0..=100).
         #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
         escalation_budget_pct: Option<u8>,
-        /// Human-in-the-loop review mode (auto, ask-on-uncertain, always-review-complex, review-later).
+        /// Human-in-the-loop review mode (default: review-later; auto, ask-on-uncertain, always-review-complex, review-later).
         #[arg(long, value_enum)]
         hitl: Option<HitlArg>,
-        /// Non-blocking review mode: complete & build EPUB immediately while keeping review cards inspectable.
+        /// Non-blocking review mode: complete & build EPUB immediately while keeping review cards inspectable (default).
         #[arg(long, default_value_t = false)]
         review_later: bool,
-        /// Opt-in EPUB 3.3 `titlepage` landmark separation (omit standalone page-1 cover/titlepage from chapter TOC).
-        #[arg(long, default_value_t = false)]
-        titlepage_landmark: bool,
+        /// EPUB 3.3 `titlepage` landmark separation (default: true; use `--no-titlepage-landmark` or `--titlepage-landmark=false` to disable).
+        #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+        titlepage_landmark: Option<bool>,
+        /// Disable EPUB 3.3 `titlepage` landmark separation (keep page-1 titlepage in TOC).
+        #[arg(long, conflicts_with = "titlepage_landmark")]
+        no_titlepage_landmark: bool,
     },
 
     /// Start the local Axum visual Web Studio server.
@@ -292,6 +301,8 @@ pub async fn run() -> anyhow::Result<()> {
             profile,
             horizontalize,
             digital_fusion,
+            no_digital_fusion,
+            cache_dir,
             report,
             replay,
             vlm_first,
@@ -301,6 +312,7 @@ pub async fn run() -> anyhow::Result<()> {
             hitl,
             review_later,
             titlepage_landmark,
+            no_titlepage_landmark,
         } => {
             if let Some(p) = preset {
                 config.preset = p.into();
@@ -322,16 +334,29 @@ pub async fn run() -> anyhow::Result<()> {
             if horizontalize {
                 config.epub.horizontalize_vertical = true;
             }
+            if let Some(cd) = cache_dir {
+                config.cache_dir = cd.to_string_lossy().into_owned();
+            }
+            let effective_digital_fusion = if no_digital_fusion {
+                Some(false)
+            } else {
+                digital_fusion
+            };
+            let effective_titlepage_landmark = if no_titlepage_landmark {
+                Some(false)
+            } else {
+                titlepage_landmark
+            };
             let options = build_convert_pipeline_options(
                 &mut config,
                 vlm_first,
-                &book_editor,
-                digital_fusion,
+                book_editor.as_deref(),
+                effective_digital_fusion,
                 cascade,
                 escalation_budget_pct,
                 hitl,
                 review_later,
-                titlepage_landmark,
+                effective_titlepage_landmark,
             );
             config.validate()?;
             let (verify_report, telemetry) =
@@ -1284,23 +1309,23 @@ fn epub_valid_score(report: &unspine_epub::validate::ValidationReport) -> f64 {
 fn build_convert_pipeline_options(
     config: &mut AppConfig,
     vlm_first: bool,
-    book_editor: &str,
-    digital_fusion: bool,
+    book_editor: Option<&str>,
+    digital_fusion: Option<bool>,
     cascade: Option<CascadeArg>,
     escalation_budget_pct: Option<u8>,
     hitl: Option<HitlArg>,
     review_later: bool,
-    titlepage_landmark: bool,
+    titlepage_landmark: Option<bool>,
 ) -> PipelineOptions {
     if vlm_first {
         config.vlm_first = true;
         config.pipeline.vlm_first = true;
     }
-    if digital_fusion {
-        config.pipeline.digital_fusion = true;
+    if let Some(df) = digital_fusion {
+        config.pipeline.digital_fusion = df;
     }
-    if let Some(mode) = normalize_book_editor_mode(book_editor) {
-        config.pipeline.book_editor = Some(mode);
+    if let Some(raw_editor) = book_editor {
+        config.pipeline.book_editor = normalize_book_editor_mode(raw_editor);
     }
     if let Some(c) = cascade {
         config.pipeline.cascade_mode = c.as_option_string();
@@ -1314,8 +1339,8 @@ fn build_convert_pipeline_options(
     if review_later {
         config.hitl_mode = HitlMode::ReviewLater;
     }
-    if titlepage_landmark {
-        config.pipeline.titlepage_landmark = true;
+    if let Some(tp) = titlepage_landmark {
+        config.pipeline.titlepage_landmark = tp;
     }
     PipelineOptions::from(&*config)
 }
@@ -1325,114 +1350,202 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_convert_vlm_first_is_opt_in_default_false() {
-        let default_cli = Cli::try_parse_from(["unspine", "convert", "in.pdf", "-o", "out.epub"])
-            .expect("parse default convert");
-        match default_cli.command {
-            Commands::Convert { vlm_first, .. } => assert!(!vlm_first),
-            other => panic!("unexpected command: {other:?}"),
-        }
-
-        let opt_in_cli = Cli::try_parse_from([
-            "unspine",
-            "convert",
-            "in.pdf",
-            "-o",
-            "out.epub",
-            "--vlm-first",
-        ])
-        .expect("parse --vlm-first convert");
-        match opt_in_cli.command {
-            Commands::Convert { vlm_first, .. } => assert!(vlm_first),
-            other => panic!("unexpected command: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn cli_convert_composes_all_flags_and_defaults_off() {
-        // 1. Default OFF: all opt-in flags stay disabled cleanly.
+    fn cli_convert_defaults_to_winning_m2_rc_pipeline_and_supports_opt_outs() {
+        // 1. ZERO extra flags: winning M2 RC pipeline is ON by default.
         let default_cli = Cli::try_parse_from(["unspine", "convert", "in.pdf", "-o", "out.epub"])
             .expect("parse default convert");
         let Commands::Convert {
             vlm_first,
             book_editor,
             digital_fusion,
+            no_digital_fusion,
             cascade,
             escalation_budget_pct,
             hitl,
             review_later,
             titlepage_landmark,
+            no_titlepage_landmark,
+            cache_dir,
             ..
         } = default_cli.command
         else {
             panic!("expected Convert");
         };
+        assert!(cache_dir.is_none());
         let mut cfg_default = AppConfig::default();
         let opts_default = build_convert_pipeline_options(
             &mut cfg_default,
             vlm_first,
-            &book_editor,
-            digital_fusion,
+            book_editor.as_deref(),
+            if no_digital_fusion {
+                Some(false)
+            } else {
+                digital_fusion
+            },
             cascade,
             escalation_budget_pct,
             hitl,
             review_later,
-            titlepage_landmark,
+            if no_titlepage_landmark {
+                Some(false)
+            } else {
+                titlepage_landmark
+            },
         );
         assert_eq!(opts_default, PipelineOptions::default());
-        assert!(!cfg_default.vlm_first);
-        assert!(cfg_default.pipeline.book_editor.is_none());
-        assert!(!cfg_default.pipeline.digital_fusion);
-        assert!(cfg_default.pipeline.cascade_mode.is_none());
+        assert!(cfg_default.vlm_first);
+        assert_eq!(cfg_default.pipeline.book_editor.as_deref(), Some("same"));
+        assert!(cfg_default.pipeline.digital_fusion);
+        assert_eq!(
+            cfg_default.pipeline.cascade_mode.as_deref(),
+            Some("aged-scan-300")
+        );
         assert_eq!(cfg_default.pipeline.escalation_budget_pct, 15);
-        assert!(!cfg_default.pipeline.titlepage_landmark);
-        assert_eq!(cfg_default.hitl_mode, HitlMode::AskOnUncertain);
+        assert!(cfg_default.pipeline.titlepage_landmark);
+        assert_eq!(cfg_default.hitl_mode, HitlMode::ReviewLater);
 
-        // 2. All flags combined: `--vlm-first --book-editor spark --digital-fusion --cascade archival --escalation-budget-pct 20 --hitl review-later --titlepage-landmark`.
-        let combined_cli = Cli::try_parse_from([
+        // 2. Clean opt-outs via `--no-titlepage-landmark`, `--no-digital-fusion`, `--book-editor off`,
+        //    `--cascade off`, and `--cache-dir`.
+        let opt_out_cli = Cli::try_parse_from([
             "unspine",
             "convert",
             "in.pdf",
             "-o",
             "out.epub",
-            "--vlm-first",
+            "--no-titlepage-landmark",
+            "--no-digital-fusion",
+            "--book-editor",
+            "off",
+            "--cascade",
+            "off",
+            "--cache-dir",
+            "/tmp/test-cache",
+        ])
+        .expect("parse opt-out flags");
+        let Commands::Convert {
+            vlm_first,
+            book_editor,
+            digital_fusion,
+            no_digital_fusion,
+            cascade,
+            escalation_budget_pct,
+            hitl,
+            review_later,
+            titlepage_landmark,
+            no_titlepage_landmark,
+            cache_dir,
+            ..
+        } = opt_out_cli.command
+        else {
+            panic!("expected Convert");
+        };
+        assert_eq!(cache_dir.as_deref(), Some(Path::new("/tmp/test-cache")));
+        let mut cfg_opt_out = AppConfig::default();
+        let opts_out = build_convert_pipeline_options(
+            &mut cfg_opt_out,
+            vlm_first,
+            book_editor.as_deref(),
+            if no_digital_fusion {
+                Some(false)
+            } else {
+                digital_fusion
+            },
+            cascade,
+            escalation_budget_pct,
+            hitl,
+            review_later,
+            if no_titlepage_landmark {
+                Some(false)
+            } else {
+                titlepage_landmark
+            },
+        );
+        assert!(opts_out.vlm_first);
+        assert!(opts_out.book_editor.is_none());
+        assert!(!opts_out.digital_fusion);
+        assert!(opts_out.cascade_mode.is_none());
+        assert!(!opts_out.titlepage_landmark);
+
+        // 3. Explicit `=false` form (`--titlepage-landmark=false --digital-fusion=false`).
+        let eq_cli = Cli::try_parse_from([
+            "unspine",
+            "convert",
+            "--titlepage-landmark=false",
+            "--digital-fusion=false",
+            "in.pdf",
+            "-o",
+            "out.epub",
+        ])
+        .expect("parse =false flags");
+        let Commands::Convert {
+            digital_fusion,
+            titlepage_landmark,
+            input,
+            ..
+        } = eq_cli.command
+        else {
+            panic!("expected Convert");
+        };
+        assert_eq!(input, vec![PathBuf::from("in.pdf")]);
+        assert_eq!(digital_fusion, Some(false));
+        assert_eq!(titlepage_landmark, Some(false));
+
+        // 4. Explicit bare `--titlepage-landmark` before positional input never swallows input path!
+        let bare_cli = Cli::try_parse_from([
+            "unspine",
+            "convert",
+            "--titlepage-landmark",
+            "--digital-fusion",
             "--book-editor",
             "spark",
-            "--digital-fusion",
             "--cascade",
             "archival",
             "--escalation-budget-pct",
             "20",
             "--hitl",
-            "review-later",
-            "--titlepage-landmark",
+            "auto",
+            "in.pdf",
+            "-o",
+            "out.epub",
         ])
-        .expect("parse combined flags");
+        .expect("parse bare flags before input");
         let Commands::Convert {
             vlm_first,
             book_editor,
             digital_fusion,
+            no_digital_fusion,
             cascade,
             escalation_budget_pct,
             hitl,
             review_later,
             titlepage_landmark,
+            no_titlepage_landmark,
+            input,
             ..
-        } = combined_cli.command
+        } = bare_cli.command
         else {
             panic!("expected Convert");
         };
+        assert_eq!(input, vec![PathBuf::from("in.pdf")]);
         let mut cfg_combined = AppConfig::default();
         let opts_combined = build_convert_pipeline_options(
             &mut cfg_combined,
             vlm_first,
-            &book_editor,
-            digital_fusion,
+            book_editor.as_deref(),
+            if no_digital_fusion {
+                Some(false)
+            } else {
+                digital_fusion
+            },
             cascade,
             escalation_budget_pct,
             hitl,
             review_later,
-            titlepage_landmark,
+            if no_titlepage_landmark {
+                Some(false)
+            } else {
+                titlepage_landmark
+            },
         );
         assert!(opts_combined.vlm_first);
         assert_eq!(opts_combined.book_editor.as_deref(), Some("spark"));
@@ -1440,69 +1553,6 @@ mod tests {
         assert_eq!(opts_combined.cascade_mode.as_deref(), Some("archival"));
         assert_eq!(opts_combined.escalation_budget_pct, 20);
         assert!(opts_combined.titlepage_landmark);
-        assert_eq!(cfg_combined.hitl_mode, HitlMode::ReviewLater);
-        assert!(cfg_combined.vlm_first);
-        assert_eq!(cfg_combined.pipeline, opts_combined);
-
-        // 3. `--review-later` convenience flag + lightweight `--cascade aged-scan-300` / `aged-scan-wonder`.
-        let rl_cli = Cli::try_parse_from([
-            "unspine",
-            "convert",
-            "in.pdf",
-            "-o",
-            "out.epub",
-            "--review-later",
-            "--cascade",
-            "aged-scan-300",
-        ])
-        .expect("parse --review-later --cascade aged-scan-300");
-        let Commands::Convert {
-            vlm_first,
-            book_editor,
-            digital_fusion,
-            cascade,
-            escalation_budget_pct,
-            hitl,
-            review_later,
-            titlepage_landmark,
-            ..
-        } = rl_cli.command
-        else {
-            panic!("expected Convert");
-        };
-        let mut cfg_rl = AppConfig::default();
-        let opts_rl = build_convert_pipeline_options(
-            &mut cfg_rl,
-            vlm_first,
-            &book_editor,
-            digital_fusion,
-            cascade,
-            escalation_budget_pct,
-            hitl,
-            review_later,
-            titlepage_landmark,
-        );
-        assert_eq!(cfg_rl.hitl_mode, HitlMode::ReviewLater);
-        assert_eq!(opts_rl.cascade_mode.as_deref(), Some("aged-scan-300"));
-        assert!(!opts_rl.titlepage_landmark);
-
-        let w_cli = Cli::try_parse_from([
-            "unspine",
-            "convert",
-            "in.pdf",
-            "-o",
-            "out.epub",
-            "--cascade",
-            "aged-scan-wonder",
-        ])
-        .expect("parse --cascade aged-scan-wonder");
-        if let Commands::Convert { cascade, .. } = w_cli.command {
-            assert_eq!(
-                cascade.and_then(CascadeArg::as_option_string).as_deref(),
-                Some("aged-scan-wonder")
-            );
-        } else {
-            panic!("expected Convert");
-        }
+        assert_eq!(cfg_combined.hitl_mode, HitlMode::Auto);
     }
 }

@@ -352,6 +352,7 @@ pub struct PipelineEngine {
     /// Bounds concurrent heavy Poppler `pdftoppm` subprocesses across all jobs
     /// for ARM64 2-vCPU / 2-GiB stability (`UNSPINE_RENDER_CONCURRENCY`, default 2).
     render_sem: Arc<Semaphore>,
+    render_permits: u32,
     /// Serializes heavy high-DPI (`>= 250 DPI`, e.g. `aged-scan-300`) render + decode + JPEG-encode
     /// to 1 page at a time so concurrent workers never overlap two 300 DPI uncompressed pixel buffers.
     high_dpi_render_sem: Arc<Semaphore>,
@@ -454,6 +455,7 @@ impl PipelineEngine {
             cache,
             renderer: Arc::new(PopplerRenderer::new()),
             render_sem: Arc::new(Semaphore::new(render_permits)),
+            render_permits: render_permits as u32,
             high_dpi_render_sem: Arc::new(Semaphore::new(1)),
             guard,
             jobs: RwLock::new(HashMap::new()),
@@ -1376,10 +1378,11 @@ impl PipelineEngine {
             }
         }
 
-        // In legacy replay mode, deterministically attach one realistic HITL review item on page 1
-        // (or first figure page). In `--vlm-first` mode, keep deterministic hard-failure-only gating.
+        // In offline replay mode, deterministically attach one realistic HITL review item on page 1
+        // (or first figure page) so Web Studio "Try Sample" demonstrates optional review cards
+        // while completing immediately under default `HitlMode::ReviewLater`.
         let mut replay_reviews_to_emit: Vec<ReviewItem> = Vec::new();
-        if is_replay && !vlm_first && !ordered_drafts.is_empty() {
+        if is_replay && !ordered_drafts.is_empty() {
             let target_idx = ordered_fig_counts.iter().position(|&c| c > 0).unwrap_or(0);
             let demo_item = build_replay_demo_review(
                 &job.job_id,
@@ -3614,7 +3617,7 @@ async fn process_physical_page(
         )
     });
     let needs_lazy_hd =
-        (!ctx.is_replay && !use_local_fast_path && has_visual_crops) || spread_split.is_some();
+        !ctx.is_replay && !use_local_fast_path && has_visual_crops && spread_split.is_none();
 
     let (crop_source_path, page_w_for_unit, page_h_for_unit) = if needs_lazy_hd {
         let hd_path = ctx
@@ -3633,24 +3636,12 @@ async fn process_physical_page(
         let pdf_for_hd = ctx.job.input_pdf_path.clone();
         let hd_out = hd_path.clone();
         let transform = sig.transform.clone();
-        // 2-up spreads pack TWO full pages horizontally; give the combined spread up to 3200px
-        // so each split half retains full ~1600px glyph clarity without bilinear starvation.
-        let hd_purpose = if spread_split.is_some() {
-            RenderPurpose::Custom {
-                dpi: 260.0,
-                min_long_px: 2400,
-                max_long_px: 3200,
-                align_32: false,
-            }
-        } else {
-            RenderPurpose::VlmHd
-        };
         let (hd_w, hd_h) = tokio::task::spawn_blocking(move || {
             render_page_png_to_path_with_transform(
                 &pdf_for_hd,
                 page_num,
                 Some(&transform),
-                hd_purpose,
+                RenderPurpose::VlmHd,
                 &hd_out,
                 renderer.as_ref(),
             )
@@ -3666,7 +3657,9 @@ async fn process_physical_page(
     };
 
     // Build 1 logical unit for normal pages, or 2 sequential units for detected 2-up spreads.
-    // All `DynamicImage` buffers are created, cropped, and DROPPED synchronously before `.await`!
+    // 2-up spreads serialize render + sequential single-half crop + drop inside `spawn_blocking`
+    // under `high_dpi_render_sem` so `pdftoppm` and uncompressed spread buffers never overlap
+    // across workers (keeping peak `unspine + pdftoppm` tree RSS well below 250 MiB).
     let logical_units: Vec<(LogicalPageUnit, u8)> = if let Some(split) = spread_split {
         let rtl = is_rtl_spread(plan.writing_direction, &sig);
         tracing::info!(
@@ -3677,26 +3670,69 @@ async fn process_physical_page(
             "detected 2-up spread; splitting into two sequential VlmImageOnly logical pages"
         );
         let pages_dir = ctx.job.job_dir.join("pages");
-        let src_path = crop_source_path.clone();
         let split_x = split.split_x_norm;
         let half_meta = {
+            let _high_dpi_permit = ctx
+                .engine
+                .high_dpi_render_sem
+                .acquire()
+                .await
+                .map_err(|e| AppError::Other(format!("high-DPI render semaphore closed: {e}")))?;
+            // Hold all render permits during 2-up spread half rendering so no concurrent
+            // preview `pdftoppm` stacks onto the spread's RSS footprint.
             let _render_permit = ctx
                 .engine
                 .render_sem
-                .acquire()
+                .acquire_many(ctx.engine.render_permits)
                 .await
                 .map_err(|e| AppError::Other(format!("render semaphore closed: {e}")))?;
             let render_start = Instant::now();
+            let renderer = Arc::clone(&ctx.engine.renderer);
+            let pdf_for_hd = ctx.job.input_pdf_path.clone();
+            let transform = sig.transform.clone();
+            let hd_path = pages_dir.join(format!("p{page_num:04}_hd.png"));
             let res = tokio::task::spawn_blocking(
                 move || -> Result<Vec<SpreadHalfArtifact>, AppError> {
-                    let hd_img = image::open(&src_path).map_err(|e| {
+                    let spread_purpose = RenderPurpose::Custom {
+                        dpi: 260.0,
+                        min_long_px: 2400,
+                        max_long_px: 3200,
+                        align_32: false,
+                    };
+                    // Fast zero-Rust-RAM path: let `pdftoppm -x -y -W -H` crop each half
+                    // pixel-identically directly to disk without ever decoding a full 3200px
+                    // spread or re-encoding PNGs in Rust heap!
+                    if let Some(direct_halves) = render_spread_halves_direct_pdftoppm(
+                        &pdf_for_hd,
+                        page_num,
+                        &transform,
+                        spread_purpose,
+                        split_x,
+                        rtl,
+                        &pages_dir,
+                    )? {
+                        return Ok(direct_halves);
+                    }
+
+                    // Fallback for rotated pages or malformed JPX streams: render once and
+                    // crop sequentially one half at a time, dropping immediately.
+                    let _ = render_page_png_to_path_with_transform(
+                        &pdf_for_hd,
+                        page_num,
+                        Some(&transform),
+                        spread_purpose,
+                        &hd_path,
+                        renderer.as_ref(),
+                    )?;
+                    let hd_img = image::open(&hd_path).map_err(|e| {
+                        let _ = std::fs::remove_file(&hd_path);
                         AppError::InvalidPdf(format!("decode spread image failed: {e}"))
                     })?;
-                    let halves = split_spread_halves(&hd_img, split_x, rtl);
-                    drop(hd_img);
+                    let _ = std::fs::remove_file(&hd_path);
                     let mut out = Vec::with_capacity(2);
-                    for (spread_idx, (half_img, side)) in halves.into_iter().enumerate() {
-                        let spread_idx = spread_idx as u8;
+                    for spread_idx in 0u8..2 {
+                        let (half_img, side) =
+                            crop_single_spread_half(&hd_img, split_x, rtl, spread_idx);
                         let hw = half_img.width();
                         let hh = half_img.height();
                         let half_path =
@@ -3704,6 +3740,7 @@ async fn process_physical_page(
                         let half_bytes = encode_png(&half_img)?;
                         drop(half_img);
                         atomic_write_bytes(&half_path, &half_bytes)?;
+                        drop(half_bytes);
                         out.push(SpreadHalfArtifact {
                             spread_idx,
                             side,
@@ -3712,6 +3749,7 @@ async fn process_physical_page(
                             height_px: hh,
                         });
                     }
+                    drop(hd_img);
                     Ok(out)
                 },
             )
@@ -4058,8 +4096,7 @@ async fn process_physical_page(
             .as_ref()
             .and_then(|c| c.open_table_headers.clone());
 
-        let mut draft = if !vlm_first
-            && ctx.is_replay
+        let mut draft = if ctx.is_replay
             && !is_spread_half
             && lp_sig.text_health.char_count >= 30
             && !matches!(
@@ -4219,6 +4256,7 @@ async fn process_physical_page(
                                         &lp_image_path,
                                         &lp_plan.regions,
                                         DEFAULT_VLM_MAX_LONG_EDGE,
+                                        &ctx.engine.high_dpi_render_sem,
                                     )
                                     .await?;
                                     (jpeg_150, None, format!("{:?}", lp_plan.route))
@@ -4229,6 +4267,7 @@ async fn process_physical_page(
                                 &lp_image_path,
                                 &lp_plan.regions,
                                 DEFAULT_VLM_MAX_LONG_EDGE,
+                                &ctx.engine.high_dpi_render_sem,
                             )
                             .await?;
                             (jpeg_150, None, format!("{:?}", lp_plan.route))
@@ -4652,6 +4691,7 @@ async fn process_physical_page(
                                     &lp_image_path,
                                     &lp_plan.regions,
                                     DEFAULT_VLM_MAX_LONG_EDGE,
+                                    &ctx.engine.high_dpi_render_sem,
                                 )
                                 .await;
                                 let orig_hit_recovery = matches!(
@@ -5785,6 +5825,21 @@ async fn materialize_pending_vlm_figure_assets(
         .collect();
 
     if pending_specs.is_empty() {
+        // Still purge any unmaterialized `pending_vlm_asset:*` slots lacking a valid bbox so
+        // no dangling internal URI can ever survive to EPUB assembly or Tier-A validation.
+        let mut dropped_bboxless: HashSet<String> = HashSet::new();
+        strip_unresolved_pending_vlm_assets_in_blocks(&mut draft.blocks, Some(&mut dropped_bboxless));
+        if !dropped_bboxless.is_empty() {
+            tracing::warn!(
+                page_num = draft.page_num,
+                dropped = dropped_bboxless.len(),
+                "dropped unresolved pending_vlm_asset figure(s) lacking valid crop bbox"
+            );
+            draft.slot_accounting.retain(|s| {
+                !dropped_bboxless.contains(&s.slot_id) && !dropped_bboxless.contains(&s.region_id)
+            });
+            snapped_regions.retain(|r| !dropped_bboxless.contains(&r.id));
+        }
         *plan_regions_out = snapped_regions;
         return Ok(());
     }
@@ -7499,7 +7554,7 @@ fn should_insert_stitch_space(prev_trim: &str, next_trim: &str, dominant_lang: L
         return prev_last.is_ascii_alphanumeric() && next_first.is_ascii_alphanumeric();
     }
     if dominant_lang == LangTag::Ko
-        && unspine_core::cjk::is_ko_attached_continuation(prev_last, next_trim)
+        && unspine_core::cjk::is_ko_attached_continuation_pair(prev_trim, next_trim)
     {
         return false;
     }
@@ -7612,10 +7667,50 @@ fn is_numbered_top_level_section_heading(text: &str) -> bool {
 }
 
 /// Deterministic heading hierarchy stabilizer: when a multi-page document without a PDF outline
-/// has ONLY ONE `<h1>` sitting on its first non-blank page (the paper/article/book title) AND
-/// its actual top-level sections were emitted as `<h2>` (with subsections as `<h3>`), promote
-/// `<h2> -> <h1>` and `<h3> -> <h2>` so VLM sampling jitter between `(title=H1, sections=H1/H2)`
-/// and `(title=H1, sections=H2/H3)` collapses deterministically to the same clean chapter hierarchy.
+fn is_canonical_imrad_section_heading(text: &str) -> bool {
+    let collapsed: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    matches!(
+        collapsed.as_str(),
+        "초록"
+            | "요약"
+            | "서론"
+            | "배경"
+            | "방법"
+            | "연구방법"
+            | "대상및방법"
+            | "결과"
+            | "고찰"
+            | "논의"
+            | "결론"
+            | "참고문헌"
+            | "감사의글"
+            | "abstract"
+            | "introduction"
+            | "background"
+            | "methods"
+            | "method"
+            | "materialsandmethods"
+            | "results"
+            | "discussion"
+            | "conclusion"
+            | "conclusions"
+            | "references"
+            | "declarations"
+            | "supplementarymaterials"
+            | "acknowledgments"
+            | "acknowledgements"
+    )
+}
+
+/// Stabilize paper/article heading hierarchies when a document (with no PDF outline) has ONLY
+/// 1 paper title `<h1>` on its first content page — or 2 article titles `<h1>` in a bilingual
+/// 2-part IMRaD paper (e.g., KO + EN editions in the same PDF) — and its actual top-level
+/// sections were emitted as `<h2>` (with subsections as `<h3>`), promoting `<h2> -> <h1>` and
+/// `<h3> -> <h2>` so VLM/BookEditor heading-level sampling variance collapses deterministically.
 fn stabilize_single_title_h1_hierarchy(drafts: &mut [PageDraft], source_stem: &str) {
     let Some(first_content_page) = drafts
         .iter()
@@ -7628,6 +7723,7 @@ fn stabilize_single_title_h1_hierarchy(drafts: &mut [PageDraft], source_stem: &s
     let mut h2_count = 0usize;
     let mut h2_pages: HashSet<u32> = HashSet::new();
     let mut h2_numbered_top = 0usize;
+    let mut h2_imrad_count = 0usize;
     for d in drafts.iter() {
         for blk in &d.blocks {
             if let Block::Heading { level, content, .. } = blk {
@@ -7644,16 +7740,23 @@ fn stabilize_single_title_h1_hierarchy(drafts: &mut [PageDraft], source_stem: &s
                         if is_numbered_top_level_section_heading(&cleaned) {
                             h2_numbered_top += 1;
                         }
+                        if is_canonical_imrad_section_heading(&cleaned) {
+                            h2_imrad_count += 1;
+                        }
                     }
                     _ => {}
                 }
             }
         }
     }
-    if h1_pages.len() == 1
+    let single_title_article = h1_pages.len() == 1
         && h1_pages[0] == first_content_page
-        && (h2_numbered_top >= 2 || (h2_count >= 3 && h2_pages.len() >= 2))
-    {
+        && (h2_numbered_top >= 2 || (h2_count >= 3 && h2_pages.len() >= 2));
+    let bilingual_two_title_imrad = h1_pages.len() == 2
+        && h1_pages[0] == first_content_page
+        && h2_imrad_count >= 4
+        && h2_pages.len() >= 2;
+    if single_title_article || bilingual_two_title_imrad {
         for d in drafts.iter_mut() {
             for blk in &mut d.blocks {
                 if let Block::Heading { level, .. } = blk
@@ -8467,6 +8570,16 @@ fn assemble_book_ir_with_map(
     //   3-level nested `<ol>` TOC emission in `pack.rs`.
     for ch in &mut chapters {
         normalize_chapter_headings(&mut ch.blocks, source_stem);
+        let mut purged_blocks = 0usize;
+        purged_blocks += strip_unresolved_pending_vlm_assets_in_blocks(&mut ch.blocks, None);
+        purged_blocks += strip_unresolved_pending_vlm_assets_in_blocks(&mut ch.footnotes, None);
+        if purged_blocks > 0 {
+            tracing::warn!(
+                chapter_id = %ch.id,
+                purged_blocks,
+                "cleared unresolved pending_vlm_asset placeholder(s) before EPUB assembly"
+            );
+        }
     }
 
     // Opt-in EPUB 3.3 `titlepage` landmark separation (`--titlepage-landmark`, default `false`):
@@ -8498,7 +8611,11 @@ fn assemble_book_ir_with_map(
         .filter(|d| d.route == PageRoute::FixedLayoutRaster)
         .and_then(|d| {
             d.blocks.iter().find_map(|b| match b {
-                Block::Figure { asset_id, .. } => Some(asset_id.clone()),
+                Block::Figure { asset_id, .. }
+                    if !asset_id.starts_with(PENDING_VLM_ASSET_PREFIX) =>
+                {
+                    Some(asset_id.clone())
+                }
                 _ => None,
             })
         });
@@ -8649,6 +8766,129 @@ fn detect_assembled_language(assembled_text: &str, fallback: LangTag) -> LangTag
         }
     }
     detected
+}
+
+fn strip_unresolved_pending_vlm_assets_in_inlines(inlines: &mut Vec<Inline>) -> usize {
+    let mut removed = 0usize;
+    inlines.retain_mut(|inl| match inl {
+        Inline::InlineFigure { asset_id, .. }
+            if asset_id.starts_with(PENDING_VLM_ASSET_PREFIX) =>
+        {
+            removed += 1;
+            false
+        }
+        Inline::InlineMath {
+            fallback_asset_id, ..
+        } => {
+            if fallback_asset_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with(PENDING_VLM_ASSET_PREFIX))
+            {
+                *fallback_asset_id = None;
+                removed += 1;
+            }
+            true
+        }
+        Inline::Strong { children }
+        | Inline::Emphasis { children }
+        | Inline::Underline { children }
+        | Inline::Strike { children }
+        | Inline::Sup { children }
+        | Inline::Sub { children }
+        | Inline::SmallCaps { children }
+        | Inline::Bidi { children, .. }
+        | Inline::Lang { children, .. } => {
+            removed += strip_unresolved_pending_vlm_assets_in_inlines(children);
+            true
+        }
+        _ => true,
+    });
+    removed
+}
+
+fn strip_unresolved_pending_vlm_assets_in_blocks(
+    blocks: &mut Vec<Block>,
+    mut dropped_slots: Option<&mut HashSet<String>>,
+) -> usize {
+    let mut removed = 0usize;
+    blocks.retain_mut(|blk| match blk {
+        Block::Figure {
+            slot_id, asset_id, ..
+        } if asset_id.starts_with(PENDING_VLM_ASSET_PREFIX) => {
+            if let Some(slots) = dropped_slots.as_deref_mut() {
+                slots.insert(slot_id.clone());
+            }
+            removed += 1;
+            false
+        }
+        Block::Figure { caption, .. } => {
+            if let Some(cap) = caption {
+                removed += strip_unresolved_pending_vlm_assets_in_inlines(cap);
+            }
+            true
+        }
+        Block::Heading { content, .. }
+        | Block::Paragraph { content, .. }
+        | Block::FootnoteDef { content, .. } => {
+            removed += strip_unresolved_pending_vlm_assets_in_inlines(content);
+            true
+        }
+        Block::List { items, .. } => {
+            for item in items {
+                removed += strip_unresolved_pending_vlm_assets_in_inlines(item);
+            }
+            true
+        }
+        Block::Blockquote { blocks, .. } | Block::Callout { blocks, .. } => {
+            removed += strip_unresolved_pending_vlm_assets_in_blocks(
+                blocks,
+                dropped_slots.as_deref_mut(),
+            );
+            true
+        }
+        Block::Table {
+            caption,
+            headers,
+            rows,
+            render_mode,
+            fallback_asset_id,
+            ..
+        } => {
+            if fallback_asset_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with(PENDING_VLM_ASSET_PREFIX))
+            {
+                *fallback_asset_id = None;
+                if *render_mode == TableRenderMode::ImageWithAccessibleFallback {
+                    *render_mode = TableRenderMode::NativeHtml;
+                }
+                removed += 1;
+            }
+            if let Some(cap) = caption {
+                removed += strip_unresolved_pending_vlm_assets_in_inlines(cap);
+            }
+            for row in headers.iter_mut().chain(rows.iter_mut()) {
+                for cell in &mut row.cells {
+                    removed += strip_unresolved_pending_vlm_assets_in_inlines(&mut cell.content);
+                }
+            }
+            true
+        }
+        Block::Equation {
+            fallback_asset_id, ..
+        } => {
+            if fallback_asset_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with(PENDING_VLM_ASSET_PREFIX))
+            {
+                *fallback_asset_id = None;
+                removed += 1;
+            }
+            true
+        }
+        Block::CodeBlock { .. } | Block::ThematicBreak { .. } | Block::PageBreak { .. } => true,
+    });
+    removed
 }
 
 fn collect_block_asset_refs(block: &Block, out: &mut HashSet<String>) {
@@ -8842,6 +9082,130 @@ fn render_timeout_for_dpi(dpi: u32) -> Duration {
 }
 
 /// Render a PDF page directly to `out_path` as PNG using cached `PageTransform` dimensions & rotation
+/// Render both halves of an unrotated 2-up spread directly via `pdftoppm -x -y -W -H`,
+/// producing pixel-identical half PNGs on disk with zero full-spread Rust image decode or
+/// Rust PNG re-encoding (dramatically cutting Peak RSS on 2-up spreads).
+fn render_spread_halves_direct_pdftoppm(
+    pdf_path: &Path,
+    page_num: u32,
+    tf: &unspine_core::PageTransform,
+    purpose: RenderPurpose,
+    split_x_norm: f32,
+    rtl: bool,
+    pages_dir: &Path,
+) -> Result<Option<Vec<SpreadHalfArtifact>>, AppError> {
+    if page_num == 0
+        || (tf.rotation_deg as i32).rem_euclid(180) != 0
+        || !tf.width_pt.is_finite()
+        || !tf.height_pt.is_finite()
+        || tf.width_pt <= 1.0
+        || tf.height_pt <= 1.0
+    {
+        return Ok(None);
+    }
+    let (dpi, min_long, max_long, align_32) = render_purpose_params(purpose);
+    let (target_w, target_h) =
+        quantize_dimensions(tf.width_pt, tf.height_pt, dpi, min_long, max_long, align_32);
+    if target_w < 2 || target_h < 1 {
+        return Ok(None);
+    }
+    let split_x = ((target_w as f32 * split_x_norm).round() as u32).clamp(1, target_w - 1);
+    let timeout = render_timeout_for_dpi(dpi.round() as u32);
+    std::fs::create_dir_all(pages_dir)?;
+
+    let mut out = Vec::with_capacity(2);
+    for spread_idx in 0u8..2 {
+        let want_right = (rtl && spread_idx == 0) || (!rtl && spread_idx != 0);
+        let (x, rw, side) = if want_right {
+            (split_x, target_w - split_x, "right")
+        } else {
+            (0, split_x, "left")
+        };
+        let half_path = pages_dir.join(format!("p{page_num:04}_half{spread_idx}_hd.png"));
+        let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_prefix = pages_dir.join(format!(
+            ".p{page_num:04}_h{spread_idx}.{}.{seq}",
+            std::process::id()
+        ));
+        let tmp_png = pages_dir.join(format!(
+            ".p{page_num:04}_h{spread_idx}.{}.{seq}.png",
+            std::process::id()
+        ));
+
+        let mut cmd = Command::new("pdftoppm");
+        cmd.args([
+            "-cropbox",
+            "-png",
+            "-singlefile",
+            "-f",
+            &page_num.to_string(),
+            "-l",
+            &page_num.to_string(),
+            "-scale-to-x",
+            &target_w.to_string(),
+            "-scale-to-y",
+            &target_h.to_string(),
+            "-x",
+            &x.to_string(),
+            "-y",
+            "0",
+            "-W",
+            &rw.to_string(),
+            "-H",
+            &target_h.to_string(),
+        ])
+        .arg(pdf_path)
+        .arg(&tmp_prefix)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+        let Ok(mut child) = cmd.spawn() else {
+            return Ok(None);
+        };
+        let start = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) => {
+                    if start.elapsed() >= timeout {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = std::fs::remove_file(&tmp_png);
+                        return Err(AppError::InvalidPdf(format!(
+                            "pdftoppm timed out after {}s on page {page_num}",
+                            timeout.as_secs()
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+        if status.is_some_and(|st| st.success())
+            && let Some((hw, hh)) = png_dimensions_from_file(&tmp_png)
+            && hw == rw
+            && hh == target_h
+            && std::fs::rename(&tmp_png, &half_path).is_ok()
+        {
+            out.push(SpreadHalfArtifact {
+                spread_idx,
+                side,
+                path: half_path,
+                width_px: hw,
+                height_px: hh,
+            });
+        } else {
+            let _ = std::fs::remove_file(&tmp_png);
+            return Ok(None);
+        }
+    }
+    Ok(Some(out))
+}
+
 /// (zero per-page `pdfinfo` subprocesses and zero Rust PNG re-encoding).
 /// Falls back to `PopplerRenderer::render_page_png` if transform dims are unavailable or `pdftoppm` fails.
 fn render_page_png_to_path_with_transform(
@@ -9010,11 +9374,18 @@ enum CascadeCallResult {
 /// Open a rendered page PNG synchronously inside `spawn_blocking`, encode directly to VLM JPEG
 /// (`<= max_long_edge`, crisp `Lanczos3` downscale via `som.rs`), and drop the `DynamicImage`
 /// BEFORE returning so zero uncompressed pixel buffers are held across `.await`.
+/// Guarded by `encode_sem` (`high_dpi_render_sem`) so concurrent workers never overlap two
+/// `Lanczos3` resize buffers in RAM.
 async fn encode_vlm_jpeg_from_path(
     image_path: &Path,
     regions: &[RegionBox],
     max_long_edge: u32,
+    encode_sem: &Semaphore,
 ) -> Result<Vec<u8>, AppError> {
+    let _permit = encode_sem
+        .acquire()
+        .await
+        .map_err(|e| AppError::Other(format!("encode semaphore closed: {e}")))?;
     let path = image_path.to_path_buf();
     let regs = regions.to_vec();
     tokio::task::spawn_blocking(move || -> Result<Vec<u8>, AppError> {
@@ -9102,9 +9473,9 @@ async fn render_cascade_page_jpeg(
         let _ = std::fs::remove_file(&tmp_png);
 
         let cropped = if let Some((split_x_norm, rtl, spread_idx)) = spread_crop {
-            let [(left, _), (right, _)] = split_spread_halves(&opened, split_x_norm, rtl);
+            let (half, _) = crop_single_spread_half(&opened, split_x_norm, rtl, spread_idx);
             drop(opened);
-            if spread_idx == 0 { left } else { right }
+            half
         } else {
             opened
         };
@@ -9627,21 +9998,35 @@ fn is_rtl_spread(plan_dir: WritingDirection, signals: &PageSignals) -> bool {
         || matches!(signals.detected_lang, LangTag::Ja | LangTag::ZhHant)
 }
 
+/// Crop only the single requested spread half (`spread_idx` 0 or 1 in reading order) so the
+/// caller never holds both left and right half pixel buffers simultaneously alongside `img`.
+fn crop_single_spread_half(
+    img: &image::DynamicImage,
+    split_x_norm: f32,
+    rtl: bool,
+    spread_idx: u8,
+) -> (image::DynamicImage, &'static str) {
+    let w = img.width().max(2);
+    let h = img.height().max(1);
+    let split_x = ((w as f32 * split_x_norm).round() as u32).clamp(1, w - 1);
+    let want_right = (rtl && spread_idx == 0) || (!rtl && spread_idx != 0);
+    if want_right {
+        (img.crop_imm(split_x, 0, w - split_x, h), "right")
+    } else {
+        (img.crop_imm(0, 0, split_x, h), "left")
+    }
+}
+
+#[cfg(test)]
 fn split_spread_halves(
     img: &image::DynamicImage,
     split_x_norm: f32,
     rtl: bool,
 ) -> [(image::DynamicImage, &'static str); 2] {
-    let w = img.width().max(2);
-    let h = img.height().max(1);
-    let split_x = ((w as f32 * split_x_norm).round() as u32).clamp(1, w - 1);
-    let left = img.crop_imm(0, 0, split_x, h);
-    let right = img.crop_imm(split_x, 0, w - split_x, h);
-    if rtl {
-        [(right, "right"), (left, "left")]
-    } else {
-        [(left, "left"), (right, "right")]
-    }
+    [
+        crop_single_spread_half(img, split_x_norm, rtl, 0),
+        crop_single_spread_half(img, split_x_norm, rtl, 1),
+    ]
 }
 
 fn deterministic_uuid(seed: &str) -> Uuid {
@@ -10919,7 +11304,11 @@ mod tests {
     #[tokio::test]
     async fn engine_config_rejects_deprecated_liquid_model() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let mut cfg = AppConfig::default();
+        let mut cfg = AppConfig {
+            vlm_first: false,
+            ..Default::default()
+        };
+        cfg.pipeline.vlm_first = false;
         cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
         cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
         let engine = PipelineEngine::new(cfg).expect("engine");
@@ -13248,7 +13637,13 @@ mod tests {
         let pub_data_dir = tmp_pub.path().join("jobs");
         let pub_cache_dir = tmp_pub.path().join("cache");
 
-        let mut pub_cfg = AppConfig::default();
+        let mut pub_cfg = AppConfig {
+            vlm_first: false,
+            ..Default::default()
+        };
+        pub_cfg.pipeline.vlm_first = false;
+        pub_cfg.pipeline.book_editor = None;
+        pub_cfg.pipeline.cascade_mode = None;
         pub_cfg.server.public_mode = true;
         pub_cfg.server.job_ttl_secs = 1;
         pub_cfg.server.data_dir = pub_data_dir.to_string_lossy().into_owned();
@@ -13366,7 +13761,13 @@ mod tests {
         let local_data_dir = tmp_local.path().join("jobs");
         let local_cache_dir = tmp_local.path().join("cache");
 
-        let mut local_cfg = AppConfig::default();
+        let mut local_cfg = AppConfig {
+            vlm_first: false,
+            ..Default::default()
+        };
+        local_cfg.pipeline.vlm_first = false;
+        local_cfg.pipeline.book_editor = None;
+        local_cfg.pipeline.cascade_mode = None;
         local_cfg.server.public_mode = false;
         local_cfg.server.data_dir = local_data_dir.to_string_lossy().into_owned();
         local_cfg.cache_dir = local_cache_dir.to_string_lossy().into_owned();
@@ -14194,6 +14595,8 @@ mod tests {
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut cfg = AppConfig::default();
+        cfg.pipeline.book_editor = None;
+        cfg.pipeline.cascade_mode = None;
         cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
         cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
         cfg.decisions.provider = DecisionsProviderKind::None;
@@ -14436,16 +14839,16 @@ mod tests {
     }
 
     #[test]
-    fn e2_nodec_pipeline_options_serde_default_false_and_chunk_sizing() {
+    fn e2_nodec_pipeline_options_serde_default_true_and_chunk_sizing() {
         let default_opts = PipelineOptions::default();
-        assert!(!default_opts.vlm_first);
+        assert!(default_opts.vlm_first);
 
         let deser_empty: PipelineOptions = serde_json::from_str("{}").expect("serde default");
-        assert!(!deser_empty.vlm_first);
+        assert!(deser_empty.vlm_first);
 
-        let deser_true: PipelineOptions =
-            serde_json::from_str(r#"{"vlm_first":true}"#).expect("serde true");
-        assert!(deser_true.vlm_first);
+        let deser_false: PipelineOptions =
+            serde_json::from_str(r#"{"vlm_first":false}"#).expect("serde false");
+        assert!(!deser_false.vlm_first);
 
         // Chunk sizing preserves concurrency on short/medium books and caps at 8 on long books.
         assert_eq!(compute_vlm_first_chunk_size(1, 6), 1);
@@ -15125,6 +15528,8 @@ mod tests {
             hitl_mode: HitlMode::AskOnUncertain,
             ..Default::default()
         };
+        cfg.pipeline.book_editor = None;
+        cfg.pipeline.cascade_mode = None;
         cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
         cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
         // Configure Liquid pointing to our mock Decisions endpoint to PROVE zero calls happen!
@@ -15456,9 +15861,9 @@ mod tests {
 
     #[test]
     fn book_editor_seam_overrides_and_default_options_contract() {
-        // Default options keep book_editor off and omit telemetry field from JSON.
+        // Default options enable book_editor ("same") and omit unset telemetry field from JSON.
         let opts: PipelineOptions = serde_json::from_str("{}").unwrap();
-        assert_eq!(opts.book_editor, None);
+        assert_eq!(opts.book_editor.as_deref(), Some("same"));
         let tel_json = serde_json::to_string(&ConvertTelemetry::default()).unwrap();
         assert!(!tel_json.contains("book_editor"), "{tel_json}");
 
@@ -15858,37 +16263,36 @@ mod tests {
             return;
         }
 
-        // Verify canonical PipelineOptions merges AppConfig + explicit options cleanly.
+        // Verify canonical PipelineOptions defaults ON and cleanly merges explicit overrides.
         let mut cfg_check = AppConfig::default();
         assert_eq!(
             PipelineOptions::from(&cfg_check),
             PipelineOptions {
-                vlm_first: false,
-                book_editor: None,
-                digital_fusion: false,
-                cascade_mode: None,
+                vlm_first: true,
+                book_editor: Some("same".into()),
+                digital_fusion: true,
+                cascade_mode: Some("aged-scan-300".into()),
                 escalation_budget_pct: unspine_core::DEFAULT_ESCALATION_BUDGET_PCT,
-                titlepage_landmark: false,
+                titlepage_landmark: true,
             }
         );
-        cfg_check.vlm_first = true;
-        cfg_check.pipeline.digital_fusion = true;
         cfg_check.pipeline.cascade_mode = Some("auto".into());
         cfg_check.pipeline.escalation_budget_pct = 20;
         let merged = PipelineOptions {
-            vlm_first: false,
+            vlm_first: true,
             book_editor: Some("spark".into()),
             digital_fusion: false,
-            cascade_mode: None,
+            cascade_mode: Some("aged-scan-300".into()),
             escalation_budget_pct: unspine_core::DEFAULT_ESCALATION_BUDGET_PCT,
             titlepage_landmark: false,
         }
         .merged_with_config(&cfg_check);
         assert!(merged.vlm_first);
         assert_eq!(merged.book_editor.as_deref(), Some("spark"));
-        assert!(merged.digital_fusion);
+        assert!(!merged.digital_fusion);
         assert_eq!(merged.cascade_mode.as_deref(), Some("auto"));
         assert_eq!(merged.escalation_budget_pct, 20);
+        assert!(!merged.titlepage_landmark);
 
         let vlm_calls = Arc::new(AtomicUsize::new(0));
         let editor_calls = Arc::new(AtomicUsize::new(0));
@@ -16116,11 +16520,20 @@ mod tests {
             "Digital Fusion corrections missing from EPUB XHTML"
         );
 
-        // 2. All three flags OFF (default) -> zero fusion, zero book editor, zero BookContextSeed!
+        // 2. Explicit opt-out (`book_editor=None, digital_fusion=false, cascade=None, vlm_first=false`) -> zero fusion, zero book editor!
         saw_book_context_seed.store(false, Ordering::SeqCst);
         editor_calls.store(0, Ordering::SeqCst);
         let tmp_off = tempfile::tempdir().unwrap();
-        let cfg_off = make_cfg(&tmp_off);
+        let mut cfg_off = make_cfg(&tmp_off);
+        cfg_off.vlm_first = false;
+        cfg_off.pipeline = PipelineOptions {
+            vlm_first: false,
+            book_editor: None,
+            digital_fusion: false,
+            cascade_mode: None,
+            escalation_budget_pct: unspine_core::DEFAULT_ESCALATION_BUDGET_PCT,
+            titlepage_landmark: false,
+        };
         let epub_off = tmp_off.path().join("annual_off.epub");
         let (rep_off, tel_off) = convert_inputs_to_epub_with_telemetry(
             std::slice::from_ref(&pdf_path),
@@ -16129,7 +16542,7 @@ mod tests {
             false,
         )
         .await
-        .expect("default OFF pipeline run");
+        .expect("opt-out OFF pipeline run");
 
         assert!(!saw_book_context_seed.load(Ordering::SeqCst));
         assert_eq!(editor_calls.load(Ordering::SeqCst), 0);
@@ -16603,6 +17016,7 @@ mod tests {
                 cache_dir: tmp.path().join("cache").display().to_string(),
                 ..AppConfig::default()
             };
+            cfg.pipeline.book_editor = None;
             cfg.server.data_dir = tmp.path().join("data").display().to_string();
             cfg.vision.base_url = format!("http://{addr}/v1");
             cfg.vision.api_key = Some("test-key".into());
@@ -16611,17 +17025,22 @@ mod tests {
             cfg
         };
 
-        // --- Scenario 0a: `--cascade off` (default) does zero retries/escalations ---
+        // --- Scenario 0a: `--cascade off` does zero retries/escalations ---
         scenario.store(0, Ordering::SeqCst);
         let tmp0_off = tempfile::tempdir().unwrap();
         let pdf_1p = tmp0_off.path().join("aged1.pdf");
         std::fs::write(&pdf_1p, build_scan_pdf(1)).unwrap();
+        let opts_off = PipelineOptions {
+            cascade_mode: None,
+            book_editor: None,
+            ..PipelineOptions::default()
+        };
         let (rep_off, tel_off) = convert_inputs_to_epub_with_options(
             std::slice::from_ref(&pdf_1p),
             &tmp0_off.path().join("out_off.epub"),
             &make_cfg(&tmp0_off),
             false,
-            &PipelineOptions::default(),
+            &opts_off,
         )
         .await
         .expect("cascade off run");
@@ -17278,9 +17697,10 @@ mod tests {
             ..Default::default()
         };
 
-        // 1. Default `titlepage_landmark == false`: preserves exact baseline TOC including titlepage.
-        let cfg_off = AppConfig::default();
-        assert!(!cfg_off.pipeline.titlepage_landmark);
+        // 1. Opt-out `titlepage_landmark == false`: preserves TOC including titlepage (default is true).
+        let mut cfg_off = AppConfig::default();
+        assert!(cfg_off.pipeline.titlepage_landmark);
+        cfg_off.pipeline.titlepage_landmark = false;
         let ir_off = assemble_book_ir(
             "tp-off",
             "hydrology.pdf",
@@ -17927,6 +18347,227 @@ mod tests {
         assert!(
             pw_joined.contains("확인하고 있다. 지역사회건강조사의"),
             "phwr p1->p2 must skip affiliation/copyright/OA footers and stitch `있`+`다.`: {pw_joined}"
+        );
+    }
+
+    #[test]
+    fn rc_polish_bilingual_imrad_hierarchy_pending_vlm_asset_cleanup_and_ko_split_stitch() {
+        let mk_p = |id: &str, page: u32, text: &str| Block::Paragraph {
+            id: id.into(),
+            content: vec![Inline::Text { text: text.into() }],
+            source_page: page,
+            origin: OriginTier::VlmPrimary,
+            human_locked: false,
+        };
+        let mk_h = |id: &str, page: u32, level: u8, text: &str| Block::Heading {
+            id: id.into(),
+            level,
+            content: vec![Inline::Text { text: text.into() }],
+            source_page: page,
+            origin: OriginTier::VlmPrimary,
+        };
+        let mk_draft = |page: u32, blocks: Vec<Block>| PageDraft {
+            page_num: page,
+            revision: 1,
+            route: PageRoute::VlmImageOnly,
+            anchor_trust: AnchorTrust::None,
+            verify_state: PageVerifyState::Verified,
+            human_locked: false,
+            writing_direction: WritingDirection::LtrHorizontal,
+            printed_folio: None,
+            is_chapter_break: false,
+            continues_prev_page: false,
+            continues_next_page: false,
+            blocks,
+            slot_accounting: vec![],
+            dropped_elements: vec![],
+            anchor_discrepancies: vec![],
+            uncertainty_flags: vec![],
+            degraded: None,
+        };
+
+        // 1. Bilingual 2-title IMRaD paper (2 H1 titles + IMRaD H2s) promotes H2->H1 cleanly.
+        let mut bilingual = vec![
+            mk_draft(
+                1,
+                vec![
+                    mk_h("p1_t", 1, 1, "코로나바이러스감염증-19 유행 전후 대응 인력 현황"),
+                    mk_h("p1_h1", 1, 2, "초 록"),
+                    mk_p("p1_b1", 1, "본 연구는 지역 감염병 대응 인력을 분석하였다."),
+                    mk_h("p1_h2", 1, 2, "서 론"),
+                    mk_p("p1_b2", 1, "감염병 대응 조직의 중요성이 커지고 있다."),
+                ],
+            ),
+            mk_draft(
+                2,
+                vec![
+                    mk_h("p2_h1", 2, 2, "방 법"),
+                    mk_h("p2_s1", 2, 3, "1. 조사 개요"),
+                    mk_p("p2_b1", 2, "전국 지방자치단체를 대상으로 조사를 수행하였다."),
+                    mk_h("p2_h2", 2, 2, "결 과"),
+                    mk_h("p2_h3", 2, 2, "논 의"),
+                ],
+            ),
+            mk_draft(
+                3,
+                vec![
+                    mk_h("p3_t", 3, 1, "State of Local Infectious Disease Response Personnel"),
+                    mk_h("p3_h1", 3, 2, "Introduction"),
+                    mk_p("p3_b1", 3, "This study assessed local response teams."),
+                    mk_h("p3_h2", 3, 2, "Methods"),
+                    mk_h("p3_h3", 3, 2, "Results"),
+                    mk_h("p3_h4", 3, 2, "Discussion"),
+                ],
+            ),
+        ];
+        stabilize_single_title_h1_hierarchy(&mut bilingual, "workforce");
+        assert!(matches!(bilingual[0].blocks[1], Block::Heading { level: 1, .. }));
+        assert!(matches!(bilingual[1].blocks[0], Block::Heading { level: 1, .. }));
+        assert!(matches!(bilingual[1].blocks[1], Block::Heading { level: 2, .. }));
+        assert!(matches!(bilingual[2].blocks[1], Block::Heading { level: 1, .. }));
+
+        // Genuine 2-chapter book (2 H1 chapters, non-IMRaD H2s) stays untouched.
+        let mut two_ch = vec![
+            mk_draft(
+                1,
+                vec![
+                    mk_h("c1", 1, 1, "I. 문제의 제기"),
+                    mk_h("c1_1", 1, 2, "1. 연구의 배경"),
+                    mk_p("c1_p", 1, "본문 내용이다."),
+                ],
+            ),
+            mk_draft(
+                2,
+                vec![
+                    mk_h("c2", 2, 1, "II. 근대 국가론과 법이론의 배경"),
+                    mk_h("c2_1", 2, 2, "1. 서구 근대적 국가성 형성"),
+                    mk_p("c2_p", 2, "후속 본문 내용이다."),
+                ],
+            ),
+        ];
+        stabilize_single_title_h1_hierarchy(&mut two_ch, "althusius");
+        assert!(matches!(two_ch[0].blocks[1], Block::Heading { level: 2, .. }));
+        assert!(matches!(two_ch[1].blocks[1], Block::Heading { level: 2, .. }));
+
+        // 2. Unresolved `pending_vlm_asset:*` (including bbox-less figure, nested callout figure,
+        //    and inline figure) is cleanly cleared before EPUB packing & Tier-A audit!
+        let d_pending = mk_draft(
+            1,
+            vec![
+                mk_h("p1_h", 1, 1, "Chapter 1"),
+                mk_p("p1_p", 1, "Body paragraph before unresolved placeholder."),
+                Block::Figure {
+                    id: "p1_fig_bad".into(),
+                    slot_id: "fig_1".into(),
+                    asset_id: format!("{PENDING_VLM_ASSET_PREFIX}fig_1"),
+                    caption: None,
+                    alt: "Unmaterialized diagram".into(),
+                    placement: FigurePlacement::Block,
+                    original_bbox: None,
+                    source_page: 1,
+                },
+                Block::Paragraph {
+                    id: "p1_inl".into(),
+                    content: vec![
+                        Inline::Text {
+                            text: "Inline text ".into(),
+                        },
+                        Inline::InlineFigure {
+                            asset_id: format!("{PENDING_VLM_ASSET_PREFIX}fig_2"),
+                            alt: "missing icon".into(),
+                        },
+                        Inline::Text {
+                            text: "after.".into(),
+                        },
+                    ],
+                    source_page: 1,
+                    origin: OriginTier::VlmPrimary,
+                    human_locked: false,
+                },
+            ],
+        );
+        let mut cfg = AppConfig::default();
+        cfg.pipeline.titlepage_landmark = false;
+        let meta = unspine_core::PdfMetadata {
+            title: Some("Pending Asset Cleanup Test".into()),
+            page_count: 1,
+            ..Default::default()
+        };
+        let ir = assemble_book_ir(
+            "pending_clean",
+            "spec.pdf",
+            &meta,
+            LangTag::En,
+            &[d_pending],
+            vec![],
+            &cfg,
+        );
+        let mut refs = HashSet::new();
+        for ch in &ir.chapters {
+            for b in ch.blocks.iter().chain(ch.footnotes.iter()) {
+                collect_block_asset_refs(b, &mut refs);
+            }
+        }
+        assert!(
+            !refs.iter().any(|r| r.starts_with(PENDING_VLM_ASSET_PREFIX)),
+            "no unresolved pending_vlm_asset URI may reach BookIr: {refs:?}"
+        );
+        let epub_bytes = pack_epub_bytes(&ir, &HashMap::new(), &PackOptions::default())
+            .expect("pack clean EPUB");
+        let val = validate_epub_bytes(&epub_bytes, ReaderProfile::Universal);
+        assert!(val.valid, "Tier-A must pass cleanly: {:?}", val.issues);
+        let report = run_tier3_book_audit(
+            "pending_clean",
+            &ir,
+            &[],
+            vec![],
+            val.valid,
+            EpubCheckStatus::SkippedNotInstalled,
+            TierCostBreakdown::default(),
+        );
+        assert!(report.epub_tier_a_passed);
+        assert!(report.slot_ledger_ok);
+        assert!(
+            !report
+                .caveats
+                .iter()
+                .any(|c| c.contains(PENDING_VLM_ASSET_PREFIX)),
+            "unexpected dangling caveat: {:?}",
+            report.caveats
+        );
+
+        // 3. Korean 1-syllable mid-word split across page break (`귀솟음 기` + `법이` -> `귀솟음 기법이`).
+        let mut d_tw1 = mk_draft(
+            1,
+            vec![mk_p(
+                "tw1",
+                1,
+                "모서리 기둥을 중앙 기둥보다 12센티미터 높게 세우는 귀솟음 기",
+            )],
+        );
+        d_tw1.continues_next_page = true;
+        let mut d_tw2 = mk_draft(
+            2,
+            vec![mk_p(
+                "tw2",
+                2,
+                "법이 더해져, 구조적 안전과 시각적 웅장함이 완벽히 일치한다.",
+            )],
+        );
+        d_tw2.continues_prev_page = true;
+        let ir_tw = assemble_book_ir(
+            "tw_ko",
+            "twoup.pdf",
+            &meta,
+            LangTag::Ko,
+            &[d_tw1, d_tw2],
+            vec![],
+            &cfg,
+        );
+        let tw_joined = ir_tw.chapters[0].blocks[0].plain_text();
+        assert!(
+            tw_joined.contains("귀솟음 기법이 더해져"),
+            "Korean 1-syllable mid-word split must stitch without spurious space: {tw_joined}"
         );
     }
 }

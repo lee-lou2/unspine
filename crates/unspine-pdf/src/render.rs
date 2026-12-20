@@ -951,6 +951,12 @@ pub fn encode_png(img: &DynamicImage) -> Result<Vec<u8>, AppError> {
             l.height(),
             image::ExtendedColorType::L8,
         ),
+        DynamicImage::ImageRgb8(rgb) => enc.write_image(
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            image::ExtendedColorType::Rgb8,
+        ),
         DynamicImage::ImageRgba8(rgba) => enc.write_image(
             rgba.as_raw(),
             rgba.width(),

@@ -1275,13 +1275,13 @@ fn positive_surgical_fusion_on_korean_proper_nouns_and_hanja_table_cells() {
 }
 
 #[test]
-fn pipeline_options_default_is_opt_in_false_and_cli_exposes_digital_fusion_flag() {
+fn pipeline_options_default_is_on_and_cli_exposes_digital_fusion_opt_out() {
     let opts: PipelineOptions = serde_json::from_str("{}").expect("serde default");
-    assert!(!opts.digital_fusion);
+    assert!(opts.digital_fusion);
     let cfg = AppConfig::default();
-    assert!(!cfg.pipeline.digital_fusion);
+    assert!(cfg.pipeline.digital_fusion);
 
-    // Verify CLI binary advertises `--digital-fusion` on `unspine convert --help`.
+    // Verify CLI binary advertises `--digital-fusion` and `--no-digital-fusion` on `unspine convert --help`.
     let bin = Path::new(env!("CARGO_BIN_EXE_unspine"));
     let out = std::process::Command::new(bin)
         .args(["convert", "--help"])
@@ -1290,7 +1290,7 @@ fn pipeline_options_default_is_opt_in_false_and_cli_exposes_digital_fusion_flag(
     assert!(out.status.success());
     let help = String::from_utf8_lossy(&out.stdout);
     assert!(
-        help.contains("--digital-fusion"),
-        "CLI help missing --digital-fusion flag:\n{help}"
+        help.contains("--digital-fusion") && help.contains("--no-digital-fusion"),
+        "CLI help missing digital-fusion flags:\n{help}"
     );
 }

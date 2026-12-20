@@ -22,9 +22,9 @@ pub enum Preset {
 #[serde(rename_all = "snake_case")]
 pub enum HitlMode {
     Auto,
-    #[default]
     AskOnUncertain,
     AlwaysReviewComplex,
+    #[default]
     #[serde(alias = "review-later")]
     ReviewLater,
 }
@@ -405,6 +405,15 @@ pub const DEFAULT_ESCALATION_BUDGET_PCT: u8 = 15;
 fn default_escalation_budget_pct() -> u8 {
     DEFAULT_ESCALATION_BUDGET_PCT
 }
+fn default_true() -> bool {
+    true
+}
+fn default_book_editor() -> Option<String> {
+    Some("same".into())
+}
+fn default_cascade_mode() -> Option<String> {
+    Some("aged-scan-300".into())
+}
 
 /// Normalize `--cascade` / `UNSPINE_CASCADE_MODE` (`"off"` / blank -> `None`).
 pub fn normalize_cascade_mode(raw: &str) -> Option<String> {
@@ -426,41 +435,41 @@ pub fn normalize_cascade_mode(raw: &str) -> Option<String> {
     }
 }
 
-/// Unified opt-in pipeline mode configuration (`E2-NODEC` + `E3-DSL` + `E4-FUSION` + `E5-CASCADE`).
-/// All opt-in modes default to OFF (`false` / `None`) so default baseline behavior stays untouched.
+/// Unified pipeline mode configuration (VLM-First + BookEditor + DigitalFusion + R4b Cascade).
+/// Defaults to the validated M2 RC pipeline; every component remains cleanly opt-out via CLI/env.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PipelineOptions {
-    /// Bypass Decisions planning & Tier-1 verification; run VLM-First chunk-parallel rolling state (`--vlm-first`).
-    #[serde(default)]
+    /// Run VLM-First chunk-parallel rolling state (`--vlm-first`, default `true`).
+    #[serde(default = "default_true")]
     pub vlm_first: bool,
-    /// Book-level editor DSL mode (`None` / `"off"` = disabled; `"same"`, `"spark"`, `"wonder"`, or explicit model ID).
-    #[serde(default)]
+    /// Book-level editor DSL mode (`Some("same")` default; `"off"` / `None` disables; `"spark"`, `"wonder"`, or explicit model ID).
+    #[serde(default = "default_book_editor")]
     pub book_editor: Option<String>,
-    /// Opt-in E4 digital PDF text-layer surgical alignment fusion onto VLM structural output (`--digital-fusion`).
-    #[serde(default)]
+    /// Surgical alignment fusing trusted born-digital PDF text spans onto VLM output (default `true`; `--no-digital-fusion` disables).
+    #[serde(default = "default_true")]
     pub digital_fusion: bool,
-    /// Opt-in E5 aged-scan 300 DPI retry & targeted model cascade (`None` / `"off"`, `"auto"`, `"archival"`, `"aged-scan-300"`, `"aged-scan-wonder"`).
-    #[serde(default)]
+    /// Aged-scan 300 DPI retry & targeted model cascade (`Some("aged-scan-300")` default; `"off"` / `None` disables; `"archival"`, `"auto"`, `"aged-scan-wonder"`).
+    #[serde(default = "default_cascade_mode")]
     pub cascade_mode: Option<String>,
     /// Maximum percentage of book pages allowed for Tier-2 model escalation (default: `15`).
     #[serde(default = "default_escalation_budget_pct")]
     pub escalation_budget_pct: u8,
-    /// Opt-in EPUB 3.3 `titlepage` landmark separation: emit standalone page-1 cover/titlepage
-    /// as the first spine item linked from `<nav epub:type="landmarks">` while omitting it from
-    /// `<nav epub:type="toc">` (`--titlepage-landmark`, default `false`).
-    #[serde(default)]
+    /// EPUB 3.3 `titlepage` landmark separation: emit standalone page-1 cover/titlepage as the
+    /// first spine item linked from `<nav epub:type="landmarks">` while omitting it from
+    /// `<nav epub:type="toc">` (default `true`; `--no-titlepage-landmark` / `--titlepage-landmark=false` disables).
+    #[serde(default = "default_true")]
     pub titlepage_landmark: bool,
 }
 
 impl Default for PipelineOptions {
     fn default() -> Self {
         Self {
-            vlm_first: false,
-            book_editor: None,
-            digital_fusion: false,
-            cascade_mode: None,
+            vlm_first: true,
+            book_editor: default_book_editor(),
+            digital_fusion: true,
+            cascade_mode: default_cascade_mode(),
             escalation_budget_pct: DEFAULT_ESCALATION_BUDGET_PCT,
-            titlepage_landmark: false,
+            titlepage_landmark: true,
         }
     }
 }
@@ -468,7 +477,7 @@ impl Default for PipelineOptions {
 impl From<&AppConfig> for PipelineOptions {
     fn from(cfg: &AppConfig) -> Self {
         Self {
-            vlm_first: cfg.vlm_first || cfg.pipeline.vlm_first,
+            vlm_first: cfg.vlm_first && cfg.pipeline.vlm_first,
             book_editor: cfg.pipeline.book_editor.clone(),
             digital_fusion: cfg.pipeline.digital_fusion,
             cascade_mode: cfg.pipeline.cascade_mode.clone(),
@@ -479,27 +488,43 @@ impl From<&AppConfig> for PipelineOptions {
 }
 
 impl PipelineOptions {
-    /// Merge explicit caller-supplied options with `AppConfig` settings so all opt-in flags
-    /// compose cleanly whether configured via `AppConfig`/env vars or explicit `PipelineOptions`.
+    /// Merge explicit caller-supplied options with `AppConfig` settings so explicit overrides
+    /// (including disabling a default-ON feature via `--no-titlepage-landmark`, `--book-editor off`,
+    /// `--no-digital-fusion`, or `--cascade off`) always take precedence over `cfg.pipeline`.
     pub fn merged_with_config(&self, cfg: &AppConfig) -> Self {
-        let escalation_budget_pct = if self.escalation_budget_pct != DEFAULT_ESCALATION_BUDGET_PCT {
-            self.escalation_budget_pct.min(100)
-        } else {
-            cfg.pipeline.escalation_budget_pct.min(100)
-        };
+        let def = Self::default();
+        let cfg_vlm_first = cfg.vlm_first && cfg.pipeline.vlm_first;
         Self {
-            vlm_first: self.vlm_first || cfg.vlm_first || cfg.pipeline.vlm_first,
-            book_editor: self
-                .book_editor
-                .clone()
-                .or_else(|| cfg.pipeline.book_editor.clone()),
-            digital_fusion: self.digital_fusion || cfg.pipeline.digital_fusion,
-            cascade_mode: self
-                .cascade_mode
-                .clone()
-                .or_else(|| cfg.pipeline.cascade_mode.clone()),
-            escalation_budget_pct,
-            titlepage_landmark: self.titlepage_landmark || cfg.pipeline.titlepage_landmark,
+            vlm_first: if self.vlm_first != def.vlm_first {
+                self.vlm_first
+            } else {
+                cfg_vlm_first
+            },
+            book_editor: if self.book_editor != def.book_editor {
+                self.book_editor.clone()
+            } else {
+                cfg.pipeline.book_editor.clone()
+            },
+            digital_fusion: if self.digital_fusion != def.digital_fusion {
+                self.digital_fusion
+            } else {
+                cfg.pipeline.digital_fusion
+            },
+            cascade_mode: if self.cascade_mode != def.cascade_mode {
+                self.cascade_mode.clone()
+            } else {
+                cfg.pipeline.cascade_mode.clone()
+            },
+            escalation_budget_pct: if self.escalation_budget_pct != def.escalation_budget_pct {
+                self.escalation_budget_pct.min(100)
+            } else {
+                cfg.pipeline.escalation_budget_pct.min(100)
+            },
+            titlepage_landmark: if self.titlepage_landmark != def.titlepage_landmark {
+                self.titlepage_landmark
+            } else {
+                cfg.pipeline.titlepage_landmark
+            },
         }
     }
 }
@@ -510,9 +535,8 @@ pub struct AppConfig {
     pub hitl_mode: HitlMode,
     pub max_cost_usd: f64,
     pub cache_dir: String,
-    /// Opt-in VLM-First chunk-parallel rolling-state pipeline (`E2-NODEC`).
-    /// Bypasses Decisions planning & Tier-1 verification when `true`.
-    #[serde(default)]
+    /// VLM-First chunk-parallel rolling-state pipeline (default `true`).
+    #[serde(default = "default_true")]
     pub vlm_first: bool,
     /// Hard wall-clock deadline (in seconds) for a running conversion job (`0` = disabled).
     #[serde(default = "default_max_job_wall_secs")]
@@ -540,10 +564,10 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             preset: Preset::Balanced,
-            hitl_mode: HitlMode::AskOnUncertain,
+            hitl_mode: HitlMode::ReviewLater,
             max_cost_usd: default_max_cost_usd_cap(),
             cache_dir: default_cache_dir(),
-            vlm_first: false,
+            vlm_first: true,
             max_job_wall_secs: default_max_job_wall_secs(),
             render_timeout_secs: default_render_timeout_secs(),
             pdftotext_timeout_secs: default_pdftotext_timeout_secs(),
@@ -1118,11 +1142,13 @@ mod tests {
             std::env::set_var("UNSPINE_MAX_JOB_WALL_SECS", "420");
         }
         let mut cfg = AppConfig::default();
-        assert!(!cfg.vlm_first);
-        assert!(!cfg.pipeline.vlm_first);
-        assert!(cfg.pipeline.book_editor.is_none());
-        assert!(!cfg.pipeline.digital_fusion);
-        assert!(cfg.pipeline.cascade_mode.is_none());
+        assert!(cfg.vlm_first);
+        assert!(cfg.pipeline.vlm_first);
+        assert_eq!(cfg.pipeline.book_editor.as_deref(), Some("same"));
+        assert!(cfg.pipeline.digital_fusion);
+        assert_eq!(cfg.pipeline.cascade_mode.as_deref(), Some("aged-scan-300"));
+        assert!(cfg.pipeline.titlepage_landmark);
+        assert_eq!(cfg.hitl_mode, HitlMode::ReviewLater);
         assert_eq!(
             cfg.pipeline.escalation_budget_pct,
             DEFAULT_ESCALATION_BUDGET_PCT
@@ -1173,10 +1199,10 @@ mod tests {
     }
 
     #[test]
-    fn vlm_first_defaults_false_and_skips_liquid_validation() {
+    fn vlm_first_defaults_true_and_skips_liquid_validation() {
         let mut cfg = AppConfig::default();
-        assert!(!cfg.vlm_first);
-        assert!(!cfg.safe_view().vlm_first);
+        assert!(cfg.vlm_first);
+        assert!(cfg.safe_view().vlm_first);
 
         // Legacy serialized AppConfig JSON without `vlm_first` or `max_job_wall_secs` deserializes cleanly.
         let mut val = serde_json::to_value(&cfg).unwrap();
@@ -1184,14 +1210,18 @@ mod tests {
         obj.remove("vlm_first");
         obj.remove("max_job_wall_secs");
         let back: AppConfig = serde_json::from_value(val).unwrap();
-        assert!(!back.vlm_first);
+        assert!(back.vlm_first);
         assert_eq!(back.max_job_wall_secs, 1800);
 
-        // Deprecated Liquid model fails validation in legacy mode, but passes under `vlm_first`.
+        // Deprecated Liquid model fails validation in legacy mode, but passes under default `vlm_first`.
         cfg.decisions.provider = DecisionsProviderKind::Liquid;
         cfg.decisions.model = "d1".into();
+        assert!(cfg.validate().is_ok());
+        cfg.vlm_first = false;
+        cfg.pipeline.vlm_first = false;
         assert!(cfg.validate().is_err());
         cfg.vlm_first = true;
+        cfg.pipeline.vlm_first = true;
         assert!(cfg.validate().is_ok());
         assert!(cfg.safe_view().vlm_first);
     }
@@ -1199,15 +1229,18 @@ mod tests {
     #[test]
     fn cascade_mode_and_hitl_review_later_serde_and_validation() {
         let mut cfg = AppConfig::default();
-        assert_eq!(cfg.pipeline.cascade_mode, None);
+        assert_eq!(cfg.pipeline.cascade_mode.as_deref(), Some("aged-scan-300"));
         assert_eq!(cfg.pipeline.escalation_budget_pct, 15);
         assert!(cfg.validate().is_ok());
 
-        // Legacy PipelineOptions JSON without cascade fields deserializes with default budget 15.
+        // Partial PipelineOptions JSON without cascade fields deserializes with winning M2 RC defaults.
         let legacy: PipelineOptions = serde_json::from_str(r#"{"vlm_first":true}"#).unwrap();
         assert!(legacy.vlm_first);
-        assert_eq!(legacy.cascade_mode, None);
+        assert_eq!(legacy.book_editor.as_deref(), Some("same"));
+        assert!(legacy.digital_fusion);
+        assert_eq!(legacy.cascade_mode.as_deref(), Some("aged-scan-300"));
         assert_eq!(legacy.escalation_budget_pct, 15);
+        assert!(legacy.titlepage_landmark);
 
         cfg.pipeline.cascade_mode = Some("auto".into());
         assert!(cfg.validate().is_ok());
@@ -1228,23 +1261,37 @@ mod tests {
         cfg.pipeline.cascade_mode = Some("bogus".into());
         assert!(cfg.validate().is_err());
 
-        // `titlepage_landmark` defaults false and parses `UNSPINE_TITLEPAGE_LANDMARK`.
-        assert!(!cfg.pipeline.titlepage_landmark);
-        assert!(!legacy.titlepage_landmark);
+        // `titlepage_landmark` defaults true and parses `UNSPINE_TITLEPAGE_LANDMARK=false` cleanly.
+        assert!(cfg.pipeline.titlepage_landmark);
         let prev_tp = std::env::var("UNSPINE_TITLEPAGE_LANDMARK").ok();
         // SAFETY: test restores env var before returning.
         unsafe {
-            std::env::set_var("UNSPINE_TITLEPAGE_LANDMARK", "true");
+            std::env::set_var("UNSPINE_TITLEPAGE_LANDMARK", "false");
         }
         let mut cfg_env = AppConfig::default();
         cfg_env.apply_env();
-        assert!(cfg_env.pipeline.titlepage_landmark);
+        assert!(!cfg_env.pipeline.titlepage_landmark);
         unsafe {
             match prev_tp {
                 Some(v) => std::env::set_var("UNSPINE_TITLEPAGE_LANDMARK", v),
                 None => std::env::remove_var("UNSPINE_TITLEPAGE_LANDMARK"),
             }
         }
+
+        // Explicit opt-out overrides survive `merged_with_config` against default-ON AppConfig.
+        let opt_out = PipelineOptions {
+            vlm_first: true,
+            book_editor: None,
+            digital_fusion: false,
+            cascade_mode: None,
+            escalation_budget_pct: 15,
+            titlepage_landmark: false,
+        };
+        let merged = opt_out.merged_with_config(&AppConfig::default());
+        assert!(merged.book_editor.is_none());
+        assert!(!merged.digital_fusion);
+        assert!(merged.cascade_mode.is_none());
+        assert!(!merged.titlepage_landmark);
 
         let h1: HitlMode = serde_json::from_str("\"review_later\"").unwrap();
         let h2: HitlMode = serde_json::from_str("\"review-later\"").unwrap();

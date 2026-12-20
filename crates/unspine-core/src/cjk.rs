@@ -2106,6 +2106,63 @@ pub fn is_ko_attached_continuation(prev_last: char, next_trim: &str) -> bool {
     false
 }
 
+/// Curated set of common 1-syllable standalone Korean determiners, adverbs, pronouns, nouns,
+/// and counters that legitimately precede another Hangul word with a space across a page break
+/// (e.g. `새 법이`, `큰 집이`, `한 명이`, `그 날이`, `두 개가`, `이 일이`, `수 있다`, `것 같다`).
+const KO_STANDALONE_SINGLE_SYLLABLES: &[char] = &[
+    '그', '이', '저', '한', '두', '세', '네', '새', '큰', '옛', '각', '매', '약', '총', '전', '현',
+    '신', '구', '제', '못', '안', '잘', '더', '또', '다', '꼭', '늘', '곧', '즉', '단', '및', '등',
+    '수', '것', '때', '곳', '점', '중', '내', '외', '위', '앞', '뒤', '옆', '속', '끝', '밖', '일',
+    '말', '글', '책', '집', '힘', '몸', '눈', '손', '발', '길', '물', '불', '땅', '해', '달', '별',
+    '산', '강', '숲', '꿈', '삶', '밤', '낮', '봄', '돈', '값', '맛', '멋', '빛', '법', '죄', '벌',
+    '병', '술', '밥', '국', '빵', '차', '꽃', '잎', '씨', '알', '개', '소', '양', '닭', '쥐', '뱀',
+    '용', '곰', '범', '옷', '칼', '창', '활', '배', '방', '문', '벽', '틀', '판', '줄', '선', '원',
+    '면', '층', '칸', '쪽', '편', '부', '과', '팀', '반', '조', '군', '시', '도', '동', '읍', '리',
+    '촌', '성', '왕', '님', '분', '명', '인', '자', '형', '남', '여', '애', '종', '품', '류', '식',
+    '론', '학', '사', '지', '표', '률', '율', '량', '치', '폭', '비', '합', '곱', '몫', '장', '절',
+    '항', '호', '목', '건', '회', '번', '년', '월', '주', '초', '살', '만', '억', '권', '대', '척',
+    '채', '켤', '쌍', '송', '마', '포', '잔', '나', '너', '왜', '좀', '막', '참', '꽤', '퍽', '썩',
+    '영', '덜', '갓', '딱', '쭉', '확', '푹', '싹', '뚝', '탁', '톡', '툭', '열', '백', '천',
+];
+
+/// Richer context-aware Korean cross-page seam attachment check:
+/// 1. Delegates to `is_ko_attached_continuation(prev_last, next_trim)` for bound particles,
+///    sentence-final endings (`었다`, `다.`, `아,`), etc.
+/// 2. Detects mid-word splits where `prev_trim` ends with a single isolated non-standalone
+///    Hangul syllable (optionally preceded by an opening quote/bracket like `‘생` + `활인구`,
+///    or `귀솟음 기` + `법이`, `연` + `구자가`, `청` + `도군`, `진` + `행하는`) immediately
+///    followed by a Hangul syllable on the next page.
+pub fn is_ko_attached_continuation_pair(prev_trim: &str, next_trim: &str) -> bool {
+    let (Some(prev_last), Some(next_first)) =
+        (prev_trim.chars().next_back(), next_trim.chars().next())
+    else {
+        return false;
+    };
+    if is_ko_attached_continuation(prev_last, next_trim) {
+        return true;
+    }
+    if !is_hangul_syllable_or_jamo(prev_last) || !is_hangul_syllable_or_jamo(next_first) {
+        return false;
+    }
+    let last_tok = prev_trim.split_whitespace().last().unwrap_or("");
+    let stripped_open = last_tok.trim_start_matches([
+        '\'', '"', '‘', '“', '(', '[', '「', '『', '〈', '《', '【',
+    ]);
+    let mut chars = stripped_open.chars();
+    let Some(only_ch) = chars.next() else {
+        return false;
+    };
+    if chars.next().is_some() || !is_hangul_syllable_or_jamo(only_ch) {
+        return false;
+    }
+    // Opening quote/bracket + single Hangul syllable (e.g. `‘생` + `활인구`) is always mid-word.
+    let had_opening_punct = stripped_open.len() < last_tok.len();
+    if had_opening_punct {
+        return true;
+    }
+    !KO_STANDALONE_SINGLE_SYLLABLES.contains(&only_ch)
+}
+
 fn looks_like_mid_word_ko_split(prev_no_sp: &str, next_no_sp: &str) -> bool {
     let next_first_tok = next_no_sp.split_whitespace().next().unwrap_or("");
     let next_syllables = next_first_tok
@@ -3844,5 +3901,23 @@ mod tests {
         assert!(is_ko_attached_continuation('리', "아, 뎅기열"));
         assert!(is_ko_attached_continuation('있', "다. 지역사회건강조사의"));
         assert!(is_ko_attached_continuation('되', "었다. 강한"));
+        assert!(is_ko_attached_continuation_pair(
+            "모서리 기둥을 중앙 기둥보다 12센티미터 높게 세우는 귀솟음 기",
+            "법이 더해져, 구조적 안전과 시각적 웅장함이 완벽히 일치한다."
+        ));
+        assert!(is_ko_attached_continuation_pair(
+            "지역사회 ‘생",
+            "활인구’라는 개념을 도입하였다."
+        ));
+        assert!(is_ko_attached_continuation_pair(
+            "치유농업 프로그램을 연",
+            "구자가 직접 설계하였다."
+        ));
+        // Genuine 1-syllable standalone Korean words MUST keep their word space!
+        assert!(!is_ko_attached_continuation_pair("새", "법이 제정되었다."));
+        assert!(!is_ko_attached_continuation_pair("큰", "집이 보였다."));
+        assert!(!is_ko_attached_continuation_pair("한", "명이 참여하였다."));
+        assert!(!is_ko_attached_continuation_pair("그", "날이 다가왔다."));
+        assert!(!is_ko_attached_continuation_pair("체험할 수", "있는 공간"));
     }
 }
