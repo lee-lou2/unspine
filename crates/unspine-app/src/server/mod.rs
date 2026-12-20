@@ -1918,6 +1918,35 @@ mod tests {
         }
         let attack4_deep = make_raw_pdf(&deep_objs);
 
+        // Attack 4c: Exponential nested Form XObject bomb (depth=20 <= 24, 2 Do per level = 2^20 calls).
+        let mut exp_objs: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /F1 5 0 R >> >> /Contents 4 0 R >>"
+                .to_vec(),
+            b"<< /Length 6 >>\nstream\n/F1 Do\nendstream".to_vec(),
+        ];
+        for i in 1..=20usize {
+            let next_obj = 5 + i;
+            if i < 20 {
+                let body = format!("/F{} Do\n/F{} Do", i + 1, i + 1);
+                exp_objs.push(
+                    format!(
+                        "<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /F{} {next_obj} 0 R >> >> /Length {} >>\nstream\n{body}\nendstream",
+                        i + 1,
+                        body.len()
+                    )
+                    .into_bytes(),
+                );
+            } else {
+                exp_objs.push(
+                    b"<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Length 13 >>\nstream\n0 0 1 1 re f\nendstream"
+                        .to_vec(),
+                );
+            }
+        }
+        let attack4_exp = make_raw_pdf(&exp_objs);
+
         let upload = |path: &str, name: &str, bytes: &[u8]| -> Vec<u8> {
             let boundary = "----p14AttackBoundary";
             let mut body = Vec::new();
@@ -1944,6 +1973,7 @@ mod tests {
             ("attack3_giant_mediabox", attack3_mbox.as_slice()),
             ("attack4_cyclic_form", attack4_cyclic.as_slice()),
             ("attack4_deep_form_32", attack4_deep.as_slice()),
+            ("attack4_exp_form_2p20", attack4_exp.as_slice()),
         ] {
             for path in ["/api/jobs?dry_run=true", "/api/jobs"] {
                 let resp = raw_request_bytes(addr, &upload(path, &format!("{label}.pdf"), pdf)).await;

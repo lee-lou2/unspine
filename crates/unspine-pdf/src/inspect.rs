@@ -25,10 +25,12 @@ use unspine_core::{
 };
 
 use crate::preflight::{
-    classify_lopdf_load_error, mark_pdf_preflight_safe, preflight_document_safety,
+    MAX_FORM_XOBJECT_DEPTH, classify_lopdf_load_error, mark_pdf_preflight_safe,
+    preflight_document_safety,
 };
 use crate::render::{
-    MAX_SUBPROCESS_STDOUT_BYTES, is_subprocess_limit_error, pdfinfo_timeout, pdftotext_timeout,
+    MAX_SUBPROCESS_STDOUT_BYTES, is_subprocess_hard_limit_error, is_subprocess_limit_error,
+    is_subprocess_resource_limit_error, pdfinfo_timeout, pdftotext_timeout,
     run_command_with_timeout,
 };
 
@@ -37,7 +39,7 @@ const MAX_DOC_CONTENT_DECOMPRESS_BYTES: usize = 64 * 1024 * 1024;
 const MAX_FORM_DECOMPRESS_BYTES: usize = 4 * 1024 * 1024;
 const MAX_OBJSTM_DECOMPRESS_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ANNOT_ARRAY_KEEP: usize = 256;
-const MAX_FORM_DEPTH: usize = 16;
+const MAX_FORM_DEPTH: usize = MAX_FORM_XOBJECT_DEPTH;
 const MAX_PARENT_DEPTH: usize = 16;
 pub const MAX_GSTATE_DEPTH: usize = 128;
 pub const MAX_OPS_PER_PAGE: usize = 500_000;
@@ -352,7 +354,18 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
         }
     };
 
-    let pdfinfo_meta = run_pdfinfo(pdf_path)?;
+    let pdfinfo_meta = match run_pdfinfo(pdf_path) {
+        Ok(meta) => meta,
+        Err(err) if lopdf_doc.is_some() && is_subprocess_resource_limit_error(&err) => {
+            tracing::warn!(
+                path = %pdf_path.display(),
+                error = %err,
+                "optional pdfinfo metadata lookup terminated by signal/resource limit; continuing with lopdf metadata"
+            );
+            None
+        }
+        Err(err) => return Err(err),
+    };
 
     if lopdf_doc.is_none() && pdfinfo_meta.is_none() {
         return Err(AppError::InvalidPdf(format!(
@@ -380,14 +393,34 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
 
     let (bbox_pages, used_plain_fallback) = match run_pdftotext_bbox_layout(pdf_path) {
         Ok(pages) if !pages.is_empty() => (pages, false),
-        Err(err) if is_subprocess_limit_error(&err) => return Err(err),
-        _ => match run_pdftotext_plain_fallback(pdf_path) {
-            Ok(pages) => (pages, true),
-            Err(err) if is_subprocess_limit_error(&err) => return Err(err),
-            Err(_) => (Vec::new(), true),
-        },
+        Err(err) if is_subprocess_hard_limit_error(&err) => return Err(err),
+        bbox_outcome => {
+            if let Err(ref err) = bbox_outcome
+                && is_subprocess_resource_limit_error(err)
+            {
+                tracing::warn!(
+                    path = %pdf_path.display(),
+                    error = %err,
+                    "optional pdftotext -bbox-layout terminated by signal/resource limit; falling back to plain pdftotext"
+                );
+            }
+            match run_pdftotext_plain_fallback(pdf_path) {
+                Ok(pages) => (pages, true),
+                Err(err) if is_subprocess_hard_limit_error(&err) => return Err(err),
+                Err(err) => {
+                    if is_subprocess_resource_limit_error(&err) {
+                        tracing::warn!(
+                            path = %pdf_path.display(),
+                            error = %err,
+                            "optional pdftotext plain fallback terminated by signal/resource limit; continuing with empty text layer"
+                        );
+                    }
+                    (Vec::new(), true)
+                }
+            }
+        }
     };
-    let pdfimages_by_page = run_pdfimages_list(pdf_path)?;
+    let pdfimages_by_page = run_pdfimages_list(pdf_path);
     if metadata.page_count == 0 {
         metadata.page_count = bbox_pages.len() as u32;
     }
@@ -1293,7 +1326,7 @@ fn run_pdftotext_plain_fallback(pdf_path: &Path) -> Result<Vec<BboxLayoutPage>, 
     Ok(pages)
 }
 
-fn run_pdfimages_list(pdf_path: &Path) -> Result<HashMap<u32, Vec<(u32, u32)>>, AppError> {
+fn run_pdfimages_list(pdf_path: &Path) -> HashMap<u32, Vec<(u32, u32)>> {
     let mut out_map: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
     let mut cmd = Command::new("pdfimages");
     cmd.arg("-list").arg(pdf_path);
@@ -1304,11 +1337,19 @@ fn run_pdfimages_list(pdf_path: &Path) -> Result<HashMap<u32, Vec<(u32, u32)>>, 
         "pdfimages",
     ) {
         Ok(o) => o,
-        Err(err) if is_subprocess_limit_error(&err) => return Err(err),
-        Err(_) => return Ok(out_map),
+        Err(err) => {
+            if is_subprocess_limit_error(&err) {
+                tracing::warn!(
+                    path = %pdf_path.display(),
+                    error = %err,
+                    "optional pdfimages subprocess terminated by signal/limit; skipping fallback image hints"
+                );
+            }
+            return out_map;
+        }
     };
     if !out.status.success() {
-        return Ok(out_map);
+        return out_map;
     }
     let text = String::from_utf8_lossy(&out.stdout);
     for line in text.lines().skip(2) {
@@ -1334,7 +1375,7 @@ fn run_pdfimages_list(pdf_path: &Path) -> Result<HashMap<u32, Vec<(u32, u32)>>, 
             out_map.entry(page).or_default().push((w, h));
         }
     }
-    Ok(out_map)
+    out_map
 }
 
 fn merge_lopdf_metadata(doc: &Document, metadata: &mut PdfMetadata) {
