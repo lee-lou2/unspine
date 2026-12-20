@@ -69,11 +69,35 @@ MAX_TOTAL_EVALS = 3
 MAX_EVALS_PER_CANDIDATE = 2
 TIE_BAND = 0.5
 BOOTSTRAP_RESAMPLES = 10_000
+STITCH_MAX_GAP_CHARS = 24
+
+RULER_VERSION = "eval-ruler-v2.0"
+# Canonical JSON specification hashed into ruler_sha256() (mirrored byte-for-byte in
+# crates/unspine-eval/src/metrics.rs).
+RULER_SPEC_CANONICAL = r'{"cjk_short_heading_bonus":0.8,"cjk_short_heading_max_extra_chars":6,"cjk_short_heading_max_len":3,"cjk_short_heading_min_len":2,"empty_gt_policy":"exclude_from_denominator_and_cer_macro","heading_prefix_regex":"(?i)^(?:(?:chapter|ch\\.?|part|section)\\s+[0-9ivxlcdm]+[\\s.:：\\-–—]*|제\\s*[0-9일이삼사오육칠팔구십]+\\s*[장절편부관항][\\s.:：\\-–—]*|第\\s*[0-9〇零一二三四五六七八九十百千壹貳參肆伍陸柒捌玖拾]+\\s*[章節节講讲篇部回款項项條条][\\s.:：\\-–—]*|[壹貳參肆伍陸柒捌玖拾一二三四五六七八九十]+[、.．]\\s*|\\d{1,3}(?:\\.\\d{1,3})*(?:[.)、:：\\-–—]+\\s*|\\s+))","kangxi_eval_fold":"U+2F00..=U+2FD5,U+2E9F->U+6BCD,U+2EF3->U+9F9F","list_marker_prefix_regex":"^\\d{1,3}[.)．]\\s+","punct_fold":{"＆":"&","（":"(","）":")","，":",","．":".","：":":","；":";"},"stitch_max_gap_chars":24,"toc_match_threshold":0.65,"version":"eval-ruler-v2.0","weights":{"epub_validity":10,"hf_clean":15,"media":15,"stitch":20,"text_nes":20,"toc_f1":20}}'
+
+
+def ruler_sha256() -> str:
+    return hashlib.sha256(RULER_SPEC_CANONICAL.encode("utf-8")).hexdigest()
+
 
 CHAPTER_PREFIX_RE = re.compile(
-    r"^(?:chapter|ch\.?|part|section)\s+[0-9ivxlcdm]+[\s.:：\-–—]*", re.I
+    r"^(?:(?:chapter|ch\.?|part|section)\s+[0-9ivxlcdm]+[\s.:：\-–—]*|제\s*[0-9일이삼사오육칠팔구십]+\s*[장절편부관항][\s.:：\-–—]*|第\s*[0-9〇零一二三四五六七八九十百千壹貳參肆伍陸柒捌玖拾]+\s*[章節节講讲篇部回款項项條条][\s.:：\-–—]*|[壹貳參肆伍陸柒捌玖拾一二三四五六七八九十]+[、.．]\s*|\d{1,3}(?:\.\d{1,3})*(?:[.)、:：\-–—]+\s*|\s+))",
+    re.I,
 )
+LIST_MARKER_PREFIX_RE = re.compile(r"^\d{1,3}[.)．]\s+")
 STANDALONE_PAGE_RE = re.compile(r"^\s*[-–—]?\s*\d{1,4}\s*[-–—]?\s*$")
+PUNCT_FOLD_TABLE = str.maketrans(
+    {
+        "．": ".",
+        "，": ",",
+        "；": ";",
+        "：": ":",
+        "（": "(",
+        "）": ")",
+        "＆": "&",
+    }
+)
 
 
 def utc_now_iso() -> str:
@@ -217,13 +241,107 @@ def update_eval_log_summary(
 
 # ===================== EPUB3 PARSING & BOOK.RS-PARITY SCORING =====================
 
+def _is_han(ch: str) -> bool:
+    cp = ord(ch)
+    return (0x3400 <= cp <= 0x4DBF) or (0x4E00 <= cp <= 0x9FFF) or (0xF900 <= cp <= 0xFAFF) or (0x20000 <= cp <= 0x2A6DF)
+
+
+def _is_kana(ch: str) -> bool:
+    cp = ord(ch)
+    return (0x3040 <= cp <= 0x30FF) or (0x31F0 <= cp <= 0x31FF)
+
+
+def _is_cjk_script_char(ch: str) -> bool:
+    cp = ord(ch)
+    return _is_han(ch) or _is_kana(ch) or (0xAC00 <= cp <= 0xD7AF) or (0x1100 <= cp <= 0x11FF) or (0x3130 <= cp <= 0x318F)
+
+
+def _is_cjk_open_punct(ch: str) -> bool:
+    return ch in "（「『【《〈［"
+
+
+def _is_cjk_close_punct(ch: str) -> bool:
+    return ch in "。，、；：！？）」』】》〉］"
+
+
+def _is_cjk_no_space_char(ch: str) -> bool:
+    return _is_han(ch) or _is_kana(ch) or _is_cjk_open_punct(ch) or _is_cjk_close_punct(ch)
+
+
+def _is_ivs_or_svs(ch: str) -> bool:
+    cp = ord(ch)
+    return (0xFE00 <= cp <= 0xFE0F) or (0xE0100 <= cp <= 0xE01EF)
+
+
+def fold_kangxi_radicals_eval(text: str) -> str:
+    """Fold Kangxi Radicals (U+2F00..=U+2FD5) + U+2E9F/U+2EF3 for eval comparison only."""
+    out: list[str] = []
+    for ch in text:
+        cp = ord(ch)
+        if 0x2F00 <= cp <= 0x2FD5:
+            out.append(unicodedata.normalize("NFKC", ch))
+        elif cp == 0x2E9F:
+            out.append("\u6bcd")
+        elif cp == 0x2EF3:
+            out.append("\u9f9f")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def fold_match_punctuation(text: str) -> str:
+    return text.translate(PUNCT_FOLD_TABLE)
+
+
 def canonicalize_text(text: str, lang: str) -> str:
-    s = unicodedata.normalize("NFKC", text)
-    s = re.sub(r"\s+", " ", s).strip()
-    if lang in ("ja", "zh_hans", "zh_hant"):
-        # Remove spaces between CJK characters (mirrors crates/unspine-eval/src/metrics.rs)
-        s = re.sub(r"(?<=[\u3040-\u30ff\u3400-\u9fff])\s+(?=[\u3040-\u30ff\u3400-\u9fff])", "", s)
-    return s
+    """Mirror crates/unspine-eval/src/metrics.rs::canonicalize_cjk_text (no blind NFKC)."""
+    folded = fold_kangxi_radicals_eval(text)
+    nfc = unicodedata.normalize("NFC", folded)
+    cleaned: list[str] = []
+    prev_non_ws: str | None = None
+    for ch in nfc:
+        if ch in ("\u200b", "\ufeff", "\u00ad"):
+            continue
+        if _is_ivs_or_svs(ch):
+            if prev_non_ws is not None and _is_han(prev_non_ws):
+                cleaned.append(ch)
+            continue
+        if ch.isspace() or ch in ("\u00a0", "\u3000"):
+            if cleaned and cleaned[-1] != " ":
+                cleaned.append(" ")
+            continue
+        cleaned.append(ch)
+        prev_non_ws = ch
+    chars = "".join(cleaned).strip()
+    out: list[str] = []
+    n = len(chars)
+    is_cjk_lang = lang in ("ja", "zh_hans", "zh_hant")
+    for i, ch in enumerate(chars):
+        if ch == " ":
+            p = chars[i - 1] if i > 0 else None
+            nxt = chars[i + 1] if i + 1 < n else None
+            if p is not None and nxt is not None:
+                drop = (
+                    _is_cjk_open_punct(p)
+                    or _is_cjk_close_punct(nxt)
+                    or (_is_cjk_no_space_char(p) and _is_cjk_no_space_char(nxt))
+                    or (
+                        is_cjk_lang
+                        and (_is_cjk_no_space_char(p) or _is_cjk_no_space_char(nxt))
+                        and not (p.isascii() and p.isalnum() and nxt.isascii() and nxt.isalnum())
+                    )
+                )
+            else:
+                drop = True
+            if not drop:
+                out.append(" ")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def canonicalize_for_match(text: str, lang: str) -> str:
+    return fold_match_punctuation(canonicalize_text(text, lang))
 
 
 def compact_text(s: str) -> str:
@@ -561,7 +679,7 @@ def run_epubcheck(epub_path: Path, jar: Path | None) -> tuple[str, bool, int, in
 
 
 def _normalize_chapter_label(raw: str, lang: str) -> str:
-    c = canonicalize_text(raw, lang)
+    c = canonicalize_for_match(raw, lang)
     stripped = CHAPTER_PREFIX_RE.sub("", c).strip()
     return (stripped if stripped else c).lower()
 
@@ -596,9 +714,9 @@ def _max_weight_bipartite_greedy_or_exact(weights: list[list[float]]) -> int:
         return tp
 
 
-def compute_toc_f1(expected: list[str], actual: list[str], lang: str) -> float:
+def compute_toc_f1(expected: list[str], actual: list[str], lang: str) -> float | None:
     if not expected:
-        return 1.0
+        return None
     if not actual:
         return 0.0
     exp_n = [_normalize_chapter_label(x, lang) for x in expected]
@@ -609,7 +727,16 @@ def compute_toc_f1(expected: list[str], actual: list[str], lang: str) -> float:
         for a in act_n:
             sim = normalized_edit_similarity(e, a)
             short, long_s = (e, a) if len(e) <= len(a) else (a, e)
-            bonus = 0.80 if (len(short) >= 4 and short in long_s) else 0.0
+            is_cjk_short = (2 <= len(short) <= 3) and all(_is_cjk_script_char(c) for c in short)
+            if len(short) >= 4 and short in long_s:
+                bonus = 0.80
+            elif is_cjk_short and (
+                short == long_s
+                or ((long_s.startswith(short) or long_s.endswith(short)) and len(long_s) <= len(short) + 6)
+            ):
+                bonus = 0.80
+            else:
+                bonus = 0.0
             best = max(sim, bonus)
             row.append(best if best >= 0.65 else 0.0)
         weights.append(row)
@@ -617,25 +744,54 @@ def compute_toc_f1(expected: list[str], actual: list[str], lang: str) -> float:
     return (2.0 * tp) / (len(expected) + len(actual))
 
 
+def _strip_leading_list_marker(s: str) -> str:
+    m = LIST_MARKER_PREFIX_RE.match(s)
+    if not m:
+        return s
+    stripped = s[m.end() :].lstrip()
+    return stripped if stripped else s
+
+
+def _grapheme_len_approx(s: str) -> int:
+    # For NFC text, skip trailing variation selectors so IVS sequences count as 1 unit.
+    return sum(1 for ch in s if not _is_ivs_or_svs(ch) and unicodedata.category(ch) != "Mn")
+
+
+def _find_min_char_gap(haystack: str, tail: str, head: str) -> int | None:
+    if not tail or not head:
+        return None
+    best: int | None = None
+    start = 0
+    while True:
+        ti = haystack.find(tail, start)
+        if ti == -1:
+            break
+        after = haystack[ti + len(tail) :]
+        hi = after.find(head)
+        if hi != -1:
+            gap = _grapheme_len_approx(after[:hi])
+            if best is None or gap < best:
+                best = gap
+            if gap == 0:
+                return 0
+        start = ti + 1
+    return best
+
+
 def _seam_is_stitched(seam: dict[str, Any], para_canons: list[tuple[str, str]], lang: str) -> bool:
-    tail_c = canonicalize_text(seam["tail"], lang)
-    head_c = canonicalize_text(seam["head"], lang)
+    tail_c = canonicalize_for_match(seam["tail"], lang)
+    head_c = _strip_leading_list_marker(canonicalize_for_match(seam["head"], lang))
     if not tail_c or not head_c:
         return False
     tail_cmp = compact_text(tail_c)
     head_cmp = compact_text(head_c)
     for pc, pcmp in para_canons:
-        ti = pc.find(tail_c)
-        if ti != -1:
-            hi = pc[ti + len(tail_c) :].find(head_c)
-            if 0 <= hi <= 40:
-                return True
-        if tail_cmp and head_cmp:
-            ti2 = pcmp.find(tail_cmp)
-            if ti2 != -1:
-                hi2 = pcmp[ti2 + len(tail_cmp) :].find(head_cmp)
-                if 0 <= hi2 <= 20:
-                    return True
+        g1 = _find_min_char_gap(pc, tail_c, head_c)
+        if g1 is not None and g1 <= STITCH_MAX_GAP_CHARS:
+            return True
+        g2 = _find_min_char_gap(pcmp, tail_cmp, head_cmp)
+        if g2 is not None and g2 <= STITCH_MAX_GAP_CHARS:
+            return True
     return False
 
 
@@ -643,9 +799,11 @@ def _looks_like_regex(pat: str) -> bool:
     return any(tok in pat for tok in (r"\.", r"\d", r"\s", r"\w", "^", "$", "|", "[", "(", ".*", ".+"))
 
 
-def compute_hf_leak_rate(patterns: list[str], body_paragraphs: list[str], pages: int) -> tuple[int, float]:
+def compute_hf_leak_rate(
+    patterns: list[str], body_paragraphs: list[str], pages: int
+) -> tuple[int, float | None]:
     if not patterns:
-        return 0, 0.0
+        return 0, None
     hits = 0
     for raw in patterns:
         pat = raw.strip()
@@ -666,7 +824,9 @@ def compute_hf_leak_rate(patterns: list[str], body_paragraphs: list[str], pages:
     return hits, min(1.0, max(0.0, hits / max(pages, 1)))
 
 
-def compute_sampled_text_nes(ref_pages: list[dict[str, Any]], body_paragraphs: list[str], lang: str) -> float:
+def compute_sampled_text_nes(
+    ref_pages: list[dict[str, Any]], body_paragraphs: list[str], lang: str
+) -> float | None:
     para_canons = [canonicalize_text(p, lang) for p in body_paragraphs]
     para_canons = [p for p in para_canons if p]
     if not para_canons:
@@ -701,7 +861,7 @@ def compute_sampled_text_nes(ref_pages: list[dict[str, Any]], body_paragraphs: l
             w_tot += w
         if w_tot > 0:
             page_scores.append(w_sum / w_tot)
-    return sum(page_scores) / len(page_scores) if page_scores else 1.0
+    return sum(page_scores) / len(page_scores) if page_scores else None
 
 
 def score_book_epub_v2(
@@ -719,14 +879,19 @@ def score_book_epub_v2(
 
     # 2. Cross-page stitch rate (weight 20) + v2 negative non-stitch preservation rate
     body_paras = parsed["paragraphs"]
-    para_canons = [(canonicalize_text(p, lang), compact_text(canonicalize_text(p, lang))) for p in body_paras]
+    para_canons = [
+        (canonicalize_for_match(p, lang), compact_text(canonicalize_for_match(p, lang)))
+        for p in body_paras
+    ]
     pos_seams = truth.get("sample_cross_page_seams", [])
     pos_hits = sum(1 for s in pos_seams if _seam_is_stitched(s, para_canons, lang))
-    stitch_rate = (pos_hits / len(pos_seams)) if pos_seams else 1.0
+    stitch_rate: float | None = (pos_hits / len(pos_seams)) if pos_seams else None
 
     neg_seams = truth.get("negative_non_stitch_seams", [])
     neg_over_merged = sum(1 for s in neg_seams if _seam_is_stitched(s, para_canons, lang))
-    neg_preserve_rate = (1.0 - neg_over_merged / len(neg_seams)) if neg_seams else 1.0
+    neg_preserve_rate: float | None = (
+        (1.0 - neg_over_merged / len(neg_seams)) if neg_seams else None
+    )
 
     # 3. Running header/footer leak rate (weight 15, lower is better)
     hf_hits, hf_leak_rate = compute_hf_leak_rate(
@@ -762,7 +927,9 @@ def score_book_epub_v2(
 
     # 6. Sampled text fidelity (weight 20)
     ref_pages = truth.get("reference_text_pages", [])
-    text_nes = compute_sampled_text_nes(ref_pages, body_paras, lang) if ref_pages else 1.0
+    text_nes: float | None = (
+        compute_sampled_text_nes(ref_pages, body_paras, lang) if ref_pages else None
+    )
 
     # 7. EPUB3 validity (weight 10)
     ec_status, ec_passed, ec_errs, ec_warns = run_epubcheck(epub_path, epubcheck_jar)
@@ -773,19 +940,19 @@ def score_book_epub_v2(
     else:
         epub_score = 0.25 if tier_a_valid else 0.0
 
-    # Exact book.rs dynamic composite weighting
+    # Exact book.rs dynamic composite weighting (excludes None optional dimensions proportionally)
     num = 0.0
     den = 0.0
-    if truth.get("expected_chapters"):
+    if toc_f1 is not None:
         num += 20.0 * toc_f1
         den += 20.0
-    if pos_seams:
+    if stitch_rate is not None:
         num += 20.0 * stitch_rate
         den += 20.0
-    if truth.get("running_hf_patterns"):
+    if hf_leak_rate is not None:
         num += 15.0 * max(0.0, min(1.0, 1.0 - hf_leak_rate))
         den += 15.0
-    if ref_pages:
+    if text_nes is not None:
         num += 20.0 * text_nes
         den += 20.0
     if min_fig > 0 or min_tbl > 0:
@@ -810,20 +977,22 @@ def score_book_epub_v2(
         "scan_authenticity": truth.get("scan_authenticity", "unknown"),
         "exit_code": 0,
         "book_composite_100": round(comp_100, 4),
-        "toc_chapter_f1": round(toc_f1, 4),
-        "cross_page_stitch_rate": round(stitch_rate, 4),
-        "neg_stitch_preserve_rate": round(neg_preserve_rate, 4),
-        "hf_leak_rate": round(hf_leak_rate, 4),
+        "toc_chapter_f1": round(toc_f1, 4) if toc_f1 is not None else None,
+        "cross_page_stitch_rate": round(stitch_rate, 4) if stitch_rate is not None else None,
+        "neg_stitch_preserve_rate": round(neg_preserve_rate, 4) if neg_preserve_rate is not None else None,
+        "hf_leak_rate": round(hf_leak_rate, 4) if hf_leak_rate is not None else None,
         "hf_leak_hits": hf_hits,
         "footnote_bijection_rate": round(fn_bijection, 4),
         "figure_preservation_rate": round(fig_rate, 4),
         "table_preservation_rate": round(tbl_rate, 4),
         "media_score": round(media_score, 4),
-        "sampled_text_nes": round(text_nes, 4),
+        "sampled_text_nes": round(text_nes, 4) if text_nes is not None else None,
         "critical_numeric_recall": round(crit_recall, 4),
         "epubcheck_status": ec_status,
         "epubcheck_passed": ec_passed,
         "tier_a_valid": tier_a_valid,
+        "ruler_version": RULER_VERSION,
+        "ruler_sha256": ruler_sha256(),
     }
 
 
@@ -837,20 +1006,22 @@ def zero_score_for_missing(truth: dict[str, Any], exit_code: int = 1) -> dict[st
         "scan_authenticity": truth.get("scan_authenticity", "unknown"),
         "exit_code": exit_code,
         "book_composite_100": 0.0,
-        "toc_chapter_f1": 0.0,
-        "cross_page_stitch_rate": 0.0,
-        "neg_stitch_preserve_rate": 0.0,
-        "hf_leak_rate": 1.0,
+        "toc_chapter_f1": 0.0 if truth.get("expected_chapters") else None,
+        "cross_page_stitch_rate": 0.0 if truth.get("sample_cross_page_seams") else None,
+        "neg_stitch_preserve_rate": 0.0 if truth.get("negative_non_stitch_seams") else None,
+        "hf_leak_rate": 1.0 if truth.get("running_hf_patterns") else None,
         "hf_leak_hits": 0,
         "footnote_bijection_rate": 0.0,
         "figure_preservation_rate": 0.0,
         "table_preservation_rate": 0.0,
         "media_score": 0.0,
-        "sampled_text_nes": 0.0,
+        "sampled_text_nes": 0.0 if truth.get("reference_text_pages") else None,
         "critical_numeric_recall": 0.0,
         "epubcheck_status": "missing_or_failed",
         "epubcheck_passed": False,
         "tier_a_valid": False,
+        "ruler_version": RULER_VERSION,
+        "ruler_sha256": ruler_sha256(),
     }
 
 
@@ -892,6 +1063,17 @@ def discover_epub_map(results_dir: Path, truths: list[dict[str, Any]]) -> dict[s
 
 # ===================== AGGREGATION, SIM-TO-REAL GAP, PAIRED BOOTSTRAP =====================
 
+def _mean_opt(rows: list[dict[str, Any]], key: str) -> float | None:
+    vals = [float(r[key]) for r in rows if r.get(key) is not None]
+    return round(sum(vals) / len(vals), 4) if vals else None
+
+
+def _diff_opt(a: float | None, b: float | None) -> float | None:
+    if a is None or b is None:
+        return None
+    return round(a - b, 4)
+
+
 def mean_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
     n = len(rows)
     if n == 0:
@@ -900,11 +1082,11 @@ def mean_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
             "ok_books": 0,
             "pages": 0,
             "book_composite_100": 0.0,
-            "toc_chapter_f1": 0.0,
-            "cross_page_stitch_rate": 0.0,
-            "neg_stitch_preserve_rate": 0.0,
-            "hf_leak_rate": 0.0,
-            "sampled_text_nes": 0.0,
+            "toc_chapter_f1": None,
+            "cross_page_stitch_rate": None,
+            "neg_stitch_preserve_rate": None,
+            "hf_leak_rate": None,
+            "sampled_text_nes": None,
             "media_score": 0.0,
             "footnote_bijection_rate": 0.0,
             "critical_numeric_recall": 0.0,
@@ -915,11 +1097,11 @@ def mean_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "ok_books": sum(1 for r in rows if r["exit_code"] == 0),
         "pages": sum(int(r["pages"]) for r in rows),
         "book_composite_100": round(sum(r["book_composite_100"] for r in rows) / n, 3),
-        "toc_chapter_f1": round(sum(r["toc_chapter_f1"] for r in rows) / n, 4),
-        "cross_page_stitch_rate": round(sum(r["cross_page_stitch_rate"] for r in rows) / n, 4),
-        "neg_stitch_preserve_rate": round(sum(r["neg_stitch_preserve_rate"] for r in rows) / n, 4),
-        "hf_leak_rate": round(sum(r["hf_leak_rate"] for r in rows) / n, 4),
-        "sampled_text_nes": round(sum(r["sampled_text_nes"] for r in rows) / n, 4),
+        "toc_chapter_f1": _mean_opt(rows, "toc_chapter_f1"),
+        "cross_page_stitch_rate": _mean_opt(rows, "cross_page_stitch_rate"),
+        "neg_stitch_preserve_rate": _mean_opt(rows, "neg_stitch_preserve_rate"),
+        "hf_leak_rate": _mean_opt(rows, "hf_leak_rate"),
+        "sampled_text_nes": _mean_opt(rows, "sampled_text_nes"),
         "media_score": round(sum(r["media_score"] for r in rows) / n, 4),
         "footnote_bijection_rate": round(sum(r["footnote_bijection_rate"] for r in rows) / n, 4),
         "critical_numeric_recall": round(sum(r["critical_numeric_recall"] for r in rows) / n, 4),
@@ -927,14 +1109,14 @@ def mean_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def compute_sim_to_real_gap(synth: dict[str, Any], real: dict[str, Any]) -> dict[str, float]:
+def compute_sim_to_real_gap(synth: dict[str, Any], real: dict[str, Any]) -> dict[str, float | None]:
     """Explicit numerical sim-to-real gap = synthetic_exact - real_public."""
     return {
         "book_composite_100": round(synth["book_composite_100"] - real["book_composite_100"], 3),
-        "toc_chapter_f1": round(synth["toc_chapter_f1"] - real["toc_chapter_f1"], 4),
-        "cross_page_stitch_rate": round(synth["cross_page_stitch_rate"] - real["cross_page_stitch_rate"], 4),
-        "hf_leak_rate": round(synth["hf_leak_rate"] - real["hf_leak_rate"], 4),
-        "sampled_text_nes": round(synth["sampled_text_nes"] - real["sampled_text_nes"], 4),
+        "toc_chapter_f1": _diff_opt(synth["toc_chapter_f1"], real["toc_chapter_f1"]),
+        "cross_page_stitch_rate": _diff_opt(synth["cross_page_stitch_rate"], real["cross_page_stitch_rate"]),
+        "hf_leak_rate": _diff_opt(synth["hf_leak_rate"], real["hf_leak_rate"]),
+        "sampled_text_nes": _diff_opt(synth["sampled_text_nes"], real["sampled_text_nes"]),
         "media_score": round(synth["media_score"] - real["media_score"], 4),
     }
 
@@ -1037,6 +1219,8 @@ def summarize_evaluation(
         "attempt": attempt,
         "max_attempts": MAX_EVALS_PER_CANDIDATE,
         "ts_utc": utc_now_iso(),
+        "ruler_version": RULER_VERSION,
+        "ruler_sha256": ruler_sha256(),
         "frozen_v2_sha256": frozen_sha,
         "combined": comb_agg,
         "synthetic_exact": synth_agg,
@@ -1050,12 +1234,27 @@ def summarize_evaluation(
     }
 
 
+def _fmt_opt3(v: float | None, signed: bool = False) -> str:
+    if v is None:
+        return "N/A"
+    return f"{v:+.3f}" if signed else f"{v:.3f}"
+
+
+def _fmt_opt_pct(v: float | None, signed: bool = False) -> str:
+    if v is None:
+        return "N/A"
+    return f"{v*100:+.1f}%p" if signed else f"{v*100:.1f}%"
+
+
 def render_markdown_report(summary: dict[str, Any]) -> str:
     lines: list[str] = []
     lines.append(f"# Sealed Corpus v2 Evaluation Report — `{summary['candidate_id']}`")
     lines.append("")
     lines.append(
         f"- **Evaluated UTC:** `{summary['ts_utc']}` (Attempt **{summary['attempt']}/{summary['max_attempts']}**)"
+    )
+    lines.append(
+        f"- **Ruler:** `{summary.get('ruler_version', RULER_VERSION)}` (SHA-256: `{summary.get('ruler_sha256', ruler_sha256())}`)"
     )
     lines.append(f"- **Seal Lockfile SHA-256 (`FROZEN_V2.sha256`):** `{summary['frozen_v2_sha256']}`")
     lines.append("")
@@ -1076,15 +1275,15 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
         s = summary[key]
         lines.append(
             f"| {label} | {s['ok_books']}/{s['books']} | {s['pages']} | **{s['book_composite_100']:.2f}** | "
-            f"{s['toc_chapter_f1']:.3f} | {s['cross_page_stitch_rate']*100:.1f}% | "
-            f"{s['neg_stitch_preserve_rate']*100:.1f}% | {s['hf_leak_rate']*100:.1f}% | "
-            f"{s['sampled_text_nes']:.3f} | {s['media_score']*100:.1f}% | {s['critical_numeric_recall']*100:.1f}% |"
+            f"{_fmt_opt3(s['toc_chapter_f1'])} | {_fmt_opt_pct(s['cross_page_stitch_rate'])} | "
+            f"{_fmt_opt_pct(s['neg_stitch_preserve_rate'])} | {_fmt_opt_pct(s['hf_leak_rate'])} | "
+            f"{_fmt_opt3(s['sampled_text_nes'])} | {s['media_score']*100:.1f}% | {s['critical_numeric_recall']*100:.1f}% |"
         )
     g = summary["sim_to_real_gap"]
     lines.append(
         f"| **Sim-to-Real Gap (`Synth - Real`)** | — | — | **{g['book_composite_100']:+.2f}** | "
-        f"{g['toc_chapter_f1']:+.3f} | {g['cross_page_stitch_rate']*100:+.1f}%p | — | "
-        f"{g['hf_leak_rate']*100:+.1f}%p | {g['sampled_text_nes']:+.3f} | {g['media_score']*100:+.1f}%p | — |"
+        f"{_fmt_opt3(g['toc_chapter_f1'], signed=True)} | {_fmt_opt_pct(g['cross_page_stitch_rate'], signed=True)} | — | "
+        f"{_fmt_opt_pct(g['hf_leak_rate'], signed=True)} | {_fmt_opt3(g['sampled_text_nes'], signed=True)} | {g['media_score']*100:+.1f}%p | — |"
     )
     lines.append("")
 
@@ -1121,14 +1320,14 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
     for lg, st in summary["by_lang"].items():
         lines.append(
             f"| lang=`{lg}` | {st['books']} | {st['pages']} | **{st['book_composite_100']:.2f}** | "
-            f"{st['toc_chapter_f1']:.3f} | {st['cross_page_stitch_rate']*100:.1f}% | "
-            f"{st['hf_leak_rate']*100:.1f}% | {st['sampled_text_nes']:.3f} |"
+            f"{_fmt_opt3(st['toc_chapter_f1'])} | {_fmt_opt_pct(st['cross_page_stitch_rate'])} | "
+            f"{_fmt_opt_pct(st['hf_leak_rate'])} | {_fmt_opt3(st['sampled_text_nes'])} |"
         )
     for mk, st in summary["by_mode"].items():
         lines.append(
             f"| mode=`{mk}` | {st['books']} | {st['pages']} | **{st['book_composite_100']:.2f}** | "
-            f"{st['toc_chapter_f1']:.3f} | {st['cross_page_stitch_rate']*100:.1f}% | "
-            f"{st['hf_leak_rate']*100:.1f}% | {st['sampled_text_nes']:.3f} |"
+            f"{_fmt_opt3(st['toc_chapter_f1'])} | {_fmt_opt_pct(st['cross_page_stitch_rate'])} | "
+            f"{_fmt_opt_pct(st['hf_leak_rate'])} | {_fmt_opt3(st['sampled_text_nes'])} |"
         )
     lines.append("")
 
@@ -1143,9 +1342,9 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
         lines.append(
             f"| `{r['book_id']}` | `{r['track']}` | `{r['lang']}` | {r['pages']} | "
             f"{'scan' if r['is_scanned'] else 'digital'} | **{r['book_composite_100']:.2f}** | "
-            f"{r['toc_chapter_f1']:.3f} | {r['cross_page_stitch_rate']*100:.1f}% | "
-            f"{r['neg_stitch_preserve_rate']*100:.1f}% | {r['hf_leak_rate']*100:.1f}% | "
-            f"{r['sampled_text_nes']:.3f} | {r['media_score']*100:.1f}% | `{r['epubcheck_status']}` |"
+            f"{_fmt_opt3(r['toc_chapter_f1'])} | {_fmt_opt_pct(r['cross_page_stitch_rate'])} | "
+            f"{_fmt_opt_pct(r['neg_stitch_preserve_rate'])} | {_fmt_opt_pct(r['hf_leak_rate'])} | "
+            f"{_fmt_opt3(r['sampled_text_nes'])} | {r['media_score']*100:.1f}% | `{r['epubcheck_status']}` |"
         )
     lines.append("")
     return "\n".join(lines)
@@ -1213,7 +1412,22 @@ def _write_dummy_epub_from_truth(truth: dict[str, Any], out_epub: Path, degrade:
 
 
 def run_self_test() -> int:
-    """Verify seal integrity, 2-eval hard lock, track subtotals, sim-to-real gap, and bootstrap CI."""
+    """Verify seal integrity, 2-eval hard lock, ruler v2 parity, track subtotals, sim-to-real gap, and bootstrap CI."""
+    # 0. Verify ruler v2 fairness invariants (char gap <= 24, punct fold, CJK headings, empty-GT None, Kangxi fold)
+    assert len(ruler_sha256()) == 64
+    gap18 = "一二三四五六七八九十一二三四五六七八"
+    gap25 = "一二三四五六七八九十一二三四五六七八九十甲乙丙丁戊"
+    pc18 = (canonicalize_for_match(f"尾{gap18}頭", "zh_hant"), compact_text(canonicalize_for_match(f"尾{gap18}頭", "zh_hant")))
+    pc25 = (canonicalize_for_match(f"尾{gap25}頭", "zh_hant"), compact_text(canonicalize_for_match(f"尾{gap25}頭", "zh_hant")))
+    assert _seam_is_stitched({"tail": "尾", "head": "頭"}, [pc18], "zh_hant")
+    assert not _seam_is_stitched({"tail": "尾", "head": "頭"}, [pc25], "zh_hant")
+    pc_p = (canonicalize_for_match("とした. 詳細(図1: 比較, 2026)を示す。", "ja"), compact_text(canonicalize_for_match("とした. 詳細(図1: 比較, 2026)を示す。", "ja")))
+    assert _seam_is_stitched({"tail": "とした．", "head": "詳細（図1：比較，2026）"}, [pc_p], "ja")
+    assert compute_toc_f1(["18 结论", "제1장 서론", "第4章 実験"], ["结论", "서론", "実験"], "zh_hans") == 1.0
+    assert compute_toc_f1([], ["anything"], "en") is None
+    assert canonicalize_text("\u2f00\u2f08\u2f24\u2e9f\u2ef3", "zh_hans") == "一人大母龟"
+    assert canonicalize_text("x² + y²", "en") == "x² + y²"
+
     frozen_sha, n_locked = verify_frozen_v2()
     truths = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(TEST_DIR.glob("*.truth.json"))]
     assert len(truths) == 24, f"Expected 24 test truth files, got {len(truths)}"
@@ -1265,7 +1479,8 @@ def run_self_test() -> int:
         assert "Sim-to-Real Gap" in md and "Paired Bootstrap 95% CI" in md
 
     print(
-        f"SELF-TEST PASSED: FROZEN_V2.sha256 verified ({n_locked} files), "
+        f"SELF-TEST PASSED: ruler={RULER_VERSION} sha256={ruler_sha256()[:16]}..., "
+        f"FROZEN_V2.sha256 verified ({n_locked} files), "
         f"hard 2-eval lock blocked attempt #3, "
         f"synth={summary['synthetic_exact']['book_composite_100']:.2f} "
         f"real={summary['real_public']['book_composite_100']:.2f} "

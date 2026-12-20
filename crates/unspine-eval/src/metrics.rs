@@ -5,12 +5,106 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
 use unspine_core::LangTag;
 
 use crate::adapter::{EvalBlockKind, EvalDoc, GroundTruthDoc, RubyPair};
 use crate::teds::{cell_matrix_f1, hungarian_max_weight, teds_score};
+
+/// Identifier for the tool-agnostic evaluation ruler specification.
+pub const RULER_VERSION: &str = "eval-ruler-v2.0";
+
+/// Canonical JSON specification hashed into `ruler_sha256()` (mirrored byte-for-byte in
+/// `bench/research/eval_sealed_v2.py`).
+pub const RULER_SPEC_CANONICAL: &str = r#"{"cjk_short_heading_bonus":0.8,"cjk_short_heading_max_extra_chars":6,"cjk_short_heading_max_len":3,"cjk_short_heading_min_len":2,"empty_gt_policy":"exclude_from_denominator_and_cer_macro","heading_prefix_regex":"(?i)^(?:(?:chapter|ch\\.?|part|section)\\s+[0-9ivxlcdm]+[\\s.:：\\-–—]*|제\\s*[0-9일이삼사오육칠팔구십]+\\s*[장절편부관항][\\s.:：\\-–—]*|第\\s*[0-9〇零一二三四五六七八九十百千壹貳參肆伍陸柒捌玖拾]+\\s*[章節节講讲篇部回款項项條条][\\s.:：\\-–—]*|[壹貳參肆伍陸柒捌玖拾一二三四五六七八九十]+[、.．]\\s*|\\d{1,3}(?:\\.\\d{1,3})*(?:[.)、:：\\-–—]+\\s*|\\s+))","kangxi_eval_fold":"U+2F00..=U+2FD5,U+2E9F->U+6BCD,U+2EF3->U+9F9F","list_marker_prefix_regex":"^\\d{1,3}[.)．]\\s+","punct_fold":{"＆":"&","（":"(","）":")","，":",","．":".","：":":","；":";"},"stitch_max_gap_chars":24,"toc_match_threshold":0.65,"version":"eval-ruler-v2.0","weights":{"epub_validity":10,"hf_clean":15,"media":15,"stitch":20,"text_nes":20,"toc_f1":20}}"#;
+
+/// Exact Unicode 15.0 mapping for all 214 contiguous Kangxi Radicals (`U+2F00..=U+2FD5`)
+/// to their corresponding Unified CJK Ideographs (eval canonicalization only).
+const KANGXI_TO_UNIFIED: [u32; 214] = [
+    0x4E00, 0x4E28, 0x4E36, 0x4E3F, 0x4E59, 0x4E85, 0x4E8C, 0x4EA0, 0x4EBA, 0x513F, 0x5165, 0x516B,
+    0x5182, 0x5196, 0x51AB, 0x51E0, 0x51F5, 0x5200, 0x529B, 0x52F9, 0x5315, 0x531A, 0x5338, 0x5341,
+    0x535C, 0x5369, 0x5382, 0x53B6, 0x53C8, 0x53E3, 0x56D7, 0x571F, 0x58EB, 0x5902, 0x590A, 0x5915,
+    0x5927, 0x5973, 0x5B50, 0x5B80, 0x5BF8, 0x5C0F, 0x5C22, 0x5C38, 0x5C6E, 0x5C71, 0x5DDB, 0x5DE5,
+    0x5DF1, 0x5DFE, 0x5E72, 0x5E7A, 0x5E7F, 0x5EF4, 0x5EFE, 0x5F0B, 0x5F13, 0x5F50, 0x5F61, 0x5F73,
+    0x5FC3, 0x6208, 0x6236, 0x624B, 0x652F, 0x6534, 0x6587, 0x6597, 0x65A4, 0x65B9, 0x65E0, 0x65E5,
+    0x66F0, 0x6708, 0x6728, 0x6B20, 0x6B62, 0x6B79, 0x6BB3, 0x6BCB, 0x6BD4, 0x6BDB, 0x6C0F, 0x6C14,
+    0x6C34, 0x706B, 0x722A, 0x7236, 0x723B, 0x723F, 0x7247, 0x7259, 0x725B, 0x72AC, 0x7384, 0x7389,
+    0x74DC, 0x74E6, 0x7518, 0x751F, 0x7528, 0x7530, 0x758B, 0x7592, 0x7676, 0x767D, 0x76AE, 0x76BF,
+    0x76EE, 0x77DB, 0x77E2, 0x77F3, 0x793A, 0x79B8, 0x79BE, 0x7A74, 0x7ACB, 0x7AF9, 0x7C73, 0x7CF8,
+    0x7F36, 0x7F51, 0x7F8A, 0x7FBD, 0x8001, 0x800C, 0x8012, 0x8033, 0x807F, 0x8089, 0x81E3, 0x81EA,
+    0x81F3, 0x81FC, 0x820C, 0x821B, 0x821F, 0x826E, 0x8272, 0x8278, 0x864D, 0x866B, 0x8840, 0x884C,
+    0x8863, 0x897E, 0x898B, 0x89D2, 0x8A00, 0x8C37, 0x8C46, 0x8C55, 0x8C78, 0x8C9D, 0x8D64, 0x8D70,
+    0x8DB3, 0x8EAB, 0x8ECA, 0x8F9B, 0x8FB0, 0x8FB5, 0x9091, 0x9149, 0x91C6, 0x91CC, 0x91D1, 0x9577,
+    0x9580, 0x961C, 0x96B6, 0x96B9, 0x96E8, 0x9751, 0x975E, 0x9762, 0x9769, 0x97CB, 0x97ED, 0x97F3,
+    0x9801, 0x98A8, 0x98DB, 0x98DF, 0x9996, 0x9999, 0x99AC, 0x9AA8, 0x9AD8, 0x9ADF, 0x9B25, 0x9B2F,
+    0x9B32, 0x9B3C, 0x9B5A, 0x9CE5, 0x9E75, 0x9E7F, 0x9EA5, 0x9EBB, 0x9EC3, 0x9ECD, 0x9ED1, 0x9EF9,
+    0x9EFD, 0x9F0E, 0x9F13, 0x9F20, 0x9F3B, 0x9F4A, 0x9F52, 0x9F8D, 0x9F9C, 0x9FA0,
+];
+
+/// Deterministic SHA-256 hex digest of `RULER_SPEC_CANONICAL`.
+pub fn ruler_sha256() -> String {
+    hex::encode(Sha256::digest(RULER_SPEC_CANONICAL.as_bytes()))
+}
+
+fn default_ruler_version() -> String {
+    RULER_VERSION.to_string()
+}
+
+/// Fold Kangxi Radicals (`U+2F00..=U+2FD5`) and unambiguous Radicals Supplement glyphs
+/// (`U+2E9F`→`母`, `U+2EF3`→`龟`) for evaluation comparison only.
+/// Raw output assertions (`zero_kangxi`) remain strict and run prior to canonicalization.
+pub fn fold_kangxi_radicals_eval(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        let cp = ch as u32;
+        if (0x2F00..=0x2FD5).contains(&cp)
+            && let Some(mapped) = char::from_u32(KANGXI_TO_UNIFIED[(cp - 0x2F00) as usize])
+        {
+            out.push(mapped);
+        } else if cp == 0x2E9F {
+            out.push('\u{6BCD}'); // ⺟ -> 母
+        } else if cp == 0x2EF3 {
+            out.push('\u{9F9F}'); // ⻳ -> 龟
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Fold fullwidth CJK punctuation (`．`, `，`, `；`, `：`, `（`, `）`, `＆`) to ASCII equivalents
+/// strictly for structural matching (cross-page stitch & heading comparison).
+pub fn fold_match_punctuation(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '．' => out.push('.'),
+            '，' => out.push(','),
+            '；' => out.push(';'),
+            '：' => out.push(':'),
+            '（' => out.push('('),
+            '）' => out.push(')'),
+            '＆' => out.push('&'),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Detailed grapheme-level CER / NES breakdown guarding against `gt_len == 0` division explosion.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CerStats {
+    pub gt_chars: usize,
+    pub pred_chars: usize,
+    pub edit_dist: usize,
+    /// `None` when `gt_chars == 0` (excluded from macro/median/micro CER).
+    pub cer: Option<f64>,
+    pub nes_sym: f64,
+    /// Predicted grapheme count when `gt_chars == 0` (0 otherwise).
+    pub empty_gt_hallucination_chars: usize,
+}
 
 static CRIT_TOK_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -87,7 +181,14 @@ pub struct DocScore {
     pub doc_id: String,
     pub lang: LangTag,
     pub m1_text: f64,
-    pub cer: f64,
+    /// `None` when `gt_chars == 0` so empty-GT documents cannot explode macro-mean CER.
+    pub cer: Option<f64>,
+    #[serde(default)]
+    pub gt_chars: usize,
+    #[serde(default)]
+    pub edit_dist: usize,
+    #[serde(default)]
+    pub empty_gt_hallucination_chars: usize,
     pub crit_tok_f1: f64,
     pub m2_reading_order: f64,
     pub m3_structure: f64,
@@ -97,6 +198,10 @@ pub struct DocScore {
     pub core_score_90: f64,
     pub composite_100: f64,
     pub binary_assertions: BinaryAssertions,
+    #[serde(default = "default_ruler_version")]
+    pub ruler_version: String,
+    #[serde(default)]
+    pub ruler_sha256: String,
     #[serde(default)]
     pub notes: Vec<String>,
 }
@@ -110,6 +215,10 @@ fn is_han(c: char) -> bool {
 
 fn is_kana(c: char) -> bool {
     matches!(c as u32, 0x3040..=0x30FF | 0x31F0..=0x31FF)
+}
+
+pub(crate) fn is_cjk_script_char(c: char) -> bool {
+    is_han(c) || is_kana(c) || matches!(c as u32, 0xAC00..=0xD7AF | 0x1100..=0x11FF | 0x3130..=0x318F)
 }
 
 fn is_cjk_open_punct(c: char) -> bool {
@@ -143,11 +252,12 @@ fn is_ivs_or_svs(c: char) -> bool {
     matches!(c as u32, 0xFE00..=0xFE0F | 0xE0100..=0xE01EF)
 }
 
-/// NFC + IVS-safe + script-aware whitespace canonicalization (NO blind NFKC).
+/// Kangxi-fold (eval only) + NFC + IVS-safe + script-aware whitespace canonicalization (NO blind NFKC).
 /// Preserves Korean spacing (`띄어쓰기`) and Latin word boundaries while collapsing optional
 /// spaces between Han/Kana/CJK punctuation characters.
 pub fn canonicalize_cjk_text(s: &str, lang: LangTag) -> String {
-    let nfc: String = s.nfc().collect();
+    let folded = fold_kangxi_radicals_eval(s);
+    let nfc: String = folded.nfc().collect();
     let mut cleaned = String::with_capacity(nfc.len());
     let mut prev_non_ws: Option<char> = None;
 
@@ -248,17 +358,38 @@ pub fn grapheme_levenshtein(a: &str, b: &str) -> usize {
     prev[m]
 }
 
-/// Compute uncapped CER (`dist / |gt|`) and symmetric Normalized Edit Similarity (`1 - dist / max(|gt|, |pred|)`).
-pub fn compute_cer_and_nes(gt: &str, pred: &str) -> (f64, f64) {
-    let gt_len = gt.graphemes(true).count();
-    let pred_len = pred.graphemes(true).count();
-    if gt_len == 0 && pred_len == 0 {
-        return (0.0, 1.0);
+/// Compute grapheme-level CER statistics with explicit `gt_chars == 0` guard.
+pub fn compute_cer_stats(gt: &str, pred: &str) -> CerStats {
+    let gt_chars = gt.graphemes(true).count();
+    let pred_chars = pred.graphemes(true).count();
+    if gt_chars == 0 {
+        return CerStats {
+            gt_chars: 0,
+            pred_chars,
+            edit_dist: pred_chars,
+            cer: None,
+            nes_sym: if pred_chars == 0 { 1.0 } else { 0.0 },
+            empty_gt_hallucination_chars: pred_chars,
+        };
     }
-    let dist = grapheme_levenshtein(gt, pred);
-    let cer = dist as f64 / gt_len.max(1) as f64;
-    let nes_sym = (1.0 - dist as f64 / gt_len.max(pred_len).max(1) as f64).clamp(0.0, 1.0);
-    (cer, nes_sym)
+    let edit_dist = grapheme_levenshtein(gt, pred);
+    let cer = Some(edit_dist as f64 / gt_chars as f64);
+    let nes_sym = (1.0 - edit_dist as f64 / gt_chars.max(pred_chars).max(1) as f64).clamp(0.0, 1.0);
+    CerStats {
+        gt_chars,
+        pred_chars,
+        edit_dist,
+        cer,
+        nes_sym,
+        empty_gt_hallucination_chars: 0,
+    }
+}
+
+/// Compute uncapped CER (`dist / |gt|`, `0.0` when `|gt| == 0` — prefer `compute_cer_stats`
+/// for aggregation) and symmetric Normalized Edit Similarity (`1 - dist / max(|gt|, |pred|)`).
+pub fn compute_cer_and_nes(gt: &str, pred: &str) -> (f64, f64) {
+    let stats = compute_cer_stats(gt, pred);
+    (stats.cer.unwrap_or(0.0), stats.nes_sym)
 }
 
 fn norm_similarity(a: &str, b: &str) -> f64 {
@@ -477,7 +608,14 @@ pub fn score_document(gt: &GroundTruthDoc, pred: &EvalDoc, epub_valid_score: f64
     let pred_canon = canonicalize_cjk_text(&pred_body_raw, lang);
 
     // M1: Text fidelity (28)
-    let (cer, nes_sym) = compute_cer_and_nes(&gt_canon, &pred_canon);
+    let cer_stats = compute_cer_stats(&gt_canon, &pred_canon);
+    let nes_sym = cer_stats.nes_sym;
+    if cer_stats.gt_chars == 0 {
+        notes.push(format!(
+            "empty_gt_hallucination_chars={}",
+            cer_stats.empty_gt_hallucination_chars
+        ));
+    }
     let gt_crit_src = if gt.tables.is_empty() {
         gt_body_raw.clone()
     } else {
@@ -775,7 +913,10 @@ pub fn score_document(gt: &GroundTruthDoc, pred: &EvalDoc, epub_valid_score: f64
         doc_id: gt.doc_id.clone(),
         lang,
         m1_text,
-        cer,
+        cer: cer_stats.cer,
+        gt_chars: cer_stats.gt_chars,
+        edit_dist: cer_stats.edit_dist,
+        empty_gt_hallucination_chars: cer_stats.empty_gt_hallucination_chars,
         crit_tok_f1,
         m2_reading_order,
         m3_structure,
@@ -785,6 +926,8 @@ pub fn score_document(gt: &GroundTruthDoc, pred: &EvalDoc, epub_valid_score: f64
         core_score_90,
         composite_100,
         binary_assertions,
+        ruler_version: RULER_VERSION.to_string(),
+        ruler_sha256: ruler_sha256(),
         notes,
     }
 }
