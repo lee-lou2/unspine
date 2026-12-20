@@ -16,9 +16,8 @@
     "References"
   ],
   "running_hf_patterns": [
-    "Published as a conference paper at ICLR",
-    "^\\s*\\d{1,2}\\s*$",
-    "Published\\ as\\ a\\ conference\\ paper\\ at\\ ICLR\\ \\d+"
+    "Published\\s+as\\s+a\\s+conference\\s+paper\\s+at\\s+ICLR(?:\\s+\\d+)?",
+    "^\\s*\\d{1,2}\\s*$"
   ],
   "min_expected_figures": 4,
   "min_expected_tables": 2,

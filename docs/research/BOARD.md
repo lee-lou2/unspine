@@ -14,10 +14,16 @@ GATE-2: PENDING
 
 - **Frozen Ruler (`eval-ruler-v2.1`, true source SHA-256)**:
   - `rust_ruler_sha256`: `a806ee9cc09cc1b9e00de21f0c71cc87072c782aaa7ec5053db0a7ebdaaf951f` (framed SHA-256 of `book.rs` + `metrics.rs` + `adapter.rs`, byte-identical in Rust & Python)
-  - `python_ruler_sha256`: `153947ac5df84647e2a7bba21c865202f10d83475803c10db00a706dff199fe6`
+  - `python_ruler_sha256`: `54c74e95a48a13ae5000986fb075c24389e2128521e2e9b75e8a102810054623`
   - Level-aware `toc_hierarchy` (`toc_h1_f1` + `toc_full_f1`), `negative_non_stitch_seams` scored in Book/100 (`0.65*pos + 0.35*neg`), timeouts separated from means (`timeouts == 0` gate), `reviews/100p` split `digital`/`scan` (`docs/research/p1_ruler_v2_1.md`).
-- **Frozen `dev-A` / `dev-B` Split**: `corpus/v2/dev_split.json` (expanding with authentic real Korean scans + long-doc stress tier in `P1-2A`).
-- **Sealed Test v2.1 (A5 true sealing in progress)**: `P1-2B` rebuilt all 8 `real_public` test books blindly (`FROZEN_V2.1.sha256`, `0` sealed evals); next step removes plaintext test truth/generators from git HEAD, regenerates fresh synthetic test content, runs Neon XHigh 30p+ independent GT audit, and hands encrypted sealed bundle to supervisor for supervisor-executed final eval.
+- **Frozen `dev-A` / `dev-B` Split**: `corpus/v2/dev_split.json` (`29` books / `300p`: `dev-A` `19b`/`194p`, `dev-B` `10b`/`106p` incl. 5 authentic 0-char real scans; SHA-256 `4d75fc4c7eeb7ab4596a64e314a3aa6abae626936770a39f4f6fd3e75801e75c`) + Long-Doc Stress Tier `corpus/v2/dev_long_manifest.json` (`21` books / `2,449p`).
+- **Sealed Test v2.1 (`advice-26` True A5 Sealing — COMPLETE, `0` sealed evals)**:
+  - **Independent Visual GT Audit (`docs/research/p1_gt_v2_1_audit.md`)**: `38` distinct pages (`16` dev across all 13 `real_public` books + `16` original test `real_public` + `6` from the 3 new `>= 60p` long test books) visually audited pre-seal → core 32p substantive defect rate **`50.0%` → `0.0%`** (incl. H/F dedup `75.0%` → `0.0%`); extended 6p long-doc defect rate **`0.0%`** (`38/38` clean).
+  - **Encrypted Supervisor Handoff (`age -R ~/dev/rust/unspine-sealed/supervisor.pub`, plaintext & git test truth/specs wiped)**:
+    - `test_v2.1_pdfs.tar.gz.age` (`53 MB`, `pdfs/` 27 PDFs + `SHA256SUMS`): SHA-256 `e6fd2a52c17a9c7ac14f2364b2f88197e3c8033e8017e05a5a0e2e987584e916`
+    - `test_v2.1_truth.tar.gz.age` (`162 KB`, `truth/` 27 `.truth.json` + `SHA256SUMS`): SHA-256 `bb2f6570753d48116d979367262a6564e083680ea9ac67a5ba09fe271bcaad25`
+    - `corpus/v2/FROZEN_V2.1.sha256` (`54` hash lines only): SHA-256 `42bf156c4d9fa4a6745d1115880292bc7562cc45d75a37f735d2261e8388aafa`
+  - **Non-Spoiler Stratum Breakdown**: **`27` books / `459` physical pages (`464` logical)** — Track: `16` brand-new `synthetic_exact` (`128p`, 100% fresh prose) + `11` `real_public` (`331p`) | Lang: **`ko` `13b` (`48.1%`) / `272p` (`59.3%`)**, `en` `5b`/`100p`, `ja` `3b`/`32p`, `zh_hans` `3b`/`29p`, `zh_hant` `3b`/`26p` | Scan type: `digital_native` `18b` (`322p`), **`authentic_real_scan` (0-char) `3b` (`92p`, `20.0%`)**, `synthetic_rasterized` `5b` (`39p`), `synthetic_2up` `1b` (`6p`/`11` logical) | Length: **`long (>= 60p)` `3b` (`223p`, `48.6%`: `66p` KO scan, `91p` KO digital, `66p` EN digital)**, `medium (11–59p)` `10b` (`132p`), `short (<= 10p)` `14b` (`104p`).
 
 ---
 
