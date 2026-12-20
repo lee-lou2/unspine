@@ -436,27 +436,41 @@ pub fn parse_chat_completion_response(
         return Err(AppError::TokenBudgetExhausted {
             reasoning_tokens,
             completion_tokens: usage.completion_tokens,
+            billed_cost: Some(Box::new(cost)),
         });
     };
 
     let finish_reason = choice.finish_reason.unwrap_or_default();
     let content = extract_message_text(choice.message.content);
 
-    // Untrusted-200 Rule: never accept truncated or empty content as a valid blank page!
+    // Untrusted-200 Rule: never accept truncated or empty content as a valid blank page,
+    // while ALWAYS preserving the billed token cost on the returned error!
     if finish_reason == "length" || content.trim().is_empty() {
         return Err(AppError::TokenBudgetExhausted {
             reasoning_tokens,
             completion_tokens: usage.completion_tokens,
+            billed_cost: Some(Box::new(cost)),
         });
     }
 
     if detect_repetition_loop(&content) {
-        return Err(AppError::Transient(
-            "repetition loop detected in VLM output".into(),
-        ));
+        return Err(AppError::VlmInvalidOutput {
+            kind: "repetition_loop".into(),
+            message: "repetition loop detected in VLM output".into(),
+            billed_cost: Some(Box::new(cost)),
+        });
     }
 
-    let transcription = parse_transcription_json(&content)?;
+    let transcription = match parse_transcription_json(&content) {
+        Ok(tx) => tx,
+        Err(err) => {
+            return Err(AppError::VlmInvalidOutput {
+                kind: "invalid_json".into(),
+                message: err.to_string(),
+                billed_cost: Some(Box::new(cost)),
+            });
+        }
+    };
 
     Ok(VlmPageOutcome {
         raw_content: content,

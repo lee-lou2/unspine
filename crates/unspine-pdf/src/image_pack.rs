@@ -8,8 +8,13 @@ use std::path::Path;
 
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
-use image::{ColorType, DynamicImage, ImageDecoder, ImageReader, Limits, Rgb, RgbImage};
+use image::{
+    ColorType, DynamicImage, GrayAlphaImage, GrayImage, ImageBuffer, ImageDecoder, ImageReader,
+    Limits, Luma, LumaA, Rgb, RgbImage, Rgba, RgbaImage,
+};
 use lopdf::{Document, Object, Stream, dictionary};
+use tiff::decoder::{Decoder as TiffDecoder, DecodingResult as TiffDecodingResult, Limits as TiffLimits};
+use tiff::tags::Tag as TiffTag;
 use unspine_core::AppError;
 
 const MAX_DECODE_DIM: u32 = 16_384;
@@ -150,43 +155,48 @@ fn flatten_to_rgb8(img: DynamicImage) -> RgbImage {
     out
 }
 
-fn decode_and_prepare_page(name: &str, bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), AppError> {
-    if !is_supported_image_magic(bytes) {
-        return Err(AppError::InvalidPdf(format!(
-            "'{name}' is not a supported image format (PNG, JPEG, WebP, GIF, BMP, TIFF)"
-        )));
-    }
+fn is_tiff_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 4 && (bytes.starts_with(b"II\x2a\x00") || bytes.starts_with(b"MM\x00\x2a"))
+}
 
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_DECODE_DIM);
-    limits.max_image_height = Some(MAX_DECODE_DIM);
-    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
-
-    let mut reader = ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|e| AppError::InvalidPdf(format!("failed to detect image format for '{name}': {e}")))?;
-    reader.limits(limits);
-
-    let mut decoder = reader
-        .into_decoder()
-        .map_err(|e| AppError::InvalidPdf(format!("failed to decode image '{name}': {e}")))?;
-
-    let (raw_w, raw_h) = decoder.dimensions();
+fn validate_decode_dimensions(
+    name: &str,
+    raw_w: u32,
+    raw_h: u32,
+    raw_decode_bytes: u64,
+) -> Result<(), AppError> {
     if raw_w == 0 || raw_h == 0 {
         return Err(AppError::InvalidPdf(format!(
             "image '{name}' has zero dimensions ({raw_w}x{raw_h})"
         )));
     }
-    if (raw_w as u64).saturating_mul(raw_h as u64) > MAX_DECODE_PIXELS {
+    if raw_w > MAX_DECODE_DIM || raw_h > MAX_DECODE_DIM {
+        return Err(AppError::InvalidPdf(format!(
+            "image '{name}' ({raw_w}x{raw_h}) exceeds maximum dimension ({MAX_DECODE_DIM}px)"
+        )));
+    }
+    let pixels = (raw_w as u64).saturating_mul(raw_h as u64);
+    if pixels > MAX_DECODE_PIXELS {
         return Err(AppError::InvalidPdf(format!(
             "image '{name}' ({raw_w}x{raw_h}) exceeds the {} megapixel safety limit",
             MAX_DECODE_PIXELS / 1_000_000
         )));
     }
+    let rgba_est_bytes = pixels.saturating_mul(4);
+    if raw_decode_bytes > MAX_DECODE_ALLOC_BYTES || rgba_est_bytes > MAX_DECODE_ALLOC_BYTES {
+        return Err(AppError::InvalidPdf(format!(
+            "image '{name}' ({raw_w}x{raw_h}) exceeds the {} MiB decoded memory safety limit",
+            MAX_DECODE_ALLOC_BYTES / (1024 * 1024)
+        )));
+    }
+    Ok(())
+}
 
-    let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
-    let mut img = DynamicImage::from_decoder(decoder)
-        .map_err(|e| AppError::InvalidPdf(format!("failed to decode pixels of '{name}': {e}")))?;
+fn prepare_dynamic_image(
+    name: &str,
+    mut img: DynamicImage,
+    orientation: image::metadata::Orientation,
+) -> Result<(Vec<u8>, u32, u32), AppError> {
     img.apply_orientation(orientation);
 
     let long_edge = img.width().max(img.height());
@@ -204,16 +214,249 @@ fn decode_and_prepare_page(name: &str, bytes: &[u8]) -> Result<(Vec<u8>, u32, u3
     let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_buf, EMBED_JPEG_QUALITY);
     encoder
         .encode(rgb.as_raw(), w, h, ColorType::Rgb8.into())
-        .map_err(|e| AppError::InvalidPdf(format!("failed to encode '{name}' for PDF packing: {e}")))?;
+        .map_err(|e| {
+            AppError::InvalidPdf(format!("failed to encode '{name}' for PDF packing: {e}"))
+        })?;
 
     Ok((jpeg_buf, w, h))
 }
 
+fn tiff_result_to_dynamic_image(
+    name: &str,
+    w: u32,
+    h: u32,
+    ct: tiff::ColorType,
+    res: TiffDecodingResult,
+) -> Result<DynamicImage, AppError> {
+    let px = (w as usize).saturating_mul(h as usize);
+    match (ct, res) {
+        (tiff::ColorType::Gray(1), TiffDecodingResult::U8(buf)) => {
+            let row_bytes = (w as usize).div_ceil(8);
+            let mut out = vec![0u8; px];
+            for y in 0..h as usize {
+                let row_start = y * row_bytes;
+                for x in 0..w as usize {
+                    let byte = buf.get(row_start + (x / 8)).copied().unwrap_or(0);
+                    let bit = (byte >> (7 - (x % 8))) & 1;
+                    out[y * (w as usize) + x] = if bit != 0 { 255 } else { 0 };
+                }
+            }
+            GrayImage::from_raw(w, h, out)
+                .map(DynamicImage::ImageLuma8)
+                .ok_or_else(|| AppError::InvalidPdf(format!("invalid 1-bit TIFF buffer in '{name}'")))
+        }
+        (tiff::ColorType::Gray(8), TiffDecodingResult::U8(buf)) => GrayImage::from_raw(w, h, buf)
+            .map(DynamicImage::ImageLuma8)
+            .ok_or_else(|| AppError::InvalidPdf(format!("invalid Gray8 TIFF buffer in '{name}'"))),
+        (tiff::ColorType::Gray(16), TiffDecodingResult::U16(buf)) => {
+            ImageBuffer::<Luma<u16>, Vec<u16>>::from_raw(w, h, buf)
+                .map(DynamicImage::ImageLuma16)
+                .ok_or_else(|| AppError::InvalidPdf(format!("invalid Gray16 TIFF buffer in '{name}'")))
+        }
+        (tiff::ColorType::GrayA(8), TiffDecodingResult::U8(buf)) => {
+            GrayAlphaImage::from_raw(w, h, buf)
+                .map(DynamicImage::ImageLumaA8)
+                .ok_or_else(|| AppError::InvalidPdf(format!("invalid GrayA8 TIFF buffer in '{name}'")))
+        }
+        (tiff::ColorType::GrayA(16), TiffDecodingResult::U16(buf)) => {
+            ImageBuffer::<LumaA<u16>, Vec<u16>>::from_raw(w, h, buf)
+                .map(DynamicImage::ImageLumaA16)
+                .ok_or_else(|| AppError::InvalidPdf(format!("invalid GrayA16 TIFF buffer in '{name}'")))
+        }
+        (tiff::ColorType::RGB(8), TiffDecodingResult::U8(buf)) => RgbImage::from_raw(w, h, buf)
+            .map(DynamicImage::ImageRgb8)
+            .ok_or_else(|| AppError::InvalidPdf(format!("invalid RGB8 TIFF buffer in '{name}'"))),
+        (tiff::ColorType::RGB(16), TiffDecodingResult::U16(buf)) => {
+            ImageBuffer::<Rgb<u16>, Vec<u16>>::from_raw(w, h, buf)
+                .map(DynamicImage::ImageRgb16)
+                .ok_or_else(|| AppError::InvalidPdf(format!("invalid RGB16 TIFF buffer in '{name}'")))
+        }
+        (tiff::ColorType::RGBA(8), TiffDecodingResult::U8(buf)) => RgbaImage::from_raw(w, h, buf)
+            .map(DynamicImage::ImageRgba8)
+            .ok_or_else(|| AppError::InvalidPdf(format!("invalid RGBA8 TIFF buffer in '{name}'"))),
+        (tiff::ColorType::RGBA(16), TiffDecodingResult::U16(buf)) => {
+            ImageBuffer::<Rgba<u16>, Vec<u16>>::from_raw(w, h, buf)
+                .map(DynamicImage::ImageRgba16)
+                .ok_or_else(|| AppError::InvalidPdf(format!("invalid RGBA16 TIFF buffer in '{name}'")))
+        }
+        (tiff::ColorType::CMYK(8), TiffDecodingResult::U8(buf)) => {
+            if buf.len() < px.saturating_mul(4) {
+                return Err(AppError::InvalidPdf(format!("truncated CMYK8 TIFF buffer in '{name}'")));
+            }
+            let mut rgb = Vec::with_capacity(px.saturating_mul(3));
+            for cmyk in buf.as_chunks::<4>().0.iter().take(px) {
+                let c = cmyk[0] as u16;
+                let m = cmyk[1] as u16;
+                let y = cmyk[2] as u16;
+                let k = 255u16 - cmyk[3] as u16;
+                rgb.push((((255 - c) * k + 127) / 255) as u8);
+                rgb.push((((255 - m) * k + 127) / 255) as u8);
+                rgb.push((((255 - y) * k + 127) / 255) as u8);
+            }
+            RgbImage::from_raw(w, h, rgb)
+                .map(DynamicImage::ImageRgb8)
+                .ok_or_else(|| AppError::InvalidPdf(format!("invalid CMYK8 TIFF buffer in '{name}'")))
+        }
+        (tiff::ColorType::CMYK(16), TiffDecodingResult::U16(buf)) => {
+            if buf.len() < px.saturating_mul(4) {
+                return Err(AppError::InvalidPdf(format!("truncated CMYK16 TIFF buffer in '{name}'")));
+            }
+            let mut rgb = Vec::with_capacity(px.saturating_mul(3));
+            for cmyk in buf.as_chunks::<4>().0.iter().take(px) {
+                let c = cmyk[0] >> 8;
+                let m = cmyk[1] >> 8;
+                let y = cmyk[2] >> 8;
+                let k = 255u16 - (cmyk[3] >> 8);
+                rgb.push((((255 - c) * k + 127) / 255) as u8);
+                rgb.push((((255 - m) * k + 127) / 255) as u8);
+                rgb.push((((255 - y) * k + 127) / 255) as u8);
+            }
+            RgbImage::from_raw(w, h, rgb)
+                .map(DynamicImage::ImageRgb8)
+                .ok_or_else(|| AppError::InvalidPdf(format!("invalid CMYK16 TIFF buffer in '{name}'")))
+        }
+        (other_ct, _) => Err(AppError::InvalidPdf(format!(
+            "unsupported multi-page TIFF color format {other_ct:?} in '{name}'"
+        ))),
+    }
+}
+
+fn decode_tiff_pages(
+    name: &str,
+    bytes: &[u8],
+    existing_pages: usize,
+    max_pages: u32,
+) -> Result<Vec<(Vec<u8>, u32, u32)>, AppError> {
+    let mut tiff_limits = TiffLimits::default();
+    tiff_limits.decoding_buffer_size = MAX_DECODE_ALLOC_BYTES as usize;
+    tiff_limits.intermediate_buffer_size = MAX_DECODE_ALLOC_BYTES as usize;
+    tiff_limits.ifd_value_size = 8 * 1024 * 1024;
+
+    let mut decoder = TiffDecoder::new(Cursor::new(bytes))
+        .map_err(|e| AppError::InvalidPdf(format!("failed to decode TIFF '{name}': {e}")))?
+        .with_limits(tiff_limits);
+
+    // Single-frame TIFFs can reuse `image`'s full decoder (handles planar/palette/all bit depths).
+    if !decoder.more_images() {
+        if max_pages > 0 && existing_pages.saturating_add(1) > max_pages as usize {
+            return Err(AppError::InvalidPdf(format!(
+                "'{name}' exceeds the {max_pages} page limit"
+            )));
+        }
+        return Ok(vec![decode_and_prepare_single_page(name, bytes)?]);
+    }
+
+    let mut pages = Vec::new();
+    let mut frame_idx = 0usize;
+    loop {
+        frame_idx += 1;
+        if max_pages > 0 && existing_pages.saturating_add(frame_idx) > max_pages as usize {
+            return Err(AppError::InvalidPdf(format!(
+                "multi-page TIFF '{name}' exceeds the {max_pages} page limit"
+            )));
+        }
+        let (raw_w, raw_h) = decoder.dimensions().map_err(|e| {
+            AppError::InvalidPdf(format!(
+                "failed to read dimensions of TIFF '{name}' page {frame_idx}: {e}"
+            ))
+        })?;
+        let ct = decoder.colortype().map_err(|e| {
+            AppError::InvalidPdf(format!(
+                "failed to read color type of TIFF '{name}' page {frame_idx}: {e}"
+            ))
+        })?;
+        let bpp: u64 = match ct {
+            tiff::ColorType::Gray(1) | tiff::ColorType::Gray(8) => 1,
+            tiff::ColorType::Gray(16) | tiff::ColorType::GrayA(8) => 2,
+            tiff::ColorType::RGB(8) => 3,
+            tiff::ColorType::RGBA(8) | tiff::ColorType::CMYK(8) | tiff::ColorType::GrayA(16) => 4,
+            tiff::ColorType::RGB(16) => 6,
+            tiff::ColorType::RGBA(16) | tiff::ColorType::CMYK(16) => 8,
+            _ => 4,
+        };
+        let est_bytes = (raw_w as u64)
+            .saturating_mul(raw_h as u64)
+            .saturating_mul(bpp);
+        let frame_label = format!("{name}#page{frame_idx}");
+        validate_decode_dimensions(&frame_label, raw_w, raw_h, est_bytes)?;
+
+        let orientation = decoder
+            .find_tag_unsigned::<u16>(TiffTag::Orientation)
+            .ok()
+            .flatten()
+            .and_then(|v| u8::try_from(v).ok())
+            .and_then(image::metadata::Orientation::from_exif)
+            .unwrap_or(image::metadata::Orientation::NoTransforms);
+
+        let decoded = decoder.read_image().map_err(|e| {
+            AppError::InvalidPdf(format!(
+                "failed to decode pixels of TIFF '{name}' page {frame_idx}: {e}"
+            ))
+        })?;
+        let img = tiff_result_to_dynamic_image(&frame_label, raw_w, raw_h, ct, decoded)?;
+        pages.push(prepare_dynamic_image(&frame_label, img, orientation)?);
+
+        if !decoder.more_images() {
+            break;
+        }
+        decoder.next_image().map_err(|e| {
+            AppError::InvalidPdf(format!(
+                "failed to advance to next page in TIFF '{name}' after page {frame_idx}: {e}"
+            ))
+        })?;
+    }
+    Ok(pages)
+}
+
+fn decode_and_prepare_single_page(name: &str, bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), AppError> {
+    if !is_supported_image_magic(bytes) {
+        return Err(AppError::InvalidPdf(format!(
+            "'{name}' is not a supported image format (PNG, JPEG, WebP, GIF, BMP, TIFF)"
+        )));
+    }
+
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_DIM);
+    limits.max_image_height = Some(MAX_DECODE_DIM);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| {
+            AppError::InvalidPdf(format!("failed to detect image format for '{name}': {e}"))
+        })?;
+    reader.limits(limits);
+
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|e| AppError::InvalidPdf(format!("failed to decode image '{name}': {e}")))?;
+
+    let (raw_w, raw_h) = decoder.dimensions();
+    let raw_decode_bytes = decoder.total_bytes();
+    validate_decode_dimensions(name, raw_w, raw_h, raw_decode_bytes)?;
+
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let img = DynamicImage::from_decoder(decoder)
+        .map_err(|e| AppError::InvalidPdf(format!("failed to decode pixels of '{name}': {e}")))?;
+    prepare_dynamic_image(name, img, orientation)
+}
+
 /// Pack one or more raster images into a valid multi-page PDF document.
 ///
-/// Each image becomes one PDF page preserving exact aspect ratio, EXIF orientation,
-/// and alpha-over-white compositing.
+/// Each image (and every frame of a multi-page TIFF) becomes a PDF page preserving
+/// exact aspect ratio, EXIF orientation, and alpha-over-white compositing.
 pub fn pack_images_to_pdf(images: &[(String, Vec<u8>)]) -> Result<Vec<u8>, AppError> {
+    pack_images_to_pdf_with_max_pages(images, 0)
+}
+
+/// Pack one or more raster images (including multi-page TIFF frames) into a PDF while
+/// enforcing an optional total page cap (`max_pages == 0` disables the page cap).
+pub fn pack_images_to_pdf_with_max_pages(
+    images: &[(String, Vec<u8>)],
+    max_pages: u32,
+) -> Result<Vec<u8>, AppError> {
     if images.is_empty() {
         return Err(AppError::InvalidPdf("no images provided".into()));
     }
@@ -223,50 +466,66 @@ pub fn pack_images_to_pdf(images: &[(String, Vec<u8>)]) -> Result<Vec<u8>, AppEr
     let mut page_ids: Vec<Object> = Vec::with_capacity(images.len());
 
     for (name, raw_bytes) in images {
-        let (jpeg_bytes, w, h) = decode_and_prepare_page(name, raw_bytes)?;
-
-        // Map pixels to PDF points at 150 DPI equivalent; gently upscale tiny screenshots
-        // so Poppler renders them at a crisp readable resolution.
-        let mut w_pt = (w as f32) * 72.0 / TARGET_EMBED_DPI;
-        let mut h_pt = (h as f32) * 72.0 / TARGET_EMBED_DPI;
-        let long_pt = w_pt.max(h_pt);
-        if long_pt < MIN_PAGE_LONG_EDGE_PT && long_pt > 0.0 {
-            let factor = MIN_PAGE_LONG_EDGE_PT / long_pt;
-            w_pt *= factor;
-            h_pt *= factor;
+        if !is_supported_image_magic(raw_bytes) {
+            return Err(AppError::InvalidPdf(format!(
+                "'{name}' is not a supported image format (PNG, JPEG, WebP, GIF, BMP, TIFF)"
+            )));
         }
-
-        let img_stream = Stream::new(
-            dictionary! {
-                "Type" => "XObject",
-                "Subtype" => "Image",
-                "Width" => w as i64,
-                "Height" => h as i64,
-                "ColorSpace" => "DeviceRGB",
-                "BitsPerComponent" => 8i64,
-                "Filter" => "DCTDecode",
-            },
-            jpeg_bytes,
-        );
-        let img_id = doc.add_object(img_stream);
-
-        let content_ops = format!("q\n{w_pt:.2} 0 0 {h_pt:.2} 0 0 cm\n/Im0 Do\nQ\n");
-        let content_id = doc.add_object(Stream::new(dictionary! {}, content_ops.into_bytes()));
-
-        let resources = dictionary! {
-            "XObject" => dictionary! {
-                "Im0" => img_id,
-            },
+        let decoded_pages = if is_tiff_magic(raw_bytes) {
+            decode_tiff_pages(name, raw_bytes, page_ids.len(), max_pages)?
+        } else {
+            if max_pages > 0 && page_ids.len().saturating_add(1) > max_pages as usize {
+                return Err(AppError::InvalidPdf(format!(
+                    "uploaded images exceed the {max_pages} page limit"
+                )));
+            }
+            vec![decode_and_prepare_single_page(name, raw_bytes)?]
         };
 
-        let page_id = doc.add_object(dictionary! {
-            "Type" => "Page",
-            "Parent" => pages_id,
-            "MediaBox" => vec![0.0.into(), 0.0.into(), w_pt.into(), h_pt.into()],
-            "Resources" => resources,
-            "Contents" => content_id,
-        });
-        page_ids.push(page_id.into());
+        for (jpeg_bytes, w, h) in decoded_pages {
+            // Map pixels to PDF points at 150 DPI equivalent; gently upscale tiny screenshots
+            // so Poppler renders them at a crisp readable resolution.
+            let mut w_pt = (w as f32) * 72.0 / TARGET_EMBED_DPI;
+            let mut h_pt = (h as f32) * 72.0 / TARGET_EMBED_DPI;
+            let long_pt = w_pt.max(h_pt);
+            if long_pt < MIN_PAGE_LONG_EDGE_PT && long_pt > 0.0 {
+                let factor = MIN_PAGE_LONG_EDGE_PT / long_pt;
+                w_pt *= factor;
+                h_pt *= factor;
+            }
+
+            let img_stream = Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => w as i64,
+                    "Height" => h as i64,
+                    "ColorSpace" => "DeviceRGB",
+                    "BitsPerComponent" => 8i64,
+                    "Filter" => "DCTDecode",
+                },
+                jpeg_bytes,
+            );
+            let img_id = doc.add_object(img_stream);
+
+            let content_ops = format!("q\n{w_pt:.2} 0 0 {h_pt:.2} 0 0 cm\n/Im0 Do\nQ\n");
+            let content_id = doc.add_object(Stream::new(dictionary! {}, content_ops.into_bytes()));
+
+            let resources = dictionary! {
+                "XObject" => dictionary! {
+                    "Im0" => img_id,
+                },
+            };
+
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.0.into(), 0.0.into(), w_pt.into(), h_pt.into()],
+                "Resources" => resources,
+                "Contents" => content_id,
+            });
+            page_ids.push(page_id.into());
+        }
     }
 
     doc.objects.insert(
@@ -371,5 +630,51 @@ mod tests {
         let err = pack_images_to_pdf(&[("evil.png".into(), b"NOT_AN_IMAGE".to_vec())])
             .expect_err("should reject");
         assert!(matches!(err, AppError::InvalidPdf(_)));
+    }
+
+    #[test]
+    fn multipage_tiff_decodes_all_pages_and_enforces_max_pages_cap() {
+        use tiff::encoder::TiffEncoder;
+        use tiff::encoder::colortype::RGB8;
+
+        let mut tiff_buf = Cursor::new(Vec::new());
+        {
+            let mut enc = TiffEncoder::new(&mut tiff_buf).expect("tiff encoder");
+            // Page 1: portrait 120x180
+            let p1 = vec![240u8; 120 * 180 * 3];
+            enc.write_image::<RGB8>(120, 180, &p1).expect("page 1");
+            // Page 2: landscape 200x100
+            let p2 = vec![200u8; 200 * 100 * 3];
+            enc.write_image::<RGB8>(200, 100, &p2).expect("page 2");
+            // Page 3: portrait 140x210
+            let p3 = vec![160u8; 140 * 210 * 3];
+            enc.write_image::<RGB8>(140, 210, &p3).expect("page 3");
+        }
+        let tiff_bytes = tiff_buf.into_inner();
+        assert!(is_supported_image_magic(&tiff_bytes));
+
+        // 1. All 3 frames are decoded without silent page loss.
+        let pdf_bytes = pack_images_to_pdf_with_max_pages(
+            &[("scan_bundle.tif".into(), tiff_bytes.clone())],
+            10,
+        )
+        .expect("pack 3-page tiff");
+        let tmp = NamedTempFile::new().expect("tempfile");
+        std::fs::write(tmp.path(), &pdf_bytes).expect("write pdf");
+        let (meta, pages) = inspect_pdf(tmp.path()).expect("inspect tiff pdf");
+        assert_eq!(meta.page_count, 3, "all 3 TIFF pages must be preserved");
+        assert_eq!(pages.len(), 3);
+        assert!(pages[0].transform.height_pt > pages[0].transform.width_pt);
+        assert!(pages[1].transform.width_pt > pages[1].transform.height_pt);
+        assert!(pages[2].transform.height_pt > pages[2].transform.width_pt);
+
+        // 2. Enforces max_pages cap cleanly when multi-page TIFF exceeds limit.
+        let err = pack_images_to_pdf_with_max_pages(
+            &[("scan_bundle.tif".into(), tiff_bytes)],
+            2,
+        )
+        .expect_err("3-page tiff must be rejected when max_pages=2");
+        assert!(matches!(err, AppError::InvalidPdf(_)));
+        assert!(err.to_string().contains("exceeds the 2 page limit"));
     }
 }

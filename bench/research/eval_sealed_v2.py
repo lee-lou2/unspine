@@ -70,15 +70,39 @@ MAX_EVALS_PER_CANDIDATE = 2
 TIE_BAND = 0.5
 BOOTSTRAP_RESAMPLES = 10_000
 STITCH_MAX_GAP_CHARS = 24
+STITCH_POS_WEIGHT = 0.65
+STITCH_NEG_WEIGHT = 0.35
 
-RULER_VERSION = "eval-ruler-v2.0"
-# Canonical JSON specification hashed into ruler_sha256() (mirrored byte-for-byte in
-# crates/unspine-eval/src/metrics.rs).
-RULER_SPEC_CANONICAL = r'{"cjk_short_heading_bonus":0.8,"cjk_short_heading_max_extra_chars":6,"cjk_short_heading_max_len":3,"cjk_short_heading_min_len":2,"empty_gt_policy":"exclude_from_denominator_and_cer_macro","heading_prefix_regex":"(?i)^(?:(?:chapter|ch\\.?|part|section)\\s+[0-9ivxlcdm]+[\\s.:：\\-–—]*|제\\s*[0-9일이삼사오육칠팔구십]+\\s*[장절편부관항][\\s.:：\\-–—]*|第\\s*[0-9〇零一二三四五六七八九十百千壹貳參肆伍陸柒捌玖拾]+\\s*[章節节講讲篇部回款項项條条][\\s.:：\\-–—]*|[壹貳參肆伍陸柒捌玖拾一二三四五六七八九十]+[、.．]\\s*|\\d{1,3}(?:\\.\\d{1,3})*(?:[.)、:：\\-–—]+\\s*|\\s+))","kangxi_eval_fold":"U+2F00..=U+2FD5,U+2E9F->U+6BCD,U+2EF3->U+9F9F","list_marker_prefix_regex":"^\\d{1,3}[.)．]\\s+","punct_fold":{"＆":"&","（":"(","）":")","，":",","．":".","：":":","；":";"},"stitch_max_gap_chars":24,"toc_match_threshold":0.65,"version":"eval-ruler-v2.0","weights":{"epub_validity":10,"hf_clean":15,"media":15,"stitch":20,"text_nes":20,"toc_f1":20}}'
+RULER_VERSION = "eval-ruler-v2.1"
+# Informational summary of v2.1 scoring weights & rules; ruler_sha256()/rust_ruler_sha256()
+# hash the actual Python and Rust scoring implementation source files directly.
+RULER_SPEC_CANONICAL = r'{"cjk_short_heading_bonus":0.8,"cjk_short_heading_max_extra_chars":6,"cjk_short_heading_max_len":3,"cjk_short_heading_min_len":2,"empty_gt_policy":"exclude_from_denominator_and_cer_macro","heading_prefix_regex":"(?i)^(?:(?:chapter|ch\\.?|part|section)\\s+[0-9ivxlcdm]+[\\s.:：\\-–—]*|제\\s*[0-9일이삼사오육칠팔구십]+\\s*[장절편부관항][\\s.:：\\-–—]*|第\\s*[0-9〇零一二三四五六七八九十百千壹貳參肆伍陸柒捌玖拾]+\\s*[章節节講讲篇部回款項项條条][\\s.:：\\-–—]*|[壹貳參肆伍陸柒捌玖拾一二三四五六七八九十]+[、.．]\\s*|\\d{1,3}(?:\\.\\d{1,3})*(?:[.)、:：\\-–—]+\\s*|\\s+))","kangxi_eval_fold":"U+2F00..=U+2FD5,U+2E9F->U+6BCD,U+2EF3->U+9F9F","list_marker_prefix_regex":"^\\d{1,3}[.)．]\\s+","punct_fold":{"＆":"&","（":"(","）":")","，":",","．":".","：":":","；":";"},"stitch_max_gap_chars":24,"stitch_neg_weight":0.35,"stitch_pos_weight":0.65,"toc_full_weight":0.5,"toc_h1_weight":0.5,"toc_level_off_by_one_credit":0.5,"toc_match_threshold":0.65,"version":"eval-ruler-v2.1","weights":{"epub_validity":10,"hf_clean":15,"media":15,"stitch":20,"text_nes":20,"toc_f1":20}}'
+
+
+def python_ruler_sha256() -> str:
+    """Deterministic SHA-256 of the actual eval_sealed_v2.py source file."""
+    return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+
+
+def rust_ruler_sha256() -> str | None:
+    """Deterministic SHA-256 matching crates/unspine-eval/src/metrics.rs::ruler_sha256()."""
+    src_dir = REPO_ROOT / "crates" / "unspine-eval" / "src"
+    files = ("book.rs", "metrics.rs", "adapter.rs")
+    if not all((src_dir / name).is_file() for name in files):
+        return None
+    h = hashlib.sha256()
+    for name in files:
+        data = (src_dir / name).read_bytes()
+        h.update(name.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(len(data).to_bytes(8, "big"))
+        h.update(data)
+        h.update(b"\x00")
+    return h.hexdigest()
 
 
 def ruler_sha256() -> str:
-    return hashlib.sha256(RULER_SPEC_CANONICAL.encode("utf-8")).hexdigest()
+    return python_ruler_sha256()
 
 
 CHAPTER_PREFIX_RE = re.compile(
@@ -519,6 +543,20 @@ class _SimpleXhtmlExtractor(HTMLParser):
             self._aside_buf.append(data)
 
 
+def _collect_nav_toc_hierarchy(el: ET.Element, ol_depth: int, out: list[dict[str, Any]]) -> None:
+    """Recursively collect (level, title) pairs from nested <ol>/<li> inside toc <nav>."""
+    for child in el:
+        tag = child.tag.rsplit("}", 1)[-1].lower()
+        if tag == "ol":
+            _collect_nav_toc_hierarchy(child, max(1, ol_depth + 1), out)
+        elif tag == "a":
+            lbl = " ".join("".join(child.itertext()).split())
+            if lbl:
+                out.append({"level": max(1, ol_depth), "title": lbl})
+        else:
+            _collect_nav_toc_hierarchy(child, ol_depth, out)
+
+
 def parse_epub_for_eval(epub_path: Path) -> dict[str, Any]:
     """Parse an EPUB3 archive into structured evaluation observables."""
     with zipfile.ZipFile(epub_path, "r") as zf:
@@ -569,26 +607,35 @@ def parse_epub_for_eval(epub_path: Path) -> dict[str, Any]:
                 if "nav" in props.split():
                     nav_hrefs.append(href)
 
-        toc_entries: list[str] = []
+        toc_hierarchy: list[dict[str, Any]] = []
         for nh in nav_hrefs:
             if nh in names:
                 nav_txt = zf.read(nh).decode("utf-8", errors="ignore")
                 try:
                     nav_xml = ET.fromstring(nav_txt)
-                    for el in nav_xml.iter():
-                        if el.tag.endswith("nav"):
-                            et_attr = next((v for k, v in el.attrib.items() if k.endswith("type")), "")
-                            if "toc" in et_attr.split():
-                                for a in el.iter():
-                                    if a.tag.endswith("a"):
-                                        lbl = " ".join("".join(a.itertext()).split())
-                                        if lbl:
-                                            toc_entries.append(lbl)
+                    navs = [el for el in nav_xml.iter() if el.tag.rsplit("}", 1)[-1].lower() == "nav"]
+                    toc_navs = [
+                        el
+                        for el in navs
+                        if "toc" in next((v for k, v in el.attrib.items() if k.endswith("type")), "").split()
+                        or el.attrib.get("role") == "doc-toc"
+                    ]
+                    if toc_navs:
+                        chosen = toc_navs
+                    else:
+                        any_typed = any(
+                            any(k.endswith("type") for k in el.attrib) or "role" in el.attrib
+                            for el in navs
+                        )
+                        chosen = [] if any_typed else navs[:1]
+                    for nav in chosen:
+                        _collect_nav_toc_hierarchy(nav, 0, toc_hierarchy)
                 except ET.ParseError:
                     for m in re.findall(r"<a\b[^>]*>(.*?)</a>", nav_txt, re.S):
                         lbl = " ".join(re.sub(r"<[^>]+>", "", html_lib.unescape(m)).split())
                         if lbl:
-                            toc_entries.append(lbl)
+                            toc_hierarchy.append({"level": 1, "title": lbl})
+        toc_entries: list[str] = [e["title"] for e in toc_hierarchy]
 
         spine_hrefs: list[str] = []
         for el in opf.iter():
@@ -635,6 +682,7 @@ def parse_epub_for_eval(epub_path: Path) -> dict[str, Any]:
         return {
             "tier_a_valid": tier_a_valid,
             "toc_entries": toc_entries,
+            "toc_hierarchy": toc_hierarchy,
             "headings": headings,
             "paragraphs": paragraphs,
             "tables": tables,
@@ -684,34 +732,54 @@ def _normalize_chapter_label(raw: str, lang: str) -> str:
     return (stripped if stripped else c).lower()
 
 
-def _max_weight_bipartite_greedy_or_exact(weights: list[list[float]]) -> int:
-    """Count matched pairs with weight >= 0.65 using optimal assignment (scipy if installed)."""
+def _max_weight_bipartite_pairs(weights: list[list[float]], min_weight: float = 0.0) -> list[tuple[int, int]]:
+    """Return optimal matched (row, col) pairs with weight > min_weight (or >= when > 0)."""
     if not weights or not weights[0]:
-        return 0
+        return []
     try:
         from scipy.optimize import linear_sum_assignment
         import numpy as np
 
         mat = np.array(weights, dtype=np.float64)
         rows, cols = linear_sum_assignment(-mat)
-        return sum(1 for r, c in zip(rows, cols) if mat[r, c] >= 0.65)
+        return [
+            (int(r), int(c))
+            for r, c in zip(rows, cols)
+            if (mat[r, c] >= min_weight if min_weight > 0.0 else mat[r, c] > 0.0)
+        ]
     except Exception:
         used_c: set[int] = set()
+        used_r: set[int] = set()
         triples = [
             (weights[r][c], r, c)
             for r in range(len(weights))
             for c in range(len(weights[0]))
-            if weights[r][c] >= 0.65
+            if (weights[r][c] >= min_weight if min_weight > 0.0 else weights[r][c] > 0.0)
         ]
-        triples.sort(reverse=True)
-        used_r: set[int] = set()
-        tp = 0
+        triples.sort(key=lambda t: (t[0], -t[1], -t[2]), reverse=True)
+        out: list[tuple[int, int]] = []
         for _, r, c in triples:
             if r not in used_r and c not in used_c:
                 used_r.add(r)
                 used_c.add(c)
-                tp += 1
-        return tp
+                out.append((r, c))
+        return out
+
+
+def _toc_title_similarity(e_norm: str, a_norm: str) -> float:
+    sim = normalized_edit_similarity(e_norm, a_norm)
+    short, long_s = (e_norm, a_norm) if len(e_norm) <= len(a_norm) else (a_norm, e_norm)
+    is_cjk_short = (2 <= len(short) <= 3) and all(_is_cjk_script_char(c) for c in short)
+    if len(short) >= 4 and short in long_s:
+        bonus = 0.80
+    elif is_cjk_short and (
+        short == long_s
+        or ((long_s.startswith(short) or long_s.endswith(short)) and len(long_s) <= len(short) + 6)
+    ):
+        bonus = 0.80
+    else:
+        bonus = 0.0
+    return max(sim, bonus)
 
 
 def compute_toc_f1(expected: list[str], actual: list[str], lang: str) -> float | None:
@@ -725,23 +793,90 @@ def compute_toc_f1(expected: list[str], actual: list[str], lang: str) -> float |
     for e in exp_n:
         row: list[float] = []
         for a in act_n:
-            sim = normalized_edit_similarity(e, a)
-            short, long_s = (e, a) if len(e) <= len(a) else (a, e)
-            is_cjk_short = (2 <= len(short) <= 3) and all(_is_cjk_script_char(c) for c in short)
-            if len(short) >= 4 and short in long_s:
-                bonus = 0.80
-            elif is_cjk_short and (
-                short == long_s
-                or ((long_s.startswith(short) or long_s.endswith(short)) and len(long_s) <= len(short) + 6)
-            ):
-                bonus = 0.80
-            else:
-                bonus = 0.0
-            best = max(sim, bonus)
+            best = _toc_title_similarity(e, a)
             row.append(best if best >= 0.65 else 0.0)
         weights.append(row)
-    tp = _max_weight_bipartite_greedy_or_exact(weights)
-    return (2.0 * tp) / (len(expected) + len(actual))
+    pairs = _max_weight_bipartite_pairs(weights, min_weight=0.65)
+    return (2.0 * len(pairs)) / (len(expected) + len(actual))
+
+
+def compute_toc_hierarchy_f1(
+    expected: list[dict[str, Any]], actual: list[dict[str, Any]], lang: str
+) -> float | None:
+    """Level-aware TOC F1: exact title+level=1.0, off-by-1=0.5, wrong/extra=0.0."""
+    if not expected:
+        return None
+    if not actual:
+        return 0.0
+    exp_n = [(int(e["level"]), _normalize_chapter_label(str(e["title"]), lang)) for e in expected]
+    act_n = [(int(a["level"]), _normalize_chapter_label(str(a["title"]), lang)) for a in actual]
+    weights = [[0.0] * len(act_n) for _ in range(len(exp_n))]
+    credits = [[0.0] * len(act_n) for _ in range(len(exp_n))]
+    for ei, (elvl, et) in enumerate(exp_n):
+        for ai, (alvl, at) in enumerate(act_n):
+            sim = _toc_title_similarity(et, at)
+            diff = abs(elvl - alvl)
+            credit = 1.0 if diff == 0 else (0.5 if diff == 1 else 0.0)
+            if sim >= 0.65 and credit > 0.0:
+                credits[ei][ai] = credit
+                weights[ei][ai] = credit + 1e-4 * sim
+    pairs = _max_weight_bipartite_pairs(weights, min_weight=0.0)
+    tp_credit = sum(credits[ei][ai] for ei, ai in pairs)
+    return (2.0 * tp_credit) / (len(expected) + len(actual))
+
+
+def compute_toc_scores(
+    expected_chapters: list[str],
+    toc_hierarchy: list[dict[str, Any]],
+    actual_entries: list[dict[str, Any]],
+    lang: str,
+) -> tuple[float | None, float | None, float | None]:
+    """Return (toc_score, toc_h1_f1, toc_full_f1) matching book.rs identically."""
+    if not toc_hierarchy:
+        h1 = compute_toc_f1(expected_chapters, [e["title"] for e in actual_entries], lang)
+        return h1, h1, None
+
+    gt_l1 = [str(e["title"]) for e in toc_hierarchy if int(e["level"]) == 1]
+    if not gt_l1:
+        gt_l1 = list(expected_chapters)
+    act_l1 = [str(a["title"]) for a in actual_entries if int(a["level"]) == 1]
+    toc_h1 = compute_toc_f1(gt_l1, act_l1, lang)
+    toc_full = compute_toc_hierarchy_f1(toc_hierarchy, actual_entries, lang)
+    has_multilevel = any(int(e["level"]) > 1 for e in toc_hierarchy)
+    if has_multilevel:
+        if toc_h1 is not None and toc_full is not None:
+            toc_score: float | None = 0.5 * toc_h1 + 0.5 * toc_full
+        else:
+            toc_score = toc_full if toc_full is not None else toc_h1
+    else:
+        toc_score = toc_h1 if toc_h1 is not None else toc_full
+    return toc_score, toc_h1, toc_full
+
+
+def compute_stitch_scores(
+    pos_seams: list[dict[str, Any]],
+    neg_seams: list[dict[str, Any]],
+    para_canons: list[tuple[str, str]],
+    lang: str,
+) -> tuple[float | None, float | None, float | None]:
+    """Return (pos_stitch_rate, neg_non_stitch_acc, stitch_score) matching book.rs."""
+    pos_rate: float | None = None
+    if pos_seams:
+        pos_hits = sum(1 for s in pos_seams if _seam_is_stitched(s, para_canons, lang))
+        pos_rate = pos_hits / len(pos_seams)
+    neg_acc: float | None = None
+    if neg_seams:
+        neg_over = sum(1 for s in neg_seams if _seam_is_stitched(s, para_canons, lang))
+        neg_acc = max(0.0, min(1.0, 1.0 - neg_over / len(neg_seams)))
+    if pos_rate is not None and neg_acc is not None:
+        combined: float | None = STITCH_POS_WEIGHT * pos_rate + STITCH_NEG_WEIGHT * neg_acc
+    elif pos_rate is not None:
+        combined = pos_rate
+    elif neg_acc is not None:
+        combined = neg_acc
+    else:
+        combined = None
+    return pos_rate, neg_acc, combined
 
 
 def _strip_leading_list_marker(s: str) -> str:
@@ -873,24 +1008,30 @@ def score_book_epub_v2(
     pages = int(truth["pages"])
     tier_a_valid = parsed["tier_a_valid"]
 
-    # 1. TOC / Chapter F1 (weight 20)
-    toc_cands = parsed["toc_entries"] or [txt for lvl, txt in parsed["headings"] if lvl <= 2]
-    toc_f1 = compute_toc_f1(truth.get("expected_chapters", []), toc_cands, lang)
+    # 1. TOC / Chapter F1 (weight 20) — level-aware when `toc_hierarchy` is present
+    gt_toc_hier = truth.get("toc_hierarchy", []) or []
+    max_gt_toc_level = max([int(e.get("level", 1)) for e in gt_toc_hier], default=2)
+    max_gt_toc_level = max(2, max_gt_toc_level)
+    if parsed.get("toc_hierarchy"):
+        toc_cands = parsed["toc_hierarchy"]
+    elif parsed["toc_entries"]:
+        toc_cands = [{"level": 1, "title": t} for t in parsed["toc_entries"]]
+    else:
+        toc_cands = [{"level": lvl, "title": txt} for lvl, txt in parsed["headings"] if lvl <= max_gt_toc_level]
+    toc_f1, toc_h1_f1, toc_full_f1 = compute_toc_scores(
+        truth.get("expected_chapters", []), gt_toc_hier, toc_cands, lang
+    )
 
-    # 2. Cross-page stitch rate (weight 20) + v2 negative non-stitch preservation rate
+    # 2. Cross-page stitch score (weight 20) — balances positive recall + negative non-stitch accuracy
     body_paras = parsed["paragraphs"]
     para_canons = [
         (canonicalize_for_match(p, lang), compact_text(canonicalize_for_match(p, lang)))
         for p in body_paras
     ]
     pos_seams = truth.get("sample_cross_page_seams", [])
-    pos_hits = sum(1 for s in pos_seams if _seam_is_stitched(s, para_canons, lang))
-    stitch_rate: float | None = (pos_hits / len(pos_seams)) if pos_seams else None
-
     neg_seams = truth.get("negative_non_stitch_seams", [])
-    neg_over_merged = sum(1 for s in neg_seams if _seam_is_stitched(s, para_canons, lang))
-    neg_preserve_rate: float | None = (
-        (1.0 - neg_over_merged / len(neg_seams)) if neg_seams else None
+    stitch_rate, neg_preserve_rate, stitch_score = compute_stitch_scores(
+        pos_seams, neg_seams, para_canons, lang
     )
 
     # 3. Running header/footer leak rate (weight 15, lower is better)
@@ -946,8 +1087,8 @@ def score_book_epub_v2(
     if toc_f1 is not None:
         num += 20.0 * toc_f1
         den += 20.0
-    if stitch_rate is not None:
-        num += 20.0 * stitch_rate
+    if stitch_score is not None:
+        num += 20.0 * stitch_score
         den += 20.0
     if hf_leak_rate is not None:
         num += 15.0 * max(0.0, min(1.0, 1.0 - hf_leak_rate))
@@ -978,8 +1119,13 @@ def score_book_epub_v2(
         "exit_code": 0,
         "book_composite_100": round(comp_100, 4),
         "toc_chapter_f1": round(toc_f1, 4) if toc_f1 is not None else None,
+        "toc_h1_f1": round(toc_h1_f1, 4) if toc_h1_f1 is not None else None,
+        "toc_full_f1": round(toc_full_f1, 4) if toc_full_f1 is not None else None,
         "cross_page_stitch_rate": round(stitch_rate, 4) if stitch_rate is not None else None,
+        "pos_stitch_rate": round(stitch_rate, 4) if stitch_rate is not None else None,
         "neg_stitch_preserve_rate": round(neg_preserve_rate, 4) if neg_preserve_rate is not None else None,
+        "neg_non_stitch_acc": round(neg_preserve_rate, 4) if neg_preserve_rate is not None else None,
+        "stitch_score": round(stitch_score, 4) if stitch_score is not None else None,
         "hf_leak_rate": round(hf_leak_rate, 4) if hf_leak_rate is not None else None,
         "hf_leak_hits": hf_hits,
         "footnote_bijection_rate": round(fn_bijection, 4),
@@ -992,11 +1138,16 @@ def score_book_epub_v2(
         "epubcheck_passed": ec_passed,
         "tier_a_valid": tier_a_valid,
         "ruler_version": RULER_VERSION,
-        "ruler_sha256": ruler_sha256(),
+        "ruler_sha256": python_ruler_sha256(),
+        "python_ruler_sha256": python_ruler_sha256(),
+        "rust_ruler_sha256": rust_ruler_sha256(),
     }
 
 
 def zero_score_for_missing(truth: dict[str, Any], exit_code: int = 1) -> dict[str, Any]:
+    has_toc = bool(truth.get("expected_chapters") or truth.get("toc_hierarchy"))
+    has_pos = bool(truth.get("sample_cross_page_seams"))
+    has_neg = bool(truth.get("negative_non_stitch_seams"))
     return {
         "book_id": truth["book_id"],
         "track": truth["track"],
@@ -1006,9 +1157,14 @@ def zero_score_for_missing(truth: dict[str, Any], exit_code: int = 1) -> dict[st
         "scan_authenticity": truth.get("scan_authenticity", "unknown"),
         "exit_code": exit_code,
         "book_composite_100": 0.0,
-        "toc_chapter_f1": 0.0 if truth.get("expected_chapters") else None,
-        "cross_page_stitch_rate": 0.0 if truth.get("sample_cross_page_seams") else None,
-        "neg_stitch_preserve_rate": 0.0 if truth.get("negative_non_stitch_seams") else None,
+        "toc_chapter_f1": 0.0 if has_toc else None,
+        "toc_h1_f1": 0.0 if has_toc else None,
+        "toc_full_f1": 0.0 if truth.get("toc_hierarchy") else None,
+        "cross_page_stitch_rate": 0.0 if has_pos else None,
+        "pos_stitch_rate": 0.0 if has_pos else None,
+        "neg_stitch_preserve_rate": 0.0 if has_neg else None,
+        "neg_non_stitch_acc": 0.0 if has_neg else None,
+        "stitch_score": 0.0 if (has_pos or has_neg) else None,
         "hf_leak_rate": 1.0 if truth.get("running_hf_patterns") else None,
         "hf_leak_hits": 0,
         "footnote_bijection_rate": 0.0,
@@ -1021,7 +1177,9 @@ def zero_score_for_missing(truth: dict[str, Any], exit_code: int = 1) -> dict[st
         "epubcheck_passed": False,
         "tier_a_valid": False,
         "ruler_version": RULER_VERSION,
-        "ruler_sha256": ruler_sha256(),
+        "ruler_sha256": python_ruler_sha256(),
+        "python_ruler_sha256": python_ruler_sha256(),
+        "rust_ruler_sha256": rust_ruler_sha256(),
     }
 
 
@@ -1083,8 +1241,13 @@ def mean_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
             "pages": 0,
             "book_composite_100": 0.0,
             "toc_chapter_f1": None,
+            "toc_h1_f1": None,
+            "toc_full_f1": None,
             "cross_page_stitch_rate": None,
+            "pos_stitch_rate": None,
             "neg_stitch_preserve_rate": None,
+            "neg_non_stitch_acc": None,
+            "stitch_score": None,
             "hf_leak_rate": None,
             "sampled_text_nes": None,
             "media_score": 0.0,
@@ -1098,8 +1261,13 @@ def mean_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "pages": sum(int(r["pages"]) for r in rows),
         "book_composite_100": round(sum(r["book_composite_100"] for r in rows) / n, 3),
         "toc_chapter_f1": _mean_opt(rows, "toc_chapter_f1"),
+        "toc_h1_f1": _mean_opt(rows, "toc_h1_f1"),
+        "toc_full_f1": _mean_opt(rows, "toc_full_f1"),
         "cross_page_stitch_rate": _mean_opt(rows, "cross_page_stitch_rate"),
+        "pos_stitch_rate": _mean_opt(rows, "pos_stitch_rate"),
         "neg_stitch_preserve_rate": _mean_opt(rows, "neg_stitch_preserve_rate"),
+        "neg_non_stitch_acc": _mean_opt(rows, "neg_non_stitch_acc"),
+        "stitch_score": _mean_opt(rows, "stitch_score"),
         "hf_leak_rate": _mean_opt(rows, "hf_leak_rate"),
         "sampled_text_nes": _mean_opt(rows, "sampled_text_nes"),
         "media_score": round(sum(r["media_score"] for r in rows) / n, 4),
@@ -1114,7 +1282,11 @@ def compute_sim_to_real_gap(synth: dict[str, Any], real: dict[str, Any]) -> dict
     return {
         "book_composite_100": round(synth["book_composite_100"] - real["book_composite_100"], 3),
         "toc_chapter_f1": _diff_opt(synth["toc_chapter_f1"], real["toc_chapter_f1"]),
+        "toc_h1_f1": _diff_opt(synth.get("toc_h1_f1"), real.get("toc_h1_f1")),
+        "toc_full_f1": _diff_opt(synth.get("toc_full_f1"), real.get("toc_full_f1")),
         "cross_page_stitch_rate": _diff_opt(synth["cross_page_stitch_rate"], real["cross_page_stitch_rate"]),
+        "neg_non_stitch_acc": _diff_opt(synth.get("neg_non_stitch_acc"), real.get("neg_non_stitch_acc")),
+        "stitch_score": _diff_opt(synth.get("stitch_score"), real.get("stitch_score")),
         "hf_leak_rate": _diff_opt(synth["hf_leak_rate"], real["hf_leak_rate"]),
         "sampled_text_nes": _diff_opt(synth["sampled_text_nes"], real["sampled_text_nes"]),
         "media_score": round(synth["media_score"] - real["media_score"], 4),
@@ -1220,7 +1392,9 @@ def summarize_evaluation(
         "max_attempts": MAX_EVALS_PER_CANDIDATE,
         "ts_utc": utc_now_iso(),
         "ruler_version": RULER_VERSION,
-        "ruler_sha256": ruler_sha256(),
+        "ruler_sha256": python_ruler_sha256(),
+        "python_ruler_sha256": python_ruler_sha256(),
+        "rust_ruler_sha256": rust_ruler_sha256(),
         "frozen_v2_sha256": frozen_sha,
         "combined": comb_agg,
         "synthetic_exact": synth_agg,
@@ -1254,7 +1428,9 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
         f"- **Evaluated UTC:** `{summary['ts_utc']}` (Attempt **{summary['attempt']}/{summary['max_attempts']}**)"
     )
     lines.append(
-        f"- **Ruler:** `{summary.get('ruler_version', RULER_VERSION)}` (SHA-256: `{summary.get('ruler_sha256', ruler_sha256())}`)"
+        f"- **Ruler:** `{summary.get('ruler_version', RULER_VERSION)}` "
+        f"(Python SHA-256: `{summary.get('python_ruler_sha256', summary.get('ruler_sha256', python_ruler_sha256()))}`, "
+        f"Rust SHA-256: `{summary.get('rust_ruler_sha256') or 'unavailable'}`)"
     )
     lines.append(f"- **Seal Lockfile SHA-256 (`FROZEN_V2.1.sha256`):** `{summary['frozen_v2_sha256']}`")
     lines.append("")
@@ -1263,9 +1439,9 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
     lines.append("## 1. Track Subtotals, Combined Score, and Sim-to-Real Gap")
     lines.append("")
     lines.append(
-        "| Slice | Books (OK/Tot) | Pages | **Book/100** | TOC F1 | Stitch% | Neg-Preserve% | HF Leak% | Text NES | Media% | CritNum% |"
+        "| Slice | Books (OK/Tot) | Pages | **Book/100** | TOC F1 | TOC H1 | TOC Full | Pos% | Neg% | Stitch% | HF Leak% | Text NES | Media% | CritNum% |"
     )
-    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for label, key in [
         ("**Combined (All Sealed v2)**", "combined"),
         ("Track A: `synthetic_exact`", "synthetic_exact"),
@@ -1275,14 +1451,17 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
         s = summary[key]
         lines.append(
             f"| {label} | {s['ok_books']}/{s['books']} | {s['pages']} | **{s['book_composite_100']:.2f}** | "
-            f"{_fmt_opt3(s['toc_chapter_f1'])} | {_fmt_opt_pct(s['cross_page_stitch_rate'])} | "
-            f"{_fmt_opt_pct(s['neg_stitch_preserve_rate'])} | {_fmt_opt_pct(s['hf_leak_rate'])} | "
+            f"{_fmt_opt3(s['toc_chapter_f1'])} | {_fmt_opt3(s.get('toc_h1_f1'))} | {_fmt_opt3(s.get('toc_full_f1'))} | "
+            f"{_fmt_opt_pct(s['cross_page_stitch_rate'])} | {_fmt_opt_pct(s.get('neg_non_stitch_acc', s['neg_stitch_preserve_rate']))} | "
+            f"{_fmt_opt_pct(s.get('stitch_score'))} | {_fmt_opt_pct(s['hf_leak_rate'])} | "
             f"{_fmt_opt3(s['sampled_text_nes'])} | {s['media_score']*100:.1f}% | {s['critical_numeric_recall']*100:.1f}% |"
         )
     g = summary["sim_to_real_gap"]
     lines.append(
         f"| **Sim-to-Real Gap (`Synth - Real`)** | — | — | **{g['book_composite_100']:+.2f}** | "
-        f"{_fmt_opt3(g['toc_chapter_f1'], signed=True)} | {_fmt_opt_pct(g['cross_page_stitch_rate'], signed=True)} | — | "
+        f"{_fmt_opt3(g['toc_chapter_f1'], signed=True)} | {_fmt_opt3(g.get('toc_h1_f1'), signed=True)} | "
+        f"{_fmt_opt3(g.get('toc_full_f1'), signed=True)} | {_fmt_opt_pct(g['cross_page_stitch_rate'], signed=True)} | "
+        f"{_fmt_opt_pct(g.get('neg_non_stitch_acc'), signed=True)} | {_fmt_opt_pct(g.get('stitch_score'), signed=True)} | "
         f"{_fmt_opt_pct(g['hf_leak_rate'], signed=True)} | {_fmt_opt3(g['sampled_text_nes'], signed=True)} | {g['media_score']*100:+.1f}%p | — |"
     )
     lines.append("")
@@ -1335,15 +1514,16 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
     lines.append("## 4. Per-Book Detailed Scores")
     lines.append("")
     lines.append(
-        "| Book ID | Track | Lang | Pages | Scan | **Book/100** | TOC F1 | Stitch% | Neg% | HF% | NES | Media% | EPUBCheck |"
+        "| Book ID | Track | Lang | Pages | Scan | **Book/100** | TOC F1 | H1 | Full | Pos% | Neg% | Stitch% | HF% | NES | Media% | EPUBCheck |"
     )
-    lines.append("|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---|")
+    lines.append("|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
     for r in summary["books"]:
         lines.append(
             f"| `{r['book_id']}` | `{r['track']}` | `{r['lang']}` | {r['pages']} | "
             f"{'scan' if r['is_scanned'] else 'digital'} | **{r['book_composite_100']:.2f}** | "
-            f"{_fmt_opt3(r['toc_chapter_f1'])} | {_fmt_opt_pct(r['cross_page_stitch_rate'])} | "
-            f"{_fmt_opt_pct(r['neg_stitch_preserve_rate'])} | {_fmt_opt_pct(r['hf_leak_rate'])} | "
+            f"{_fmt_opt3(r['toc_chapter_f1'])} | {_fmt_opt3(r.get('toc_h1_f1'))} | {_fmt_opt3(r.get('toc_full_f1'))} | "
+            f"{_fmt_opt_pct(r['cross_page_stitch_rate'])} | {_fmt_opt_pct(r.get('neg_non_stitch_acc', r['neg_stitch_preserve_rate']))} | "
+            f"{_fmt_opt_pct(r.get('stitch_score'))} | {_fmt_opt_pct(r['hf_leak_rate'])} | "
             f"{_fmt_opt3(r['sampled_text_nes'])} | {r['media_score']*100:.1f}% | `{r['epubcheck_status']}` |"
         )
     lines.append("")
@@ -1413,8 +1593,11 @@ def _write_dummy_epub_from_truth(truth: dict[str, Any], out_epub: Path, degrade:
 
 def run_self_test() -> int:
     """Verify seal integrity, 2-eval hard lock, ruler v2 parity, track subtotals, sim-to-real gap, and bootstrap CI."""
-    # 0. Verify ruler v2 fairness invariants (char gap <= 24, punct fold, CJK headings, empty-GT None, Kangxi fold)
-    assert len(ruler_sha256()) == 64
+    # 0. Verify ruler v2.1 fairness invariants + source SHA-256 + A1/A2 invariants
+    py_sha = python_ruler_sha256()
+    assert len(py_sha) == 64 and py_sha == hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    rs_sha = rust_ruler_sha256()
+    assert rs_sha is None or len(rs_sha) == 64
     gap18 = "一二三四五六七八九十一二三四五六七八"
     gap25 = "一二三四五六七八九十一二三四五六七八九十甲乙丙丁戊"
     pc18 = (canonicalize_for_match(f"尾{gap18}頭", "zh_hant"), compact_text(canonicalize_for_match(f"尾{gap18}頭", "zh_hant")))
@@ -1427,6 +1610,51 @@ def run_self_test() -> int:
     assert compute_toc_f1([], ["anything"], "en") is None
     assert canonicalize_text("\u2f00\u2f08\u2f24\u2e9f\u2ef3", "zh_hans") == "一人大母龟"
     assert canonicalize_text("x² + y²", "en") == "x² + y²"
+
+    # A1: Perfect hierarchical TOC (v2d_ko_essay_1col shape: 4 L1 + 8 L2) -> 1.000; stripping drops full
+    ko_hier = [
+        {"level": 1, "title": "제1장 보도블록 위의 시간"},
+        {"level": 2, "title": "1.1 시속 4킬로미터의 풍경"},
+        {"level": 2, "title": "1.2 경사로와 계단의 기억"},
+        {"level": 1, "title": "제2장 광장의 문법과 머무름의 기술"},
+        {"level": 2, "title": "2.1 비어 있음의 역설"},
+        {"level": 2, "title": "2.2 그늘과 물소리가 바꾸는 미기후"},
+        {"level": 1, "title": "제3장 오래된 시장과 야간의 도시 조명"},
+        {"level": 2, "title": "3.1 시장 통로의 리듬과 감각의 밀도"},
+        {"level": 2, "title": "3.2 어둠을 존중하는 야간 가로등"},
+        {"level": 1, "title": "제4장 도서관과 골목 공원의 공공성"},
+        {"level": 2, "title": "4.1 소비 없이 머물 수 있는 실내 광장"},
+        {"level": 2, "title": "4.2 300미터 생활권 쌈지공원의 힘"},
+    ]
+    ko_l1 = [e["title"] for e in ko_hier if e["level"] == 1]
+    assert compute_toc_scores(ko_l1, ko_hier, ko_hier, "ko") == (1.0, 1.0, 1.0)
+    assert compute_toc_scores(ko_l1, ko_hier, [e for e in ko_hier if e["level"] == 1], "ko") == (0.75, 1.0, 0.5)
+    flat_ko = [{"level": 1, "title": e["title"]} for e in ko_hier]
+    fc, fh1, ffull = compute_toc_scores(ko_l1, ko_hier, flat_ko, "ko")
+    assert fh1 == 0.5 and ffull is not None and abs(ffull - (16.0 / 24.0)) < 1e-9 and fc is not None and fc < 0.6
+
+    # Nested <ol> extraction check
+    nav_root = ET.fromstring(
+        '<nav xmlns="http://www.w3.org/1999/xhtml"><ol><li><a href="a">Ch 1</a>'
+        '<ol><li><a href="b">1.1</a><ol><li><a href="c">1.1.1</a></li></ol></li></ol></li>'
+        '<li><a href="d">Ch 2</a></li></ol></nav>'
+    )
+    nav_out: list[dict[str, Any]] = []
+    _collect_nav_toc_hierarchy(nav_root, 0, nav_out)
+    assert nav_out == [
+        {"level": 1, "title": "Ch 1"},
+        {"level": 2, "title": "1.1"},
+        {"level": 3, "title": "1.1.1"},
+        {"level": 1, "title": "Ch 2"},
+    ], nav_out
+
+    # A2: Blind over-merge scores pos=1.0, neg=0.0, combined=0.65 (not 1.0!)
+    p_pos = [{"tail": "first tail", "head": "first head"}]
+    p_neg = [{"tail": "para end.", "head": "Next paragraph start."}]
+    pc_merged = [(canonicalize_for_match("first tail first head para end. Next paragraph start.", "en"),
+                  compact_text(canonicalize_for_match("first tail first head para end. Next paragraph start.", "en")))]
+    assert compute_stitch_scores(p_pos, p_neg, pc_merged, "en") == (1.0, 0.0, 0.65)
+    assert compute_stitch_scores([], p_neg, pc_merged, "en") == (None, 0.0, 0.0)
 
     frozen_sha, n_locked = verify_frozen_v2()
     truths = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(TEST_DIR.glob("*.truth.json"))]
@@ -1479,7 +1707,8 @@ def run_self_test() -> int:
         assert "Sim-to-Real Gap" in md and "Paired Bootstrap 95% CI" in md
 
     print(
-        f"SELF-TEST PASSED: ruler={RULER_VERSION} sha256={ruler_sha256()[:16]}..., "
+        f"SELF-TEST PASSED: ruler={RULER_VERSION} py_sha256={python_ruler_sha256()[:16]}... "
+        f"rs_sha256={(rust_ruler_sha256() or 'none')[:16]}..., "
         f"FROZEN_V2.1.sha256 verified ({n_locked} files), "
         f"hard 2-eval lock blocked attempt #3, "
         f"synth={summary['synthetic_exact']['book_composite_100']:.2f} "

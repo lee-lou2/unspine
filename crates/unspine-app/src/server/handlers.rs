@@ -1,7 +1,7 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use axum::Json;
@@ -15,6 +15,7 @@ use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use futures::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use unspine_core::{
@@ -22,8 +23,14 @@ use unspine_core::{
     SafeConfigView,
 };
 use unspine_pdf::image_pack::{
-    SUPPORTED_IMAGE_EXTENSIONS, is_supported_image_magic, natural_cmp, pack_images_to_pdf,
+    SUPPORTED_IMAGE_EXTENSIONS, is_supported_image_magic, natural_cmp,
+    pack_images_to_pdf_with_max_pages,
 };
+
+/// Process-wide bound on concurrent image decodes so simultaneous large image uploads
+/// cannot OOM the container before admission completes.
+static IMAGE_DECODE_SEMAPHORE: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(2));
+const IMAGE_DECODE_PERMIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 use crate::engine_api::{ConfigPatch, EngineHandle, JobUploadOptions, UploadedPdf};
 use crate::server::guard::{REQUEST_CLIENT_IP, extract_client_ip, format_usd};
@@ -93,6 +100,7 @@ fn map_app_error(err: &AppError) -> (StatusCode, &'static str) {
         AppError::TokenBudgetExhausted { .. } => {
             (StatusCode::UNPROCESSABLE_ENTITY, "token_budget_exhausted")
         }
+        AppError::VlmInvalidOutput { .. } => (StatusCode::BAD_GATEWAY, "vlm_invalid_output"),
         AppError::SlotViolation { .. } => (StatusCode::INTERNAL_SERVER_ERROR, "slot_violation"),
         AppError::Epub(_) => (StatusCode::INTERNAL_SERVER_ERROR, "epub_error"),
         AppError::Eval(_) => (StatusCode::INTERNAL_SERVER_ERROR, "eval_error"),
@@ -482,11 +490,42 @@ pub(crate) async fn submit_jobs(
 
     let mut files = pdf_files;
     if !image_files.is_empty() {
+        let projected_jobs = files.len() + 1;
+        // Enforce IP/concurrency/budget pre-check BEFORE running CPU/RAM-heavy image decoding.
+        if let Err(err) = engine
+            .check_upload_admission(&client_ip, projected_jobs, query.dry_run)
+            .await
+        {
+            return ApiError(err).into_response();
+        }
+        let _decode_permit =
+            match tokio::time::timeout(IMAGE_DECODE_PERMIT_TIMEOUT, IMAGE_DECODE_SEMAPHORE.acquire())
+                .await
+            {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(_)) => {
+                    return ApiError(AppError::Other("image decode limiter unavailable".into()))
+                        .into_response();
+                }
+                Err(_) => {
+                    return ApiError(AppError::RateLimited {
+                        status: 429,
+                        retry_after_secs: Some(15),
+                        message: "server_busy: Server is currently decoding uploaded images. Please retry shortly."
+                            .into(),
+                    })
+                    .into_response();
+                }
+            };
         image_files.sort_by(|a, b| natural_cmp(&a.0, &b.0));
         let combined_filename = build_image_bundle_filename(&image_files);
-        let packed = tokio::task::spawn_blocking(move || pack_images_to_pdf(&image_files)).await;
+        let packed = tokio::task::spawn_blocking(move || {
+            pack_images_to_pdf_with_max_pages(&image_files, max_pages)
+        })
+        .await;
         let pdf_bytes = match packed {
             Ok(Ok(bytes)) => bytes,
+            Ok(Err(AppError::InvalidPdf(msg))) => return bad_request("invalid_file", msg),
             Ok(Err(err)) => return ApiError(err).into_response(),
             Err(err) => {
                 return ApiError(AppError::Other(format!(
@@ -882,6 +921,19 @@ pub(crate) async fn pause_job(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
+    let raw_cfg = engine.get_raw_config().await;
+    if raw_cfg.server.public_mode {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ErrorEnvelope {
+                error: ErrorBody {
+                    code: "pause_disabled_in_public_mode",
+                    message: "Pausing conversions is disabled in public deployment mode.".into(),
+                },
+            }),
+        )
+            .into_response();
+    }
     if let Err(resp) = require_job_access(&engine, &headers, &id).await {
         return resp;
     }

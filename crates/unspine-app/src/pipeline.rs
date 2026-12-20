@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
@@ -50,10 +50,14 @@ use unspine_pdf::image_pack::{
 use unspine_pdf::inspect::{detect_two_up_spread, inspect_pdf};
 use unspine_pdf::render::{
     DEFAULT_MAX_API_IMAGE_BYTES, PdfRenderer, PopplerRenderer, RenderPurpose,
-    encode_jpeg_under_limit, encode_png,
+    encode_jpeg_under_limit, encode_png, is_image_visually_blank,
 };
 use unspine_verify::book_audit::run_tier3_book_audit;
-use unspine_verify::hitl::{apply_review_action_to_draft, build_review_items, validate_resolution};
+#[cfg(test)]
+use unspine_verify::hitl::build_review_items;
+use unspine_verify::hitl::{
+    apply_review_action_to_draft, build_review_items_for_spread, validate_resolution,
+};
 use unspine_verify::tier0::{compute_proxy_score, run_tier0_checks};
 use unspine_verify::tier1::{CropHaloJudgment, Tier1Judge, Tier1Judgment, run_tier1_verify};
 use uuid::Uuid;
@@ -307,6 +311,7 @@ struct JobState {
     mode: String,
     config: AppConfig,
     paused: AtomicBool,
+    paused_since_ms: AtomicI64,
     cancelled: AtomicBool,
     decisions_auth_failed: AtomicBool,
     tx: broadcast::Sender<JobEvent>,
@@ -320,13 +325,26 @@ impl PipelineEngine {
         let cache_dir = PathBuf::from(&config.cache_dir);
         std::fs::create_dir_all(&data_dir)?;
         std::fs::create_dir_all(&cache_dir)?;
+        let cache = DiskCache::new(cache_dir);
+        if config.server.public_mode {
+            // In public mode, visitor jobs never touch the global cache_dir (each job uses
+            // `<job_dir>/cache`). Purge any pre-existing legacy global cache entries on startup
+            // so stale visitor transcriptions cannot linger across redeployments.
+            let evicted = cache.evict_older_than(std::time::Duration::ZERO);
+            if evicted > 0 {
+                tracing::info!(
+                    evicted,
+                    "purged pre-existing legacy entries from global cache_dir on public_mode startup"
+                );
+            }
+        }
         let (all_tx, _) = broadcast::channel(DEFAULT_ALL_CHANNEL_CAP);
         let guard = Arc::new(AdmissionGuard::new(&data_dir));
         Ok(Arc::new_cyclic(|weak| Self {
             self_ref: weak.clone(),
             config: RwLock::new(config),
             data_dir,
-            cache: DiskCache::new(cache_dir),
+            cache,
             renderer: Arc::new(PopplerRenderer::new()),
             guard,
             jobs: RwLock::new(HashMap::new()),
@@ -334,6 +352,19 @@ impl PipelineEngine {
             batch_owners: RwLock::new(HashMap::new()),
             all_tx,
         }))
+    }
+
+    /// Selects the disk cache for a job:
+    /// - When `public_mode == true`, isolates all VLM and Decisions caches inside
+    ///   `<job_dir>/cache` so the global `cache_dir` is never read or written and
+    ///   `cleanup_expired_jobs` wipes 100% of visitor data atomically with `job_dir`.
+    /// - When `public_mode == false` (local CLI/dev mode), reuses the shared `self.cache`.
+    fn cache_for_job(&self, job: &JobState) -> DiskCache {
+        if job.config.server.public_mode {
+            DiskCache::new(job.job_dir.join("cache"))
+        } else {
+            self.cache.clone()
+        }
     }
 
     fn create_job(
@@ -394,6 +425,8 @@ impl PipelineEngine {
             cost_usd: 0.0,
             epub_ready: false,
             error: None,
+            degraded_raster_pages: Vec::new(),
+            blank_skipped_pages: Vec::new(),
             created_at_ms: now,
             updated_at_ms: now,
         };
@@ -408,6 +441,7 @@ impl PipelineEngine {
             mode,
             config,
             paused: AtomicBool::new(false),
+            paused_since_ms: AtomicI64::new(0),
             cancelled: AtomicBool::new(false),
             decisions_auth_failed: AtomicBool::new(false),
             tx,
@@ -597,6 +631,7 @@ impl PipelineEngine {
         .await;
 
         if job.dry_run {
+            self.guard.finish_active_job(&job.job_id).await;
             let mut inner = job.inner.lock().await;
             inner.snapshot.status = JobStatus::Completed;
             inner.snapshot.updated_at_ms = now_ms();
@@ -605,12 +640,13 @@ impl PipelineEngine {
         }
 
         // Build providers & AIMD limiters.
+        let job_cache = self.cache_for_job(&job);
         let decisions_provider: Arc<dyn DecisionsProvider> = if is_replay {
             let mut offline_cfg = cfg.decisions.clone();
             offline_cfg.provider = DecisionsProviderKind::None;
             build_decisions_provider(&offline_cfg, None)
         } else {
-            build_decisions_provider(&cfg.decisions, Some(self.cache.root().to_path_buf()))
+            build_decisions_provider(&cfg.decisions, Some(job_cache.root().to_path_buf()))
         };
         let decisions_limiter = AimdLimiter::new(
             decisions_provider.id(),
@@ -709,6 +745,7 @@ impl PipelineEngine {
             engine: Arc::clone(self),
             job: Arc::clone(&job),
             cfg: cfg.clone(),
+            cache: job_cache,
             is_replay,
             total_pages,
             dominant_lang,
@@ -908,6 +945,9 @@ impl PipelineEngine {
                 }
             }
             inner.snapshot.pending_reviews = count_pending_reviews(&inner.reviews);
+            let (raster_pages, blank_pages) = collect_page_disclosures(&ordered_drafts);
+            inner.snapshot.degraded_raster_pages = raster_pages;
+            inner.snapshot.blank_skipped_pages = blank_pages;
         }
         for item in replay_reviews_to_emit {
             let lp = item.page_num;
@@ -992,6 +1032,10 @@ impl PipelineEngine {
         let chapter_count = ir.chapters.len();
         let asset_count = ir.assets.len();
 
+        // Release active concurrency slot BEFORE flipping `epub_ready = true` / terminal status
+        // so any client polling completion can immediately submit a follow-up job without racing.
+        self.guard.finish_active_job(&job.job_id).await;
+
         {
             let mut inner = job.inner.lock().await;
             inner.ir = Some(ir);
@@ -1001,6 +1045,10 @@ impl PipelineEngine {
             inner.snapshot.structure_proxy_score = Some(report.structure_proxy_score);
             inner.snapshot.cost_usd = report.cost_by_tier_usd.total_usd;
             inner.snapshot.pending_reviews = count_pending_reviews(&inner.reviews);
+            let (raster_pages, blank_pages) =
+                collect_page_disclosures(&inner.drafts.values().cloned().collect::<Vec<_>>());
+            inner.snapshot.degraded_raster_pages = raster_pages;
+            inner.snapshot.blank_skipped_pages = blank_pages;
             inner.snapshot.status =
                 if inner.snapshot.pending_reviews > 0 && cfg.hitl_mode != HitlMode::Auto {
                     JobStatus::WaitingReview
@@ -1167,6 +1215,10 @@ impl PipelineEngine {
         inner.report = Some(report);
         inner.snapshot.epub_ready = true;
         inner.snapshot.pending_reviews = count_pending_reviews(&inner.reviews);
+        let (raster_pages, blank_pages) =
+            collect_page_disclosures(&inner.drafts.values().cloned().collect::<Vec<_>>());
+        inner.snapshot.degraded_raster_pages = raster_pages;
+        inner.snapshot.blank_skipped_pages = blank_pages;
         if inner.snapshot.status == JobStatus::WaitingReview && inner.snapshot.pending_reviews == 0
         {
             inner.snapshot.status = JobStatus::Completed;
@@ -1201,6 +1253,21 @@ impl EngineHandle for PipelineEngine {
     ) -> Result<BatchSnapshot, AppError> {
         self.submit_files_for_client(files, dry_run, "127.0.0.1", JobUploadOptions::default())
             .await
+    }
+
+    async fn check_upload_admission(
+        &self,
+        client_ip: &str,
+        requested_jobs: usize,
+        dry_run: bool,
+    ) -> Result<(), AppError> {
+        let cfg = self.config.read().await.clone();
+        if !dry_run || cfg.server.public_mode {
+            self.guard
+                .check_admission_with_options(&cfg.server, client_ip, requested_jobs, !dry_run)
+                .await?;
+        }
+        Ok(())
     }
 
     async fn submit_files_for_client(
@@ -1262,9 +1329,10 @@ impl EngineHandle for PipelineEngine {
                 )
             })
             .collect();
-        if !dry_run {
+        let should_admit = !dry_run || cfg.server.public_mode;
+        if should_admit {
             self.guard
-                .try_admit_jobs(&cfg.server, client_ip, &job_ids)
+                .try_admit_jobs_with_options(&cfg.server, client_ip, &job_ids, !dry_run)
                 .await?;
         }
         let batch_id = format!(
@@ -1287,7 +1355,7 @@ impl EngineHandle for PipelineEngine {
             ) {
                 Ok(j) => j,
                 Err(err) => {
-                    if !dry_run {
+                    if should_admit {
                         self.guard.rollback_admitted_jobs(&job_ids).await;
                     }
                     return Err(err);
@@ -1307,7 +1375,7 @@ impl EngineHandle for PipelineEngine {
         }
         let ttl_ms = ttl_secs.saturating_mul(1000).min(i64::MAX as u64) as i64;
         let cutoff_ms = now_ms().saturating_sub(ttl_ms);
-        let candidates: Vec<(String, PathBuf)> = {
+        let candidates: Vec<(String, PathBuf, Arc<JobState>)> = {
             let map = self.jobs.read().await;
             let mut expired = Vec::new();
             for (id, job) in map.iter() {
@@ -1318,9 +1386,10 @@ impl EngineHandle for PipelineEngine {
                         | JobStatus::Failed
                         | JobStatus::Cancelled
                         | JobStatus::WaitingReview
+                        | JobStatus::Paused
                 );
                 if reapeable && inner.snapshot.updated_at_ms <= cutoff_ms {
-                    expired.push((id.clone(), job.job_dir.clone()));
+                    expired.push((id.clone(), job.job_dir.clone(), Arc::clone(job)));
                 }
             }
             expired
@@ -1328,7 +1397,7 @@ impl EngineHandle for PipelineEngine {
         let mut removed = 0usize;
         if !candidates.is_empty() {
             let expired_ids: HashSet<String> =
-                candidates.iter().map(|(id, _)| id.clone()).collect();
+                candidates.iter().map(|(id, _, _)| id.clone()).collect();
             {
                 let mut map = self.jobs.write().await;
                 for id in &expired_ids {
@@ -1347,7 +1416,11 @@ impl EngineHandle for PipelineEngine {
                     .await
                     .retain(|bid, _| live_batches.contains(bid));
             }
-            for (id, dir) in candidates {
+            for (id, dir, job) in candidates {
+                // Wake and cancel any paused job worker before removing its directory and slot.
+                job.cancelled.store(true, Ordering::SeqCst);
+                job.paused.store(false, Ordering::SeqCst);
+                job.paused_since_ms.store(0, Ordering::SeqCst);
                 self.guard.finish_active_job(&id).await;
                 if dir.exists() {
                     let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -1380,6 +1453,23 @@ impl EngineHandle for PipelineEngine {
                     let _ = tokio::fs::remove_dir_all(&path).await;
                     removed += 1;
                 }
+            }
+        }
+
+        // Defense-in-depth in public_mode: sweep any legacy or externally-written
+        // entries older than `ttl_secs` from the global cache_dir as well.
+        if self.config.read().await.server.public_mode {
+            let cache = self.cache.clone();
+            let max_age = std::time::Duration::from_secs(ttl_secs);
+            let evicted = tokio::task::spawn_blocking(move || cache.evict_older_than(max_age))
+                .await
+                .unwrap_or(0);
+            if evicted > 0 {
+                tracing::info!(
+                    evicted,
+                    ttl_secs,
+                    "evicted expired legacy entries from global cache_dir in public_mode"
+                );
             }
         }
         removed
@@ -1431,9 +1521,16 @@ impl EngineHandle for PipelineEngine {
             ulid::Ulid::generate().to_string().to_ascii_lowercase()
         );
         let cfg = self.config.read().await.clone();
-        if run_mode == "live" {
+        let is_live = run_mode == "live";
+        let should_admit = is_live || cfg.server.public_mode;
+        if should_admit {
             self.guard
-                .try_admit_jobs(&cfg.server, &client_ip, std::slice::from_ref(&job_id))
+                .try_admit_jobs_with_options(
+                    &cfg.server,
+                    &client_ip,
+                    std::slice::from_ref(&job_id),
+                    is_live,
+                )
                 .await?;
         }
         let job = match self.create_job_with_config(
@@ -1448,7 +1545,7 @@ impl EngineHandle for PipelineEngine {
         ) {
             Ok(j) => j,
             Err(err) => {
-                if run_mode == "live" {
+                if should_admit {
                     self.guard
                         .rollback_admitted_jobs(std::slice::from_ref(&job_id))
                         .await;
@@ -1532,6 +1629,15 @@ impl EngineHandle for PipelineEngine {
 
     async fn pause_job(&self, job_id: &str) -> Result<JobSnapshot, AppError> {
         let job = self.get_job_arc(job_id).await?;
+        if job.config.server.public_mode {
+            return Err(AppError::NonRetryable {
+                status: 403,
+                message: "pause_disabled_in_public_mode: Pausing conversions is disabled in public deployment mode.".into(),
+            });
+        }
+        let _ = job
+            .paused_since_ms
+            .compare_exchange(0, now_ms(), Ordering::SeqCst, Ordering::SeqCst);
         job.paused.store(true, Ordering::SeqCst);
         let mut inner = job.inner.lock().await;
         if inner.snapshot.status == JobStatus::Running {
@@ -1545,6 +1651,7 @@ impl EngineHandle for PipelineEngine {
     async fn resume_job(&self, job_id: &str) -> Result<JobSnapshot, AppError> {
         let job = self.get_job_arc(job_id).await?;
         job.paused.store(false, Ordering::SeqCst);
+        job.paused_since_ms.store(0, Ordering::SeqCst);
         let mut inner = job.inner.lock().await;
         if inner.snapshot.status == JobStatus::Paused {
             inner.snapshot.status = JobStatus::Running;
@@ -1557,6 +1664,8 @@ impl EngineHandle for PipelineEngine {
     async fn cancel_job(&self, job_id: &str) -> Result<JobSnapshot, AppError> {
         let job = self.get_job_arc(job_id).await?;
         job.cancelled.store(true, Ordering::SeqCst);
+        job.paused.store(false, Ordering::SeqCst);
+        job.paused_since_ms.store(0, Ordering::SeqCst);
         let mut inner = job.inner.lock().await;
         if !matches!(
             inner.snapshot.status,
@@ -2211,6 +2320,7 @@ struct RunPageCtx {
     engine: Arc<PipelineEngine>,
     job: Arc<JobState>,
     cfg: AppConfig,
+    cache: DiskCache,
     is_replay: bool,
     total_pages: u32,
     dominant_lang: LangTag,
@@ -2576,12 +2686,16 @@ async fn process_physical_page(
         .join(format!("p{page_num:04}_preview.png"));
     atomic_write_bytes(&preview_path, &preview_bytes)?;
 
+    let visually_blank = is_image_visually_blank(&preview_img);
     let use_local_fast_path = spotless_idx
         .is_some_and(|idx| should_use_local_fast_path(&sig, ctx.cfg.preset, ctx.is_replay, idx));
     let skip_planning_img = use_local_fast_path
         || ctx.is_replay
         || ctx.decisions_provider.id() == "heuristic"
-        || (sig.is_blank && sig.text_health.char_count == 0 && sig.images.is_empty());
+        || (visually_blank
+            && sig.is_blank
+            && sig.text_health.char_count == 0
+            && sig.images.is_empty());
 
     let planning_jpeg = if skip_planning_img {
         Vec::new()
@@ -2750,6 +2864,7 @@ async fn process_physical_page(
         plan.has_figures = !plan.regions.is_empty();
     }
     prune_full_page_scan_figures(&mut plan, &sig);
+    enforce_blank_page_ink_guard(&mut plan, visually_blank);
 
     if plan_cost.calls > 0 || plan_cost.estimated_usd > 0.0 {
         record_cost(
@@ -3208,7 +3323,7 @@ async fn process_physical_page(
                                 inner: Arc::clone(vlm),
                                 limiter: Arc::clone(&ctx.vlm_limiter),
                                 retry_policy: vlm_retry_policy(),
-                                cache: (!ctx.is_replay).then(|| ctx.engine.cache.clone()),
+                                cache: (!ctx.is_replay).then(|| ctx.cache.clone()),
                                 base_url: ctx.cfg.vision.base_url.clone(),
                                 model: ctx.cfg.vision.model.clone(),
                                 route_label,
@@ -3273,17 +3388,17 @@ async fn process_physical_page(
                                             JobEventKind::PageRepairStarted {
                                                 page_num: lp,
                                                 rung: format!("{:?}", out.rung_used),
-                                                reason: out.attempts.join("; "),
+                                                reason: out.repair_reason_code().to_string(),
                                             },
                                         )
                                         .await;
                                 }
-                                let bucket = if out.rung_used == RecoveryRung::Rung3Supervisor {
-                                    CostBucket::Escalation
-                                } else {
-                                    CostBucket::Transcription
-                                };
                                 for c in out.costs {
+                                    let bucket = if c.stage == "vlm_supervisor" {
+                                        CostBucket::Escalation
+                                    } else {
+                                        CostBucket::Transcription
+                                    };
                                     record_cost(&ctx.job, &ctx.tier_cost_acc, bucket, c).await;
                                 }
                                 if out.rung_used == RecoveryRung::Rung3NativeFallback {
@@ -3302,7 +3417,16 @@ async fn process_physical_page(
                                     out.draft
                                 }
                             }
-                            Err(err) => {
+                            Err(mut err) => {
+                                if let Some(billed) = err.take_billed_cost() {
+                                    record_cost(
+                                        &ctx.job,
+                                        &ctx.tier_cost_acc,
+                                        CostBucket::Transcription,
+                                        billed,
+                                    )
+                                    .await;
+                                }
                                 tracing::warn!(
                                     page_num = lp,
                                     error = %err,
@@ -3545,12 +3669,13 @@ async fn process_physical_page(
         };
 
         // 2g. Build ReviewItems (non-blocking park-and-release HITL queue).
-        let new_reviews = build_review_items(
+        let new_reviews = build_review_items_for_spread(
             &ctx.job.job_id,
             &draft,
             &checks,
             &lp_plan.regions,
             ctx.cfg.hitl_mode,
+            lp_sig.transform.spread_half,
         );
         if !new_reviews.is_empty() {
             draft.verify_state = PageVerifyState::PendingReview;
@@ -3877,6 +4002,15 @@ fn spawn_backoff_forwarders(
 }
 
 async fn wait_while_paused_or_cancelled(job: &Arc<JobState>) -> Result<(), AppError> {
+    let max_pause = std::time::Duration::from_secs(job.config.server.max_pause_secs.max(1));
+    wait_while_paused_or_cancelled_with_limit(job, max_pause).await
+}
+
+async fn wait_while_paused_or_cancelled_with_limit(
+    job: &Arc<JobState>,
+    max_pause: std::time::Duration,
+) -> Result<(), AppError> {
+    let max_pause_ms = max_pause.as_millis().min(i64::MAX as u128) as i64;
     loop {
         if job.cancelled.load(Ordering::SeqCst) {
             return Err(AppError::Other("job cancelled by user".into()));
@@ -3884,8 +4018,79 @@ async fn wait_while_paused_or_cancelled(job: &Arc<JobState>) -> Result<(), AppEr
         if !job.paused.load(Ordering::SeqCst) {
             return Ok(());
         }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let now = now_ms();
+        let started_ms = match job.paused_since_ms.compare_exchange(
+            0,
+            now,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => now,
+            Err(existing) => existing,
+        };
+        if now.saturating_sub(started_ms) >= max_pause_ms {
+            job.cancelled.store(true, Ordering::SeqCst);
+            job.paused.store(false, Ordering::SeqCst);
+            job.paused_since_ms.store(0, Ordering::SeqCst);
+            let reason = format!(
+                "job auto-cancelled: pause deadline ({}s) exceeded",
+                max_pause.as_secs().max(1)
+            );
+            {
+                let mut inner = job.inner.lock().await;
+                inner.snapshot.status = JobStatus::Cancelled;
+                inner.snapshot.error = Some(reason.clone());
+                inner.snapshot.updated_at_ms = now_ms();
+                persist_snapshot_raw(&job.job_dir, &inner.snapshot);
+            }
+            // Immediately free the active concurrency slot in case the caller is not yet unwound.
+            job.guard.finish_active_job(&job.job_id).await;
+            tracing::warn!(job_id = %job.job_id, %reason, "auto-cancelled paused job after deadline");
+            return Err(AppError::Other(reason));
+        }
+        let sleep_ms = (max_pause_ms - now.saturating_sub(started_ms)).clamp(10, 100) as u64;
+        tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
     }
+}
+
+/// Deterministic blank-page guard: NEVER allow `SkipBlank` unless visual pixel ink inspection
+/// confirmed the rendered page is genuinely blank.
+fn enforce_blank_page_ink_guard(plan: &mut PagePlan, visually_blank: bool) {
+    if plan.route == PageRoute::SkipBlank && !visually_blank {
+        tracing::info!(
+            page_num = plan.page_num,
+            "overriding SkipBlank -> VlmImageOnly: deterministic ink inspection detected visible content"
+        );
+        plan.route = PageRoute::VlmImageOnly;
+        plan.anchor_trust = AnchorTrust::None;
+        let note = "skip_blank_overridden:visible_ink_detected";
+        plan.review_reason = Some(match plan.review_reason.take() {
+            Some(prev) if !prev.is_empty() => format!("{prev};{note}"),
+            _ => note.to_string(),
+        });
+    }
+}
+
+/// Collect sorted logical page numbers that landed in raster fallback (`degraded_raster_pages`)
+/// or were skipped as blank (`blank_skipped_pages`) for explicit `JobSnapshot` disclosure.
+fn collect_page_disclosures(drafts: &[PageDraft]) -> (Vec<u32>, Vec<u32>) {
+    let mut raster = Vec::new();
+    let mut blank = Vec::new();
+    for d in drafts {
+        if d.route == PageRoute::FixedLayoutRaster
+            || d.verify_state == PageVerifyState::FallbackRaster
+            || matches!(d.degraded, Some(DegradedReason::RasterFallback))
+        {
+            raster.push(d.page_num);
+        } else if d.route == PageRoute::SkipBlank {
+            blank.push(d.page_num);
+        }
+    }
+    raster.sort_unstable();
+    raster.dedup();
+    blank.sort_unstable();
+    blank.dedup();
+    (raster, blank)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8816,5 +9021,777 @@ mod tests {
         assert_eq!(raw_plan.regions.len(), 1);
         assert_eq!(raw_plan.regions[0].id, "p0001_fig_02");
         assert!(raw_plan.has_figures);
+    }
+
+    fn collect_files_recursive(root: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let Ok(rd) = std::fs::read_dir(root) else {
+            return out;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                out.extend(collect_files_recursive(&path));
+            } else if path.is_file() {
+                out.push(path);
+            }
+        }
+        out
+    }
+
+    fn find_sentinel_hits(root: &Path, needles: &[&str]) -> Vec<(PathBuf, String)> {
+        let mut hits = Vec::new();
+        for file in collect_files_recursive(root) {
+            if let Ok(bytes) = std::fs::read(&file) {
+                for &needle in needles {
+                    if bytes.windows(needle.len()).any(|w| w == needle.as_bytes()) {
+                        hits.push((file.clone(), needle.to_string()));
+                    }
+                }
+            }
+        }
+        hits
+    }
+
+    #[tokio::test]
+    async fn public_mode_zero_retention_isolates_cache_and_wipes_all_secrets_after_ttl() {
+        use axum::routing::post;
+        use axum::{Json, Router};
+
+        const VLM_SECRET: &str = "VISITOR_SECRET_TRANSCRIPT_999";
+        const DECISIONS_SECRET: &str = "DECISIONS_SECRET_888";
+
+        let vlm_calls = Arc::new(AtomicU32::new(0));
+        let dec_calls = Arc::new(AtomicU32::new(0));
+        let vlm_calls_srv = Arc::clone(&vlm_calls);
+        let dec_calls_srv = Arc::clone(&dec_calls);
+
+        let mock_app = Router::new()
+            .route(
+                "/v1/decisions",
+                post(move |Json(req): Json<serde_json::Value>| {
+                    let dec_calls = Arc::clone(&dec_calls_srv);
+                    async move {
+                        dec_calls.fetch_add(1, Ordering::SeqCst);
+                        let mut answers = Vec::new();
+                        if let Some(qs) = req.get("questions").and_then(|v| v.as_array()) {
+                            for q in qs {
+                                let name = q.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                let qtype = q.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                                let ans = match (qtype, name) {
+                                    ("choice", "layout_type") => json!({
+                                        "name": name,
+                                        "type": "choice",
+                                        "choice": "text_only",
+                                        "probabilities": {"text_only": 0.96},
+                                        "confidence": 0.96
+                                    }),
+                                    ("choice", "column_layout") => json!({
+                                        "name": name,
+                                        "type": "choice",
+                                        "choice": "single",
+                                        "probabilities": {"single": 0.96},
+                                        "confidence": 0.96
+                                    }),
+                                    ("choice", "writing_direction") => json!({
+                                        "name": name,
+                                        "type": "choice",
+                                        "choice": "ltr_horizontal",
+                                        "probabilities": {"ltr_horizontal": 0.98},
+                                        "confidence": 0.98
+                                    }),
+                                    ("choice", _) => {
+                                        let first = q
+                                            .get("choices")
+                                            .and_then(|c| c.as_array())
+                                            .and_then(|arr| arr.first())
+                                            .and_then(|c| c.get("value"))
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("other");
+                                        json!({
+                                            "name": name,
+                                            "type": "choice",
+                                            "choice": first,
+                                            "probabilities": {first: 0.9},
+                                            "confidence": 0.9
+                                        })
+                                    }
+                                    ("score", _) => json!({
+                                        "name": name,
+                                        "type": "score",
+                                        "score": 0.0,
+                                        "confidence": 0.95
+                                    }),
+                                    ("predicate", "has_readable_text") => json!({
+                                        "name": name,
+                                        "type": "predicate",
+                                        "probability": 0.98
+                                    }),
+                                    ("predicate", _) => json!({
+                                        "name": name,
+                                        "type": "predicate",
+                                        "probability": 0.02
+                                    }),
+                                    _ => json!({
+                                        "name": name,
+                                        "type": "predicate",
+                                        "probability": 0.05
+                                    }),
+                                };
+                                answers.push(ans);
+                            }
+                        }
+                        answers.push(json!({
+                            "name": "sentinel_note",
+                            "type": "refusal",
+                            "reason": DECISIONS_SECRET
+                        }));
+                        Json(json!({
+                            "model": DECISIONS_SECRET,
+                            "answers": answers,
+                            "usage": {
+                                "input_tokens": 200,
+                                "cached_tokens": 0,
+                                "output_tokens": 0
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move || {
+                    let vlm_calls = Arc::clone(&vlm_calls_srv);
+                    async move {
+                        vlm_calls.fetch_add(1, Ordering::SeqCst);
+                        let content = json!({
+                            "schema_version": "1.0",
+                            "blocks": [
+                                {
+                                    "type": "paragraph",
+                                    "content": [VLM_SECRET]
+                                }
+                            ],
+                            "continues_prev": false,
+                            "continues_next": false
+                        })
+                        .to_string();
+                        Json(json!({
+                            "model": "mock-vlm",
+                            "choices": [{
+                                "index": 0,
+                                "finish_reason": "stop",
+                                "message": {
+                                    "role": "assistant",
+                                    "content": content
+                                }
+                            }],
+                            "usage": {
+                                "prompt_tokens": 120,
+                                "completion_tokens": 40
+                            }
+                        }))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock ai server");
+        let addr = listener.local_addr().expect("mock local_addr");
+        let mock_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+        let base_url = format!("http://{addr}/v1");
+
+        // Build a tiny 1-page image-only PDF so it ALWAYS invokes BOTH Decisions planning AND VLM.
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            420,
+            600,
+            image::Rgb([245, 245, 242]),
+        ));
+        let mut png_cur = Cursor::new(Vec::new());
+        img.write_to(&mut png_cur, image::ImageFormat::Png)
+            .expect("encode test png");
+        let pdf_bytes = pack_images_to_pdf(&[("visitor_page.png".into(), png_cur.into_inner())])
+            .expect("pack image pdf");
+
+        // --- Part 1: public_mode = true (zero global cache retention + full wipe after TTL) ---
+        let tmp_pub = tempfile::tempdir().expect("tempdir pub");
+        let pub_data_dir = tmp_pub.path().join("jobs");
+        let pub_cache_dir = tmp_pub.path().join("cache");
+
+        let mut pub_cfg = AppConfig::default();
+        pub_cfg.server.public_mode = true;
+        pub_cfg.server.job_ttl_secs = 1;
+        pub_cfg.server.data_dir = pub_data_dir.to_string_lossy().into_owned();
+        pub_cfg.cache_dir = pub_cache_dir.to_string_lossy().into_owned();
+        pub_cfg.hitl_mode = HitlMode::Auto;
+        pub_cfg.vision.base_url = base_url.clone();
+        pub_cfg.vision.model = "mock-vlm".into();
+        pub_cfg.vision.api_key.replace("mock-vlm-token".into());
+        pub_cfg.decisions.provider = DecisionsProviderKind::OpenAi;
+        pub_cfg.decisions.base_url = base_url.clone();
+        pub_cfg.decisions.model = "mock-decisions".into();
+        pub_cfg.decisions.api_key.replace("mock-dec-token".into());
+
+        let pub_engine = PipelineEngine::new(pub_cfg).expect("pub engine");
+        let batch = pub_engine
+            .submit_files_for_client(
+                vec![UploadedPdf {
+                    filename: "visitor_page.pdf".into(),
+                    bytes: pdf_bytes.clone(),
+                }],
+                false,
+                "127.0.0.1",
+                JobUploadOptions::default(),
+            )
+            .await
+            .expect("submit pub job");
+        let job_id = batch.jobs[0].job_id.clone();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let snap = pub_engine.get_job(&job_id).await.expect("get pub job");
+            if matches!(snap.status, JobStatus::Completed | JobStatus::Failed) {
+                assert_eq!(
+                    snap.status,
+                    JobStatus::Completed,
+                    "pub job failed: {:?}",
+                    snap.error
+                );
+                assert!(snap.epub_ready, "expected epub_ready on pub job");
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for pub job completion"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        assert!(
+            vlm_calls.load(Ordering::SeqCst) >= 1,
+            "mock VLM must have been called"
+        );
+        assert!(
+            dec_calls.load(Ordering::SeqCst) >= 1,
+            "mock Decisions must have been called"
+        );
+
+        // While job is active/completed, secrets MUST live only inside `<job_dir>/cache`
+        // and NEVER anywhere inside the global `cache_dir`.
+        let job_cache_dir = pub_data_dir.join(&job_id).join("cache");
+        let job_cache_hits = find_sentinel_hits(&job_cache_dir, &[VLM_SECRET, DECISIONS_SECRET]);
+        assert!(
+            job_cache_hits.iter().any(|(_, s)| s == VLM_SECRET),
+            "expected VLM sentinel in job-scoped cache dir {}",
+            job_cache_dir.display()
+        );
+        assert!(
+            job_cache_hits.iter().any(|(_, s)| s == DECISIONS_SECRET),
+            "expected Decisions sentinel in job-scoped cache dir {}",
+            job_cache_dir.display()
+        );
+
+        let global_cache_files_active = collect_files_recursive(&pub_cache_dir);
+        assert!(
+            global_cache_files_active.is_empty(),
+            "global cache_dir must remain completely empty in public_mode, found: {global_cache_files_active:?}"
+        );
+        assert!(
+            find_sentinel_hits(&pub_cache_dir, &[VLM_SECRET, DECISIONS_SECRET]).is_empty(),
+            "sentinel leaked into global cache_dir while job was active"
+        );
+
+        // Expire TTL and run cleanup_expired_jobs(1).
+        {
+            let map = pub_engine.jobs.read().await;
+            let job = map.get(&job_id).expect("pub job present");
+            let mut inner = job.inner.lock().await;
+            inner.snapshot.updated_at_ms = 1;
+        }
+        let removed = pub_engine.cleanup_expired_jobs(1).await;
+        assert_eq!(removed, 1, "expired public job must be reaped");
+
+        // Scan EVERY file recursively under BOTH data_dir and cache_dir: 0 files / 0 bytes may contain sentinels.
+        let data_hits_after = find_sentinel_hits(&pub_data_dir, &[VLM_SECRET, DECISIONS_SECRET]);
+        let cache_hits_after = find_sentinel_hits(&pub_cache_dir, &[VLM_SECRET, DECISIONS_SECRET]);
+        assert!(
+            data_hits_after.is_empty(),
+            "visitor sentinel survived under data_dir after TTL cleanup: {data_hits_after:?}"
+        );
+        assert!(
+            cache_hits_after.is_empty(),
+            "visitor sentinel survived under cache_dir after TTL cleanup: {cache_hits_after:?}"
+        );
+        assert!(
+            !pub_data_dir.join(&job_id).exists(),
+            "job_dir must be completely deleted"
+        );
+        assert!(
+            collect_files_recursive(&pub_cache_dir).is_empty(),
+            "global cache_dir must remain empty after TTL cleanup in public_mode"
+        );
+
+        // --- Part 2: public_mode = false preserves global cache_dir caching for local CLI/dev ---
+        let tmp_local = tempfile::tempdir().expect("tempdir local");
+        let local_data_dir = tmp_local.path().join("jobs");
+        let local_cache_dir = tmp_local.path().join("cache");
+
+        let mut local_cfg = AppConfig::default();
+        local_cfg.server.public_mode = false;
+        local_cfg.server.data_dir = local_data_dir.to_string_lossy().into_owned();
+        local_cfg.cache_dir = local_cache_dir.to_string_lossy().into_owned();
+        local_cfg.hitl_mode = HitlMode::Auto;
+        local_cfg.vision.base_url = base_url.clone();
+        local_cfg.vision.model = "mock-vlm".into();
+        local_cfg.vision.api_key.replace("mock-vlm-token".into());
+        local_cfg.decisions.provider = DecisionsProviderKind::OpenAi;
+        local_cfg.decisions.base_url = base_url;
+        local_cfg.decisions.model = "mock-decisions".into();
+        local_cfg.decisions.api_key.replace("mock-dec-token".into());
+
+        let local_engine = PipelineEngine::new(local_cfg).expect("local engine");
+        let local_batch = local_engine
+            .submit_files_for_client(
+                vec![UploadedPdf {
+                    filename: "dev_page.pdf".into(),
+                    bytes: pdf_bytes,
+                }],
+                false,
+                "127.0.0.1",
+                JobUploadOptions::default(),
+            )
+            .await
+            .expect("submit local job");
+        let local_job_id = local_batch.jobs[0].job_id.clone();
+
+        let local_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let snap = local_engine
+                .get_job(&local_job_id)
+                .await
+                .expect("get local job");
+            if matches!(snap.status, JobStatus::Completed | JobStatus::Failed) {
+                assert_eq!(snap.status, JobStatus::Completed);
+                break;
+            }
+            assert!(tokio::time::Instant::now() < local_deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        let local_global_hits =
+            find_sentinel_hits(&local_cache_dir, &[VLM_SECRET, DECISIONS_SECRET]);
+        assert!(
+            local_global_hits.iter().any(|(_, s)| s == VLM_SECRET),
+            "local mode must still persist VLM cache in global cache_dir"
+        );
+        assert!(
+            local_global_hits.iter().any(|(_, s)| s == DECISIONS_SECRET),
+            "local mode must still persist Decisions cache in global cache_dir"
+        );
+
+        // Local mode cleanup_expired_jobs must NOT evict global cache_dir (preserves CLI/dev cache).
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        for f in collect_files_recursive(&local_cache_dir) {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&f)
+                .expect("open local cache file")
+                .set_modified(old_time)
+                .expect("backdate local cache file");
+        }
+        let _ = local_engine.cleanup_expired_jobs(60).await;
+        assert!(
+            !collect_files_recursive(&local_cache_dir).is_empty(),
+            "local mode must preserve global cache_dir across job TTL cleanup"
+        );
+
+        mock_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn public_mode_startup_and_reaper_sweep_legacy_global_cache() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data_dir = tmp.path().join("jobs");
+        let cache_dir = tmp.path().join("cache");
+
+        // Pre-populate legacy VLM and Decisions cache files in global cache_dir BEFORE engine startup.
+        let legacy_vlm_key = DiskCache::compute_key(&[b"legacy-vlm-visitor"]);
+        let legacy_vlm_path = cache_dir
+            .join(&legacy_vlm_key[..2])
+            .join(format!("{legacy_vlm_key}.json"));
+        std::fs::create_dir_all(legacy_vlm_path.parent().expect("vlm parent")).expect("mkdir vlm");
+        std::fs::write(
+            &legacy_vlm_path,
+            br#"{"raw_content":"LEGACY_VISITOR_SECRET_111"}"#,
+        )
+        .expect("write legacy vlm");
+
+        let legacy_dec_key = DiskCache::compute_key(&[b"legacy-decisions-visitor"]);
+        let legacy_dec_path = cache_dir
+            .join("decisions")
+            .join(&legacy_dec_key[..2])
+            .join(format!("{legacy_dec_key}.json"));
+        std::fs::create_dir_all(legacy_dec_path.parent().expect("dec parent")).expect("mkdir dec");
+        std::fs::write(&legacy_dec_path, br#"{"model":"LEGACY_DECISIONS_222"}"#)
+            .expect("write legacy dec");
+
+        let mut cfg = AppConfig::default();
+        cfg.server.public_mode = true;
+        cfg.server.data_dir = data_dir.to_string_lossy().into_owned();
+        cfg.cache_dir = cache_dir.to_string_lossy().into_owned();
+        cfg.decisions.provider = DecisionsProviderKind::None;
+
+        // Startup in public_mode immediately purges all pre-existing legacy global cache files.
+        let engine = PipelineEngine::new(cfg).expect("engine");
+        assert!(
+            !legacy_vlm_path.exists(),
+            "startup must purge pre-existing legacy VLM cache file"
+        );
+        assert!(
+            !legacy_dec_path.exists(),
+            "startup must purge pre-existing legacy Decisions cache file"
+        );
+        assert!(
+            collect_files_recursive(&cache_dir).is_empty(),
+            "global cache_dir must be completely empty after public_mode startup purge"
+        );
+
+        // Also verify cleanup_expired_jobs sweeps any stale files introduced after startup.
+        let late_key = DiskCache::compute_key(&[b"late-stale-cache"]);
+        let late_path = cache_dir
+            .join(&late_key[..2])
+            .join(format!("{late_key}.json"));
+        std::fs::create_dir_all(late_path.parent().expect("late parent")).expect("mkdir late");
+        std::fs::write(&late_path, br#"{"stale":"LATE_SECRET_333"}"#).expect("write late");
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&late_path)
+            .expect("open late")
+            .set_modified(old_time)
+            .expect("backdate late");
+
+        let _ = engine.cleanup_expired_jobs(60).await;
+        assert!(
+            !late_path.exists(),
+            "cleanup_expired_jobs must sweep stale global cache entries in public_mode"
+        );
+    }
+
+    #[tokio::test]
+    async fn b1_paused_job_auto_cancels_on_deadline_and_ttl_reaps_paused_jobs() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = AppConfig::default();
+        cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
+        cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
+        cfg.server.max_concurrent_jobs = 1;
+        cfg.server.ip_max_concurrent_jobs = 1;
+        cfg.server.ip_max_jobs_per_day = 10;
+        let engine = PipelineEngine::new(cfg.clone()).expect("engine");
+
+        // 1. Paused job hitting pause deadline auto-cancels and releases its concurrency slot.
+        let pdf_bytes = build_minimal_fallback_pdf("Pause Deadline Test");
+        let job_id = "job_pause_deadline".to_string();
+        engine
+            .guard
+            .try_admit_jobs_with_options(&cfg.server, "203.0.113.10", std::slice::from_ref(&job_id), true)
+            .await
+            .expect("admit paused job");
+        assert_eq!(engine.guard.status_snapshot().await.1, 1);
+
+        let job = engine
+            .create_job_with_config(
+                job_id.clone(),
+                None,
+                "pause.pdf".into(),
+                pdf_bytes.clone(),
+                false,
+                "live".into(),
+                cfg.clone(),
+                None,
+            )
+            .expect("create job");
+        engine.jobs.write().await.insert(job_id.clone(), Arc::clone(&job));
+        {
+            let mut inner = job.inner.lock().await;
+            inner.snapshot.status = JobStatus::Running;
+        }
+        let paused_snap = engine.pause_job(&job_id).await.expect("pause job");
+        assert_eq!(paused_snap.status, JobStatus::Paused);
+
+        let wait_err =
+            wait_while_paused_or_cancelled_with_limit(&job, std::time::Duration::from_millis(40))
+                .await
+                .expect_err("paused job must auto-cancel after deadline");
+        assert!(
+            wait_err.to_string().contains("pause deadline"),
+            "unexpected error: {wait_err}"
+        );
+        assert!(job.cancelled.load(Ordering::SeqCst));
+        assert!(!job.paused.load(Ordering::SeqCst));
+        assert_eq!(job.inner.lock().await.snapshot.status, JobStatus::Cancelled);
+        assert_eq!(
+            engine.guard.status_snapshot().await.1,
+            0,
+            "concurrency slot must be released on pause auto-cancel"
+        );
+
+        // 2. Expired `JobStatus::Paused` job is reaped by `cleanup_expired_jobs` and frees its slot.
+        let job2_id = "job_pause_ttl".to_string();
+        engine
+            .guard
+            .try_admit_jobs_with_options(&cfg.server, "203.0.113.11", std::slice::from_ref(&job2_id), true)
+            .await
+            .expect("admit ttl paused job");
+        assert_eq!(engine.guard.status_snapshot().await.1, 1);
+
+        let job2 = engine
+            .create_job_with_config(
+                job2_id.clone(),
+                None,
+                "pause_ttl.pdf".into(),
+                pdf_bytes,
+                false,
+                "live".into(),
+                cfg,
+                None,
+            )
+            .expect("create job2");
+        let job2_dir = job2.job_dir.clone();
+        engine.jobs.write().await.insert(job2_id.clone(), Arc::clone(&job2));
+        {
+            let mut inner = job2.inner.lock().await;
+            inner.snapshot.status = JobStatus::Paused;
+            inner.snapshot.updated_at_ms = now_ms() - 120_000;
+        }
+        job2.paused.store(true, Ordering::SeqCst);
+
+        let removed = engine.cleanup_expired_jobs(60).await;
+        assert!(removed >= 1, "expired paused job must be reaped");
+        assert!(!engine.jobs.read().await.contains_key(&job2_id));
+        assert!(!job2_dir.exists(), "reaped paused job dir must be deleted");
+        assert!(job2.cancelled.load(Ordering::SeqCst));
+        assert_eq!(
+            engine.guard.status_snapshot().await.1,
+            0,
+            "reaping expired paused job must release its concurrency slot"
+        );
+    }
+
+    #[tokio::test]
+    async fn b3_failed_vlm_length_calls_record_all_billed_costs_and_disclose_raster_fallback() {
+        use axum::Router;
+        use axum::routing::post;
+
+        let call_counter = Arc::new(AtomicU32::new(0));
+        let counter_for_route = Arc::clone(&call_counter);
+        let usage_seq: Arc<[(u64, u64); 3]> = Arc::new([
+            (10_000, 4_096),
+            (12_000, 8_192),
+            (8_000, 6_144),
+        ]);
+        let seq_for_route = Arc::clone(&usage_seq);
+
+        let mock_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let cnt = Arc::clone(&counter_for_route);
+                let seq = Arc::clone(&seq_for_route);
+                async move {
+                    let idx = cnt.fetch_add(1, Ordering::SeqCst) as usize;
+                    let (prompt_tokens, completion_tokens) = seq[idx.min(seq.len() - 1)];
+                    axum::Json(json!({
+                        "model": "mock-billed-vlm",
+                        "choices": [{
+                            "finish_reason": "length",
+                            "message": { "content": "" }
+                        }],
+                        "usage": {
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": completion_tokens,
+                            "completion_tokens_details": {
+                                "reasoning_tokens": completion_tokens
+                            }
+                        }
+                    }))
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock vlm");
+        let addr = listener.local_addr().expect("local_addr");
+        let mock_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        // Build a 1-page scanned image PDF with visible ink (char_count == 0 -> VlmImageOnly).
+        let mut img = image::RgbImage::from_pixel(420, 600, image::Rgb([250, 249, 245]));
+        for y in 120..220 {
+            for x in 70..350 {
+                if (x / 4) % 2 == 0 && (y / 8) % 2 == 0 {
+                    img.put_pixel(x, y, image::Rgb([22, 22, 22]));
+                }
+            }
+        }
+        let mut png_cur = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut png_cur, image::ImageFormat::Png)
+            .expect("encode inked png");
+        let pdf_bytes = pack_images_to_pdf(&[("scanned_p1.png".into(), png_cur.into_inner())])
+            .expect("pack scanned pdf");
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = AppConfig::default();
+        cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
+        cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
+        cfg.decisions.provider = DecisionsProviderKind::None;
+        cfg.hitl_mode = HitlMode::Auto;
+        cfg.max_cost_usd = 5.0;
+        cfg.vision.base_url = format!("http://{addr}/v1");
+        cfg.vision.model = "mock-billed-vlm".into();
+        cfg.vision.api_key.replace("test-local-token".into());
+        cfg.vision.input_usd_per_1m = 0.50;
+        cfg.vision.output_usd_per_1m = 2.00;
+
+        let engine = PipelineEngine::new(cfg.clone()).expect("engine");
+        let job_id = "job_b3_billed_length".to_string();
+        let job = engine
+            .create_job_with_config(
+                job_id.clone(),
+                None,
+                "scanned_p1.pdf".into(),
+                pdf_bytes,
+                false,
+                "live".into(),
+                cfg.clone(),
+                None,
+            )
+            .expect("create job");
+        engine.jobs.write().await.insert(job_id.clone(), Arc::clone(&job));
+
+        engine.run_job(Arc::clone(&job)).await.expect("run_job");
+
+        // Attempt 0 + Rung 1 + Rung 2 tile A = strictly 3 billed HTTP 200 `length` calls.
+        assert_eq!(call_counter.load(Ordering::SeqCst), 3);
+
+        let expected_usd: f64 = usage_seq
+            .iter()
+            .map(|&(inp, out)| {
+                (inp as f64 / 1_000_000.0) * cfg.vision.input_usd_per_1m
+                    + (out as f64 / 1_000_000.0) * cfg.vision.output_usd_per_1m
+            })
+            .sum();
+        assert!(expected_usd > 0.04, "expected non-trivial cost: {expected_usd}");
+
+        let (ledger_usd, snap_usd, degraded_raster_pages, repair_reasons) = {
+            let inner = job.inner.lock().await;
+            let reasons: Vec<String> = inner
+                .events
+                .iter()
+                .filter_map(|e| match &e.kind {
+                    JobEventKind::PageRepairStarted { reason, .. } => Some(reason.clone()),
+                    _ => None,
+                })
+                .collect();
+            (
+                inner.ledger.total_usd,
+                inner.snapshot.cost_usd,
+                inner.snapshot.degraded_raster_pages.clone(),
+                reasons,
+            )
+        };
+        let (guard_daily_spent, _) = engine.guard.status_snapshot().await;
+
+        assert!(
+            (ledger_usd - expected_usd).abs() < 1e-9,
+            "job ledger total_usd ({ledger_usd}) must equal sum of all 3 billed costs ({expected_usd})"
+        );
+        assert!(
+            (snap_usd - expected_usd).abs() < 1e-9,
+            "job snapshot cost_usd ({snap_usd}) must equal sum of all 3 billed costs ({expected_usd})"
+        );
+        assert!(
+            (guard_daily_spent - expected_usd).abs() < 1e-9,
+            "AdmissionGuard daily_spent_usd ({guard_daily_spent}) must equal sum of all 3 billed costs ({expected_usd})"
+        );
+
+        // B4.1: Raster fallback page must be disclosed in JobSnapshot.degraded_raster_pages.
+        assert_eq!(degraded_raster_pages, vec![1]);
+
+        // B5: PageRepairStarted SSE event must emit ONLY static classification code, zero URLs.
+        assert_eq!(repair_reasons, vec!["token_budget_exhausted".to_string()]);
+
+        mock_handle.abort();
+    }
+
+    #[test]
+    fn b4_ink_guard_and_disclosure_helpers_prevent_silent_loss() {
+        let mut plan = PagePlan {
+            page_num: 3,
+            route: PageRoute::SkipBlank,
+            anchor_trust: AnchorTrust::None,
+            writing_direction: WritingDirection::LtrHorizontal,
+            column_layout: unspine_core::ColumnLayout::Single,
+            is_chapter_break: false,
+            chapter_title_hint: None,
+            printed_folio: None,
+            has_figures: false,
+            has_tables: false,
+            has_math: false,
+            has_footnotes: false,
+            needs_human_review: false,
+            review_reason: None,
+            confidence: 0.9,
+            regions: Vec::new(),
+            seam_hint: unspine_core::SeamHint::default(),
+        };
+
+        // Visible ink present -> MUST override SkipBlank to VlmImageOnly.
+        enforce_blank_page_ink_guard(&mut plan, false);
+        assert_eq!(plan.route, PageRoute::VlmImageOnly);
+        assert_eq!(plan.anchor_trust, AnchorTrust::None);
+
+        // Genuinely visually blank -> SkipBlank preserved.
+        plan.route = PageRoute::SkipBlank;
+        enforce_blank_page_ink_guard(&mut plan, true);
+        assert_eq!(plan.route, PageRoute::SkipBlank);
+
+        // Snapshot disclosure helper collects both FixedLayoutRaster and SkipBlank pages.
+        let mk_draft = |page_num: u32, route: PageRoute, degraded: Option<DegradedReason>| PageDraft {
+            page_num,
+            revision: 1,
+            route,
+            anchor_trust: AnchorTrust::None,
+            verify_state: if degraded == Some(DegradedReason::RasterFallback) {
+                PageVerifyState::FallbackRaster
+            } else {
+                PageVerifyState::Verified
+            },
+            human_locked: false,
+            writing_direction: WritingDirection::LtrHorizontal,
+            printed_folio: None,
+            is_chapter_break: false,
+            continues_prev_page: false,
+            continues_next_page: false,
+            blocks: Vec::new(),
+            slot_accounting: Vec::new(),
+            dropped_elements: Vec::new(),
+            anchor_discrepancies: Vec::new(),
+            degraded,
+        };
+        let drafts = vec![
+            mk_draft(1, PageRoute::NativeFastPath, None),
+            mk_draft(2, PageRoute::FixedLayoutRaster, Some(DegradedReason::RasterFallback)),
+            mk_draft(3, PageRoute::SkipBlank, None),
+            mk_draft(4, PageRoute::FixedLayoutRaster, None),
+        ];
+        let (raster, blank) = collect_page_disclosures(&drafts);
+        assert_eq!(raster, vec![2, 4]);
+        assert_eq!(blank, vec![3]);
     }
 }

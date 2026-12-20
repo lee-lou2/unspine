@@ -110,6 +110,12 @@ pub struct RubyPair {
     pub rt: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TocEntry {
+    pub level: u8,
+    pub title: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalDoc {
     pub doc_id: String,
@@ -137,6 +143,8 @@ pub struct EvalDoc {
     pub raw_figure_placeholder_hits: usize,
     #[serde(default)]
     pub toc_entries: Vec<String>,
+    #[serde(default)]
+    pub toc_hierarchy: Vec<TocEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -550,19 +558,17 @@ pub fn parse_epub_to_eval_doc(
         image_meta,
         ..Default::default()
     };
-    let mut toc_entries = Vec::new();
+    let mut toc_hierarchy = Vec::new();
 
-    // Extract TOC labels strictly from the `toc` <nav> element (never `page-list` or `landmarks`).
+    // Extract TOC labels and nesting depth strictly from the `toc` <nav> element
+    // (never `page-list` or `landmarks`). Depth 1 = top-level <ol>/<li>, 2 = nested <ol>/<li>, etc.
     for entry in manifest.values() {
         if entry.properties.split_whitespace().any(|p| p == "nav")
             && let Ok(bytes) = read_zip_entry(&mut archive, &entry.href)
         {
             let nav_html = String::from_utf8_lossy(&bytes);
             let dom = Html::parse_document(&nav_html);
-            if let (Ok(nav_sel), Ok(a_sel)) = (
-                scraper::Selector::parse("nav"),
-                scraper::Selector::parse("a"),
-            ) {
+            if let Ok(nav_sel) = scraper::Selector::parse("nav") {
                 let navs: Vec<ElementRef<'_>> = dom.select(&nav_sel).collect();
                 let toc_navs: Vec<ElementRef<'_>> = navs
                     .iter()
@@ -587,16 +593,12 @@ pub fn parse_epub_to_eval_doc(
                     }
                 };
                 for nav in chosen {
-                    for a in nav.select(&a_sel) {
-                        let t: String = a.text().collect::<String>().trim().to_string();
-                        if !t.is_empty() {
-                            toc_entries.push(t);
-                        }
-                    }
+                    collect_nav_toc_entries(nav, 0, &mut toc_hierarchy);
                 }
             }
         }
     }
+    let toc_entries: Vec<String> = toc_hierarchy.iter().map(|e| e.title.clone()).collect();
 
     for (href, props) in spine_items {
         if props.split_whitespace().any(|p| p == "nav") {
@@ -667,7 +669,39 @@ pub fn parse_epub_to_eval_doc(
         raw_dot_leader_hits: ctx.hygiene.dot_leaders,
         raw_figure_placeholder_hits: ctx.hygiene.fig_placeholders,
         toc_entries,
+        toc_hierarchy,
     })
+}
+
+fn collect_nav_toc_entries(el: ElementRef<'_>, ol_depth: u8, out: &mut Vec<TocEntry>) {
+    for child in el.children() {
+        let Some(child_ref) = ElementRef::wrap(child) else {
+            continue;
+        };
+        match child_ref.value().name() {
+            "ol" => {
+                let next_depth = ol_depth.saturating_add(1).max(1);
+                collect_nav_toc_entries(child_ref, next_depth, out);
+            }
+            "a" => {
+                let t = child_ref
+                    .text()
+                    .collect::<String>()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !t.is_empty() {
+                    out.push(TocEntry {
+                        level: ol_depth.max(1),
+                        title: t,
+                    });
+                }
+            }
+            _ => {
+                collect_nav_toc_entries(child_ref, ol_depth, out);
+            }
+        }
+    }
 }
 
 fn is_footnote_aside(el: ElementRef<'_>) -> bool {
@@ -1395,6 +1429,7 @@ pub fn parse_markdown_str_to_eval_doc(
         raw_dot_leader_hits: ctx.hygiene.dot_leaders,
         raw_figure_placeholder_hits: ctx.hygiene.fig_placeholders,
         toc_entries: Vec::new(),
+        toc_hierarchy: Vec::new(),
     }
 }
 

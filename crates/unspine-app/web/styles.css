@@ -259,6 +259,14 @@ button, a, label { -webkit-tap-highlight-color: transparent; touch-action: manip
 .verified-pill:hover {
   background: rgba(11, 135, 91, 0.16);
 }
+.verified-pill.is-warning {
+  border-color: rgba(180, 83, 9, 0.28);
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+.verified-pill.is-warning:hover {
+  background: rgba(180, 83, 9, 0.18);
+}
 
 /* Budget Banner */
 .budget-banner {
@@ -1205,6 +1213,16 @@ button, a, label { -webkit-tap-highlight-color: transparent; touch-action: manip
   background: var(--emerald-soft);
   border-bottom: 1px solid rgba(11, 135, 91, 0.20);
   animation: slideDown 240ms var(--ease-out);
+}
+.completion-bar.is-warning {
+  background: var(--amber-soft);
+  border-bottom-color: rgba(180, 83, 9, 0.28);
+}
+.completion-bar.is-warning .seal-check {
+  background: var(--amber);
+}
+.completion-bar.is-warning #sealTitle {
+  color: var(--amber);
 }
 @keyframes slideDown {
   from { opacity: 0; transform: translateY(-6px); }

@@ -138,7 +138,7 @@ pub async fn serve(engine: Arc<dyn EngineHandle>, host: &str, port: u16) -> anyh
                     tracing::info!(
                         removed,
                         ttl_secs,
-                        "reaped expired job artifacts (PDF + EPUB + state)"
+                        "reaped expired job artifacts (PDF + EPUB + cache + state)"
                     );
                 }
             }
@@ -308,6 +308,8 @@ mod tests {
                 cost_usd: 0.0042,
                 epub_ready: false,
                 error: None,
+                degraded_raster_pages: Vec::new(),
+                blank_skipped_pages: Vec::new(),
                 created_at_ms: 1000,
                 updated_at_ms: 2000,
             }
@@ -1345,5 +1347,264 @@ mod tests {
         assert_eq!(total_pages, 3, "expected 3 pages packed from 3 uploaded images");
 
         handle.abort();
+    }
+
+    fn build_header_only_png(width: u32, height: u32) -> Vec<u8> {
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &b in bytes {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    if (crc & 1) != 0 {
+                        crc = (crc >> 1) ^ 0xEDB8_8320;
+                    } else {
+                        crc >>= 1;
+                    }
+                }
+            }
+            !crc
+        }
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+
+        // IHDR chunk (13 bytes payload): width, height, 8-bit RGB, deflate, standard filter, no interlace.
+        let mut ihdr = Vec::with_capacity(17);
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        out.extend_from_slice(&13u32.to_be_bytes());
+        out.extend_from_slice(&ihdr);
+        out.extend_from_slice(&crc32(&ihdr).to_be_bytes());
+
+        // IEND chunk.
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(b"IEND");
+        out.extend_from_slice(&crc32(b"IEND").to_be_bytes());
+        out
+    }
+
+    #[tokio::test]
+    async fn image_bomb_upload_returns_http_400_invalid_file_with_clean_filename() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = unspine_core::AppConfig::default();
+        cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
+        cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
+        cfg.decisions.provider = DecisionsProviderKind::None;
+        let engine = crate::pipeline::PipelineEngine::new(cfg).expect("engine");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let router = build_router(engine);
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        for (dims, label) in [((30_000, 30_000), "30000x30000"), ((9_000, 9_000), "9000x9000")] {
+            let bomb_png = build_header_only_png(dims.0, dims.1);
+            let boundary = "----unspineBombBoundary";
+            let mut body = Vec::new();
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"files[]\"; filename=\"bomb.png\"\r\nContent-Type: image/png\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(&bomb_png);
+            body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+            let mut req = format!(
+                "POST /api/jobs HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            req.extend_from_slice(&body);
+
+            let resp = raw_request_bytes(addr, &req).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 400 Bad Request"),
+                "bomb PNG ({label}) must return 400 Bad Request, got: {resp}"
+            );
+            let parsed = extract_json_body(&resp);
+            assert_eq!(
+                parsed["error"]["code"].as_str(),
+                Some("invalid_file"),
+                "bomb PNG ({label}) must return code 'invalid_file', got: {resp}"
+            );
+            let msg = parsed["error"]["message"].as_str().unwrap_or("");
+            assert!(
+                msg.contains("'bomb.png'"),
+                "bomb PNG ({label}) error message must preserve clean filename 'bomb.png': {msg}"
+            );
+            assert!(
+                !resp.contains("invalid_pdf"),
+                "bomb PNG ({label}) response must not report invalid_pdf: {resp}"
+            );
+            assert!(
+                !msg.contains("bomb.png.pdf"),
+                "bomb PNG ({label}) error message must not leak '.pdf' suffix: {msg}"
+            );
+        }
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn b1_public_mode_disables_pause_endpoint_and_ui_discloses_raster_fallback() {
+        let engine = Arc::new(MockEngine::new("vkey-1234", "dkey-5678"));
+        engine.cfg.write().await.server.public_mode = true;
+        let (addr, handle) = spawn_test_server(engine).await;
+
+        let pause_resp = raw_request(
+            addr,
+            "POST /api/jobs/job-1/pause HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            pause_resp.starts_with("HTTP/1.1 403 Forbidden"),
+            "pause in public_mode must return 403 Forbidden, got: {pause_resp}"
+        );
+        let pause_json = extract_json_body(&pause_resp);
+        assert_eq!(
+            pause_json["error"]["code"].as_str(),
+            Some("pause_disabled_in_public_mode"),
+            "{pause_resp}"
+        );
+
+        // Verify embedded Web Studio JS hides #jobPauseBtn in public mode and includes
+        // explicit amber disclosure text for degraded_raster_pages.
+        let app_js = raw_request(
+            addr,
+            "GET /app.js HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(app_js.starts_with("HTTP/1.1 200 OK"));
+        assert!(app_js.contains("pauseBtn.hidden = isPublicMode()"));
+        assert!(app_js.contains("degraded_raster_pages"));
+        assert!(app_js.contains("쪽은 원본 이미지로 포함됨 (텍스트 추출 불가)"));
+        assert!(app_js.contains("page(s) included as original image"));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn b2_public_mode_enforces_admission_for_dry_run_replay_and_image_precheck() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = unspine_core::AppConfig::default();
+        cfg.server.public_mode = true;
+        cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
+        cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
+        cfg.server.ip_max_jobs_per_day = 1;
+        cfg.server.ip_max_concurrent_jobs = 1;
+        cfg.server.max_concurrent_jobs = 2;
+        cfg.server.daily_budget_usd = 0.001;
+        cfg.decisions.provider = DecisionsProviderKind::None;
+
+        let engine = crate::pipeline::PipelineEngine::new(cfg).expect("engine");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let router = build_router(Arc::clone(&engine) as Arc<dyn EngineHandle>);
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let pdf_bytes = crate::pipeline::build_minimal_fallback_pdf("Dry Run Guard");
+        let make_pdf_upload = |query: &str| {
+            let boundary = "----unspineB2Boundary";
+            let mut body = Vec::new();
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"files[]\"; filename=\"doc.pdf\"\r\nContent-Type: application/pdf\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(&pdf_bytes);
+            body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+            let mut req = format!(
+                "POST /api/jobs{query} HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            req.extend_from_slice(&body);
+            req
+        };
+
+        // 1. First dry_run=true upload in public_mode succeeds and consumes the IP's 1/1 daily quota.
+        let r1 = raw_request_bytes(addr, &make_pdf_upload("?dry_run=true")).await;
+        assert!(r1.starts_with("HTTP/1.1 201 Created"), "1st dry_run failed: {r1}");
+
+        // Wait briefly for dry_run to finish so concurrency slot is free and daily quota (1/1) is what blocks next calls.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        // 2. Second dry_run=true upload from the same IP MUST be rejected with 429 (cannot bypass AdmissionGuard!).
+        let r2 = raw_request_bytes(addr, &make_pdf_upload("?dry_run=true")).await;
+        assert!(
+            r2.starts_with("HTTP/1.1 429 Too Many Requests"),
+            "2nd dry_run in public_mode must return 429, got: {r2}"
+        );
+        assert!(r2.contains("ip_daily_limit"), "{r2}");
+
+        // 3. Replay sample from the same IP MUST also be rejected with 429 in public_mode!
+        let sample_body = r#"{"sample_id":"ko-novel-essay","mode":"replay"}"#;
+        let sample_req = format!(
+            "POST /api/jobs/sample HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sample_body}",
+            sample_body.len()
+        );
+        let r_sample = raw_request(addr, &sample_req).await;
+        assert!(
+            r_sample.starts_with("HTTP/1.1 429 Too Many Requests"),
+            "replay sample over quota in public_mode must return 429, got: {r_sample}"
+        );
+
+        // 4. Image upload (even a header-only bomb PNG!) MUST be rejected with 429 BEFORE image decoding runs!
+        let bomb_png = build_header_only_png(30_000, 30_000);
+        let boundary = "----unspineB2Img";
+        let mut img_body = Vec::new();
+        img_body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"files[]\"; filename=\"bomb.png\"\r\nContent-Type: image/png\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        img_body.extend_from_slice(&bomb_png);
+        img_body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let mut img_req = format!(
+            "POST /api/jobs HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            img_body.len()
+        )
+        .into_bytes();
+        img_req.extend_from_slice(&img_body);
+        let r_img = raw_request_bytes(addr, &img_req).await;
+        assert!(
+            r_img.starts_with("HTTP/1.1 429 Too Many Requests"),
+            "image upload over quota must fail with 429 BEFORE decoding image, got: {r_img}"
+        );
+
+        handle.abort();
+
+        // 5. Dedicated replay-sample admission check: 1st replay sample succeeds (201), 2nd replay sample returns 429!
+        let tmp2 = tempfile::tempdir().expect("tempdir2");
+        let mut cfg2 = unspine_core::AppConfig::default();
+        cfg2.server.public_mode = true;
+        cfg2.server.data_dir = tmp2.path().join("jobs").to_string_lossy().into_owned();
+        cfg2.cache_dir = tmp2.path().join("cache").to_string_lossy().into_owned();
+        cfg2.server.ip_max_jobs_per_day = 1;
+        cfg2.server.ip_max_concurrent_jobs = 1;
+        let engine2 = crate::pipeline::PipelineEngine::new(cfg2).expect("engine2");
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.expect("bind2");
+        let addr2 = listener2.local_addr().expect("local_addr2");
+        let router2 = build_router(engine2);
+        let handle2 = tokio::spawn(async move {
+            let _ = axum::serve(listener2, router2).await;
+        });
+
+        let s1 = raw_request(addr2, &sample_req).await;
+        assert!(s1.starts_with("HTTP/1.1 201 Created"), "1st replay failed: {s1}");
+        let s2 = raw_request(addr2, &sample_req).await;
+        assert!(
+            s2.starts_with("HTTP/1.1 429 Too Many Requests"),
+            "2nd replay sample must be rejected with 429, got: {s2}"
+        );
+
+        handle2.abort();
     }
 }

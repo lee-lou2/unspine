@@ -8,6 +8,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -182,6 +183,60 @@ impl DiskCache {
         }
         Ok(removed)
     }
+
+    /// Best-effort eviction of cached `.json` entries (and leftover `.tmp` files) under
+    /// `root` whose modification time is at least `max_age` old.
+    ///
+    /// Walks nested subdirectories (including `decisions/<shard>/`) without following
+    /// symlinks and prunes empty subdirectories afterwards while keeping `root` itself.
+    /// When `max_age.is_zero()`, every `.json` and `.tmp` entry under `root` is removed
+    /// immediately regardless of clock skew.
+    ///
+    /// Returns the number of `.json` entries removed.
+    pub fn evict_older_than(&self, max_age: Duration) -> usize {
+        let now = SystemTime::now();
+        evict_dir_recursive(&self.root, now, max_age)
+    }
+}
+
+fn evict_dir_recursive(dir: &Path, now: SystemTime, max_age: Duration) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if ft.is_dir() {
+            removed += evict_dir_recursive(&path, now, max_age);
+            let _ = fs::remove_dir(&path);
+            continue;
+        }
+        if !ft.is_file() {
+            continue;
+        }
+        let is_json = path.extension().is_some_and(|e| e == "json");
+        let is_tmp = path.extension().is_some_and(|e| e == "tmp");
+        if !is_json && !is_tmp {
+            continue;
+        }
+        let expired = if max_age.is_zero() {
+            true
+        } else {
+            entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|mtime| now.duration_since(mtime).ok())
+                .is_some_and(|age| age >= max_age)
+        };
+        if expired && fs::remove_file(&path).is_ok() && is_json {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 fn validate_key(key: &str) -> Result<String> {
@@ -396,5 +451,75 @@ mod tests {
             .filter_map(|e| e.ok())
             .collect();
         assert_eq!(shard_files.len(), 1);
+    }
+
+    #[test]
+    fn evict_older_than_purges_stale_vlm_and_decisions_entries_and_preserves_fresh() {
+        let dir = TempDirGuard::new("evict");
+        let cache = DiskCache::new(&dir.0);
+
+        // Non-existent root is a safe no-op.
+        assert_eq!(cache.evict_older_than(Duration::from_secs(60)), 0);
+
+        let k_stale = DiskCache::compute_key(&[b"stale-vlm"]);
+        let k_fresh = DiskCache::compute_key(&[b"fresh-vlm"]);
+        cache
+            .put(
+                &k_stale,
+                &SamplePayload {
+                    page: 1,
+                    text: "stale".into(),
+                },
+            )
+            .expect("put stale");
+        cache
+            .put(
+                &k_fresh,
+                &SamplePayload {
+                    page: 2,
+                    text: "fresh".into(),
+                },
+            )
+            .expect("put fresh");
+
+        // Also seed a nested decisions/<shard>/<key>.json entry and a stale .tmp file.
+        let k_dec = DiskCache::compute_key(&[b"stale-decisions"]);
+        let dec_path = dir
+            .0
+            .join("decisions")
+            .join(&k_dec[..2])
+            .join(format!("{k_dec}.json"));
+        fs::create_dir_all(dec_path.parent().expect("dec parent")).expect("mkdir dec");
+        fs::write(&dec_path, br#"{"stale":true}"#).expect("write dec");
+
+        let stale_path = cache.path_for(&k_stale).expect("stale path");
+        let tmp_path = stale_path.with_extension("tmp");
+        fs::write(&tmp_path, b"partial").expect("write tmp");
+
+        let old_time = SystemTime::now() - Duration::from_secs(600);
+        for p in [&stale_path, &dec_path, &tmp_path] {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(p)
+                .expect("open for mtime")
+                .set_modified(old_time)
+                .expect("set_modified");
+        }
+
+        // Evict entries older than 60s -> stale VLM + stale decisions (.json) removed (count=2),
+        // stale .tmp cleaned up, fresh VLM entry preserved.
+        let evicted = cache.evict_older_than(Duration::from_secs(60));
+        assert_eq!(evicted, 2);
+        assert!(!stale_path.exists());
+        assert!(!dec_path.exists());
+        assert!(!tmp_path.exists());
+        assert!(!dir.0.join("decisions").exists(), "empty decisions dir pruned");
+        assert!(cache.get::<SamplePayload>(&k_fresh).expect("get fresh").is_some());
+
+        // Duration::ZERO evicts all remaining entries immediately.
+        let purged = cache.evict_older_than(Duration::ZERO);
+        assert_eq!(purged, 1);
+        assert_eq!(cache.stats().expect("stats").entries, 0);
+        assert!(dir.0.exists(), "cache root directory itself should remain");
     }
 }

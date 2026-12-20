@@ -36,6 +36,15 @@ const MAX_OBJSTM_DECOMPRESS_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ANNOT_ARRAY_KEEP: usize = 256;
 const MAX_FORM_DEPTH: usize = 16;
 const MAX_PARENT_DEPTH: usize = 16;
+pub const MAX_GSTATE_DEPTH: usize = 128;
+pub const MAX_OPS_PER_PAGE: usize = 500_000;
+
+#[derive(Debug, Default, Clone, Copy)]
+struct ContentWalkStats {
+    ops_processed: usize,
+    peak_gstate_depth: usize,
+    truncated_ops: bool,
+}
 
 /// Detected vertical center split seam for a landscape two-up book spread scan.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -342,6 +351,7 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
             }
             let mut visited_forms = HashSet::new();
             let mut z_counter = 0usize;
+            let mut walk_stats = ContentWalkStats::default();
             let mut raw_vec_boxes: Vec<(NormBox, u32, bool)> = Vec::new();
             walk_page_content(
                 doc,
@@ -353,6 +363,7 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
                 GraphicsState::default(),
                 &mut z_counter,
                 &mut remaining_doc_bytes,
+                &mut walk_stats,
                 &mut text_entries,
                 &mut filled_rects,
                 &mut images,
@@ -1535,6 +1546,7 @@ fn walk_page_content(
     init_state: GraphicsState,
     z_counter: &mut usize,
     remaining_doc_bytes: &mut usize,
+    walk_stats: &mut ContentWalkStats,
     text_entries: &mut Vec<StreamTextEntry>,
     filled_rects: &mut Vec<FilledRect>,
     images: &mut Vec<ImageObjectHint>,
@@ -1570,6 +1582,7 @@ fn walk_page_content(
         init_state,
         z_counter,
         remaining_doc_bytes,
+        walk_stats,
         text_entries,
         filled_rects,
         images,
@@ -1593,6 +1606,7 @@ fn walk_content_bytes(
     init_state: GraphicsState,
     z_counter: &mut usize,
     remaining_doc_bytes: &mut usize,
+    walk_stats: &mut ContentWalkStats,
     text_entries: &mut Vec<StreamTextEntry>,
     filled_rects: &mut Vec<FilledRect>,
     images: &mut Vec<ImageObjectHint>,
@@ -1602,7 +1616,7 @@ fn walk_content_bytes(
     missing_tu_ops: &mut usize,
     vector_op_count: &mut u32,
 ) {
-    if depth > MAX_FORM_DEPTH {
+    if depth > MAX_FORM_DEPTH || walk_stats.ops_processed >= MAX_OPS_PER_PAGE {
         return;
     }
     let Ok(content) = Content::decode(raw_bytes) else {
@@ -1610,6 +1624,7 @@ fn walk_content_bytes(
     };
 
     let mut stack: Vec<GraphicsState> = Vec::new();
+    let mut overflow_depth = 0usize;
     let mut gs = init_state;
     let mut text_mat = [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0];
     let mut line_mat = [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0];
@@ -1620,10 +1635,31 @@ fn walk_content_bytes(
     let mut pending_clip = false;
 
     for op in content.operations {
+        if walk_stats.ops_processed >= MAX_OPS_PER_PAGE {
+            walk_stats.truncated_ops = true;
+            tracing::warn!(
+                max_ops = MAX_OPS_PER_PAGE,
+                "PDF content stream exceeded MAX_OPS_PER_PAGE; truncating inspection"
+            );
+            break;
+        }
+        walk_stats.ops_processed += 1;
+
         match op.operator.as_str() {
-            "q" => stack.push(gs.clone()),
+            "q" => {
+                if stack.len() < MAX_GSTATE_DEPTH {
+                    stack.push(gs.clone());
+                    if stack.len() > walk_stats.peak_gstate_depth {
+                        walk_stats.peak_gstate_depth = stack.len();
+                    }
+                } else {
+                    overflow_depth = overflow_depth.saturating_add(1);
+                }
+            }
             "Q" => {
-                if let Some(prev) = stack.pop() {
+                if overflow_depth > 0 {
+                    overflow_depth -= 1;
+                } else if let Some(prev) = stack.pop() {
                     gs = prev;
                 }
             }
@@ -1927,6 +1963,7 @@ fn walk_content_bytes(
                             next_gs,
                             z_counter,
                             remaining_doc_bytes,
+                            walk_stats,
                             text_entries,
                             filled_rects,
                             images,
@@ -2435,4 +2472,155 @@ fn estimate_image_coverage_pct(images: &[ImageObjectHint]) -> f32 {
         }
     }
     (total * 100.0).clamp(0.0, 100.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lopdf::{Stream, dictionary};
+    use tempfile::NamedTempFile;
+
+    #[test]
+    fn malicious_deep_q_stack_caps_at_max_gstate_depth_without_oom() {
+        let mut raw = Vec::with_capacity(100_050);
+        for _ in 0..50_000 {
+            raw.extend_from_slice(b"q\n");
+        }
+        // Build a valid minimal PDF containing the 50,000-deep `q` content stream.
+        let mut doc = Document::with_version("1.4");
+        let pages_id = doc.new_object_id();
+        let content_id = doc.add_object(Stream::new(dictionary! {}, raw.clone()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.0.into(), 0.0.into(), 612.0.into(), 792.0.into()],
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Count" => 1i64,
+                "Kids" => vec![page_id.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        // 1. Direct content walker check verifies stack depth is capped strictly at MAX_GSTATE_DEPTH (128).
+        let geom = PageGeom {
+            media_box: [0.0, 0.0, 612.0, 792.0],
+            visible_box: [0.0, 0.0, 612.0, 792.0],
+            rotation_deg: 0,
+            width_pt: 612.0,
+            height_pt: 792.0,
+            cropbox_clips_mediabox: false,
+        };
+        let font_map = HashMap::new();
+        let mut visited_forms = HashSet::new();
+        let mut z_counter = 0usize;
+        let mut remaining_doc_bytes = MAX_DOC_CONTENT_DECOMPRESS_BYTES;
+        let mut walk_stats = ContentWalkStats::default();
+        let mut text_entries = Vec::new();
+        let mut filled_rects = Vec::new();
+        let mut images = Vec::new();
+        let mut raw_vec_boxes = Vec::new();
+        let mut total_text_ops = 0usize;
+        let mut tr3_text_ops = 0usize;
+        let mut missing_tu_ops = 0usize;
+        let mut vector_op_count = 0u32;
+
+        walk_content_bytes(
+            &doc,
+            &raw,
+            None,
+            &geom,
+            &font_map,
+            &mut visited_forms,
+            0,
+            GraphicsState::default(),
+            &mut z_counter,
+            &mut remaining_doc_bytes,
+            &mut walk_stats,
+            &mut text_entries,
+            &mut filled_rects,
+            &mut images,
+            &mut raw_vec_boxes,
+            &mut total_text_ops,
+            &mut tr3_text_ops,
+            &mut missing_tu_ops,
+            &mut vector_op_count,
+        );
+        assert_eq!(walk_stats.ops_processed, 50_000);
+        assert_eq!(walk_stats.peak_gstate_depth, MAX_GSTATE_DEPTH);
+        assert!(!walk_stats.truncated_ops);
+
+        // 2. Full `inspect_pdf` parses the malicious PDF cleanly without OOM or panic.
+        let tmp = NamedTempFile::new().expect("tempfile");
+        let mut pdf_bytes = Vec::new();
+        doc.save_to(&mut pdf_bytes).expect("save pdf");
+        std::fs::write(tmp.path(), &pdf_bytes).expect("write pdf");
+        let (meta, pages) = inspect_pdf(tmp.path()).expect("inspect malicious q-bomb pdf");
+        assert_eq!(meta.page_count, 1);
+        assert_eq!(pages.len(), 1);
+    }
+
+    #[test]
+    fn content_stream_truncates_at_max_ops_per_page() {
+        let doc = Document::with_version("1.4");
+        let geom = PageGeom {
+            media_box: [0.0, 0.0, 612.0, 792.0],
+            visible_box: [0.0, 0.0, 612.0, 792.0],
+            rotation_deg: 0,
+            width_pt: 612.0,
+            height_pt: 792.0,
+            cropbox_clips_mediabox: false,
+        };
+        let font_map = HashMap::new();
+        let mut visited_forms = HashSet::new();
+        let mut z_counter = 0usize;
+        let mut remaining_doc_bytes = MAX_DOC_CONTENT_DECOMPRESS_BYTES;
+        let mut walk_stats = ContentWalkStats {
+            ops_processed: MAX_OPS_PER_PAGE - 5,
+            ..Default::default()
+        };
+        let mut text_entries = Vec::new();
+        let mut filled_rects = Vec::new();
+        let mut images = Vec::new();
+        let mut raw_vec_boxes = Vec::new();
+        let mut total_text_ops = 0usize;
+        let mut tr3_text_ops = 0usize;
+        let mut missing_tu_ops = 0usize;
+        let mut vector_op_count = 0u32;
+
+        // 20 `q` ops when only 5 ops remain before MAX_OPS_PER_PAGE.
+        let raw = b"q\n".repeat(20);
+        walk_content_bytes(
+            &doc,
+            &raw,
+            None,
+            &geom,
+            &font_map,
+            &mut visited_forms,
+            0,
+            GraphicsState::default(),
+            &mut z_counter,
+            &mut remaining_doc_bytes,
+            &mut walk_stats,
+            &mut text_entries,
+            &mut filled_rects,
+            &mut images,
+            &mut raw_vec_boxes,
+            &mut total_text_ops,
+            &mut tr3_text_ops,
+            &mut missing_tu_ops,
+            &mut vector_op_count,
+        );
+        assert_eq!(walk_stats.ops_processed, MAX_OPS_PER_PAGE);
+        assert!(walk_stats.truncated_ops);
+        assert_eq!(walk_stats.peak_gstate_depth, 5);
+    }
 }

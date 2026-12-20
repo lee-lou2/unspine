@@ -68,6 +68,10 @@ pub enum ReplayVlmStep {
         reasoning_tokens: Option<u64>,
         #[serde(default)]
         completion_tokens: u64,
+        #[serde(default)]
+        input_tokens: u64,
+        #[serde(default)]
+        estimated_usd: f64,
     },
     Transient {
         message: String,
@@ -174,10 +178,22 @@ impl ReplayVlmProvider {
                 reasoning_tokens,
                 cached_tokens,
             } => {
+                let cost = CostEntry {
+                    provider: "replay".into(),
+                    model: self.model.clone(),
+                    stage: "vlm_replay".into(),
+                    calls: 1,
+                    input_tokens,
+                    output_tokens,
+                    reasoning_tokens,
+                    cached_tokens,
+                    estimated_usd: 0.0,
+                };
                 if finish_reason == "length" || raw_content.trim().is_empty() {
                     return Err(AppError::TokenBudgetExhausted {
                         reasoning_tokens: Some(reasoning_tokens),
                         completion_tokens: output_tokens,
+                        billed_cost: Some(Box::new(cost)),
                     });
                 }
                 let transcription = parse_transcription_json(&raw_content)?;
@@ -185,17 +201,7 @@ impl ReplayVlmProvider {
                     raw_content,
                     transcription,
                     finish_reason,
-                    cost: CostEntry {
-                        provider: "replay".into(),
-                        model: self.model.clone(),
-                        stage: "vlm_replay".into(),
-                        calls: 1,
-                        input_tokens,
-                        output_tokens,
-                        reasoning_tokens,
-                        cached_tokens,
-                        estimated_usd: 0.0,
-                    },
+                    cost,
                     used_model: self.model.clone(),
                     used_reasoning_effort: Some("low".into()),
                     downgraded_params: Vec::new(),
@@ -204,10 +210,31 @@ impl ReplayVlmProvider {
             ReplayVlmStep::TokenBudgetExhausted {
                 reasoning_tokens,
                 completion_tokens,
-            } => Err(AppError::TokenBudgetExhausted {
-                reasoning_tokens,
-                completion_tokens,
-            }),
+                input_tokens,
+                estimated_usd,
+            } => {
+                let billed_cost = if input_tokens > 0 || completion_tokens > 0 || estimated_usd > 0.0
+                {
+                    Some(Box::new(CostEntry {
+                        provider: "replay".into(),
+                        model: self.model.clone(),
+                        stage: "vlm_replay".into(),
+                        calls: 1,
+                        input_tokens,
+                        output_tokens: completion_tokens,
+                        reasoning_tokens: reasoning_tokens.unwrap_or(0),
+                        cached_tokens: 0,
+                        estimated_usd,
+                    }))
+                } else {
+                    None
+                };
+                Err(AppError::TokenBudgetExhausted {
+                    reasoning_tokens,
+                    completion_tokens,
+                    billed_cost,
+                })
+            }
             ReplayVlmStep::Transient { message } => Err(AppError::Transient(message)),
             ReplayVlmStep::NonRetryable { status, message } => {
                 Err(AppError::NonRetryable { status, message })

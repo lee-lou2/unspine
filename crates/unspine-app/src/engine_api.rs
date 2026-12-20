@@ -96,6 +96,15 @@ pub trait EngineHandle: Send + Sync {
         self.submit_files(files, dry_run).await
     }
 
+    async fn check_upload_admission(
+        &self,
+        _client_ip: &str,
+        _requested_jobs: usize,
+        _dry_run: bool,
+    ) -> Result<(), AppError> {
+        Ok(())
+    }
+
     async fn cleanup_expired_jobs(&self, _ttl_secs: u64) -> usize {
         0
     }
