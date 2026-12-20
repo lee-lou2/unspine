@@ -46,3 +46,6 @@ tracing-subscriber.workspace = true
 ulid.workspace = true
 uuid.workspace = true
 zip.workspace = true
+
+[dev-dependencies]
+lopdf.workspace = true

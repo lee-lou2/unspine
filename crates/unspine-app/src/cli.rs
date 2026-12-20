@@ -65,6 +65,9 @@ pub enum Commands {
         /// Convert vertical-rl CJK text to horizontal LTR layout.
         #[arg(long)]
         horizontalize: bool,
+        /// Opt-in surgical alignment fusing trusted born-digital PDF text spans onto VLM output.
+        #[arg(long, default_value_t = false)]
+        digital_fusion: bool,
         /// Write the JSON verification report to this path.
         #[arg(long)]
         report: Option<PathBuf>,
@@ -219,6 +222,7 @@ pub async fn run() -> anyhow::Result<()> {
             base_url,
             profile,
             horizontalize,
+            digital_fusion,
             report,
             replay,
         } => {
@@ -239,6 +243,9 @@ pub async fn run() -> anyhow::Result<()> {
             }
             if horizontalize {
                 config.epub.horizontalize_vertical = true;
+            }
+            if digital_fusion {
+                config.pipeline.digital_fusion = true;
             }
             config.validate()?;
 
@@ -283,6 +290,17 @@ pub async fn run() -> anyhow::Result<()> {
                 telemetry.total_cost_usd,
                 telemetry.elapsed_ms,
             );
+            if config.pipeline.digital_fusion
+                || telemetry.fusion_pages_applied > 0
+                || telemetry.fusion_pages_rejected_untrusted > 0
+            {
+                println!(
+                    "DigitalFusion: applied={} | rejected_untrusted={} | char_edits={}",
+                    telemetry.fusion_pages_applied,
+                    telemetry.fusion_pages_rejected_untrusted,
+                    telemetry.fusion_char_edits,
+                );
+            }
             for caveat in &verify_report.caveats {
                 println!("  note: {caveat}");
             }
@@ -307,7 +325,10 @@ pub async fn run() -> anyhow::Result<()> {
             let _temp_pdf;
             let inspect_path = if input.is_file()
                 && std::fs::read(&input)
-                    .map(|b| b.get(..b.len().min(1024)).is_some_and(|h| h.windows(5).any(|w| w == b"%PDF-")))
+                    .map(|b| {
+                        b.get(..b.len().min(1024))
+                            .is_some_and(|h| h.windows(5).any(|w| w == b"%PDF-"))
+                    })
                     .unwrap_or(false)
             {
                 input.clone()

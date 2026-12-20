@@ -309,6 +309,25 @@ pub struct PageTextHealth {
     pub old_hangul_detected: bool,
     pub tainted_span_ratio: f32,
     pub ks_x_1001_ratio: Option<f32>,
+    /// True when any `/Subtype /Type3` font is present on the page (untrusted for digital fusion).
+    #[serde(default)]
+    pub has_type3_font: bool,
+    /// Fraction of page characters drawn using `/Subtype /Type3` fonts.
+    #[serde(default)]
+    pub type3_char_ratio: f32,
+    /// True when any individual font (or isolated script family) fails CMap integrity checks.
+    #[serde(default)]
+    pub has_tainted_font: bool,
+    /// True when text is hidden/occluded (image XObject over text, degenerate clip, white-on-white,
+    /// zero alpha, or opaque redaction rect).
+    #[serde(default)]
+    pub has_occluded_text: bool,
+    /// True when a `+1`/`-1` or Caesar-shifted CMap is detected in Latin, Hangul, or Han text.
+    #[serde(default)]
+    pub has_shifted_cmap: bool,
+    /// True when `pdftotext -bbox-layout` fell back to plain text without real span bboxes.
+    #[serde(default)]
+    pub used_plain_fallback: bool,
     pub notes: Vec<String>,
 }
 

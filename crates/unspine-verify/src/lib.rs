@@ -1,11 +1,16 @@
-//! Multi-tier verification engine (Tier 0 deterministic, Tier 1 Decisions, Tier 2 repair/HITL, Tier 3 book audit).
+//! Multi-tier verification engine (Tier 0 deterministic, Tier 1 Decisions, Tier 2 repair/HITL, Tier 3 book audit, E4 digital fusion).
 
 pub mod book_audit;
+pub mod fusion;
 pub mod hitl;
 pub mod tier0;
 pub mod tier1;
 
 pub use book_audit::run_tier3_book_audit;
+pub use fusion::{
+    DiffOp, FusionBlockEdit, FusionMode, PageFusionOutcome, TextLayerTrustGate,
+    evaluate_text_layer_trust, fuse_vlm_draft_with_digital_spans, myers_diff,
+};
 pub use hitl::{
     apply_automated_patch, apply_review_action_to_draft, build_review_items,
     build_review_items_for_spread, ensure_not_human_locked, validate_resolution,
@@ -1100,8 +1105,8 @@ mod tests {
             },
             DroppedElement {
                 kind: "running_header".into(),
-                text_preview: "리뷰와 전망 eISSN 2586-0868 https://doi.org/10.56786/PHWR.2025.18.38"
-                    .into(),
+                text_preview:
+                    "리뷰와 전망 eISSN 2586-0868 https://doi.org/10.56786/PHWR.2025.18.38".into(),
                 reason: "running header".into(),
                 bbox: None,
             },
@@ -1175,12 +1180,14 @@ mod tests {
             assert_eq!(rev.kind, ReviewKind::Tier0Mismatch);
             assert_eq!(rev.recommended_action, ReviewActionKind::EditText);
             assert!(
-                !rev.allowed_actions.contains(&ReviewActionKind::CropOverride),
+                !rev.allowed_actions
+                    .contains(&ReviewActionKind::CropOverride),
                 "dropped H/F review must not offer CropOverride: {:?}",
                 rev.allowed_actions
             );
             assert!(
-                !rev.reason_short.contains("Figure/table slot invariant failed"),
+                !rev.reason_short
+                    .contains("Figure/table slot invariant failed"),
                 "dropped H/F review must not be mislabeled as figure/table slot violation: {}",
                 rev.reason_short
             );
@@ -1272,13 +1279,8 @@ mod tests {
         .expect("tier1 verify");
 
         // All 4 failing Tier-1 checks MUST consolidate into exactly 1 highest-severity card.
-        let reviews = build_review_items(
-            "job_t1",
-            &draft,
-            &t1_checks,
-            &[],
-            HitlMode::AskOnUncertain,
-        );
+        let reviews =
+            build_review_items("job_t1", &draft, &t1_checks, &[], HitlMode::AskOnUncertain);
         assert_eq!(
             reviews.len(),
             1,
@@ -1475,8 +1477,16 @@ mod tests {
 
         assert_eq!(left_reviews.len(), 1);
         assert_eq!(right_reviews.len(), 1);
-        assert!(left_reviews[0].review_id.contains("_L_"), "{:?}", left_reviews[0].review_id);
-        assert!(right_reviews[0].review_id.contains("_R_"), "{:?}", right_reviews[0].review_id);
+        assert!(
+            left_reviews[0].review_id.contains("_L_"),
+            "{:?}",
+            left_reviews[0].review_id
+        );
+        assert!(
+            right_reviews[0].review_id.contains("_R_"),
+            "{:?}",
+            right_reviews[0].review_id
+        );
         assert_ne!(left_reviews[0].review_id, right_reviews[0].review_id);
 
         let mut map = BTreeMap::new();

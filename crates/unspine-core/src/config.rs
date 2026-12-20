@@ -316,6 +316,13 @@ fn default_pdfinfo_timeout_secs() -> u64 {
     15
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PipelineOptions {
+    /// Opt-in E4 digital PDF text-layer surgical alignment fusion onto VLM structural output.
+    #[serde(default)]
+    pub digital_fusion: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub preset: Preset,
@@ -333,6 +340,8 @@ pub struct AppConfig {
     pub supervisor: Option<VisionConfig>,
     pub epub: EpubConfig,
     pub server: ServerConfig,
+    #[serde(default)]
+    pub pipeline: PipelineOptions,
 }
 
 impl Default for AppConfig {
@@ -350,6 +359,7 @@ impl Default for AppConfig {
             supervisor: None,
             epub: EpubConfig::default(),
             server: ServerConfig::default(),
+            pipeline: PipelineOptions::default(),
         }
     }
 }
@@ -580,6 +590,9 @@ impl AppConfig {
         }
         if let Ok(v) = std::env::var("UNSPINE_PUBLIC_MODE") {
             self.server.public_mode = parse_bool_env(&v);
+        }
+        if let Ok(v) = std::env::var("UNSPINE_DIGITAL_FUSION") {
+            self.pipeline.digital_fusion = parse_bool_env(&v);
         }
         // Enforce server-configured per-job cost cap regardless of lower-precedence settings.
         if self.server.max_cost_usd_cap > 0.0

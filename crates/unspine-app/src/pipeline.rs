@@ -56,6 +56,7 @@ use unspine_pdf::render::{
     encode_jpeg_under_limit, encode_png, is_image_visually_blank, quantize_dimensions,
 };
 use unspine_verify::book_audit::run_tier3_book_audit;
+use unspine_verify::fusion::fuse_vlm_draft_with_digital_spans;
 #[cfg(test)]
 use unspine_verify::hitl::build_review_items;
 use unspine_verify::hitl::{
@@ -99,6 +100,12 @@ pub struct ConvertTelemetry {
     pub vlm_pages: u32,
     pub fixed_raster_pages: u32,
     pub skipped_pages: u32,
+    #[serde(default)]
+    pub fusion_pages_applied: u32,
+    #[serde(default)]
+    pub fusion_pages_rejected_untrusted: u32,
+    #[serde(default)]
+    pub fusion_char_edits: u32,
     pub tokens_in: u64,
     pub tokens_out: u64,
     pub reasoning_tokens: u64,
@@ -129,7 +136,13 @@ pub async fn convert_pdf_to_epub_with_telemetry(
     config: &AppConfig,
     replay_mode: bool,
 ) -> Result<(VerifyReport, ConvertTelemetry), AppError> {
-    convert_inputs_to_epub_with_telemetry(&[input_path.to_path_buf()], output_epub, config, replay_mode).await
+    convert_inputs_to_epub_with_telemetry(
+        &[input_path.to_path_buf()],
+        output_epub,
+        config,
+        replay_mode,
+    )
+    .await
 }
 
 /// Load a PDF or pack one or more raster images (or directories of images) into PDF bytes.
@@ -149,11 +162,10 @@ pub async fn load_inputs_as_pdf_bytes(inputs: &[PathBuf]) -> Result<(String, Vec
         }
         if is_supported_image_magic(&raw) {
             let name_for_pack = filename.clone();
-            let pdf_bytes = tokio::task::spawn_blocking(move || {
-                pack_images_to_pdf(&[(name_for_pack, raw)])
-            })
-            .await
-            .map_err(|e| AppError::Other(format!("image pack task failed: {e}")))??;
+            let pdf_bytes =
+                tokio::task::spawn_blocking(move || pack_images_to_pdf(&[(name_for_pack, raw)]))
+                    .await
+                    .map_err(|e| AppError::Other(format!("image pack task failed: {e}")))??;
             return Ok((filename, pdf_bytes));
         }
         return Err(AppError::InvalidPdf(format!(
@@ -343,6 +355,9 @@ struct JobState {
     esc_native_fallbacks: AtomicU32,
     esc_raster_fallbacks: AtomicU32,
     suppressed_auto_reviews: AtomicU32,
+    fusion_pages_applied: AtomicU32,
+    fusion_pages_rejected_untrusted: AtomicU32,
+    fusion_char_edits: AtomicU32,
     tx: broadcast::Sender<JobEvent>,
     guard: Arc<AdmissionGuard>,
     inner: Mutex<JobMutable>,
@@ -487,6 +502,9 @@ impl PipelineEngine {
             esc_native_fallbacks: AtomicU32::new(0),
             esc_raster_fallbacks: AtomicU32::new(0),
             suppressed_auto_reviews: AtomicU32::new(0),
+            fusion_pages_applied: AtomicU32::new(0),
+            fusion_pages_rejected_untrusted: AtomicU32::new(0),
+            fusion_char_edits: AtomicU32::new(0),
             tx,
             guard: Arc::clone(&self.guard),
             inner: Mutex::new(JobMutable {
@@ -559,7 +577,7 @@ impl PipelineEngine {
             total_ms: job.started_at.elapsed().as_millis() as u64,
         };
         let suppressed_auto_reviews = job.suppressed_auto_reviews.load(Ordering::Relaxed);
-        let event = build_job_telemetry(
+        let mut event = build_job_telemetry(
             &job.job_id,
             status,
             total_pages,
@@ -571,6 +589,10 @@ impl PipelineEngine {
             &reviews,
             suppressed_auto_reviews,
         );
+        event.fusion_pages_applied = job.fusion_pages_applied.load(Ordering::Relaxed);
+        event.fusion_pages_rejected_untrusted =
+            job.fusion_pages_rejected_untrusted.load(Ordering::Relaxed);
+        event.fusion_char_edits = job.fusion_char_edits.load(Ordering::Relaxed);
         let _ = emit_job_telemetry(&event);
     }
 
@@ -706,8 +728,10 @@ impl PipelineEngine {
         let (metadata, signals_list) = tokio::task::spawn_blocking(move || inspect_pdf(&pdf_path))
             .await
             .map_err(|e| AppError::Other(format!("PDF inspect task panicked: {e}")))??;
-        job.stage_inspect_ms
-            .store(inspect_start.elapsed().as_millis() as u64, Ordering::Relaxed);
+        job.stage_inspect_ms.store(
+            inspect_start.elapsed().as_millis() as u64,
+            Ordering::Relaxed,
+        );
 
         let total_pages = signals_list.len() as u32;
         if total_pages == 0 {
@@ -986,9 +1010,7 @@ impl PipelineEngine {
             };
             let is_vlm_route = matches!(
                 ordered_drafts[i].route,
-                PageRoute::VlmAnchored
-                    | PageRoute::VlmImageOnly
-                    | PageRoute::NativePlusVlmRegion
+                PageRoute::VlmAnchored | PageRoute::VlmImageOnly | PageRoute::NativePlusVlmRegion
             );
             let vlm_continues =
                 ordered_drafts[i].continues_prev_page || ordered_drafts[i - 1].continues_next_page;
@@ -1001,22 +1023,13 @@ impl PipelineEngine {
                 && !job.decisions_auth_failed.load(Ordering::SeqCst)
             {
                 match planner
-                    .probe_cross_page_seam_with_cost(
-                        decisions_provider.as_ref(),
-                        &tail_b,
-                        &head_b,
-                    )
+                    .probe_cross_page_seam_with_cost(decisions_provider.as_ref(), &tail_b, &head_b)
                     .await
                 {
                     Ok((seam, seam_cost)) => {
                         if seam_cost.calls > 0 || seam_cost.estimated_usd > 0.0 {
-                            record_cost(
-                                &job,
-                                &tier_cost_acc,
-                                CostBucket::Planning,
-                                seam_cost,
-                            )
-                            .await;
+                            record_cost(&job, &tier_cost_acc, CostBucket::Planning, seam_cost)
+                                .await;
                         }
                         Some(seam.continues_prev)
                     }
@@ -1137,7 +1150,7 @@ impl PipelineEngine {
         job.stage_pack_ms
             .store(pack_start.elapsed().as_millis() as u64, Ordering::Relaxed);
 
-        let report = run_tier3_book_audit(
+        let mut report = run_tier3_book_audit(
             &job.job_id,
             &ir,
             &summaries,
@@ -1146,11 +1159,21 @@ impl PipelineEngine {
             epubcheck_status,
             tier_costs,
         );
-        let telemetry = build_convert_telemetry(
+        let fusion_pages_applied = job.fusion_pages_applied.load(Ordering::Relaxed);
+        let fusion_pages_rejected_untrusted =
+            job.fusion_pages_rejected_untrusted.load(Ordering::Relaxed);
+        let fusion_char_edits = job.fusion_char_edits.load(Ordering::Relaxed);
+        report.fusion_pages_applied = fusion_pages_applied;
+        report.fusion_pages_rejected_untrusted = fusion_pages_rejected_untrusted;
+        report.fusion_char_edits = fusion_char_edits;
+        let mut telemetry = build_convert_telemetry(
             &ordered_drafts,
             &ledger_snap,
             job_start.elapsed().as_millis() as u64,
         );
+        telemetry.fusion_pages_applied = fusion_pages_applied;
+        telemetry.fusion_pages_rejected_untrusted = fusion_pages_rejected_untrusted;
+        telemetry.fusion_char_edits = fusion_char_edits;
         if let Ok(mut report_val) = serde_json::to_value(&report)
             && let Some(obj) = report_val.as_object_mut()
             && let Ok(tel_val) = serde_json::to_value(&telemetry)
@@ -1780,9 +1803,9 @@ impl EngineHandle for PipelineEngine {
                 message: "pause_disabled_in_public_mode: Pausing conversions is disabled in public deployment mode.".into(),
             });
         }
-        let _ = job
-            .paused_since_ms
-            .compare_exchange(0, now_ms(), Ordering::SeqCst, Ordering::SeqCst);
+        let _ =
+            job.paused_since_ms
+                .compare_exchange(0, now_ms(), Ordering::SeqCst, Ordering::SeqCst);
         job.paused.store(true, Ordering::SeqCst);
         let mut inner = job.inner.lock().await;
         if inner.snapshot.status == JobStatus::Running {
@@ -3088,8 +3111,8 @@ async fn process_physical_page(
             RegionKind::Figure | RegionKind::Chart | RegionKind::Diagram | RegionKind::Table
         )
     });
-    let needs_lazy_hd = (!ctx.is_replay && !use_local_fast_path && has_visual_crops)
-        || spread_split.is_some();
+    let needs_lazy_hd =
+        (!ctx.is_replay && !use_local_fast_path && has_visual_crops) || spread_split.is_some();
 
     let (crop_source_path, page_w_for_unit, page_h_for_unit) = if needs_lazy_hd {
         let hd_path = ctx
@@ -3150,30 +3173,34 @@ async fn process_physical_page(
                 .await
                 .map_err(|e| AppError::Other(format!("render semaphore closed: {e}")))?;
             let render_start = Instant::now();
-            let res = tokio::task::spawn_blocking(move || -> Result<Vec<SpreadHalfArtifact>, AppError> {
-                let hd_img = image::open(&src_path)
-                    .map_err(|e| AppError::InvalidPdf(format!("decode spread image failed: {e}")))?;
-                let halves = split_spread_halves(&hd_img, split_x, rtl);
-                drop(hd_img);
-                let mut out = Vec::with_capacity(2);
-                for (spread_idx, (half_img, side)) in halves.into_iter().enumerate() {
-                    let spread_idx = spread_idx as u8;
-                    let hw = half_img.width();
-                    let hh = half_img.height();
-                    let half_path = pages_dir.join(format!("p{page_num:04}_half{spread_idx}_hd.png"));
-                    let half_bytes = encode_png(&half_img)?;
-                    drop(half_img);
-                    atomic_write_bytes(&half_path, &half_bytes)?;
-                    out.push(SpreadHalfArtifact {
-                        spread_idx,
-                        side,
-                        path: half_path,
-                        width_px: hw,
-                        height_px: hh,
-                    });
-                }
-                Ok(out)
-            })
+            let res = tokio::task::spawn_blocking(
+                move || -> Result<Vec<SpreadHalfArtifact>, AppError> {
+                    let hd_img = image::open(&src_path).map_err(|e| {
+                        AppError::InvalidPdf(format!("decode spread image failed: {e}"))
+                    })?;
+                    let halves = split_spread_halves(&hd_img, split_x, rtl);
+                    drop(hd_img);
+                    let mut out = Vec::with_capacity(2);
+                    for (spread_idx, (half_img, side)) in halves.into_iter().enumerate() {
+                        let spread_idx = spread_idx as u8;
+                        let hw = half_img.width();
+                        let hh = half_img.height();
+                        let half_path =
+                            pages_dir.join(format!("p{page_num:04}_half{spread_idx}_hd.png"));
+                        let half_bytes = encode_png(&half_img)?;
+                        drop(half_img);
+                        atomic_write_bytes(&half_path, &half_bytes)?;
+                        out.push(SpreadHalfArtifact {
+                            spread_idx,
+                            side,
+                            path: half_path,
+                            width_px: hw,
+                            height_px: hh,
+                        });
+                    }
+                    Ok(out)
+                },
+            )
             .await
             .map_err(|e| AppError::Other(format!("spread split task failed: {e}")))??;
             ctx.job
@@ -3295,8 +3322,9 @@ async fn process_physical_page(
                     .map_err(|e| AppError::Other(format!("render semaphore closed: {e}")))?;
                 let render_start = Instant::now();
                 let res = tokio::task::spawn_blocking(move || -> Result<Vec<_>, AppError> {
-                    let src_img = image::open(&src_path)
-                        .map_err(|e| AppError::InvalidPdf(format!("decode crop source failed: {e}")))?;
+                    let src_img = image::open(&src_path).map_err(|e| {
+                        AppError::InvalidPdf(format!("decode crop source failed: {e}"))
+                    })?;
                     let mut out = Vec::with_capacity(crop_specs.len());
                     for (idx, rid, bbox, kind) in crop_specs {
                         match crop_region(&src_img, bbox, &hard_walls, kind, photo_codec) {
@@ -3633,21 +3661,28 @@ async fn process_physical_page(
                             });
                         // Load compact (<= 1600px) DynamicImage strictly for the VLM call and drop immediately after!
                         let img_path_for_vlm = lp_image_path.clone();
-                        let vlm_img = tokio::task::spawn_blocking(move || -> Result<image::DynamicImage, AppError> {
-                            let img = image::open(&img_path_for_vlm)
-                                .map_err(|e| AppError::InvalidPdf(format!("decode VLM image failed: {e}")))?;
-                            let long_edge = img.width().max(img.height());
-                            if long_edge > 1600 {
-                                let scale = 1600.0 / (long_edge as f32);
-                                let nw = ((img.width() as f32) * scale).round().max(32.0) as u32;
-                                let nh = ((img.height() as f32) * scale).round().max(32.0) as u32;
-                                Ok(img.resize_exact(nw, nh, FilterType::Triangle))
-                            } else {
-                                Ok(img)
-                            }
-                        })
+                        let vlm_img = tokio::task::spawn_blocking(
+                            move || -> Result<image::DynamicImage, AppError> {
+                                let img = image::open(&img_path_for_vlm).map_err(|e| {
+                                    AppError::InvalidPdf(format!("decode VLM image failed: {e}"))
+                                })?;
+                                let long_edge = img.width().max(img.height());
+                                if long_edge > 1600 {
+                                    let scale = 1600.0 / (long_edge as f32);
+                                    let nw =
+                                        ((img.width() as f32) * scale).round().max(32.0) as u32;
+                                    let nh =
+                                        ((img.height() as f32) * scale).round().max(32.0) as u32;
+                                    Ok(img.resize_exact(nw, nh, FilterType::Triangle))
+                                } else {
+                                    Ok(img)
+                                }
+                            },
+                        )
                         .await
-                        .map_err(|e| AppError::Other(format!("VLM image load task failed: {e}")))??;
+                        .map_err(|e| {
+                            AppError::Other(format!("VLM image load task failed: {e}"))
+                        })??;
 
                         let vlm_start = Instant::now();
                         let rec = transcribe_with_recovery(
@@ -3695,10 +3730,14 @@ async fn process_physical_page(
                                         ctx.job.esc_supervisor.fetch_add(1, Ordering::Relaxed);
                                     }
                                     RecoveryRung::Rung3NativeFallback => {
-                                        ctx.job.esc_native_fallbacks.fetch_add(1, Ordering::Relaxed);
+                                        ctx.job
+                                            .esc_native_fallbacks
+                                            .fetch_add(1, Ordering::Relaxed);
                                     }
                                     RecoveryRung::Rung4RasterFallback => {
-                                        ctx.job.esc_raster_fallbacks.fetch_add(1, Ordering::Relaxed);
+                                        ctx.job
+                                            .esc_raster_fallbacks
+                                            .fetch_add(1, Ordering::Relaxed);
                                     }
                                 }
                                 if matches!(
@@ -3863,6 +3902,29 @@ async fn process_physical_page(
 
         dedup_page_figures(&mut draft);
 
+        // Opt-in E4 digital PDF text-layer surgical alignment (runs ONLY when `--digital-fusion`
+        // is enabled, page went through VLM transcription, is digital, and passes all 4 Trust-Gate checks).
+        if ctx.cfg.pipeline.digital_fusion
+            && !is_spread_half
+            && draft.degraded.is_none()
+            && matches!(
+                draft.route,
+                PageRoute::VlmAnchored | PageRoute::VlmImageOnly | PageRoute::NativePlusVlmRegion
+            )
+        {
+            let fusion_out = fuse_vlm_draft_with_digital_spans(&mut draft, &lp_sig);
+            if fusion_out.applied {
+                ctx.job.fusion_pages_applied.fetch_add(1, Ordering::Relaxed);
+                ctx.job
+                    .fusion_char_edits
+                    .fetch_add(fusion_out.char_edits, Ordering::Relaxed);
+            } else if fusion_out.rejected_untrusted {
+                ctx.job
+                    .fusion_pages_rejected_untrusted
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
         if let Some(reason) = draft.degraded.clone() {
             ctx.job.inner.lock().await.degraded.push(DegradedPage {
                 page_num: lp,
@@ -3966,8 +4028,9 @@ async fn process_physical_page(
                 let w_pt = lp_sig.transform.width_pt;
                 let h_pt = lp_sig.transform.height_pt;
                 tokio::task::spawn_blocking(move || -> Result<Vec<u8>, AppError> {
-                    let img = image::open(&path_c)
-                        .map_err(|e| AppError::InvalidPdf(format!("decode Tier-1 image failed: {e}")))?;
+                    let img = image::open(&path_c).map_err(|e| {
+                        AppError::InvalidPdf(format!("decode Tier-1 image failed: {e}"))
+                    })?;
                     derive_planning_jpeg_from_image(&img, w_pt, h_pt)
                 })
                 .await
@@ -4416,15 +4479,14 @@ async fn wait_while_paused_or_cancelled_with_limit(
             return Ok(());
         }
         let now = now_ms();
-        let started_ms = match job.paused_since_ms.compare_exchange(
-            0,
-            now,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        ) {
-            Ok(_) => now,
-            Err(existing) => existing,
-        };
+        let started_ms =
+            match job
+                .paused_since_ms
+                .compare_exchange(0, now, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => now,
+                Err(existing) => existing,
+            };
         if now.saturating_sub(started_ms) >= max_pause_ms {
             job.cancelled.store(true, Ordering::SeqCst);
             job.paused.store(false, Ordering::SeqCst);
@@ -5174,10 +5236,7 @@ fn order_lines_two_column(spans: &[&unspine_core::RawTextSpan], lang: LangTag) -
     out
 }
 
-fn collect_margin_keys_for_page(
-    sig: &PageSignals,
-    seen_pages: &mut HashMap<String, HashSet<u32>>,
-) {
+fn collect_margin_keys_for_page(sig: &PageSignals, seen_pages: &mut HashMap<String, HashSet<u32>>) {
     let margin_spans: Vec<&unspine_core::RawTextSpan> = sig
         .spans
         .iter()
@@ -5400,7 +5459,8 @@ fn has_journal_citation_marker(trimmed: &str) -> bool {
         }
     }
     lower.split_whitespace().any(|tok| {
-        let clean = tok.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']'));
+        let clean =
+            tok.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']'));
         matches!(
             clean,
             "vol" | "vol." | "no" | "no." | "issue" | "pp" | "pp." | "p."
@@ -5462,8 +5522,11 @@ fn normalize_hf_key_with_context(text: &str, in_margin_band: bool) -> String {
     let word_tokens = tokens
         .iter()
         .filter(|tok| {
-            tok.chars()
-                .any(|c| c.is_alphabetic() || ('\u{3040}'..='\u{9FFF}').contains(&c) || ('\u{AC00}'..='\u{D7AF}').contains(&c))
+            tok.chars().any(|c| {
+                c.is_alphabetic()
+                    || ('\u{3040}'..='\u{9FFF}').contains(&c)
+                    || ('\u{AC00}'..='\u{D7AF}').contains(&c)
+            })
         })
         .count();
     if numeric_tokens >= 3 {
@@ -6481,10 +6544,7 @@ struct LogicalPageUnit {
     is_spread_half: bool,
 }
 
-async fn load_assets_from_disk(
-    job_dir: &Path,
-    assets: &[AssetEntry],
-) -> HashMap<String, Vec<u8>> {
+async fn load_assets_from_disk(job_dir: &Path, assets: &[AssetEntry]) -> HashMap<String, Vec<u8>> {
     let mut out = HashMap::with_capacity(assets.len());
     for asset in assets {
         if let Ok(bytes) = tokio::fs::read(job_dir.join(&asset.storage_path)).await {
@@ -6859,8 +6919,8 @@ fn build_cross_page_boundaries(
     let (head_fill, head_indent) = next_geom
         .map(|g| (g.head_fill_ratio, g.head_has_indent && !head_is_hl))
         .unwrap_or_else(|| {
-            let text_indent = !head_is_hl
-                && (next_text.starts_with('\u{3000}') || next_text.starts_with("  "));
+            let text_indent =
+                !head_is_hl && (next_text.starts_with('\u{3000}') || next_text.starts_with("  "));
             (0.0, text_indent)
         });
 
@@ -7496,7 +7556,9 @@ fn strip_heading_dot_leaders(raw: &str) -> (String, bool) {
         None => s,
     };
     (
-        base.trim_end_matches(['…', '⋯', '·', '・']).trim().to_string(),
+        base.trim_end_matches(['…', '⋯', '·', '・'])
+            .trim()
+            .to_string(),
         had_folio,
     )
 }
@@ -7554,7 +7616,10 @@ fn is_junk_heading(cleaned: &str, source_stem: &str) -> bool {
         return true;
     }
     // Reject mid-sentence English fragments starting with a lowercase word (e.g. "lenge is deciding...").
-    if cleaned.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+    if cleaned
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase())
         && cleaned.split_whitespace().count() >= 3
     {
         return true;
@@ -7581,9 +7646,9 @@ fn is_clean_toc_h3(cleaned: &str) -> bool {
     if cleaned.contains(" | ") || cleaned.contains('\t') {
         return false;
     }
-    let has_cjk = cleaned.chars().any(|c| {
-        ('\u{3040}'..='\u{9FFF}').contains(&c) || ('\u{AC00}'..='\u{D7AF}').contains(&c)
-    });
+    let has_cjk = cleaned
+        .chars()
+        .any(|c| ('\u{3040}'..='\u{9FFF}').contains(&c) || ('\u{AC00}'..='\u{D7AF}').contains(&c));
     char_len >= 4 || has_cjk
 }
 
@@ -10012,11 +10077,8 @@ mod tests {
         }
 
         let encode_page_img = |fmt: ImageFormat| -> Vec<u8> {
-            let img = DynamicImage::ImageRgb8(RgbImage::from_pixel(
-                827,
-                1169,
-                Rgb([252, 252, 250]),
-            ));
+            let img =
+                DynamicImage::ImageRgb8(RgbImage::from_pixel(827, 1169, Rgb([252, 252, 250])));
             let mut cur = Cursor::new(Vec::new());
             img.write_to(&mut cur, fmt).expect("encode image");
             cur.into_inner()
@@ -10095,8 +10157,13 @@ mod tests {
                 checks.iter().all(|c| c.passed),
                 "{name} Tier 0 checks must all pass: {checks:?}"
             );
-            let reviews =
-                build_review_items("job_test", &draft, &checks, &plan.regions, HitlMode::AskOnUncertain);
+            let reviews = build_review_items(
+                "job_test",
+                &draft,
+                &checks,
+                &plan.regions,
+                HitlMode::AskOnUncertain,
+            );
             assert!(
                 reviews.is_empty(),
                 "{name} must produce 0 HITL reviews, got {reviews:?}"
@@ -10121,8 +10188,8 @@ mod tests {
             ],
         };
         let png_bytes = encode_page_img(ImageFormat::Png);
-        let pdf_bytes = pack_images_to_pdf(&[("scan_with_fig.png".into(), png_bytes.clone())])
-            .expect("pack");
+        let pdf_bytes =
+            pack_images_to_pdf(&[("scan_with_fig.png".into(), png_bytes.clone())]).expect("pack");
         let tmp = tempfile::NamedTempFile::new().expect("tempfile");
         std::fs::write(tmp.path(), &pdf_bytes).expect("write pdf");
         let (_, signals) = inspect_pdf(tmp.path()).expect("inspect");
@@ -10692,7 +10759,12 @@ mod tests {
         let sig1 = make_sig(
             1,
             vec![
-                mk_span("Full first body line spanning the page width", 0.15, 0.10, 0.90),
+                mk_span(
+                    "Full first body line spanning the page width",
+                    0.15,
+                    0.10,
+                    0.90,
+                ),
                 mk_span("Short ending tail", 0.80, 0.10, 0.46),
             ],
             false,
@@ -10762,11 +10834,18 @@ mod tests {
             anchor_discrepancies: Vec::new(),
             degraded: None,
         };
-        let d_prev = mk_vlm_draft(1, "Mid-sentence Korean text without period ending here", false);
+        let d_prev = mk_vlm_draft(
+            1,
+            "Mid-sentence Korean text without period ending here",
+            false,
+        );
         let d_next = mk_vlm_draft(2, "Continued on the next page cleanly.", true);
         let (tb, hb, has_geom) =
             build_cross_page_boundaries(&d_prev, &d_next, None, None).expect("boundaries");
-        assert_eq!(tb.fill_ratio, 0.0, "unknown geometry must not fabricate 0.90");
+        assert_eq!(
+            tb.fill_ratio, 0.0,
+            "unknown geometry must not fabricate 0.90"
+        );
         assert!(!has_geom);
         let sc = score_cross_page(&tb, &hb);
         assert!(
@@ -10797,7 +10876,8 @@ mod tests {
         let phwr_ko = normalize_hf_key("주간 건강과 질병 제19권 제45호 (2026) 1502");
         assert_eq!(phwr_ko, "주간 건강과 질병 제#권 제#호 (#) #");
 
-        let jstage = normalize_hf_key("Journal of Natural Language Processing Vol. 31 No. 2 (2024)");
+        let jstage =
+            normalize_hf_key("Journal of Natural Language Processing Vol. 31 No. 2 (2024)");
         assert_eq!(
             jstage,
             "Journal of Natural Language Processing Vol. # No. # (#)"
@@ -11106,12 +11186,18 @@ mod tests {
                 assert_eq!(cur.status, JobStatus::WaitingReview);
                 break;
             }
-            assert!(tokio::time::Instant::now() < deadline, "timeout waiting review");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timeout waiting review"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(40)).await;
         }
 
         // Verify EPUB is served cleanly from disk while in WaitingReview AND zero eager raster PNGs were created.
-        let (_, epub_bytes) = engine.get_epub_bytes(&snap.job_id).await.expect("epub from disk");
+        let (_, epub_bytes) = engine
+            .get_epub_bytes(&snap.job_id)
+            .await
+            .expect("epub from disk");
         assert!(epub_bytes.starts_with(b"PK"));
         let job = engine.get_job_arc(&snap.job_id).await.expect("job arc");
         let assets_dir = job.job_dir.join("assets");
@@ -11142,7 +11228,12 @@ mod tests {
         let job_id = "job_pause_deadline".to_string();
         engine
             .guard
-            .try_admit_jobs_with_options(&cfg.server, "203.0.113.10", std::slice::from_ref(&job_id), true)
+            .try_admit_jobs_with_options(
+                &cfg.server,
+                "203.0.113.10",
+                std::slice::from_ref(&job_id),
+                true,
+            )
             .await
             .expect("admit paused job");
         assert_eq!(engine.guard.status_snapshot().await.1, 1);
@@ -11159,7 +11250,11 @@ mod tests {
                 None,
             )
             .expect("create job");
-        engine.jobs.write().await.insert(job_id.clone(), Arc::clone(&job));
+        engine
+            .jobs
+            .write()
+            .await
+            .insert(job_id.clone(), Arc::clone(&job));
         {
             let mut inner = job.inner.lock().await;
             inner.snapshot.status = JobStatus::Running;
@@ -11188,7 +11283,12 @@ mod tests {
         let job2_id = "job_pause_ttl".to_string();
         engine
             .guard
-            .try_admit_jobs_with_options(&cfg.server, "203.0.113.11", std::slice::from_ref(&job2_id), true)
+            .try_admit_jobs_with_options(
+                &cfg.server,
+                "203.0.113.11",
+                std::slice::from_ref(&job2_id),
+                true,
+            )
             .await
             .expect("admit ttl paused job");
         assert_eq!(engine.guard.status_snapshot().await.1, 1);
@@ -11206,7 +11306,11 @@ mod tests {
             )
             .expect("create job2");
         let job2_dir = job2.job_dir.clone();
-        engine.jobs.write().await.insert(job2_id.clone(), Arc::clone(&job2));
+        engine
+            .jobs
+            .write()
+            .await
+            .insert(job2_id.clone(), Arc::clone(&job2));
         {
             let mut inner = job2.inner.lock().await;
             inner.snapshot.status = JobStatus::Paused;
@@ -11318,7 +11422,11 @@ mod tests {
                 None,
             )
             .expect("create job");
-        engine.jobs.write().await.insert(job_id.clone(), Arc::clone(&job));
+        engine
+            .jobs
+            .write()
+            .await
+            .insert(job_id.clone(), Arc::clone(&job));
 
         engine.run_job(Arc::clone(&job)).await.expect("run_job");
 
@@ -11332,7 +11440,10 @@ mod tests {
                     + (out as f64 / 1_000_000.0) * cfg.vision.output_usd_per_1m
             })
             .sum();
-        assert!(expected_usd > 0.04, "expected non-trivial cost: {expected_usd}");
+        assert!(
+            expected_usd > 0.04,
+            "expected non-trivial cost: {expected_usd}"
+        );
 
         let (ledger_usd, snap_usd, degraded_raster_pages, repair_reasons) = {
             let inner = job.inner.lock().await;
@@ -11408,36 +11519,349 @@ mod tests {
         assert_eq!(plan.route, PageRoute::SkipBlank);
 
         // Snapshot disclosure helper collects both FixedLayoutRaster and SkipBlank pages.
-        let mk_draft = |page_num: u32, route: PageRoute, degraded: Option<DegradedReason>| PageDraft {
-            page_num,
-            revision: 1,
-            route,
-            anchor_trust: AnchorTrust::None,
-            verify_state: if degraded == Some(DegradedReason::RasterFallback) {
-                PageVerifyState::FallbackRaster
-            } else {
-                PageVerifyState::Verified
-            },
-            human_locked: false,
-            writing_direction: WritingDirection::LtrHorizontal,
-            printed_folio: None,
-            is_chapter_break: false,
-            continues_prev_page: false,
-            continues_next_page: false,
-            blocks: Vec::new(),
-            slot_accounting: Vec::new(),
-            dropped_elements: Vec::new(),
-            anchor_discrepancies: Vec::new(),
-            degraded,
-        };
+        let mk_draft =
+            |page_num: u32, route: PageRoute, degraded: Option<DegradedReason>| PageDraft {
+                page_num,
+                revision: 1,
+                route,
+                anchor_trust: AnchorTrust::None,
+                verify_state: if degraded == Some(DegradedReason::RasterFallback) {
+                    PageVerifyState::FallbackRaster
+                } else {
+                    PageVerifyState::Verified
+                },
+                human_locked: false,
+                writing_direction: WritingDirection::LtrHorizontal,
+                printed_folio: None,
+                is_chapter_break: false,
+                continues_prev_page: false,
+                continues_next_page: false,
+                blocks: Vec::new(),
+                slot_accounting: Vec::new(),
+                dropped_elements: Vec::new(),
+                anchor_discrepancies: Vec::new(),
+                degraded,
+            };
         let drafts = vec![
             mk_draft(1, PageRoute::NativeFastPath, None),
-            mk_draft(2, PageRoute::FixedLayoutRaster, Some(DegradedReason::RasterFallback)),
+            mk_draft(
+                2,
+                PageRoute::FixedLayoutRaster,
+                Some(DegradedReason::RasterFallback),
+            ),
             mk_draft(3, PageRoute::SkipBlank, None),
             mk_draft(4, PageRoute::FixedLayoutRaster, None),
         ];
         let (raster, blank) = collect_page_disclosures(&drafts);
         assert_eq!(raster, vec![2, 4]);
         assert_eq!(blank, vec![3]);
+    }
+
+    #[tokio::test]
+    async fn e4_digital_fusion_opt_in_telemetry_and_trust_gate_end_to_end() {
+        use axum::{Router, routing::post};
+        use lopdf::content::{Content, Operation};
+        use lopdf::{Document, Object, Stream, dictionary};
+
+        if !unspine_pdf::render::check_poppler_available().available {
+            return;
+        }
+
+        // Mock OpenAI-compatible VLM server returning localized OCR typos on a clean digital page.
+        let vlm_json = json!({
+            "schema_version": "1.0",
+            "writing_direction": "ltr_horizontal",
+            "is_chapter_break": false,
+            "continues_prev_page": false,
+            "continues_next_page": false,
+            "blocks": [
+                {
+                    "type": "paragraph",
+                    "content": [
+                        "Operating revenue in 2O26 reached $1,24O.5O million across PostgrsSQL clusters."
+                    ]
+                }
+            ],
+            "slot_accounting": [],
+            "dropped_elements": [],
+            "anchor_discrepancies": [],
+            "uncertainty_flags": []
+        })
+        .to_string();
+
+        let vlm_payload = Arc::new(vlm_json);
+        let payload_clone = Arc::clone(&vlm_payload);
+        let mock_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let body = Arc::clone(&payload_clone);
+                async move {
+                    axum::Json(json!({
+                        "model": "mock-fusion-vlm",
+                        "choices": [{
+                            "finish_reason": "stop",
+                            "message": { "content": body.as_str() }
+                        }],
+                        "usage": {
+                            "prompt_tokens": 500,
+                            "completion_tokens": 120
+                        }
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock vlm");
+        let addr = listener.local_addr().expect("local_addr");
+        let mock_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        // Helper: clean born-digital PDF matching the VLM text with accurate digits & spelling.
+        let build_clean_pdf = || -> Vec<u8> {
+            let mut doc = Document::with_version("1.5");
+            let pages_id = doc.new_object_id();
+            let f1 = doc.add_object(dictionary! {
+                "Type" => "Font",
+                "Subtype" => "Type1",
+                "BaseFont" => "Helvetica",
+            });
+            let res_id = doc.add_object(dictionary! {
+                "Font" => dictionary! { "F1" => f1 },
+            });
+            let ops = vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec!["F1".into(), 11.into()]),
+                Operation::new("Td", vec![72.into(), 700.into()]),
+                Operation::new(
+                    "Tj",
+                    vec![Object::string_literal(
+                        "Operating revenue in 2026 reached $1,240.50 million across PostgreSQL clusters.",
+                    )],
+                ),
+                Operation::new("ET", vec![]),
+            ];
+            let content_id = doc.add_object(Stream::new(
+                dictionary! {},
+                Content { operations: ops }.encode().unwrap(),
+            ));
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Resources" => res_id,
+                "Contents" => content_id,
+            });
+            doc.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Kids" => vec![page_id.into()],
+                    "Count" => 1i64,
+                }),
+            );
+            let catalog_id = doc.add_object(dictionary! {
+                "Type" => "Catalog",
+                "Pages" => pages_id,
+            });
+            doc.trailer.set("Root", catalog_id);
+            let mut bytes = Vec::new();
+            doc.save_to(&mut bytes).unwrap();
+            bytes
+        };
+
+        // Helper: poisoned `/Subtype /Type3` PDF.
+        let build_type3_pdf = || -> Vec<u8> {
+            let mut doc = Document::with_version("1.5");
+            let pages_id = doc.new_object_id();
+            let char_proc = doc.add_object(Stream::new(dictionary! {}, b"500 0 d0".to_vec()));
+            let mut char_procs = lopdf::Dictionary::new();
+            let mut widths = Vec::new();
+            for b in 32u8..=126 {
+                char_procs.set(format!("g{b}").as_bytes(), char_proc);
+                widths.push(Object::Integer(500));
+            }
+            let f3 = doc.add_object(dictionary! {
+                "Type" => "Font",
+                "Subtype" => "Type3",
+                "FontBBox" => vec![0.into(), 0.into(), 1000.into(), 1000.into()],
+                "FontMatrix" => vec![0.001f32.into(), 0.into(), 0.into(), 0.001f32.into(), 0.into(), 0.into()],
+                "CharProcs" => char_procs,
+                "Encoding" => "WinAnsiEncoding",
+                "FirstChar" => 32i64,
+                "LastChar" => 126i64,
+                "Widths" => widths,
+            });
+            let res_id = doc.add_object(dictionary! {
+                "Font" => dictionary! { "F3" => f3 },
+            });
+            let ops = vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec!["F3".into(), 11.into()]),
+                Operation::new("Td", vec![72.into(), 700.into()]),
+                Operation::new(
+                    "Tj",
+                    vec![Object::string_literal(
+                        "Operating revenue in 9999 reached $9,999.99 million across POISON_T3 clusters.",
+                    )],
+                ),
+                Operation::new("ET", vec![]),
+            ];
+            let content_id = doc.add_object(Stream::new(
+                dictionary! {},
+                Content { operations: ops }.encode().unwrap(),
+            ));
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Resources" => res_id,
+                "Contents" => content_id,
+            });
+            doc.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Kids" => vec![page_id.into()],
+                    "Count" => 1i64,
+                }),
+            );
+            let catalog_id = doc.add_object(dictionary! {
+                "Type" => "Catalog",
+                "Pages" => pages_id,
+            });
+            doc.trailer.set("Root", catalog_id);
+            let mut bytes = Vec::new();
+            doc.save_to(&mut bytes).unwrap();
+            bytes
+        };
+
+        let make_cfg = |tmp: &tempfile::TempDir, digital_fusion: bool| -> AppConfig {
+            let mut cfg = AppConfig {
+                preset: Preset::MaxAccuracy,
+                hitl_mode: HitlMode::Auto,
+                ..Default::default()
+            };
+            cfg.pipeline.digital_fusion = digital_fusion;
+            cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
+            cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
+            cfg.decisions.provider = DecisionsProviderKind::None;
+            cfg.vision.base_url = format!("http://{addr}/v1");
+            cfg.vision.model = "mock-fusion-vlm".into();
+            cfg.vision.api_key = Some("test-local-token".into());
+            cfg
+        };
+
+        // 1. Opt-in OFF (`digital_fusion = false`): existing VLM output stays untouched, 0 fusion counters.
+        let tmp_off = tempfile::tempdir().unwrap();
+        let cfg_off = make_cfg(&tmp_off, false);
+        let engine_off = PipelineEngine::new(cfg_off.clone()).unwrap();
+        let job_off = engine_off
+            .create_job_with_config(
+                "job_fusion_off".into(),
+                None,
+                "clean.pdf".into(),
+                build_clean_pdf(),
+                false,
+                "live".into(),
+                cfg_off,
+                None,
+            )
+            .unwrap();
+        engine_off
+            .jobs
+            .write()
+            .await
+            .insert("job_fusion_off".into(), Arc::clone(&job_off));
+        engine_off.run_job(Arc::clone(&job_off)).await.unwrap();
+        let rep_off = engine_off
+            .get_verify_report("job_fusion_off")
+            .await
+            .unwrap();
+        let tel_off = engine_off.get_telemetry("job_fusion_off").await.unwrap();
+        let txt_off = job_off.inner.lock().await.drafts[&1].blocks[0].plain_text();
+        assert!(
+            txt_off.contains("2O26"),
+            "fusion=false must not edit VLM output: {txt_off}"
+        );
+        assert_eq!(tel_off.fusion_pages_applied, 0);
+        assert_eq!(tel_off.fusion_pages_rejected_untrusted, 0);
+        assert_eq!(tel_off.fusion_char_edits, 0);
+        assert_eq!(rep_off.fusion_pages_applied, 0);
+
+        // 2. Opt-in ON (`digital_fusion = true`) on clean born-digital PDF -> surgically repaired!
+        let tmp_on = tempfile::tempdir().unwrap();
+        let cfg_on = make_cfg(&tmp_on, true);
+        let engine_on = PipelineEngine::new(cfg_on.clone()).unwrap();
+        let job_on = engine_on
+            .create_job_with_config(
+                "job_fusion_on".into(),
+                None,
+                "clean.pdf".into(),
+                build_clean_pdf(),
+                false,
+                "live".into(),
+                cfg_on,
+                None,
+            )
+            .unwrap();
+        engine_on
+            .jobs
+            .write()
+            .await
+            .insert("job_fusion_on".into(), Arc::clone(&job_on));
+        engine_on.run_job(Arc::clone(&job_on)).await.unwrap();
+        let rep_on = engine_on.get_verify_report("job_fusion_on").await.unwrap();
+        let tel_on = engine_on.get_telemetry("job_fusion_on").await.unwrap();
+        let txt_on = job_on.inner.lock().await.drafts[&1].blocks[0].plain_text();
+        assert_eq!(
+            txt_on,
+            "Operating revenue in 2026 reached $1,240.50 million across PostgreSQL clusters."
+        );
+        assert_eq!(tel_on.fusion_pages_applied, 1);
+        assert_eq!(tel_on.fusion_pages_rejected_untrusted, 0);
+        assert_eq!(tel_on.fusion_char_edits, 4);
+        assert_eq!(rep_on.fusion_pages_applied, 1);
+        assert_eq!(rep_on.fusion_char_edits, 4);
+
+        // 3. Opt-in ON (`digital_fusion = true`) on poisoned `/Subtype /Type3` PDF -> rejected cleanly!
+        let tmp_bad = tempfile::tempdir().unwrap();
+        let cfg_bad = make_cfg(&tmp_bad, true);
+        let engine_bad = PipelineEngine::new(cfg_bad.clone()).unwrap();
+        let job_bad = engine_bad
+            .create_job_with_config(
+                "job_fusion_poison".into(),
+                None,
+                "type3.pdf".into(),
+                build_type3_pdf(),
+                false,
+                "live".into(),
+                cfg_bad,
+                None,
+            )
+            .unwrap();
+        engine_bad
+            .jobs
+            .write()
+            .await
+            .insert("job_fusion_poison".into(), Arc::clone(&job_bad));
+        engine_bad.run_job(Arc::clone(&job_bad)).await.unwrap();
+        let rep_bad = engine_bad
+            .get_verify_report("job_fusion_poison")
+            .await
+            .unwrap();
+        let tel_bad = engine_bad.get_telemetry("job_fusion_poison").await.unwrap();
+        let txt_bad = job_bad.inner.lock().await.drafts[&1].blocks[0].plain_text();
+        assert!(
+            !txt_bad.contains("POISON_T3") && !txt_bad.contains("9999"),
+            "Type3 poison leaked into pipeline output: {txt_bad}"
+        );
+        assert_eq!(tel_bad.fusion_pages_applied, 0);
+        assert_eq!(tel_bad.fusion_pages_rejected_untrusted, 1);
+        assert_eq!(tel_bad.fusion_char_edits, 0);
+        assert_eq!(rep_bad.fusion_pages_rejected_untrusted, 1);
+
+        mock_handle.abort();
     }
 }

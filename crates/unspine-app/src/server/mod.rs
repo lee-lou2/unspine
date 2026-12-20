@@ -609,6 +609,9 @@ mod tests {
                 epubcheck_status: EpubCheckStatus::SkippedNotInstalled,
                 degraded_pages: vec![],
                 cost_by_tier_usd: TierCostBreakdown::default(),
+                fusion_pages_applied: 0,
+                fusion_pages_rejected_untrusted: 0,
+                fusion_char_edits: 0,
                 caveats: vec![],
             })
         }
@@ -1308,7 +1311,10 @@ mod tests {
         .into_bytes();
         req.extend_from_slice(&body);
         let resp = raw_request_bytes(addr, &req).await;
-        assert!(resp.starts_with("HTTP/1.1 201 Created"), "single png failed: {resp}");
+        assert!(
+            resp.starts_with("HTTP/1.1 201 Created"),
+            "single png failed: {resp}"
+        );
         let parsed: serde_json::Value =
             serde_json::from_str(&resp[resp.find("\r\n\r\n").unwrap() + 4..]).unwrap();
         assert_eq!(parsed["jobs"].as_array().unwrap().len(), 1);
@@ -1342,11 +1348,17 @@ mod tests {
         .into_bytes();
         req2.extend_from_slice(&body2);
         let resp2 = raw_request_bytes(addr, &req2).await;
-        assert!(resp2.starts_with("HTTP/1.1 201 Created"), "multi image failed: {resp2}");
+        assert!(
+            resp2.starts_with("HTTP/1.1 201 Created"),
+            "multi image failed: {resp2}"
+        );
         let parsed2: serde_json::Value =
             serde_json::from_str(&resp2[resp2.find("\r\n\r\n").unwrap() + 4..]).unwrap();
         assert_eq!(parsed2["jobs"].as_array().unwrap().len(), 1);
-        assert_eq!(parsed2["jobs"][0]["filename"].as_str(), Some("page_1_3p.img"));
+        assert_eq!(
+            parsed2["jobs"][0]["filename"].as_str(),
+            Some("page_1_3p.img")
+        );
         let multi_job_id = parsed2["jobs"][0]["job_id"].as_str().unwrap();
 
         // Wait briefly for dry_run inspection to count all 3 packed pages
@@ -1367,7 +1379,10 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(total_pages, 3, "expected 3 pages packed from 3 uploaded images");
+        assert_eq!(
+            total_pages, 3,
+            "expected 3 pages packed from 3 uploaded images"
+        );
 
         handle.abort();
     }
@@ -1423,7 +1438,10 @@ mod tests {
             let _ = axum::serve(listener, router).await;
         });
 
-        for (dims, label) in [((30_000, 30_000), "30000x30000"), ((9_000, 9_000), "9000x9000")] {
+        for (dims, label) in [
+            ((30_000, 30_000), "30000x30000"),
+            ((9_000, 9_000), "9000x9000"),
+        ] {
             let bomb_png = build_header_only_png(dims.0, dims.1);
             let boundary = "----unspineBombBoundary";
             let mut body = Vec::new();
@@ -1616,7 +1634,10 @@ mod tests {
 
         // 1. First dry_run=true upload in public_mode succeeds and consumes the IP's 1/1 daily quota.
         let r1 = raw_request_bytes(addr, &make_pdf_upload("?dry_run=true")).await;
-        assert!(r1.starts_with("HTTP/1.1 201 Created"), "1st dry_run failed: {r1}");
+        assert!(
+            r1.starts_with("HTTP/1.1 201 Created"),
+            "1st dry_run failed: {r1}"
+        );
 
         // Wait briefly for dry_run to finish so concurrency slot is free and daily quota (1/1) is what blocks next calls.
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -1684,7 +1705,10 @@ mod tests {
         });
 
         let s1 = raw_request(addr2, &sample_req).await;
-        assert!(s1.starts_with("HTTP/1.1 201 Created"), "1st replay failed: {s1}");
+        assert!(
+            s1.starts_with("HTTP/1.1 201 Created"),
+            "1st replay failed: {s1}"
+        );
         let s2 = raw_request(addr2, &sample_req).await;
         assert!(
             s2.starts_with("HTTP/1.1 429 Too Many Requests"),

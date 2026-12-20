@@ -181,5 +181,11 @@ pub struct VerifyReport {
     pub epubcheck_status: EpubCheckStatus,
     pub degraded_pages: Vec<DegradedPage>,
     pub cost_by_tier_usd: TierCostBreakdown,
+    #[serde(default)]
+    pub fusion_pages_applied: u32,
+    #[serde(default)]
+    pub fusion_pages_rejected_untrusted: u32,
+    #[serde(default)]
+    pub fusion_char_edits: u32,
     pub caveats: Vec<String>,
 }

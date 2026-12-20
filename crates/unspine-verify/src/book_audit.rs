@@ -248,6 +248,9 @@ pub fn run_tier3_book_audit(
         epubcheck_status,
         degraded_pages: degraded,
         cost_by_tier_usd: costs,
+        fusion_pages_applied: 0,
+        fusion_pages_rejected_untrusted: 0,
+        fusion_char_edits: 0,
         caveats,
     }
 }
