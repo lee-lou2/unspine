@@ -5,6 +5,7 @@ use std::process::Command;
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand, ValueEnum};
+use unspine_ai::book_editor::normalize_book_editor_mode;
 use unspine_ai::decisions::build_decisions_provider;
 use unspine_ai::vlm::{OpenAiVlmClient, VlmProvider};
 use unspine_core::{AppConfig, DecisionsProviderKind, EpubCheckStatus, Preset, ReaderProfile};
@@ -19,7 +20,7 @@ use unspine_pdf::inspect::inspect_pdf;
 use unspine_pdf::render::check_poppler_available;
 
 use crate::pipeline::{
-    PipelineEngine, convert_inputs_to_epub_with_telemetry, load_inputs_as_pdf_bytes,
+    PipelineEngine, PipelineOptions, convert_inputs_to_epub_with_options, load_inputs_as_pdf_bytes,
 };
 
 #[derive(Debug, Parser)]
@@ -71,6 +72,9 @@ pub enum Commands {
         /// Run in offline replay mode (zero external API calls).
         #[arg(long)]
         replay: bool,
+        /// Opt-in Book-Level Editor DSL mode: off, same, spark, wonder, or explicit model ID.
+        #[arg(long, default_value = "off")]
+        book_editor: String,
     },
 
     /// Start the local Axum visual Web Studio server.
@@ -221,6 +225,7 @@ pub async fn run() -> anyhow::Result<()> {
             horizontalize,
             report,
             replay,
+            book_editor,
         } => {
             if let Some(p) = preset {
                 config.preset = p.into();
@@ -242,8 +247,12 @@ pub async fn run() -> anyhow::Result<()> {
             }
             config.validate()?;
 
+            let options = PipelineOptions {
+                book_editor: normalize_book_editor_mode(&book_editor),
+            };
             let (verify_report, telemetry) =
-                convert_inputs_to_epub_with_telemetry(&input, &output, &config, replay).await?;
+                convert_inputs_to_epub_with_options(&input, &output, &config, replay, &options)
+                    .await?;
             if let Some(report_path) = report {
                 if let Some(parent) = report_path.parent()
                     && !parent.as_os_str().is_empty()
@@ -283,6 +292,21 @@ pub async fn run() -> anyhow::Result<()> {
                 telemetry.total_cost_usd,
                 telemetry.elapsed_ms,
             );
+            if let Some(be) = &telemetry.book_editor {
+                println!(
+                    "BookEditor: model={} | cache_hit={} | ops={}/{} (rej={}) | inv={:.4} | rollback={} | tok={}/{} | cost=${:.4}",
+                    be.model,
+                    be.cache_hit,
+                    be.ops_applied,
+                    be.ops_total,
+                    be.ops_rejected,
+                    be.invariance_score,
+                    be.rolled_back,
+                    be.input_tokens,
+                    be.output_tokens,
+                    be.estimated_usd,
+                );
+            }
             for caveat in &verify_report.caveats {
                 println!("  note: {caveat}");
             }
@@ -307,7 +331,10 @@ pub async fn run() -> anyhow::Result<()> {
             let _temp_pdf;
             let inspect_path = if input.is_file()
                 && std::fs::read(&input)
-                    .map(|b| b.get(..b.len().min(1024)).is_some_and(|h| h.windows(5).any(|w| w == b"%PDF-")))
+                    .map(|b| {
+                        b.get(..b.len().min(1024))
+                            .is_some_and(|h| h.windows(5).any(|w| w == b"%PDF-"))
+                    })
                     .unwrap_or(false)
             {
                 input.clone()

@@ -7,8 +7,8 @@ pub mod schema;
 pub mod som;
 
 pub use client::{
-    OpenAiVlmClient, VlmPageOutcome, VlmPageRequest, VlmProvider, detect_repetition_loop,
-    parse_chat_completion_response,
+    OpenAiVlmClient, TextJsonOutcome, TextJsonRequest, VlmPageOutcome, VlmPageRequest, VlmProvider,
+    detect_repetition_loop, parse_chat_completion_response, parse_text_json_response,
 };
 pub use recovery::{
     RecoveryContext, RecoveryInput, RecoveryOutput, RecoveryRung, adaptive_attempt0_max_tokens,
@@ -322,7 +322,9 @@ mod tests {
                 billed_cost: Some(_),
             }
         ));
-        let billed = err.billed_cost().expect("length failure must carry billed cost");
+        let billed = err
+            .billed_cost()
+            .expect("length failure must carry billed cost");
         assert_eq!(billed.input_tokens, 1000);
         assert_eq!(billed.output_tokens, 4096);
         assert!(billed.estimated_usd > 0.0);
@@ -1473,8 +1475,7 @@ mod tests {
     #[tokio::test]
     async fn recovery_sanitizes_raw_upstream_url_errors_to_static_reason_codes() {
         let primary_cfg = VisionConfig::default();
-        let raw_secret_err =
-            "VLM HTTP request failed: https://internal.example.invalid/v1 timeout";
+        let raw_secret_err = "VLM HTTP request failed: https://internal.example.invalid/v1 timeout";
         let provider = ReplayVlmProvider::new("m").with_sequence(
             1,
             vec![ReplayVlmStep::Transient {

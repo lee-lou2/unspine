@@ -2838,6 +2838,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "unicode-normalization",
  "unspine-core",
 ]
 

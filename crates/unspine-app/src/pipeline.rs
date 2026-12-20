@@ -16,6 +16,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{Mutex, RwLock, Semaphore, broadcast};
 use tracing::instrument::WithSubscriber;
+use unspine_ai::book_editor::{
+    BookEditorTelemetry, SeamAction, resolve_book_editor_config, run_book_editor,
+};
 use unspine_ai::cache::DiskCache;
 use unspine_ai::decisions::planner::{
     PagePlanner, is_full_page_scan_box, is_scanned_or_image_page,
@@ -92,6 +95,14 @@ fn render_concurrency_permits() -> usize {
         .clamp(1, 16)
 }
 
+/// Opt-in pipeline options passed from CLI/library callers.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PipelineOptions {
+    /// Book-level editor DSL mode (`None` / `"off"` = disabled; `"same"`, `"spark"`, `"wonder"`, or explicit model ID).
+    #[serde(default)]
+    pub book_editor: Option<String>,
+}
+
 /// Exact per-conversion speed, routing, token, and cost telemetry.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ConvertTelemetry {
@@ -105,6 +116,8 @@ pub struct ConvertTelemetry {
     pub cached_tokens: u64,
     pub total_cost_usd: f64,
     pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub book_editor: Option<BookEditorTelemetry>,
 }
 
 /// Public CLI entry point converting a single PDF file to a validated EPUB 3.3 file.
@@ -129,7 +142,13 @@ pub async fn convert_pdf_to_epub_with_telemetry(
     config: &AppConfig,
     replay_mode: bool,
 ) -> Result<(VerifyReport, ConvertTelemetry), AppError> {
-    convert_inputs_to_epub_with_telemetry(&[input_path.to_path_buf()], output_epub, config, replay_mode).await
+    convert_inputs_to_epub_with_telemetry(
+        &[input_path.to_path_buf()],
+        output_epub,
+        config,
+        replay_mode,
+    )
+    .await
 }
 
 /// Load a PDF or pack one or more raster images (or directories of images) into PDF bytes.
@@ -149,11 +168,10 @@ pub async fn load_inputs_as_pdf_bytes(inputs: &[PathBuf]) -> Result<(String, Vec
         }
         if is_supported_image_magic(&raw) {
             let name_for_pack = filename.clone();
-            let pdf_bytes = tokio::task::spawn_blocking(move || {
-                pack_images_to_pdf(&[(name_for_pack, raw)])
-            })
-            .await
-            .map_err(|e| AppError::Other(format!("image pack task failed: {e}")))??;
+            let pdf_bytes =
+                tokio::task::spawn_blocking(move || pack_images_to_pdf(&[(name_for_pack, raw)]))
+                    .await
+                    .map_err(|e| AppError::Other(format!("image pack task failed: {e}")))??;
             return Ok((filename, pdf_bytes));
         }
         return Err(AppError::InvalidPdf(format!(
@@ -240,6 +258,25 @@ pub async fn convert_inputs_to_epub_with_telemetry(
     config: &AppConfig,
     replay_mode: bool,
 ) -> Result<(VerifyReport, ConvertTelemetry), AppError> {
+    convert_inputs_to_epub_with_options(
+        inputs,
+        output_epub,
+        config,
+        replay_mode,
+        &PipelineOptions::default(),
+    )
+    .await
+}
+
+/// Convert one PDF, one image, multiple images, or an image directory into a validated EPUB 3.3 book
+/// with opt-in `PipelineOptions` (e.g., `--book-editor`).
+pub async fn convert_inputs_to_epub_with_options(
+    inputs: &[PathBuf],
+    output_epub: &Path,
+    config: &AppConfig,
+    replay_mode: bool,
+    options: &PipelineOptions,
+) -> Result<(VerifyReport, ConvertTelemetry), AppError> {
     let (filename, pdf_bytes) = load_inputs_as_pdf_bytes(inputs).await?;
 
     let engine = PipelineEngine::new(config.clone())?;
@@ -248,13 +285,16 @@ pub async fn convert_inputs_to_epub_with_telemetry(
         ulid::Ulid::generate().to_string().to_ascii_lowercase()
     );
     let mode = if replay_mode { "replay" } else { "live" };
-    let job = engine.create_job(
+    let job = engine.create_job_with_options(
         job_id.clone(),
         None,
         filename,
         pdf_bytes,
         false,
         mode.into(),
+        config.clone(),
+        None,
+        options.clone(),
     )?;
     engine
         .jobs
@@ -316,6 +356,7 @@ struct JobMutable {
     degraded: Vec<DegradedPage>,
     crop_cache: HashMap<String, Vec<u8>>,
     crop_order: Vec<String>,
+    seam_overrides: HashMap<(u32, u32), SeamAction>,
 }
 
 struct JobState {
@@ -327,6 +368,7 @@ struct JobState {
     dry_run: bool,
     mode: String,
     config: AppConfig,
+    options: PipelineOptions,
     started_at: Instant,
     paused: AtomicBool,
     paused_since_ms: AtomicI64,
@@ -398,25 +440,6 @@ impl PipelineEngine {
         }
     }
 
-    fn create_job(
-        &self,
-        job_id: String,
-        batch_id: Option<String>,
-        filename: String,
-        pdf_bytes: Vec<u8>,
-        dry_run: bool,
-        mode: String,
-    ) -> Result<Arc<JobState>, AppError> {
-        let cfg = self
-            .config
-            .try_read()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-        self.create_job_with_config(
-            job_id, batch_id, filename, pdf_bytes, dry_run, mode, cfg, None,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn create_job_with_config(
         &self,
@@ -428,6 +451,32 @@ impl PipelineEngine {
         mode: String,
         config: AppConfig,
         owner_token: Option<String>,
+    ) -> Result<Arc<JobState>, AppError> {
+        self.create_job_with_options(
+            job_id,
+            batch_id,
+            filename,
+            pdf_bytes,
+            dry_run,
+            mode,
+            config,
+            owner_token,
+            PipelineOptions::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_job_with_options(
+        &self,
+        job_id: String,
+        batch_id: Option<String>,
+        filename: String,
+        pdf_bytes: Vec<u8>,
+        dry_run: bool,
+        mode: String,
+        config: AppConfig,
+        owner_token: Option<String>,
+        options: PipelineOptions,
     ) -> Result<Arc<JobState>, AppError> {
         if !has_pdf_magic_in_head(&pdf_bytes) {
             return Err(AppError::InvalidPdf(format!(
@@ -471,6 +520,7 @@ impl PipelineEngine {
             dry_run,
             mode,
             config,
+            options,
             started_at: Instant::now(),
             paused: AtomicBool::new(false),
             paused_since_ms: AtomicI64::new(0),
@@ -511,6 +561,7 @@ impl PipelineEngine {
                 degraded: Vec::new(),
                 crop_cache: HashMap::new(),
                 crop_order: Vec::new(),
+                seam_overrides: HashMap::new(),
             }),
         });
         Ok(state)
@@ -706,8 +757,10 @@ impl PipelineEngine {
         let (metadata, signals_list) = tokio::task::spawn_blocking(move || inspect_pdf(&pdf_path))
             .await
             .map_err(|e| AppError::Other(format!("PDF inspect task panicked: {e}")))??;
-        job.stage_inspect_ms
-            .store(inspect_start.elapsed().as_millis() as u64, Ordering::Relaxed);
+        job.stage_inspect_ms.store(
+            inspect_start.elapsed().as_millis() as u64,
+            Ordering::Relaxed,
+        );
 
         let total_pages = signals_list.len() as u32;
         if total_pages == 0 {
@@ -986,9 +1039,7 @@ impl PipelineEngine {
             };
             let is_vlm_route = matches!(
                 ordered_drafts[i].route,
-                PageRoute::VlmAnchored
-                    | PageRoute::VlmImageOnly
-                    | PageRoute::NativePlusVlmRegion
+                PageRoute::VlmAnchored | PageRoute::VlmImageOnly | PageRoute::NativePlusVlmRegion
             );
             let vlm_continues =
                 ordered_drafts[i].continues_prev_page || ordered_drafts[i - 1].continues_next_page;
@@ -1001,22 +1052,13 @@ impl PipelineEngine {
                 && !job.decisions_auth_failed.load(Ordering::SeqCst)
             {
                 match planner
-                    .probe_cross_page_seam_with_cost(
-                        decisions_provider.as_ref(),
-                        &tail_b,
-                        &head_b,
-                    )
+                    .probe_cross_page_seam_with_cost(decisions_provider.as_ref(), &tail_b, &head_b)
                     .await
                 {
                     Ok((seam, seam_cost)) => {
                         if seam_cost.calls > 0 || seam_cost.estimated_usd > 0.0 {
-                            record_cost(
-                                &job,
-                                &tier_cost_acc,
-                                CostBucket::Planning,
-                                seam_cost,
-                            )
-                            .await;
+                            record_cost(&job, &tier_cost_acc, CostBucket::Planning, seam_cost)
+                                .await;
                         }
                         Some(seam.continues_prev)
                     }
@@ -1034,6 +1076,90 @@ impl PipelineEngine {
                 vlm_continues,
                 decisions_probe,
             );
+        }
+
+        // Opt-in decoupled Book-Level Editor DSL (disabled with zero change when `book_editor` is None/"off").
+        let mut book_editor_telemetry: Option<BookEditorTelemetry> = None;
+        let mut book_editor_caveats: Vec<String> = Vec::new();
+        let mut book_editor_seam_overrides: HashMap<(u32, u32), SeamAction> = HashMap::new();
+        if let Some(editor_cfg) =
+            resolve_book_editor_config(job.options.book_editor.as_deref(), &cfg.vision)
+        {
+            if is_replay {
+                book_editor_caveats.push("book_editor skipped in offline replay mode".into());
+            } else if !editor_cfg
+                .api_key
+                .as_deref()
+                .is_some_and(|k| !k.trim().is_empty())
+            {
+                tracing::warn!(
+                    job_id = %job.job_id,
+                    model = %editor_cfg.model,
+                    "book_editor requested but vision api_key is missing; skipping"
+                );
+                book_editor_caveats
+                    .push("book_editor skipped: vision API key not configured".into());
+            } else {
+                match OpenAiVlmClient::new(editor_cfg.clone()) {
+                    Ok(editor_client) => {
+                        let editor_title = metadata
+                            .title
+                            .clone()
+                            .filter(|t| !t.trim().is_empty())
+                            .unwrap_or_else(|| {
+                                Path::new(&job.filename)
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("Untitled")
+                                    .to_string()
+                            });
+                        let editor_cache = self.cache_for_job(&job);
+                        let res = run_book_editor(
+                            &editor_client,
+                            Some(&editor_cache),
+                            &editor_title,
+                            dominant_lang,
+                            &metadata.outline,
+                            &mut ordered_drafts,
+                            &signals_list,
+                        )
+                        .await;
+                        if let Some(cost) = res.cost_to_record {
+                            record_cost(&job, &tier_cost_acc, CostBucket::Planning, cost).await;
+                        }
+                        if res.telemetry.rolled_back {
+                            let reason = res
+                                .telemetry
+                                .rollback_reason
+                                .as_deref()
+                                .unwrap_or("unknown");
+                            tracing::warn!(
+                                job_id = %job.job_id,
+                                model = %res.telemetry.model,
+                                reason = %reason,
+                                invariance = res.telemetry.invariance_score,
+                                "book_editor rolled back atomically; keeping pre-DSL drafts"
+                            );
+                            book_editor_caveats
+                                .push(format!("book_editor rolled back atomically: {reason}"));
+                        } else {
+                            book_editor_seam_overrides = res.seam_overrides;
+                        }
+                        book_editor_telemetry = Some(res.telemetry);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            job_id = %job.job_id,
+                            error_code = classify_app_error(&err).as_str(),
+                            "book_editor client init failed; keeping pre-DSL drafts"
+                        );
+                        book_editor_caveats.push(format!(
+                            "book_editor skipped: client init failed ({})",
+                            classify_app_error(&err).as_str()
+                        ));
+                    }
+                }
+            }
         }
 
         // In replay mode, deterministically attach one realistic HITL review item on page 1 (or first figure page).
@@ -1055,6 +1181,7 @@ impl PipelineEngine {
         {
             let mut inner = job.inner.lock().await;
             inner.source_to_logical = source_to_logical.clone();
+            inner.seam_overrides = book_editor_seam_overrides.clone();
             for plan in &ordered_plans {
                 inner.plans.insert(plan.page_num, plan.clone());
             }
@@ -1092,6 +1219,8 @@ impl PipelineEngine {
         let (ir, summaries, degraded, tier_costs, ledger_snap) = {
             let inner = job.inner.lock().await;
             let assets: Vec<AssetEntry> = inner.assets.values().cloned().collect();
+            let seam_overrides_ref =
+                (!inner.seam_overrides.is_empty()).then_some(&inner.seam_overrides);
             let ir = assemble_book_ir_with_map(
                 &job.job_id,
                 &job.filename,
@@ -1101,6 +1230,7 @@ impl PipelineEngine {
                 assets,
                 &cfg,
                 Some(&source_to_logical),
+                seam_overrides_ref,
             );
             (
                 ir,
@@ -1137,7 +1267,7 @@ impl PipelineEngine {
         job.stage_pack_ms
             .store(pack_start.elapsed().as_millis() as u64, Ordering::Relaxed);
 
-        let report = run_tier3_book_audit(
+        let mut report = run_tier3_book_audit(
             &job.job_id,
             &ir,
             &summaries,
@@ -1146,11 +1276,13 @@ impl PipelineEngine {
             epubcheck_status,
             tier_costs,
         );
-        let telemetry = build_convert_telemetry(
+        report.caveats.extend(book_editor_caveats);
+        let mut telemetry = build_convert_telemetry(
             &ordered_drafts,
             &ledger_snap,
             job_start.elapsed().as_millis() as u64,
         );
+        telemetry.book_editor = book_editor_telemetry;
         if let Ok(mut report_val) = serde_json::to_value(&report)
             && let Some(obj) = report_val.as_object_mut()
             && let Ok(tel_val) = serde_json::to_value(&telemetry)
@@ -1300,6 +1432,8 @@ impl PipelineEngine {
             let assets: Vec<AssetEntry> = inner.assets.values().cloned().collect();
             let dominant_lang = detect_book_language(&inner.signals);
             let src_map = (!inner.source_to_logical.is_empty()).then_some(&inner.source_to_logical);
+            let seam_overrides_ref =
+                (!inner.seam_overrides.is_empty()).then_some(&inner.seam_overrides);
             let ir = assemble_book_ir_with_map(
                 &job.job_id,
                 &job.filename,
@@ -1309,6 +1443,7 @@ impl PipelineEngine {
                 assets,
                 &cfg,
                 src_map,
+                seam_overrides_ref,
             );
             (
                 ir,
@@ -1780,9 +1915,9 @@ impl EngineHandle for PipelineEngine {
                 message: "pause_disabled_in_public_mode: Pausing conversions is disabled in public deployment mode.".into(),
             });
         }
-        let _ = job
-            .paused_since_ms
-            .compare_exchange(0, now_ms(), Ordering::SeqCst, Ordering::SeqCst);
+        let _ =
+            job.paused_since_ms
+                .compare_exchange(0, now_ms(), Ordering::SeqCst, Ordering::SeqCst);
         job.paused.store(true, Ordering::SeqCst);
         let mut inner = job.inner.lock().await;
         if inner.snapshot.status == JobStatus::Running {
@@ -3088,8 +3223,8 @@ async fn process_physical_page(
             RegionKind::Figure | RegionKind::Chart | RegionKind::Diagram | RegionKind::Table
         )
     });
-    let needs_lazy_hd = (!ctx.is_replay && !use_local_fast_path && has_visual_crops)
-        || spread_split.is_some();
+    let needs_lazy_hd =
+        (!ctx.is_replay && !use_local_fast_path && has_visual_crops) || spread_split.is_some();
 
     let (crop_source_path, page_w_for_unit, page_h_for_unit) = if needs_lazy_hd {
         let hd_path = ctx
@@ -3150,30 +3285,34 @@ async fn process_physical_page(
                 .await
                 .map_err(|e| AppError::Other(format!("render semaphore closed: {e}")))?;
             let render_start = Instant::now();
-            let res = tokio::task::spawn_blocking(move || -> Result<Vec<SpreadHalfArtifact>, AppError> {
-                let hd_img = image::open(&src_path)
-                    .map_err(|e| AppError::InvalidPdf(format!("decode spread image failed: {e}")))?;
-                let halves = split_spread_halves(&hd_img, split_x, rtl);
-                drop(hd_img);
-                let mut out = Vec::with_capacity(2);
-                for (spread_idx, (half_img, side)) in halves.into_iter().enumerate() {
-                    let spread_idx = spread_idx as u8;
-                    let hw = half_img.width();
-                    let hh = half_img.height();
-                    let half_path = pages_dir.join(format!("p{page_num:04}_half{spread_idx}_hd.png"));
-                    let half_bytes = encode_png(&half_img)?;
-                    drop(half_img);
-                    atomic_write_bytes(&half_path, &half_bytes)?;
-                    out.push(SpreadHalfArtifact {
-                        spread_idx,
-                        side,
-                        path: half_path,
-                        width_px: hw,
-                        height_px: hh,
-                    });
-                }
-                Ok(out)
-            })
+            let res = tokio::task::spawn_blocking(
+                move || -> Result<Vec<SpreadHalfArtifact>, AppError> {
+                    let hd_img = image::open(&src_path).map_err(|e| {
+                        AppError::InvalidPdf(format!("decode spread image failed: {e}"))
+                    })?;
+                    let halves = split_spread_halves(&hd_img, split_x, rtl);
+                    drop(hd_img);
+                    let mut out = Vec::with_capacity(2);
+                    for (spread_idx, (half_img, side)) in halves.into_iter().enumerate() {
+                        let spread_idx = spread_idx as u8;
+                        let hw = half_img.width();
+                        let hh = half_img.height();
+                        let half_path =
+                            pages_dir.join(format!("p{page_num:04}_half{spread_idx}_hd.png"));
+                        let half_bytes = encode_png(&half_img)?;
+                        drop(half_img);
+                        atomic_write_bytes(&half_path, &half_bytes)?;
+                        out.push(SpreadHalfArtifact {
+                            spread_idx,
+                            side,
+                            path: half_path,
+                            width_px: hw,
+                            height_px: hh,
+                        });
+                    }
+                    Ok(out)
+                },
+            )
             .await
             .map_err(|e| AppError::Other(format!("spread split task failed: {e}")))??;
             ctx.job
@@ -3295,8 +3434,9 @@ async fn process_physical_page(
                     .map_err(|e| AppError::Other(format!("render semaphore closed: {e}")))?;
                 let render_start = Instant::now();
                 let res = tokio::task::spawn_blocking(move || -> Result<Vec<_>, AppError> {
-                    let src_img = image::open(&src_path)
-                        .map_err(|e| AppError::InvalidPdf(format!("decode crop source failed: {e}")))?;
+                    let src_img = image::open(&src_path).map_err(|e| {
+                        AppError::InvalidPdf(format!("decode crop source failed: {e}"))
+                    })?;
                     let mut out = Vec::with_capacity(crop_specs.len());
                     for (idx, rid, bbox, kind) in crop_specs {
                         match crop_region(&src_img, bbox, &hard_walls, kind, photo_codec) {
@@ -3633,21 +3773,28 @@ async fn process_physical_page(
                             });
                         // Load compact (<= 1600px) DynamicImage strictly for the VLM call and drop immediately after!
                         let img_path_for_vlm = lp_image_path.clone();
-                        let vlm_img = tokio::task::spawn_blocking(move || -> Result<image::DynamicImage, AppError> {
-                            let img = image::open(&img_path_for_vlm)
-                                .map_err(|e| AppError::InvalidPdf(format!("decode VLM image failed: {e}")))?;
-                            let long_edge = img.width().max(img.height());
-                            if long_edge > 1600 {
-                                let scale = 1600.0 / (long_edge as f32);
-                                let nw = ((img.width() as f32) * scale).round().max(32.0) as u32;
-                                let nh = ((img.height() as f32) * scale).round().max(32.0) as u32;
-                                Ok(img.resize_exact(nw, nh, FilterType::Triangle))
-                            } else {
-                                Ok(img)
-                            }
-                        })
+                        let vlm_img = tokio::task::spawn_blocking(
+                            move || -> Result<image::DynamicImage, AppError> {
+                                let img = image::open(&img_path_for_vlm).map_err(|e| {
+                                    AppError::InvalidPdf(format!("decode VLM image failed: {e}"))
+                                })?;
+                                let long_edge = img.width().max(img.height());
+                                if long_edge > 1600 {
+                                    let scale = 1600.0 / (long_edge as f32);
+                                    let nw =
+                                        ((img.width() as f32) * scale).round().max(32.0) as u32;
+                                    let nh =
+                                        ((img.height() as f32) * scale).round().max(32.0) as u32;
+                                    Ok(img.resize_exact(nw, nh, FilterType::Triangle))
+                                } else {
+                                    Ok(img)
+                                }
+                            },
+                        )
                         .await
-                        .map_err(|e| AppError::Other(format!("VLM image load task failed: {e}")))??;
+                        .map_err(|e| {
+                            AppError::Other(format!("VLM image load task failed: {e}"))
+                        })??;
 
                         let vlm_start = Instant::now();
                         let rec = transcribe_with_recovery(
@@ -3695,10 +3842,14 @@ async fn process_physical_page(
                                         ctx.job.esc_supervisor.fetch_add(1, Ordering::Relaxed);
                                     }
                                     RecoveryRung::Rung3NativeFallback => {
-                                        ctx.job.esc_native_fallbacks.fetch_add(1, Ordering::Relaxed);
+                                        ctx.job
+                                            .esc_native_fallbacks
+                                            .fetch_add(1, Ordering::Relaxed);
                                     }
                                     RecoveryRung::Rung4RasterFallback => {
-                                        ctx.job.esc_raster_fallbacks.fetch_add(1, Ordering::Relaxed);
+                                        ctx.job
+                                            .esc_raster_fallbacks
+                                            .fetch_add(1, Ordering::Relaxed);
                                     }
                                 }
                                 if matches!(
@@ -3966,8 +4117,9 @@ async fn process_physical_page(
                 let w_pt = lp_sig.transform.width_pt;
                 let h_pt = lp_sig.transform.height_pt;
                 tokio::task::spawn_blocking(move || -> Result<Vec<u8>, AppError> {
-                    let img = image::open(&path_c)
-                        .map_err(|e| AppError::InvalidPdf(format!("decode Tier-1 image failed: {e}")))?;
+                    let img = image::open(&path_c).map_err(|e| {
+                        AppError::InvalidPdf(format!("decode Tier-1 image failed: {e}"))
+                    })?;
                     derive_planning_jpeg_from_image(&img, w_pt, h_pt)
                 })
                 .await
@@ -4416,15 +4568,14 @@ async fn wait_while_paused_or_cancelled_with_limit(
             return Ok(());
         }
         let now = now_ms();
-        let started_ms = match job.paused_since_ms.compare_exchange(
-            0,
-            now,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        ) {
-            Ok(_) => now,
-            Err(existing) => existing,
-        };
+        let started_ms =
+            match job
+                .paused_since_ms
+                .compare_exchange(0, now, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => now,
+                Err(existing) => existing,
+            };
         if now.saturating_sub(started_ms) >= max_pause_ms {
             job.cancelled.store(true, Ordering::SeqCst);
             job.paused.store(false, Ordering::SeqCst);
@@ -5174,10 +5325,7 @@ fn order_lines_two_column(spans: &[&unspine_core::RawTextSpan], lang: LangTag) -
     out
 }
 
-fn collect_margin_keys_for_page(
-    sig: &PageSignals,
-    seen_pages: &mut HashMap<String, HashSet<u32>>,
-) {
+fn collect_margin_keys_for_page(sig: &PageSignals, seen_pages: &mut HashMap<String, HashSet<u32>>) {
     let margin_spans: Vec<&unspine_core::RawTextSpan> = sig
         .spans
         .iter()
@@ -5400,7 +5548,8 @@ fn has_journal_citation_marker(trimmed: &str) -> bool {
         }
     }
     lower.split_whitespace().any(|tok| {
-        let clean = tok.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']'));
+        let clean =
+            tok.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']'));
         matches!(
             clean,
             "vol" | "vol." | "no" | "no." | "issue" | "pp" | "pp." | "p."
@@ -5462,8 +5611,11 @@ fn normalize_hf_key_with_context(text: &str, in_margin_band: bool) -> String {
     let word_tokens = tokens
         .iter()
         .filter(|tok| {
-            tok.chars()
-                .any(|c| c.is_alphabetic() || ('\u{3040}'..='\u{9FFF}').contains(&c) || ('\u{AC00}'..='\u{D7AF}').contains(&c))
+            tok.chars().any(|c| {
+                c.is_alphabetic()
+                    || ('\u{3040}'..='\u{9FFF}').contains(&c)
+                    || ('\u{AC00}'..='\u{D7AF}').contains(&c)
+            })
         })
         .count();
     if numeric_tokens >= 3 {
@@ -5734,6 +5886,7 @@ fn assemble_book_ir(
         assets,
         cfg,
         None,
+        None,
     )
 }
 
@@ -5747,6 +5900,7 @@ fn assemble_book_ir_with_map(
     assets: Vec<AssetEntry>,
     cfg: &AppConfig,
     source_to_logical: Option<&HashMap<u32, u32>>,
+    seam_overrides: Option<&HashMap<(u32, u32), SeamAction>>,
 ) -> BookIr {
     let draft_pages: HashSet<u32> = drafts.iter().map(|d| d.page_num).collect();
     let collect_outline_level = |max_level: u8| -> HashMap<u32, String> {
@@ -5879,6 +6033,7 @@ fn assemble_book_ir_with_map(
         });
     };
 
+    let mut prev_draft_page: Option<u32> = None;
     for draft in drafts {
         let outline_title = if use_pdf_outline {
             outline_starts.get(&draft.page_num).cloned()
@@ -6051,13 +6206,29 @@ fn assemble_book_ir_with_map(
                         Block::PageBreak { .. } | Block::Figure { .. } | Block::Table { .. }
                     )
                 })
-                && let Block::Paragraph {
+            {
+                let prev_src_page =
+                    prev_draft_page.unwrap_or_else(|| cur_blocks[prev_para_idx].source_page());
+                let seam_override =
+                    seam_overrides.and_then(|m| m.get(&(prev_src_page, draft.page_num)).copied());
+                if seam_override == Some(SeamAction::KeepSeparate) {
+                    cur_blocks.push(blk);
+                    continue;
+                }
+                let force_merge = seam_override == Some(SeamAction::Merge);
+                let Block::Paragraph {
                     content: prev_content,
                     human_locked,
                     ..
                 } = &mut cur_blocks[prev_para_idx]
-                && !*human_locked
-            {
+                else {
+                    cur_blocks.push(blk);
+                    continue;
+                };
+                if *human_locked {
+                    cur_blocks.push(blk);
+                    continue;
+                }
                 let prev_txt = prev_content
                     .iter()
                     .map(Inline::plain_text)
@@ -6086,7 +6257,7 @@ fn assemble_book_ir_with_map(
                             stitched_this_page = true;
                             continue;
                         }
-                        if !ends_with_terminal_punct(prev_trim) {
+                        if force_merge || !ends_with_terminal_punct(prev_trim) {
                             prev_content.extend(trimmed_content);
                         } else {
                             let mut new_blk = blk.clone();
@@ -6101,11 +6272,11 @@ fn assemble_book_ir_with_map(
                     SeamDupAction::Keep => {}
                 }
 
-                // NEVER stitch across pages after terminal sentence punctuation (even if
-                // `draft.continues_prev_page` was noisy!).
+                // NEVER stitch across pages after terminal sentence punctuation unless explicitly
+                // overridden by Book Editor DSL `SetSeam::Merge`.
                 let can_stitch = !prev_trim.is_empty()
                     && !next_trim.is_empty()
-                    && !ends_with_terminal_punct(prev_trim);
+                    && (force_merge || !ends_with_terminal_punct(prev_trim));
                 let deterministic_stitch = can_stitch
                     && prev_trim.chars().count() >= 20
                     && !prev_trim.ends_with([':', '：', '…'])
@@ -6119,7 +6290,8 @@ fn assemble_book_ir_with_map(
                                         '「' | '『' | '（' | '(' | '[' | '【' | '•' | '·' | '※'
                                     ))
                         }));
-                if can_stitch && (draft.continues_prev_page || deterministic_stitch) {
+                if can_stitch && (force_merge || draft.continues_prev_page || deterministic_stitch)
+                {
                     if prev_trim.ends_with(['-', '\u{00AD}', '\u{2010}'])
                         && let Some(Inline::Text { text }) = prev_content.last_mut()
                     {
@@ -6142,6 +6314,7 @@ fn assemble_book_ir_with_map(
             }
             cur_blocks.push(blk);
         }
+        prev_draft_page = Some(draft.page_num);
     }
 
     flush_chapter(
@@ -6481,10 +6654,7 @@ struct LogicalPageUnit {
     is_spread_half: bool,
 }
 
-async fn load_assets_from_disk(
-    job_dir: &Path,
-    assets: &[AssetEntry],
-) -> HashMap<String, Vec<u8>> {
+async fn load_assets_from_disk(job_dir: &Path, assets: &[AssetEntry]) -> HashMap<String, Vec<u8>> {
     let mut out = HashMap::with_capacity(assets.len());
     for asset in assets {
         if let Ok(bytes) = tokio::fs::read(job_dir.join(&asset.storage_path)).await {
@@ -6859,8 +7029,8 @@ fn build_cross_page_boundaries(
     let (head_fill, head_indent) = next_geom
         .map(|g| (g.head_fill_ratio, g.head_has_indent && !head_is_hl))
         .unwrap_or_else(|| {
-            let text_indent = !head_is_hl
-                && (next_text.starts_with('\u{3000}') || next_text.starts_with("  "));
+            let text_indent =
+                !head_is_hl && (next_text.starts_with('\u{3000}') || next_text.starts_with("  "));
             (0.0, text_indent)
         });
 
@@ -7496,7 +7666,9 @@ fn strip_heading_dot_leaders(raw: &str) -> (String, bool) {
         None => s,
     };
     (
-        base.trim_end_matches(['…', '⋯', '·', '・']).trim().to_string(),
+        base.trim_end_matches(['…', '⋯', '·', '・'])
+            .trim()
+            .to_string(),
         had_folio,
     )
 }
@@ -7554,7 +7726,10 @@ fn is_junk_heading(cleaned: &str, source_stem: &str) -> bool {
         return true;
     }
     // Reject mid-sentence English fragments starting with a lowercase word (e.g. "lenge is deciding...").
-    if cleaned.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+    if cleaned
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase())
         && cleaned.split_whitespace().count() >= 3
     {
         return true;
@@ -7581,9 +7756,9 @@ fn is_clean_toc_h3(cleaned: &str) -> bool {
     if cleaned.contains(" | ") || cleaned.contains('\t') {
         return false;
     }
-    let has_cjk = cleaned.chars().any(|c| {
-        ('\u{3040}'..='\u{9FFF}').contains(&c) || ('\u{AC00}'..='\u{D7AF}').contains(&c)
-    });
+    let has_cjk = cleaned
+        .chars()
+        .any(|c| ('\u{3040}'..='\u{9FFF}').contains(&c) || ('\u{AC00}'..='\u{D7AF}').contains(&c));
     char_len >= 4 || has_cjk
 }
 
@@ -10012,11 +10187,8 @@ mod tests {
         }
 
         let encode_page_img = |fmt: ImageFormat| -> Vec<u8> {
-            let img = DynamicImage::ImageRgb8(RgbImage::from_pixel(
-                827,
-                1169,
-                Rgb([252, 252, 250]),
-            ));
+            let img =
+                DynamicImage::ImageRgb8(RgbImage::from_pixel(827, 1169, Rgb([252, 252, 250])));
             let mut cur = Cursor::new(Vec::new());
             img.write_to(&mut cur, fmt).expect("encode image");
             cur.into_inner()
@@ -10095,8 +10267,13 @@ mod tests {
                 checks.iter().all(|c| c.passed),
                 "{name} Tier 0 checks must all pass: {checks:?}"
             );
-            let reviews =
-                build_review_items("job_test", &draft, &checks, &plan.regions, HitlMode::AskOnUncertain);
+            let reviews = build_review_items(
+                "job_test",
+                &draft,
+                &checks,
+                &plan.regions,
+                HitlMode::AskOnUncertain,
+            );
             assert!(
                 reviews.is_empty(),
                 "{name} must produce 0 HITL reviews, got {reviews:?}"
@@ -10121,8 +10298,8 @@ mod tests {
             ],
         };
         let png_bytes = encode_page_img(ImageFormat::Png);
-        let pdf_bytes = pack_images_to_pdf(&[("scan_with_fig.png".into(), png_bytes.clone())])
-            .expect("pack");
+        let pdf_bytes =
+            pack_images_to_pdf(&[("scan_with_fig.png".into(), png_bytes.clone())]).expect("pack");
         let tmp = tempfile::NamedTempFile::new().expect("tempfile");
         std::fs::write(tmp.path(), &pdf_bytes).expect("write pdf");
         let (_, signals) = inspect_pdf(tmp.path()).expect("inspect");
@@ -10692,7 +10869,12 @@ mod tests {
         let sig1 = make_sig(
             1,
             vec![
-                mk_span("Full first body line spanning the page width", 0.15, 0.10, 0.90),
+                mk_span(
+                    "Full first body line spanning the page width",
+                    0.15,
+                    0.10,
+                    0.90,
+                ),
                 mk_span("Short ending tail", 0.80, 0.10, 0.46),
             ],
             false,
@@ -10762,11 +10944,18 @@ mod tests {
             anchor_discrepancies: Vec::new(),
             degraded: None,
         };
-        let d_prev = mk_vlm_draft(1, "Mid-sentence Korean text without period ending here", false);
+        let d_prev = mk_vlm_draft(
+            1,
+            "Mid-sentence Korean text without period ending here",
+            false,
+        );
         let d_next = mk_vlm_draft(2, "Continued on the next page cleanly.", true);
         let (tb, hb, has_geom) =
             build_cross_page_boundaries(&d_prev, &d_next, None, None).expect("boundaries");
-        assert_eq!(tb.fill_ratio, 0.0, "unknown geometry must not fabricate 0.90");
+        assert_eq!(
+            tb.fill_ratio, 0.0,
+            "unknown geometry must not fabricate 0.90"
+        );
         assert!(!has_geom);
         let sc = score_cross_page(&tb, &hb);
         assert!(
@@ -10797,7 +10986,8 @@ mod tests {
         let phwr_ko = normalize_hf_key("주간 건강과 질병 제19권 제45호 (2026) 1502");
         assert_eq!(phwr_ko, "주간 건강과 질병 제#권 제#호 (#) #");
 
-        let jstage = normalize_hf_key("Journal of Natural Language Processing Vol. 31 No. 2 (2024)");
+        let jstage =
+            normalize_hf_key("Journal of Natural Language Processing Vol. 31 No. 2 (2024)");
         assert_eq!(
             jstage,
             "Journal of Natural Language Processing Vol. # No. # (#)"
@@ -11106,12 +11296,18 @@ mod tests {
                 assert_eq!(cur.status, JobStatus::WaitingReview);
                 break;
             }
-            assert!(tokio::time::Instant::now() < deadline, "timeout waiting review");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timeout waiting review"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(40)).await;
         }
 
         // Verify EPUB is served cleanly from disk while in WaitingReview AND zero eager raster PNGs were created.
-        let (_, epub_bytes) = engine.get_epub_bytes(&snap.job_id).await.expect("epub from disk");
+        let (_, epub_bytes) = engine
+            .get_epub_bytes(&snap.job_id)
+            .await
+            .expect("epub from disk");
         assert!(epub_bytes.starts_with(b"PK"));
         let job = engine.get_job_arc(&snap.job_id).await.expect("job arc");
         let assets_dir = job.job_dir.join("assets");
@@ -11142,7 +11338,12 @@ mod tests {
         let job_id = "job_pause_deadline".to_string();
         engine
             .guard
-            .try_admit_jobs_with_options(&cfg.server, "203.0.113.10", std::slice::from_ref(&job_id), true)
+            .try_admit_jobs_with_options(
+                &cfg.server,
+                "203.0.113.10",
+                std::slice::from_ref(&job_id),
+                true,
+            )
             .await
             .expect("admit paused job");
         assert_eq!(engine.guard.status_snapshot().await.1, 1);
@@ -11159,7 +11360,11 @@ mod tests {
                 None,
             )
             .expect("create job");
-        engine.jobs.write().await.insert(job_id.clone(), Arc::clone(&job));
+        engine
+            .jobs
+            .write()
+            .await
+            .insert(job_id.clone(), Arc::clone(&job));
         {
             let mut inner = job.inner.lock().await;
             inner.snapshot.status = JobStatus::Running;
@@ -11188,7 +11393,12 @@ mod tests {
         let job2_id = "job_pause_ttl".to_string();
         engine
             .guard
-            .try_admit_jobs_with_options(&cfg.server, "203.0.113.11", std::slice::from_ref(&job2_id), true)
+            .try_admit_jobs_with_options(
+                &cfg.server,
+                "203.0.113.11",
+                std::slice::from_ref(&job2_id),
+                true,
+            )
             .await
             .expect("admit ttl paused job");
         assert_eq!(engine.guard.status_snapshot().await.1, 1);
@@ -11206,7 +11416,11 @@ mod tests {
             )
             .expect("create job2");
         let job2_dir = job2.job_dir.clone();
-        engine.jobs.write().await.insert(job2_id.clone(), Arc::clone(&job2));
+        engine
+            .jobs
+            .write()
+            .await
+            .insert(job2_id.clone(), Arc::clone(&job2));
         {
             let mut inner = job2.inner.lock().await;
             inner.snapshot.status = JobStatus::Paused;
@@ -11318,7 +11532,11 @@ mod tests {
                 None,
             )
             .expect("create job");
-        engine.jobs.write().await.insert(job_id.clone(), Arc::clone(&job));
+        engine
+            .jobs
+            .write()
+            .await
+            .insert(job_id.clone(), Arc::clone(&job));
 
         engine.run_job(Arc::clone(&job)).await.expect("run_job");
 
@@ -11332,7 +11550,10 @@ mod tests {
                     + (out as f64 / 1_000_000.0) * cfg.vision.output_usd_per_1m
             })
             .sum();
-        assert!(expected_usd > 0.04, "expected non-trivial cost: {expected_usd}");
+        assert!(
+            expected_usd > 0.04,
+            "expected non-trivial cost: {expected_usd}"
+        );
 
         let (ledger_usd, snap_usd, degraded_raster_pages, repair_reasons) = {
             let inner = job.inner.lock().await;
@@ -11408,36 +11629,119 @@ mod tests {
         assert_eq!(plan.route, PageRoute::SkipBlank);
 
         // Snapshot disclosure helper collects both FixedLayoutRaster and SkipBlank pages.
-        let mk_draft = |page_num: u32, route: PageRoute, degraded: Option<DegradedReason>| PageDraft {
-            page_num,
-            revision: 1,
-            route,
-            anchor_trust: AnchorTrust::None,
-            verify_state: if degraded == Some(DegradedReason::RasterFallback) {
-                PageVerifyState::FallbackRaster
-            } else {
-                PageVerifyState::Verified
-            },
-            human_locked: false,
-            writing_direction: WritingDirection::LtrHorizontal,
-            printed_folio: None,
-            is_chapter_break: false,
-            continues_prev_page: false,
-            continues_next_page: false,
-            blocks: Vec::new(),
-            slot_accounting: Vec::new(),
-            dropped_elements: Vec::new(),
-            anchor_discrepancies: Vec::new(),
-            degraded,
-        };
+        let mk_draft =
+            |page_num: u32, route: PageRoute, degraded: Option<DegradedReason>| PageDraft {
+                page_num,
+                revision: 1,
+                route,
+                anchor_trust: AnchorTrust::None,
+                verify_state: if degraded == Some(DegradedReason::RasterFallback) {
+                    PageVerifyState::FallbackRaster
+                } else {
+                    PageVerifyState::Verified
+                },
+                human_locked: false,
+                writing_direction: WritingDirection::LtrHorizontal,
+                printed_folio: None,
+                is_chapter_break: false,
+                continues_prev_page: false,
+                continues_next_page: false,
+                blocks: Vec::new(),
+                slot_accounting: Vec::new(),
+                dropped_elements: Vec::new(),
+                anchor_discrepancies: Vec::new(),
+                degraded,
+            };
         let drafts = vec![
             mk_draft(1, PageRoute::NativeFastPath, None),
-            mk_draft(2, PageRoute::FixedLayoutRaster, Some(DegradedReason::RasterFallback)),
+            mk_draft(
+                2,
+                PageRoute::FixedLayoutRaster,
+                Some(DegradedReason::RasterFallback),
+            ),
             mk_draft(3, PageRoute::SkipBlank, None),
             mk_draft(4, PageRoute::FixedLayoutRaster, None),
         ];
         let (raster, blank) = collect_page_disclosures(&drafts);
         assert_eq!(raster, vec![2, 4]);
         assert_eq!(blank, vec![3]);
+    }
+
+    #[test]
+    fn book_editor_seam_overrides_and_default_options_contract() {
+        // Default options keep book_editor off and omit telemetry field from JSON.
+        let opts: PipelineOptions = serde_json::from_str("{}").unwrap();
+        assert_eq!(opts.book_editor, None);
+        let tel_json = serde_json::to_string(&ConvertTelemetry::default()).unwrap();
+        assert!(!tel_json.contains("book_editor"), "{tel_json}");
+
+        let mk_p_draft = |page: u32, text: &str| PageDraft {
+            page_num: page,
+            revision: 1,
+            route: PageRoute::VlmAnchored,
+            anchor_trust: AnchorTrust::High,
+            verify_state: PageVerifyState::Verified,
+            human_locked: false,
+            writing_direction: WritingDirection::LtrHorizontal,
+            printed_folio: Some(page.to_string()),
+            is_chapter_break: false,
+            continues_prev_page: false,
+            continues_next_page: false,
+            blocks: vec![Block::Paragraph {
+                id: format!("p{page}_b1"),
+                content: vec![Inline::Text { text: text.into() }],
+                source_page: page,
+                origin: OriginTier::VlmPrimary,
+                human_locked: false,
+            }],
+            slot_accounting: Vec::new(),
+            dropped_elements: Vec::new(),
+            anchor_discrepancies: Vec::new(),
+            degraded: None,
+        };
+
+        let drafts = vec![
+            mk_p_draft(1, "Opening sentence ending with a period."),
+            mk_p_draft(2, "continuing lowercase sentence fragment"),
+            mk_p_draft(3, "should stay separate from page two."),
+        ];
+        let meta = unspine_core::PdfMetadata {
+            title: Some("Seam Override Test".into()),
+            page_count: 3,
+            ..Default::default()
+        };
+        let cfg = AppConfig::default();
+
+        // Force 1->2 Merge (overriding terminal period) and 2->3 KeepSeparate (overriding lowercase).
+        let mut overrides = HashMap::new();
+        overrides.insert((1, 2), SeamAction::Merge);
+        overrides.insert((2, 3), SeamAction::KeepSeparate);
+
+        let ir = assemble_book_ir_with_map(
+            "job_seam",
+            "seam.pdf",
+            &meta,
+            LangTag::En,
+            &drafts,
+            Vec::new(),
+            &cfg,
+            None,
+            Some(&overrides),
+        );
+        let paras: Vec<String> = ir.chapters[0]
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Paragraph { .. } => Some(b.plain_text()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            paras.len(),
+            2,
+            "expected 1+2 merged and 3 separate: {paras:?}"
+        );
+        assert!(paras[0].contains("period. continuing lowercase"));
+        assert_eq!(paras[1], "should stay separate from page two.");
     }
 }
