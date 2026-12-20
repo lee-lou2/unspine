@@ -8,11 +8,11 @@ pub mod render;
 pub use crop::{CroppedResult, crop_region, render_halo_crop};
 pub use image_pack::{
     SUPPORTED_IMAGE_EXTENSIONS, is_supported_image_ext, is_supported_image_magic, natural_cmp,
-    pack_images_to_pdf,
+    pack_images_to_pdf, pack_images_to_pdf_with_max_pages,
 };
 pub use inspect::{
-    BboxLayoutPage, BboxWord, SpreadSplit, dedup_faux_bold, detect_two_up_spread, inspect_pdf,
-    parse_bbox_layout_xml,
+    BboxLayoutPage, BboxWord, MAX_GSTATE_DEPTH, MAX_OPS_PER_PAGE, SpreadSplit, dedup_faux_bold,
+    detect_two_up_spread, inspect_pdf, parse_bbox_layout_xml,
 };
 pub use render::{
     DEFAULT_MAX_API_IMAGE_BYTES, PdfRenderer, PopplerRenderer, PopplerStatus, RenderPurpose,

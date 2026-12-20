@@ -1,5 +1,7 @@
 use thiserror::Error;
 
+use crate::types::CostEntry;
+
 #[derive(Debug, Error)]
 pub enum AppError {
     #[error("non-retryable provider error (HTTP {status}): {message}")]
@@ -21,6 +23,14 @@ pub enum AppError {
     TokenBudgetExhausted {
         reasoning_tokens: Option<u64>,
         completion_tokens: u64,
+        billed_cost: Option<Box<CostEntry>>,
+    },
+
+    #[error("VLM output invalid ({kind}): {message}")]
+    VlmInvalidOutput {
+        kind: String,
+        message: String,
+        billed_cost: Option<Box<CostEntry>>,
     },
 
     #[error("slot accounting violation: missing={missing:?}, dangling={dangling:?}")]
@@ -61,6 +71,27 @@ pub enum AppError {
 
     #[error("{0}")]
     Other(String),
+}
+
+impl AppError {
+    /// Returns any billed token usage attached to a failed post-200 VLM response.
+    pub fn billed_cost(&self) -> Option<&CostEntry> {
+        match self {
+            Self::TokenBudgetExhausted { billed_cost, .. }
+            | Self::VlmInvalidOutput { billed_cost, .. } => billed_cost.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Takes ownership of any billed token usage attached to a failed post-200 VLM response,
+    /// guaranteeing each billed call is recorded at most once.
+    pub fn take_billed_cost(&mut self) -> Option<CostEntry> {
+        match self {
+            Self::TokenBudgetExhausted { billed_cost, .. }
+            | Self::VlmInvalidOutput { billed_cost, .. } => billed_cost.take().map(|b| *b),
+            _ => None,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, AppError>;

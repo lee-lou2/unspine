@@ -164,6 +164,9 @@ fn default_max_files_per_upload() -> usize {
 fn default_job_ttl_secs() -> u64 {
     3600
 }
+fn default_max_pause_secs() -> u64 {
+    300
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerConfig {
@@ -197,6 +200,10 @@ pub struct ServerConfig {
     /// Completed/failed job retention in seconds before automatic cleanup (`0` = disabled).
     #[serde(default = "default_job_ttl_secs")]
     pub job_ttl_secs: u64,
+    /// Hard maximum duration (in seconds) a job may remain paused before auto-cancelling
+    /// and releasing its concurrency slot (clamped to `>= 1`).
+    #[serde(default = "default_max_pause_secs")]
+    pub max_pause_secs: u64,
     /// Trust `CF-Connecting-IP` / `X-Forwarded-For` ONLY when peer is a private/loopback proxy.
     #[serde(default)]
     pub trust_proxy_headers: bool,
@@ -292,6 +299,7 @@ impl Default for ServerConfig {
             max_pages_per_pdf: default_max_pages_per_pdf(),
             max_files_per_upload: default_max_files_per_upload(),
             job_ttl_secs: default_job_ttl_secs(),
+            max_pause_secs: default_max_pause_secs(),
             trust_proxy_headers: false,
             public_mode: false,
         }
@@ -562,6 +570,11 @@ impl AppConfig {
         {
             self.server.job_ttl_secs = n;
         }
+        if let Ok(v) = std::env::var("UNSPINE_MAX_PAUSE_SECS")
+            && let Ok(n) = v.parse::<u64>()
+        {
+            self.server.max_pause_secs = n.max(1);
+        }
         if let Ok(v) = std::env::var("UNSPINE_TRUST_PROXY_HEADERS") {
             self.server.trust_proxy_headers = parse_bool_env(&v);
         }
@@ -764,6 +777,7 @@ mod tests {
             "UNSPINE_PDFINFO_TIMEOUT_SECS",
             "UNSPINE_IP_MAX_JOBS_PER_DAY",
             "UNSPINE_MAX_JOBS_PER_IP_PER_DAY",
+            "UNSPINE_MAX_PAUSE_SECS",
         ];
         let saved: Vec<(&str, Option<String>)> =
             keys.iter().map(|&k| (k, std::env::var(k).ok())).collect();
@@ -777,11 +791,13 @@ mod tests {
             std::env::set_var("UNSPINE_PDFINFO_TIMEOUT_SECS", "25");
             std::env::remove_var("UNSPINE_IP_MAX_JOBS_PER_DAY");
             std::env::set_var("UNSPINE_MAX_JOBS_PER_IP_PER_DAY", "7");
+            std::env::set_var("UNSPINE_MAX_PAUSE_SECS", "45");
         }
         let mut cfg = AppConfig::default();
         assert_eq!(cfg.render_timeout_secs, 60);
         assert_eq!(cfg.pdftotext_timeout_secs, 20);
         assert_eq!(cfg.pdfinfo_timeout_secs, 15);
+        assert_eq!(cfg.server.max_pause_secs, 300);
         cfg.apply_env();
         assert_eq!(cfg.vision.timeout_secs, 75);
         assert_eq!(cfg.decisions.timeout_secs, 20);
@@ -789,6 +805,7 @@ mod tests {
         assert_eq!(cfg.pdftotext_timeout_secs, 35);
         assert_eq!(cfg.pdfinfo_timeout_secs, 25);
         assert_eq!(cfg.server.ip_max_jobs_per_day, 7);
+        assert_eq!(cfg.server.max_pause_secs, 45);
 
         // Primary env var takes precedence over fallback alias.
         unsafe {

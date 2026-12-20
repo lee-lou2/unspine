@@ -11,7 +11,8 @@ pub use client::{
     parse_chat_completion_response,
 };
 pub use recovery::{
-    RecoveryContext, RecoveryInput, RecoveryOutput, RecoveryRung, transcribe_with_recovery,
+    RecoveryContext, RecoveryInput, RecoveryOutput, RecoveryRung, classify_error_message,
+    classify_recovery_error, transcribe_with_recovery,
 };
 pub use schema::{
     PageTranscriptionV1, VlmAnchorDiscrepancy, VlmBlock, VlmDroppedElement, VlmInline,
@@ -317,9 +318,47 @@ mod tests {
             err,
             AppError::TokenBudgetExhausted {
                 reasoning_tokens: Some(4096),
-                completion_tokens: 4096
+                completion_tokens: 4096,
+                billed_cost: Some(_),
             }
         ));
+        let billed = err.billed_cost().expect("length failure must carry billed cost");
+        assert_eq!(billed.input_tokens, 1000);
+        assert_eq!(billed.output_tokens, 4096);
+        assert!(billed.estimated_usd > 0.0);
+
+        // Repetition loop HTTP 200 must also carry billed cost!
+        let rep_content = "이것은 무한 반복되는 문장입니다. ".repeat(5);
+        let rep_body = serde_json::json!({
+            "model": "muse-ember-1.1",
+            "choices": [{"finish_reason": "stop", "message": {"content": rep_content}}],
+            "usage": {"prompt_tokens": 2000, "completion_tokens": 500}
+        })
+        .to_string();
+        let rep_err = parse_chat_completion_response(&rep_body, &cfg, "vlm_primary", None, vec![])
+            .expect_err("repetition loop must fail");
+        assert!(matches!(
+            rep_err,
+            AppError::VlmInvalidOutput { ref kind, billed_cost: Some(_), .. } if kind == "repetition_loop"
+        ));
+        assert_eq!(rep_err.billed_cost().unwrap().input_tokens, 2000);
+        assert!(rep_err.billed_cost().unwrap().estimated_usd > 0.0);
+
+        // Invalid JSON HTTP 200 must also carry billed cost!
+        let bad_json_body = r#"{
+            "model":"muse-ember-1.1",
+            "choices":[{"finish_reason":"stop","message":{"content":"not valid json at all {{{"}}],
+            "usage":{"prompt_tokens":1500,"completion_tokens":200}
+        }"#;
+        let json_err =
+            parse_chat_completion_response(bad_json_body, &cfg, "vlm_primary", None, vec![])
+                .expect_err("invalid json must fail");
+        assert!(matches!(
+            json_err,
+            AppError::VlmInvalidOutput { ref kind, billed_cost: Some(_), .. } if kind == "invalid_json"
+        ));
+        assert_eq!(json_err.billed_cost().unwrap().output_tokens, 200);
+        assert!(json_err.billed_cost().unwrap().estimated_usd > 0.0);
 
         let loop_text = "이것은 무한 반복되는 문장입니다. ".repeat(5);
         assert!(detect_repetition_loop(&loop_text));
@@ -365,6 +404,8 @@ mod tests {
                 ReplayVlmStep::TokenBudgetExhausted {
                     reasoning_tokens: Some(4096),
                     completion_tokens: 4096,
+                    input_tokens: 1000,
+                    estimated_usd: 0.0026,
                 },
                 ReplayVlmStep::Ok {
                     raw_content: ok_json.into(),
@@ -435,10 +476,14 @@ mod tests {
                     ReplayVlmStep::TokenBudgetExhausted {
                         reasoning_tokens: Some(6144),
                         completion_tokens: 6144,
+                        input_tokens: 0,
+                        estimated_usd: 0.0,
                     },
                     ReplayVlmStep::TokenBudgetExhausted {
                         reasoning_tokens: Some(12288),
                         completion_tokens: 12288,
+                        input_tokens: 0,
+                        estimated_usd: 0.0,
                     },
                 ],
             )
@@ -702,5 +747,54 @@ mod tests {
         assert!(text.contains("鶴の声"), "got {text}");
         // Leading 鶴 in 鶴見 must not be converted to 鶴.
         assert!(text.contains("の鶴見"), "got {text}");
+    }
+
+    #[tokio::test]
+    async fn recovery_sanitizes_raw_upstream_url_errors_to_static_reason_codes() {
+        let primary_cfg = VisionConfig::default();
+        let raw_secret_err =
+            "VLM HTTP request failed: https://internal.example.invalid/v1 timeout";
+        let provider = ReplayVlmProvider::new("m").with_sequence(
+            1,
+            vec![ReplayVlmStep::Transient {
+                message: raw_secret_err.into(),
+            }],
+        );
+        let img = white_page(800, 1200);
+        let plan = make_plan(1, AnchorTrust::None, ColumnLayout::Single, Vec::new());
+        let signals = make_signals(1, "");
+        let out = transcribe_with_recovery(
+            RecoveryContext {
+                primary: &provider,
+                supervisor: None,
+                primary_cfg: &primary_cfg,
+                supervisor_cfg: None,
+                max_cost_usd: 5.0,
+                spent_usd: 0.0,
+            },
+            RecoveryInput {
+                page_num: 1,
+                page_img: &img,
+                plan: &plan,
+                signals: &signals,
+                asset_map: &HashMap::new(),
+                prev_tail: None,
+                open_thead_hint: None,
+                full_page_raster_asset_id: None,
+            },
+        )
+        .await
+        .expect("must fall back cleanly");
+
+        let reason = out.repair_reason_code();
+        assert_eq!(reason, "upstream_timeout");
+        assert!(!reason.contains("http"));
+        assert!(!reason.contains("internal.example.invalid"));
+        for attempt in &out.attempts {
+            assert!(
+                !attempt.contains("http") && !attempt.contains("internal.example.invalid"),
+                "attempts must not leak URLs: {attempt}"
+            );
+        }
     }
 }
