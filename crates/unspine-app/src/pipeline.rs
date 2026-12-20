@@ -101,25 +101,7 @@ fn render_concurrency_permits() -> usize {
         .clamp(1, 16)
 }
 
-/// Opt-in pipeline mode configuration (`E2-NODEC` + `E3-DSL`).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-pub struct PipelineOptions {
-    /// Bypass Decisions planning & Tier-1 verification; run VLM-First chunk-parallel rolling state.
-    #[serde(default)]
-    pub vlm_first: bool,
-    /// Book-level editor DSL mode (`None` / `"off"` = disabled; `"same"`, `"spark"`, `"wonder"`, or explicit model ID).
-    #[serde(default)]
-    pub book_editor: Option<String>,
-}
-
-impl From<&AppConfig> for PipelineOptions {
-    fn from(cfg: &AppConfig) -> Self {
-        Self {
-            vlm_first: cfg.vlm_first,
-            book_editor: None,
-        }
-    }
-}
+pub use unspine_core::PipelineOptions;
 
 /// Exact per-conversion speed, routing, token, and cost telemetry.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -287,7 +269,7 @@ pub async fn convert_inputs_to_epub_with_telemetry(
         output_epub,
         config,
         replay_mode,
-        &PipelineOptions::default(),
+        &PipelineOptions::from(config),
     )
     .await
 }
@@ -479,6 +461,7 @@ impl PipelineEngine {
         config: AppConfig,
         owner_token: Option<String>,
     ) -> Result<Arc<JobState>, AppError> {
+        let options = PipelineOptions::from(&config);
         self.create_job_with_options(
             job_id,
             batch_id,
@@ -488,7 +471,7 @@ impl PipelineEngine {
             mode,
             config,
             owner_token,
-            PipelineOptions::default(),
+            options,
         )
     }
 
@@ -501,10 +484,13 @@ impl PipelineEngine {
         pdf_bytes: Vec<u8>,
         dry_run: bool,
         mode: String,
-        config: AppConfig,
+        mut config: AppConfig,
         owner_token: Option<String>,
         options: PipelineOptions,
     ) -> Result<Arc<JobState>, AppError> {
+        let options = options.merged_with_config(&config);
+        config.vlm_first = options.vlm_first;
+        config.pipeline = options.clone();
         if !has_pdf_magic_in_head(&pdf_bytes) {
             return Err(AppError::InvalidPdf(format!(
                 "file '{filename}' does not contain a %PDF- header in the first 1024 bytes"
@@ -797,7 +783,7 @@ impl PipelineEngine {
         let job_start = Instant::now();
         let cfg = job.config.clone();
         let is_replay = job.mode == "replay";
-        let pipeline_opts = PipelineOptions::from(&cfg);
+        let pipeline_opts = job.options.merged_with_config(&cfg);
         let vlm_first = pipeline_opts.vlm_first;
 
         {
@@ -1243,7 +1229,7 @@ impl PipelineEngine {
         let mut book_editor_caveats: Vec<String> = Vec::new();
         let mut book_editor_seam_overrides: HashMap<(u32, u32), SeamAction> = HashMap::new();
         if let Some(editor_cfg) =
-            resolve_book_editor_config(job.options.book_editor.as_deref(), &cfg.vision)
+            resolve_book_editor_config(pipeline_opts.book_editor.as_deref(), &cfg.vision)
         {
             if is_replay {
                 book_editor_caveats.push("book_editor skipped in offline replay mode".into());
@@ -14280,6 +14266,290 @@ mod tests {
         assert_eq!(tel_bad.fusion_pages_rejected_untrusted, 1);
         assert_eq!(tel_bad.fusion_char_edits, 0);
         assert_eq!(rep_bad.fusion_pages_rejected_untrusted, 1);
+
+        mock_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn m2_candidate_combined_vlm_first_fusion_book_editor_and_default_off() {
+        use axum::{Json, Router, routing::post};
+        use lopdf::content::{Content, Operation};
+        use lopdf::{Document, Object, Stream, dictionary};
+        use std::sync::atomic::AtomicUsize;
+
+        if !unspine_pdf::render::check_poppler_available().available {
+            return;
+        }
+
+        // Verify canonical PipelineOptions merges AppConfig + explicit options cleanly.
+        let mut cfg_check = AppConfig::default();
+        assert_eq!(
+            PipelineOptions::from(&cfg_check),
+            PipelineOptions {
+                vlm_first: false,
+                book_editor: None,
+                digital_fusion: false,
+            }
+        );
+        cfg_check.vlm_first = true;
+        cfg_check.pipeline.digital_fusion = true;
+        let merged = PipelineOptions {
+            vlm_first: false,
+            book_editor: Some("spark".into()),
+            digital_fusion: false,
+        }
+        .merged_with_config(&cfg_check);
+        assert!(merged.vlm_first);
+        assert_eq!(merged.book_editor.as_deref(), Some("spark"));
+        assert!(merged.digital_fusion);
+
+        let vlm_calls = Arc::new(AtomicUsize::new(0));
+        let editor_calls = Arc::new(AtomicUsize::new(0));
+        let saw_book_context_seed = Arc::new(AtomicBool::new(false));
+        let vlm_calls_c = Arc::clone(&vlm_calls);
+        let editor_calls_c = Arc::clone(&editor_calls);
+        let saw_seed_c = Arc::clone(&saw_book_context_seed);
+
+        let mock_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(req): Json<serde_json::Value>| {
+                let vc = Arc::clone(&vlm_calls_c);
+                let ec = Arc::clone(&editor_calls_c);
+                let ss = Arc::clone(&saw_seed_c);
+                async move {
+                    let is_text_only_editor = req["messages"]
+                        .as_array()
+                        .and_then(|m| m.get(1))
+                        .and_then(|u| u.get("content"))
+                        .is_some_and(|c| c.is_string());
+                    if is_text_only_editor {
+                        ec.fetch_add(1, Ordering::SeqCst);
+                        // Promote block b1 ("Annual Report Overview") to H1 with zero text mutation.
+                        let dsl = json!({
+                            "schema_version": 1,
+                            "ops": [
+                                { "op": "set_heading", "block_id": "b1", "level": 1 }
+                            ]
+                        })
+                        .to_string();
+                        axum::Json(json!({
+                            "model": "mock-editor-spark",
+                            "choices": [{
+                                "finish_reason": "stop",
+                                "message": { "content": dsl }
+                            }],
+                            "usage": {
+                                "prompt_tokens": 300,
+                                "completion_tokens": 45
+                            }
+                        }))
+                    } else {
+                        vc.fetch_add(1, Ordering::SeqCst);
+                        if req.to_string().contains("Book context:") {
+                            ss.store(true, Ordering::SeqCst);
+                        }
+                        let vlm_json = json!({
+                            "schema_version": "1.0",
+                            "writing_direction": "ltr_horizontal",
+                            "is_chapter_break": false,
+                            "continues_prev_page": false,
+                            "continues_next_page": false,
+                            "blocks": [
+                                {
+                                    "type": "paragraph",
+                                    "content": ["Annual Report Overview"]
+                                },
+                                {
+                                    "type": "paragraph",
+                                    "content": [
+                                        "Operating revenue in 2O26 reached $1,24O.5O million across PostgrsSQL clusters."
+                                    ]
+                                }
+                            ],
+                            "slot_accounting": [],
+                            "dropped_elements": [],
+                            "anchor_discrepancies": [],
+                            "uncertainty_flags": []
+                        })
+                        .to_string();
+                        axum::Json(json!({
+                            "model": "mock-vlm",
+                            "choices": [{
+                                "finish_reason": "stop",
+                                "message": { "content": vlm_json }
+                            }],
+                            "usage": {
+                                "prompt_tokens": 500,
+                                "completion_tokens": 130
+                            }
+                        }))
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind combined mock");
+        let addr = listener.local_addr().expect("local_addr");
+        let mock_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let build_clean_pdf = || -> Vec<u8> {
+            let mut doc = Document::with_version("1.5");
+            let pages_id = doc.new_object_id();
+            let f1 = doc.add_object(dictionary! {
+                "Type" => "Font",
+                "Subtype" => "Type1",
+                "BaseFont" => "Helvetica",
+            });
+            let res_id = doc.add_object(dictionary! {
+                "Font" => dictionary! { "F1" => f1 },
+            });
+            let ops = vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec!["F1".into(), 14.into()]),
+                Operation::new("Td", vec![72.into(), 730.into()]),
+                Operation::new("Tj", vec![Object::string_literal("Annual Report Overview")]),
+                Operation::new("Tf", vec!["F1".into(), 11.into()]),
+                Operation::new("Td", vec![0.into(), (-28).into()]),
+                Operation::new(
+                    "Tj",
+                    vec![Object::string_literal(
+                        "Operating revenue in 2026 reached $1,240.50 million across PostgreSQL clusters.",
+                    )],
+                ),
+                Operation::new("ET", vec![]),
+            ];
+            let stream = Content { operations: ops }.encode().expect("encode");
+            let content_id = doc.add_object(Stream::new(dictionary! {}, stream));
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Resources" => res_id,
+                "Contents" => content_id,
+            });
+            doc.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Kids" => vec![page_id.into()],
+                    "Count" => 1,
+                }),
+            );
+            let catalog_id = doc.add_object(dictionary! {
+                "Type" => "Catalog",
+                "Pages" => pages_id,
+            });
+            doc.trailer.set("Root", catalog_id);
+            let mut bytes = Vec::new();
+            doc.save_to(&mut bytes).expect("save pdf");
+            bytes
+        };
+
+        let make_cfg = |tmp: &tempfile::TempDir| -> AppConfig {
+            let mut cfg = AppConfig {
+                preset: Preset::Balanced,
+                hitl_mode: HitlMode::Auto,
+                cache_dir: tmp.path().join("cache").display().to_string(),
+                ..AppConfig::default()
+            };
+            cfg.server.data_dir = tmp.path().join("data").display().to_string();
+            cfg.vision.base_url = format!("http://{addr}/v1");
+            cfg.vision.api_key = Some("test-key".into());
+            cfg.vision.model = "mock-vlm".into();
+            cfg.decisions.provider = DecisionsProviderKind::None;
+            cfg
+        };
+
+        // 1. Combined ON (`--vlm-first --book-editor same --digital-fusion`) via canonical PipelineOptions:
+        //    VLM-First (BookContextSeed) -> Digital Fusion (surgical typo repair) -> Book Editor DSL (H1 heading).
+        let tmp_all = tempfile::tempdir().unwrap();
+        let cfg_all = make_cfg(&tmp_all);
+        let pdf_path = tmp_all.path().join("annual.pdf");
+        let epub_path = tmp_all.path().join("annual_all.epub");
+        std::fs::write(&pdf_path, build_clean_pdf()).unwrap();
+
+        let combined_opts = PipelineOptions {
+            vlm_first: true,
+            book_editor: Some("same".into()),
+            digital_fusion: true,
+        };
+        let (rep_all, tel_all) = convert_inputs_to_epub_with_options(
+            std::slice::from_ref(&pdf_path),
+            &epub_path,
+            &cfg_all,
+            false,
+            &combined_opts,
+        )
+        .await
+        .expect("combined pipeline run");
+
+        assert!(
+            saw_book_context_seed.load(Ordering::SeqCst),
+            "--vlm-first must inject Wave-0 BookContextSeed into VLM request"
+        );
+        assert_eq!(tel_all.vlm_pages, 1);
+        assert_eq!(tel_all.fusion_pages_applied, 1);
+        assert_eq!(tel_all.fusion_char_edits, 4);
+        assert_eq!(rep_all.fusion_pages_applied, 1);
+        assert_eq!(rep_all.fusion_char_edits, 4);
+        let be = tel_all
+            .book_editor
+            .as_ref()
+            .expect("book_editor telemetry must be recorded when --book-editor is enabled");
+        assert!(!be.rolled_back, "invariance guard must pass: {be:?}");
+        assert_eq!(be.ops_applied, 1);
+        assert!(be.invariance_score >= 0.995);
+        assert_eq!(editor_calls.load(Ordering::SeqCst), 1);
+
+        // Verify the final EPUB contains BOTH the Book-Editor <h1> AND the surgically fused digits/spelling!
+        let epub_bytes = std::fs::read(&epub_path).expect("read epub");
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(epub_bytes)).unwrap();
+        let mut combined_xhtml = String::new();
+        for i in 0..archive.len() {
+            let mut f = archive.by_index(i).unwrap();
+            if f.name().is_ok_and(|n| n.ends_with(".xhtml")) {
+                use std::io::Read;
+                let mut s = String::new();
+                f.read_to_string(&mut s).unwrap();
+                combined_xhtml.push_str(&s);
+            }
+        }
+        assert!(
+            combined_xhtml.contains("<h1") && combined_xhtml.contains("Annual Report Overview"),
+            "Book Editor H1 op missing from EPUB XHTML"
+        );
+        assert!(
+            combined_xhtml.contains("2026")
+                && combined_xhtml.contains("$1,240.50")
+                && combined_xhtml.contains("PostgreSQL"),
+            "Digital Fusion corrections missing from EPUB XHTML"
+        );
+
+        // 2. All three flags OFF (default) -> zero fusion, zero book editor, zero BookContextSeed!
+        saw_book_context_seed.store(false, Ordering::SeqCst);
+        editor_calls.store(0, Ordering::SeqCst);
+        let tmp_off = tempfile::tempdir().unwrap();
+        let cfg_off = make_cfg(&tmp_off);
+        let epub_off = tmp_off.path().join("annual_off.epub");
+        let (rep_off, tel_off) = convert_inputs_to_epub_with_telemetry(
+            std::slice::from_ref(&pdf_path),
+            &epub_off,
+            &cfg_off,
+            false,
+        )
+        .await
+        .expect("default OFF pipeline run");
+
+        assert!(!saw_book_context_seed.load(Ordering::SeqCst));
+        assert_eq!(editor_calls.load(Ordering::SeqCst), 0);
+        assert!(tel_off.book_editor.is_none());
+        assert_eq!(tel_off.fusion_pages_applied, 0);
+        assert_eq!(tel_off.fusion_char_edits, 0);
+        assert_eq!(rep_off.fusion_pages_applied, 0);
+        assert!(rep_off.epub_tier_a_passed);
 
         mock_handle.abort();
     }

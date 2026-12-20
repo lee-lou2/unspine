@@ -326,11 +326,44 @@ fn default_max_job_wall_secs() -> u64 {
     1800
 }
 
+/// Unified opt-in pipeline mode configuration (`E2-NODEC` + `E3-DSL` + `E4-FUSION`).
+/// All fields default to OFF (`false` / `None`) so default baseline behavior stays untouched.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PipelineOptions {
-    /// Opt-in E4 digital PDF text-layer surgical alignment fusion onto VLM structural output.
+    /// Bypass Decisions planning & Tier-1 verification; run VLM-First chunk-parallel rolling state (`--vlm-first`).
+    #[serde(default)]
+    pub vlm_first: bool,
+    /// Book-level editor DSL mode (`None` / `"off"` = disabled; `"same"`, `"spark"`, `"wonder"`, or explicit model ID).
+    #[serde(default)]
+    pub book_editor: Option<String>,
+    /// Opt-in E4 digital PDF text-layer surgical alignment fusion onto VLM structural output (`--digital-fusion`).
     #[serde(default)]
     pub digital_fusion: bool,
+}
+
+impl From<&AppConfig> for PipelineOptions {
+    fn from(cfg: &AppConfig) -> Self {
+        Self {
+            vlm_first: cfg.vlm_first || cfg.pipeline.vlm_first,
+            book_editor: cfg.pipeline.book_editor.clone(),
+            digital_fusion: cfg.pipeline.digital_fusion,
+        }
+    }
+}
+
+impl PipelineOptions {
+    /// Merge explicit caller-supplied options with `AppConfig` settings so all opt-in flags
+    /// compose cleanly whether configured via `AppConfig`/env vars or explicit `PipelineOptions`.
+    pub fn merged_with_config(&self, cfg: &AppConfig) -> Self {
+        Self {
+            vlm_first: self.vlm_first || cfg.vlm_first || cfg.pipeline.vlm_first,
+            book_editor: self
+                .book_editor
+                .clone()
+                .or_else(|| cfg.pipeline.book_editor.clone()),
+            digital_fusion: self.digital_fusion || cfg.pipeline.digital_fusion,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -614,7 +647,17 @@ impl AppConfig {
             self.server.max_pause_secs = n.max(1);
         }
         if let Ok(v) = std::env::var("UNSPINE_VLM_FIRST") {
-            self.vlm_first = parse_bool_env(&v);
+            let enabled = parse_bool_env(&v);
+            self.vlm_first = enabled;
+            self.pipeline.vlm_first = enabled;
+        }
+        if let Ok(v) = std::env::var("UNSPINE_BOOK_EDITOR") {
+            let trimmed = v.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off") {
+                self.pipeline.book_editor = None;
+            } else {
+                self.pipeline.book_editor = Some(trimmed.to_string());
+            }
         }
         if let Ok(v) = std::env::var("UNSPINE_MAX_JOB_WALL_SECS")
             && let Ok(n) = v.parse::<u64>()
@@ -639,7 +682,8 @@ impl AppConfig {
     }
 
     pub fn validate(&self) -> Result<(), AppError> {
-        if !self.vlm_first && self.decisions.provider == DecisionsProviderKind::Liquid {
+        let vlm_first = self.vlm_first || self.pipeline.vlm_first;
+        if !vlm_first && self.decisions.provider == DecisionsProviderKind::Liquid {
             let m = self.decisions.model.trim();
             if matches!(m, "d1" | "d1.1" | "d1-ultra") {
                 return Err(AppError::Config(format!(
@@ -656,7 +700,7 @@ impl AppConfig {
             preset: self.preset,
             hitl_mode: self.hitl_mode,
             max_cost_usd: self.max_cost_usd,
-            vlm_first: self.vlm_first,
+            vlm_first: self.vlm_first || self.pipeline.vlm_first,
             vision: SafeVisionConfigView {
                 base_url: if public {
                     "OpenAI-compatible VLM".into()
@@ -836,6 +880,8 @@ mod tests {
             "UNSPINE_IP_MAX_FREE_JOBS_PER_DAY",
             "UNSPINE_MAX_PAUSE_SECS",
             "UNSPINE_VLM_FIRST",
+            "UNSPINE_BOOK_EDITOR",
+            "UNSPINE_DIGITAL_FUSION",
             "UNSPINE_MAX_JOB_WALL_SECS",
         ];
         let saved: Vec<(&str, Option<String>)> =
@@ -854,10 +900,15 @@ mod tests {
             std::env::set_var("UNSPINE_MAX_FREE_JOBS_PER_IP_PER_DAY", "35");
             std::env::set_var("UNSPINE_MAX_PAUSE_SECS", "45");
             std::env::set_var("UNSPINE_VLM_FIRST", "true");
+            std::env::set_var("UNSPINE_BOOK_EDITOR", "spark");
+            std::env::set_var("UNSPINE_DIGITAL_FUSION", "true");
             std::env::set_var("UNSPINE_MAX_JOB_WALL_SECS", "420");
         }
         let mut cfg = AppConfig::default();
         assert!(!cfg.vlm_first);
+        assert!(!cfg.pipeline.vlm_first);
+        assert!(cfg.pipeline.book_editor.is_none());
+        assert!(!cfg.pipeline.digital_fusion);
         assert_eq!(cfg.max_job_wall_secs, 1800);
         assert_eq!(cfg.render_timeout_secs, 60);
         assert_eq!(cfg.pdftotext_timeout_secs, 20);
@@ -866,6 +917,9 @@ mod tests {
         assert_eq!(cfg.server.ip_max_free_jobs_per_day, 20);
         cfg.apply_env();
         assert!(cfg.vlm_first);
+        assert!(cfg.pipeline.vlm_first);
+        assert_eq!(cfg.pipeline.book_editor.as_deref(), Some("spark"));
+        assert!(cfg.pipeline.digital_fusion);
         assert_eq!(cfg.max_job_wall_secs, 420);
         assert_eq!(cfg.vision.timeout_secs, 75);
         assert_eq!(cfg.decisions.timeout_secs, 20);

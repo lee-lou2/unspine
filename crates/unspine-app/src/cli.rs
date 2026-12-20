@@ -253,18 +253,13 @@ pub async fn run() -> anyhow::Result<()> {
             if horizontalize {
                 config.epub.horizontalize_vertical = true;
             }
-            if vlm_first {
-                config.vlm_first = true;
-            }
-            if digital_fusion {
-                config.pipeline.digital_fusion = true;
-            }
+            let options = build_convert_pipeline_options(
+                &mut config,
+                vlm_first,
+                &book_editor,
+                digital_fusion,
+            );
             config.validate()?;
-
-            let options = PipelineOptions {
-                vlm_first: config.vlm_first,
-                book_editor: normalize_book_editor_mode(&book_editor),
-            };
             let (verify_report, telemetry) =
                 convert_inputs_to_epub_with_options(&input, &output, &config, replay, &options)
                     .await?;
@@ -1196,6 +1191,25 @@ fn epub_valid_score(report: &unspine_epub::validate::ValidationReport) -> f64 {
     }
 }
 
+fn build_convert_pipeline_options(
+    config: &mut AppConfig,
+    vlm_first: bool,
+    book_editor: &str,
+    digital_fusion: bool,
+) -> PipelineOptions {
+    if vlm_first {
+        config.vlm_first = true;
+        config.pipeline.vlm_first = true;
+    }
+    if digital_fusion {
+        config.pipeline.digital_fusion = true;
+    }
+    if let Some(mode) = normalize_book_editor_mode(book_editor) {
+        config.pipeline.book_editor = Some(mode);
+    }
+    PipelineOptions::from(&*config)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1222,5 +1236,67 @@ mod tests {
             Commands::Convert { vlm_first, .. } => assert!(vlm_first),
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn cli_convert_composes_all_three_flags_and_defaults_off() {
+        // 1. Default OFF: all three flags stay disabled cleanly.
+        let default_cli = Cli::try_parse_from(["unspine", "convert", "in.pdf", "-o", "out.epub"])
+            .expect("parse default convert");
+        let Commands::Convert {
+            vlm_first,
+            book_editor,
+            digital_fusion,
+            ..
+        } = default_cli.command
+        else {
+            panic!("expected Convert");
+        };
+        let mut cfg_default = AppConfig::default();
+        let opts_default = build_convert_pipeline_options(
+            &mut cfg_default,
+            vlm_first,
+            &book_editor,
+            digital_fusion,
+        );
+        assert_eq!(opts_default, PipelineOptions::default());
+        assert!(!cfg_default.vlm_first);
+        assert!(cfg_default.pipeline.book_editor.is_none());
+        assert!(!cfg_default.pipeline.digital_fusion);
+
+        // 2. All three combined: `--vlm-first --book-editor spark --digital-fusion`.
+        let combined_cli = Cli::try_parse_from([
+            "unspine",
+            "convert",
+            "in.pdf",
+            "-o",
+            "out.epub",
+            "--vlm-first",
+            "--book-editor",
+            "spark",
+            "--digital-fusion",
+        ])
+        .expect("parse combined flags");
+        let Commands::Convert {
+            vlm_first,
+            book_editor,
+            digital_fusion,
+            ..
+        } = combined_cli.command
+        else {
+            panic!("expected Convert");
+        };
+        let mut cfg_combined = AppConfig::default();
+        let opts_combined = build_convert_pipeline_options(
+            &mut cfg_combined,
+            vlm_first,
+            &book_editor,
+            digital_fusion,
+        );
+        assert!(opts_combined.vlm_first);
+        assert_eq!(opts_combined.book_editor.as_deref(), Some("spark"));
+        assert!(opts_combined.digital_fusion);
+        assert!(cfg_combined.vlm_first);
+        assert_eq!(cfg_combined.pipeline, opts_combined);
     }
 }
