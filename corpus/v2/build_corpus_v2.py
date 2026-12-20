@@ -1,26 +1,19 @@
 #!/usr/bin/env python3
-"""Deterministic, reproducible builder & sealer for unspine Corpus v2 (dev + sealed test).
+"""Deterministic, reproducible builder for unspine Corpus v2 (`dev` split only).
 
 Zero external API calls ($0.00). Uses local Playwright Chromium + Poppler + OpenCV/PIL + pypdf.
 
-Architecture:
-  - Track A (`synthetic_exact`): 32 original multi-chapter books (16 dev + 16 test) rendered
-    from structured Python sources to diverse trim sizes (A5/B5/A4), typography, 1-col/2-col,
-    statute hierarchies, dense merged tables, SVG charts, footnotes, Japanese vertical-rl +
-    <ruby>, degraded scans, and 2-up landscape spread scans, with 100% exact non-circular GT.
-  - Track B (`real_public`): 16 verified open-license (CC BY 4.0 / Public Domain Mark 1.0)
-    real-world multi-page PDFs (8 dev + 8 test), including two authentic 0-char real-world
-    Korean scanned books in sealed `test/` (`v2t_real_ko_dh_trier_scan`, `v2t_real_ko_civdef_scan`).
-  - Korean share >= 40% of BOTH books and pages in both `dev` and `test` (overall and per-track).
-  - Strict zero overlap across `corpus/v1/`, `corpus/campaign/`, `corpus/v2/dev/`, `corpus/v2/test/`.
+A5 Sealing Policy:
+  - Tracked HEAD contains ONLY `corpus/v2/dev/` specs and generators (`synthetic_exact` + `real_public`).
+  - Sealed `test` v2.1 PDFs, `.truth.json`, and regenerated synthetic test generators are strictly
+    excluded from git HEAD and held externally in supervisor-encrypted `.age` archives anchored by
+    `corpus/v2/FROZEN_V2.1.sha256`.
 
-Outputs:
+Outputs (`dev` split):
   - `corpus/v2/dev/<book_id>.pdf`         (gitignored; reproducible via this script)
   - `corpus/v2/dev/<book_id>.truth.json`  (tracked; BookTruthDoc-compatible + extended v2 GT)
-  - `corpus/v2/test/<book_id>.pdf`        (gitignored; sealed in FROZEN_V2.sha256)
-  - `corpus/v2/test/<book_id>.truth.json` (tracked; sealed in FROZEN_V2.sha256)
-  - `corpus/v2/manifest.json`             (tracked; complete statistics & provenance)
-  - `corpus/v2/FROZEN_V2.sha256`          (tracked; SHA-256 lockfile for all test/*.{pdf,truth.json})
+  - `corpus/v2/manifest.json`             (tracked; dev catalog + non-spoiler sealed test summary)
+  - `corpus/v2/FROZEN_V2.1.sha256`        (tracked; SHA-256 lockfile for externally sealed test v2.1)
 """
 
 from __future__ import annotations
@@ -53,10 +46,9 @@ from pypdf.generic import ByteStringObject, ArrayObject
 
 V2_DIR = Path(__file__).resolve().parent
 DEV_DIR = V2_DIR / "dev"
-TEST_DIR = V2_DIR / "test"
 RAW_DIR = V2_DIR / "raw"
 MANIFEST_PATH = V2_DIR / "manifest.json"
-FROZEN_PATH = V2_DIR / "FROZEN_V2.sha256"
+FROZEN_PATH = V2_DIR / "FROZEN_V2.1.sha256"
 
 # Allow running from repo root or corpus/v2/
 if str(V2_DIR) not in sys.path:
@@ -1569,23 +1561,6 @@ def assert_zero_overlap(synth_books: list[dict[str, Any]], real_specs: list[dict
         raise RuntimeError(f"Source URL overlap between dev and test: {url_overlap}")
 
 
-def write_frozen_sha256() -> int:
-    entries: list[str] = []
-    for p in sorted(TEST_DIR.iterdir()):
-        if p.is_file() and (p.name.endswith(".pdf") or p.name.endswith(".truth.json")):
-            entries.append(f"{sha256_file(p)}  test/{p.name}")
-    FROZEN_PATH.write_text("\n".join(entries) + "\n", encoding="utf-8")
-    subprocess.check_call(["shasum", "-a", "256", "-c", FROZEN_PATH.name], cwd=str(V2_DIR))
-    return len(entries)
-
-
-def verify_frozen_sha256() -> int:
-    if not FROZEN_PATH.is_file():
-        raise SystemExit(f"Missing {FROZEN_PATH}")
-    subprocess.check_call(["shasum", "-a", "256", "-c", FROZEN_PATH.name], cwd=str(V2_DIR))
-    return len([ln for ln in FROZEN_PATH.read_text().splitlines() if ln.strip()])
-
-
 def compute_summary(entries: list[dict[str, Any]]) -> dict[str, Any]:
     def agg(sub: list[dict[str, Any]]) -> dict[str, Any]:
         tot_b = len(sub)
@@ -1614,32 +1589,28 @@ def compute_summary(entries: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "overall": agg(entries),
         "by_split": {
-            s: {
-                **agg([x for x in entries if x["split"] == s]),
+            "dev": {
+                **agg([x for x in entries if x["split"] == "dev"]),
                 "by_track": {
-                    t: agg([x for x in entries if x["split"] == s and x["track"] == t])
+                    t: agg([x for x in entries if x["split"] == "dev" and x["track"] == t])
                     for t in ("synthetic_exact", "real_public")
                 },
             }
-            for s in ("dev", "test")
         },
     }
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Build & seal unspine Corpus v2 (dev + sealed test).")
-    ap.add_argument("--split", choices=["all", "dev", "test"], default="all")
+    ap = argparse.ArgumentParser(description="Build unspine Corpus v2 dev split (test split sealed externally per A5).")
+    ap.add_argument("--split", choices=["dev"], default="dev", help="Only 'dev' is buildable from tracked git HEAD.")
     ap.add_argument("--track", choices=["all", "synthetic_exact", "real_public"], default="all")
-    ap.add_argument("--freeze", action="store_true", help="Write & verify FROZEN_V2.sha256 for test/")
-    ap.add_argument("--verify-only", action="store_true", help="Verify FROZEN_V2.sha256 and exit")
     args = ap.parse_args()
 
-    if args.verify_only:
-        n = verify_frozen_sha256()
-        print(f"OK: FROZEN_V2.sha256 verified ({n} files).")
-        return 0
-
-    synth_books = get_ko_synthetic_books() + get_en_ja_synthetic_books() + get_zh_synthetic_books()
+    synth_books = [
+        b
+        for b in (get_ko_synthetic_books() + get_en_ja_synthetic_books() + get_zh_synthetic_books())
+        if b.get("split") == "dev"
+    ]
     for b in synth_books:
         bid = b["book_id"]
         if bid in KO_BOOK_OVERRIDES:
@@ -1648,16 +1619,15 @@ def main() -> int:
             b["chapters"] = list(b["chapters"]) + KO_EXTRA_CHAPTERS[bid]
         if bid in INTL_EXTRA_CHAPTERS:
             b["chapters"] = list(b["chapters"]) + INTL_EXTRA_CHAPTERS[bid]
-    assert_zero_overlap(synth_books, REAL_PUBLIC_SPECS)
+    real_dev_specs = [r for r in REAL_PUBLIC_SPECS if r.get("split") == "dev"]
+    assert_zero_overlap(synth_books, real_dev_specs)
 
     DEV_DIR.mkdir(parents=True, exist_ok=True)
-    TEST_DIR.mkdir(parents=True, exist_ok=True)
 
     entries: list[dict[str, Any]] = []
-    # Preserve existing entries if running partial split/track
-    if (args.split != "all" or args.track != "all") and MANIFEST_PATH.is_file():
+    if args.track != "all" and MANIFEST_PATH.is_file():
         old = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-        entries = old.get("books", [])
+        entries = [e for e in old.get("books", []) if e.get("split") == "dev"]
 
     def upsert(rec: dict[str, Any]) -> None:
         entries[:] = [e for e in entries if e["book_id"] != rec["book_id"]]
@@ -1667,17 +1637,15 @@ def main() -> int:
         exe = find_chromium_executable()
         if not exe:
             raise SystemExit("Playwright Chromium executable not found.")
-        selected_synth = [b for b in synth_books if args.split in ("all", b["split"])]
-        print(f"[Track A: synthetic_exact] Rendering {len(selected_synth)} books via Chromium...")
+        print(f"[Track A: synthetic_exact] Rendering {len(synth_books)} dev books via Chromium...")
         with sync_playwright() as p:
             browser = p.chromium.launch(executable_path=exe, headless=True)
             try:
-                for b in selected_synth:
-                    out_dir = DEV_DIR if b["split"] == "dev" else TEST_DIR
+                for b in synth_books:
                     if b.get("vertical_rl"):
-                        rec = build_ja_vertical_book(browser, b, out_dir)
+                        rec = build_ja_vertical_book(browser, b, DEV_DIR)
                     else:
-                        rec = build_horizontal_synthetic_book(browser, b, out_dir)
+                        rec = build_horizontal_synthetic_book(browser, b, DEV_DIR)
                     upsert(rec)
                     print(
                         f"  OK {rec['split']:4s} | {rec['book_id']:26s} | {rec['lang']:7s} | "
@@ -1689,11 +1657,9 @@ def main() -> int:
                 browser.close()
 
     if args.track in ("all", "real_public"):
-        selected_real = [r for r in REAL_PUBLIC_SPECS if args.split in ("all", r["split"])]
-        print(f"[Track B: real_public] Preparing {len(selected_real)} open-license real PDFs...")
-        for r in selected_real:
-            out_dir = DEV_DIR if r["split"] == "dev" else TEST_DIR
-            rec = build_real_public_book(r, out_dir)
+        print(f"[Track B: real_public] Preparing {len(real_dev_specs)} open-license dev PDFs...")
+        for r in real_dev_specs:
+            rec = build_real_public_book(r, DEV_DIR)
             upsert(rec)
             print(
                 f"  OK {rec['split']:4s} | {rec['book_id']:28s} | {rec['lang']:7s} | "
@@ -1703,30 +1669,13 @@ def main() -> int:
 
     entries.sort(key=lambda x: (x["split"], x["track"], x["lang"], x["book_id"]))
     summary = compute_summary(entries)
-
-    manifest = {
-        "corpus": "unspine-corpus-v2",
-        "version": "2.0",
-        "frozen_lockfile": "FROZEN_V2.sha256",
-        "zero_overlap_verified_against": ["corpus/v1", "corpus/campaign", "dev_vs_test"],
-        "summary": summary,
-        "books": entries,
-    }
-    MANIFEST_PATH.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-    if args.freeze or args.split in ("all", "test"):
-        n_frozen = write_frozen_sha256()
-        print(f"[SEALED] Wrote & verified {FROZEN_PATH} ({n_frozen} test files).")
-
-    # Enforce KO share >= 40% invariant
-    for sp in ("dev", "test"):
-        sp_sum = summary["by_split"].get(sp, {})
-        if sp_sum.get("books", 0) > 0:
-            print(
-                f"[SUMMARY {sp}] books={sp_sum['books']} pages={sp_sum['pages']} "
-                f"KO_books={sp_sum['ko_books']} ({sp_sum['ko_book_share_pct']}%) "
-                f"KO_pages={sp_sum['ko_pages']} ({sp_sum['ko_page_share_pct']}%)"
-            )
+    dev_sum = summary["by_split"].get("dev", {})
+    if dev_sum.get("books", 0) > 0:
+        print(
+            f"[SUMMARY dev] books={dev_sum['books']} pages={dev_sum['pages']} "
+            f"KO_books={dev_sum['ko_books']} ({dev_sum['ko_book_share_pct']}%) "
+            f"KO_pages={dev_sum['ko_pages']} ({dev_sum['ko_page_share_pct']}%)"
+        )
     return 0
 
 

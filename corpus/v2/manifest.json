@@ -1,249 +1,129 @@
 {
   "corpus": "unspine-corpus-v2",
-  "version": "2.0",
-  "frozen_lockfile": "FROZEN_V2.sha256",
+  "version": "2.1-dev-only-head",
+  "frozen_lockfile": "FROZEN_V2.1.sha256",
+  "sealed_test_policy": "A5 true sealing: sealed test PDFs, truths, and synthetic test generators are removed from git HEAD and held externally in age-encrypted supervisor archives.",
   "zero_overlap_verified_against": [
     "corpus/v1",
     "corpus/campaign",
     "dev_vs_test"
   ],
   "summary": {
-    "overall": {
-      "books": 48,
-      "pages": 490,
-      "logical_pages": 502,
-      "digital_books": 32,
-      "scanned_books": 16,
-      "ko_books": 22,
+    "dev": {
+      "books": 24,
+      "pages": 244,
+      "logical_pages": 250,
+      "digital_books": 16,
+      "scanned_books": 8,
+      "ko_books": 11,
       "ko_book_share_pct": 45.83,
-      "ko_pages": 239,
-      "ko_page_share_pct": 48.78,
+      "ko_pages": 118,
+      "ko_page_share_pct": 48.36,
       "by_lang": {
         "ko": {
-          "books": 22,
-          "pages": 239
+          "books": 11,
+          "pages": 118
         },
         "en": {
-          "books": 8,
-          "pages": 72
+          "books": 4,
+          "pages": 37
         },
         "ja": {
-          "books": 6,
-          "pages": 64
+          "books": 3,
+          "pages": 32
         },
         "zh_hans": {
-          "books": 6,
-          "pages": 59
+          "books": 3,
+          "pages": 29
         },
         "zh_hant": {
-          "books": 6,
-          "pages": 56
+          "books": 3,
+          "pages": 28
+        }
+      },
+      "by_track": {
+        "synthetic_exact": {
+          "books": 16,
+          "pages": 140,
+          "logical_pages": 146,
+          "digital_books": 10,
+          "scanned_books": 6,
+          "ko_books": 7,
+          "ko_book_share_pct": 43.75,
+          "ko_pages": 62,
+          "ko_page_share_pct": 44.29,
+          "by_lang": {
+            "ko": {
+              "books": 7,
+              "pages": 62
+            },
+            "en": {
+              "books": 3,
+              "pages": 25
+            },
+            "ja": {
+              "books": 2,
+              "pages": 20
+            },
+            "zh_hans": {
+              "books": 2,
+              "pages": 17
+            },
+            "zh_hant": {
+              "books": 2,
+              "pages": 16
+            }
+          }
+        },
+        "real_public": {
+          "books": 8,
+          "pages": 104,
+          "logical_pages": 104,
+          "digital_books": 6,
+          "scanned_books": 2,
+          "ko_books": 4,
+          "ko_book_share_pct": 50.0,
+          "ko_pages": 56,
+          "ko_page_share_pct": 53.85,
+          "by_lang": {
+            "ko": {
+              "books": 4,
+              "pages": 56
+            },
+            "en": {
+              "books": 1,
+              "pages": 12
+            },
+            "ja": {
+              "books": 1,
+              "pages": 12
+            },
+            "zh_hans": {
+              "books": 1,
+              "pages": 12
+            },
+            "zh_hant": {
+              "books": 1,
+              "pages": 12
+            }
+          }
         }
       }
     },
-    "by_split": {
-      "dev": {
-        "books": 24,
-        "pages": 244,
-        "logical_pages": 250,
-        "digital_books": 16,
-        "scanned_books": 8,
-        "ko_books": 11,
-        "ko_book_share_pct": 45.83,
-        "ko_pages": 118,
-        "ko_page_share_pct": 48.36,
-        "by_lang": {
-          "ko": {
-            "books": 11,
-            "pages": 118
-          },
-          "en": {
-            "books": 4,
-            "pages": 37
-          },
-          "ja": {
-            "books": 3,
-            "pages": 32
-          },
-          "zh_hans": {
-            "books": 3,
-            "pages": 29
-          },
-          "zh_hant": {
-            "books": 3,
-            "pages": 28
-          }
-        },
-        "by_track": {
-          "synthetic_exact": {
-            "books": 16,
-            "pages": 140,
-            "logical_pages": 146,
-            "digital_books": 10,
-            "scanned_books": 6,
-            "ko_books": 7,
-            "ko_book_share_pct": 43.75,
-            "ko_pages": 62,
-            "ko_page_share_pct": 44.29,
-            "by_lang": {
-              "ko": {
-                "books": 7,
-                "pages": 62
-              },
-              "en": {
-                "books": 3,
-                "pages": 25
-              },
-              "ja": {
-                "books": 2,
-                "pages": 20
-              },
-              "zh_hans": {
-                "books": 2,
-                "pages": 17
-              },
-              "zh_hant": {
-                "books": 2,
-                "pages": 16
-              }
-            }
-          },
-          "real_public": {
-            "books": 8,
-            "pages": 104,
-            "logical_pages": 104,
-            "digital_books": 6,
-            "scanned_books": 2,
-            "ko_books": 4,
-            "ko_book_share_pct": 50.0,
-            "ko_pages": 56,
-            "ko_page_share_pct": 53.85,
-            "by_lang": {
-              "ko": {
-                "books": 4,
-                "pages": 56
-              },
-              "en": {
-                "books": 1,
-                "pages": 12
-              },
-              "ja": {
-                "books": 1,
-                "pages": 12
-              },
-              "zh_hans": {
-                "books": 1,
-                "pages": 12
-              },
-              "zh_hant": {
-                "books": 1,
-                "pages": 12
-              }
-            }
-          }
-        }
+    "test": {
+      "sealed_externally": true,
+      "lockfile": "corpus/v2/FROZEN_V2.1.sha256",
+      "books": 27,
+      "pages": 459,
+      "logical_pages": 464,
+      "tracks": {
+        "synthetic_exact": 16,
+        "real_public": 11
       },
-      "test": {
-        "books": 24,
-        "pages": 246,
-        "logical_pages": 252,
-        "digital_books": 16,
-        "scanned_books": 8,
-        "ko_books": 11,
-        "ko_book_share_pct": 45.83,
-        "ko_pages": 121,
-        "ko_page_share_pct": 49.19,
-        "by_lang": {
-          "ko": {
-            "books": 11,
-            "pages": 121
-          },
-          "en": {
-            "books": 4,
-            "pages": 35
-          },
-          "ja": {
-            "books": 3,
-            "pages": 32
-          },
-          "zh_hans": {
-            "books": 3,
-            "pages": 30
-          },
-          "zh_hant": {
-            "books": 3,
-            "pages": 28
-          }
-        },
-        "by_track": {
-          "synthetic_exact": {
-            "books": 16,
-            "pages": 138,
-            "logical_pages": 144,
-            "digital_books": 10,
-            "scanned_books": 6,
-            "ko_books": 7,
-            "ko_book_share_pct": 43.75,
-            "ko_pages": 62,
-            "ko_page_share_pct": 44.93,
-            "by_lang": {
-              "ko": {
-                "books": 7,
-                "pages": 62
-              },
-              "en": {
-                "books": 3,
-                "pages": 23
-              },
-              "ja": {
-                "books": 2,
-                "pages": 20
-              },
-              "zh_hans": {
-                "books": 2,
-                "pages": 17
-              },
-              "zh_hant": {
-                "books": 2,
-                "pages": 16
-              }
-            }
-          },
-          "real_public": {
-            "books": 8,
-            "pages": 108,
-            "logical_pages": 108,
-            "digital_books": 6,
-            "scanned_books": 2,
-            "ko_books": 4,
-            "ko_book_share_pct": 50.0,
-            "ko_pages": 59,
-            "ko_page_share_pct": 54.63,
-            "by_lang": {
-              "ko": {
-                "books": 4,
-                "pages": 59
-              },
-              "en": {
-                "books": 1,
-                "pages": 12
-              },
-              "ja": {
-                "books": 1,
-                "pages": 12
-              },
-              "zh_hans": {
-                "books": 1,
-                "pages": 13
-              },
-              "zh_hant": {
-                "books": 1,
-                "pages": 12
-              }
-            }
-          }
-        }
-      }
+      "long_docs_ge_60p": 3,
+      "authentic_real_scans": 3,
+      "ko_book_share_pct": 48.15,
+      "ko_page_share_pct": 59.26
     }
   },
   "books": [
@@ -868,630 +748,6 @@
       "pdf_size_kb": 1782.5,
       "pdf_sha256": "b83ca4a0a7d848e14e6b3c99ba435751157fcc78c6252979688701df729bf201",
       "truth_sha256": "80e43b74258021d3d30f8f9580ec8f8533f08f796e5e1b867798061f717a0f0b",
-      "license": "CC0-1.0 / Original Corpus v2 Synthetic",
-      "landing_url": null
-    },
-    {
-      "book_id": "v2t_real_en_crisp_cot",
-      "split": "test",
-      "track": "real_public",
-      "lang": "en",
-      "title": "CRISP: Validity Criteria for Intervention-Based Chain-of-Thought Faithfulness",
-      "layout_profile": "real_en_arxiv_paper",
-      "scan_authenticity": "digital_native",
-      "is_scanned": false,
-      "is_two_up_spread": false,
-      "pages": 12,
-      "logical_pages": 12,
-      "chapters": 5,
-      "positive_seams": 1,
-      "negative_seams": 4,
-      "hf_patterns": 1,
-      "min_figures": 4,
-      "min_tables": 4,
-      "footnotes": 0,
-      "ref_pages": 5,
-      "pdf_size_kb": 439.7,
-      "pdf_sha256": "0a783a77dbb6304b6a26c5d6cc316d9d920db93ea85980de5e0d0761d7fb7ce0",
-      "truth_sha256": "36bb2d36f03fc489b8154cb7367d9ba7fd5df5e755227ff9b21485ba61109d46",
-      "license": "CC BY 4.0",
-      "landing_url": "https://arxiv.org/abs/2612.29399"
-    },
-    {
-      "book_id": "v2t_real_ja_ner_uncert",
-      "split": "test",
-      "track": "real_public",
-      "lang": "ja",
-      "title": "データ拡張による固有表現抽出の不確実性推定",
-      "layout_profile": "real_ja_nlp_journal",
-      "scan_authenticity": "digital_native",
-      "is_scanned": false,
-      "is_two_up_spread": false,
-      "pages": 12,
-      "logical_pages": 12,
-      "chapters": 4,
-      "positive_seams": 3,
-      "negative_seams": 4,
-      "hf_patterns": 7,
-      "min_figures": 2,
-      "min_tables": 1,
-      "footnotes": 0,
-      "ref_pages": 5,
-      "pdf_size_kb": 519.8,
-      "pdf_sha256": "ebd00ec99591bfc53ca9db2a1fd3f024d4c5c6ee64b3d369b93aa8a245dd2859",
-      "truth_sha256": "1b6660924e4b6c2cdefffcb190a19c4336cc8e5815ccb23e59b49da45b94a0a4",
-      "license": "CC BY 4.0",
-      "landing_url": "https://www.jstage.jst.go.jp/article/jnlp/32/3/32_829/_article/-char/ja"
-    },
-    {
-      "book_id": "v2t_real_ko_civdef_scan",
-      "split": "test",
-      "track": "real_public",
-      "lang": "ko",
-      "title": "민간주도방위 제1장: 전쟁없이 하는 방위 (Gene Sharp 한국어판 1995)",
-      "layout_profile": "real_ko_authentic_flatbed_book_scan",
-      "scan_authenticity": "authentic_real_scan",
-      "is_scanned": true,
-      "is_two_up_spread": false,
-      "pages": 12,
-      "logical_pages": 12,
-      "chapters": 5,
-      "positive_seams": 4,
-      "negative_seams": 1,
-      "hf_patterns": 2,
-      "min_figures": 0,
-      "min_tables": 0,
-      "footnotes": 0,
-      "ref_pages": 5,
-      "pdf_size_kb": 409.7,
-      "pdf_sha256": "fd2a295dbad46124dd49f89f8b7cd67b5f959b7ee779ed6048a1d78ef3971389",
-      "truth_sha256": "75fe62613b9042ded9cdc7d781c1841b590f98d40c7545ce9c2175f24571bf09",
-      "license": "Public Domain Mark 1.0",
-      "landing_url": "https://archive.org/details/Gene-Sharp_1990-Civilian-Based-Defense_korean"
-    },
-    {
-      "book_id": "v2t_real_ko_dh_trier_scan",
-      "split": "test",
-      "track": "real_public",
-      "lang": "ko",
-      "title": "디지털인문학의 미래, 스마트 빅데이터: 독일 트리어 디지털인문학 센터 CLS 연구 펠로우 후기",
-      "layout_profile": "real_ko_authentic_image_only_journal",
-      "scan_authenticity": "authentic_real_scan",
-      "is_scanned": true,
-      "is_two_up_spread": false,
-      "pages": 14,
-      "logical_pages": 14,
-      "chapters": 5,
-      "positive_seams": 6,
-      "negative_seams": 3,
-      "hf_patterns": 3,
-      "min_figures": 2,
-      "min_tables": 2,
-      "footnotes": 14,
-      "ref_pages": 5,
-      "pdf_size_kb": 6715.1,
-      "pdf_sha256": "d74a2aed7e9bd168596dcc25d71e43d17309e040654a8e36164789332e9f9195",
-      "truth_sha256": "ca1a53a031f1dbd34185bef139109d8bf7235dcee032da7cb7898e3d229bba35",
-      "license": "CC BY 4.0",
-      "landing_url": "https://doi.org/10.5281/zenodo.13293696"
-    },
-    {
-      "book_id": "v2t_real_ko_phwr_hcv",
-      "split": "test",
-      "track": "real_public",
-      "lang": "ko",
-      "title": "부산광역시, 울산광역시, 경상남도 지역의 C형간염 발생 현황 및 특성, 2018–2023년",
-      "layout_profile": "real_ko_2col_gov_journal",
-      "scan_authenticity": "digital_native",
-      "is_scanned": false,
-      "is_two_up_spread": false,
-      "pages": 19,
-      "logical_pages": 19,
-      "chapters": 11,
-      "positive_seams": 6,
-      "negative_seams": 4,
-      "hf_patterns": 4,
-      "min_figures": 1,
-      "min_tables": 3,
-      "footnotes": 0,
-      "ref_pages": 5,
-      "pdf_size_kb": 843.5,
-      "pdf_sha256": "3840236cdf6ca738ce9b6073632a7e923b8b1e5870b29be494c93a25e79251fa",
-      "truth_sha256": "0a988a41a2b35a887ed37c0cd5ae20b1cf2c3cc357dcbce693aba10565b295d5",
-      "license": "CC BY 4.0",
-      "landing_url": "https://www.phwr.org/journal/view.html?doi=10.56786/PHWR.2025.18.6.1"
-    },
-    {
-      "book_id": "v2t_real_ko_teacher_rights",
-      "split": "test",
-      "track": "real_public",
-      "lang": "ko",
-      "title": "교사 정치기본권에 관한 종합 연구 (제1장 서론 및 선행연구)",
-      "layout_profile": "real_ko_policy_monograph",
-      "scan_authenticity": "digital_native",
-      "is_scanned": false,
-      "is_two_up_spread": false,
-      "pages": 14,
-      "logical_pages": 14,
-      "chapters": 3,
-      "positive_seams": 6,
-      "negative_seams": 3,
-      "hf_patterns": 6,
-      "min_figures": 0,
-      "min_tables": 0,
-      "footnotes": 0,
-      "ref_pages": 5,
-      "pdf_size_kb": 906.7,
-      "pdf_sha256": "4d4318b6b6147dce5487efd869c7a9cf91f42c1935b160de4e86d34a5545da97",
-      "truth_sha256": "c4a73148390100b49e6101189950db343ca884f8f42a327ca3b61c655b633566",
-      "license": "CC BY 4.0",
-      "landing_url": "https://doi.org/10.5281/zenodo.22925309"
-    },
-    {
-      "book_id": "v2t_real_zhs_inst_econ",
-      "split": "test",
-      "track": "real_public",
-      "lang": "zh_hans",
-      "title": "制度：从“外生制度”到“量子制度”",
-      "layout_profile": "real_zhs_academic_monograph",
-      "scan_authenticity": "digital_native",
-      "is_scanned": false,
-      "is_two_up_spread": false,
-      "pages": 13,
-      "logical_pages": 13,
-      "chapters": 5,
-      "positive_seams": 6,
-      "negative_seams": 4,
-      "hf_patterns": 1,
-      "min_figures": 0,
-      "min_tables": 1,
-      "footnotes": 0,
-      "ref_pages": 5,
-      "pdf_size_kb": 1265.5,
-      "pdf_sha256": "312a7a199903520e1247043b6587c36b94172e73a4df0e677aeea86e13be5cf5",
-      "truth_sha256": "d66777a94466690b89583e992fe1b48a839a6a8c120b6baa54c4427163e5101d",
-      "license": "CC BY 4.0",
-      "landing_url": "https://doi.org/10.5281/zenodo.20687421"
-    },
-    {
-      "book_id": "v2t_real_zht_class_tw",
-      "split": "test",
-      "track": "real_public",
-      "lang": "zh_hant",
-      "title": "階級分析的隱沒：試論台灣政治經濟學討論之一側面",
-      "layout_profile": "real_zht_academic_monograph",
-      "scan_authenticity": "digital_native",
-      "is_scanned": false,
-      "is_two_up_spread": false,
-      "pages": 12,
-      "logical_pages": 12,
-      "chapters": 3,
-      "positive_seams": 4,
-      "negative_seams": 4,
-      "hf_patterns": 2,
-      "min_figures": 0,
-      "min_tables": 0,
-      "footnotes": 0,
-      "ref_pages": 5,
-      "pdf_size_kb": 1362.7,
-      "pdf_sha256": "66f020583a0fd37df867bb2044f8b6f62f5585c9a532e6172f91ce737d397c2d",
-      "truth_sha256": "d7904dcf8f415b1e216162fb3dc5222016bbc51e465d45bc0e91d1c6bf3651d5",
-      "license": "CC BY 4.0",
-      "landing_url": "https://doi.org/10.5281/zenodo.15429528"
-    },
-    {
-      "book_id": "v2t_en_acad_2col",
-      "split": "test",
-      "track": "synthetic_exact",
-      "lang": "en",
-      "title": "Spectral Graph Coarsening for Dynamic Urban Mobility Networks",
-      "layout_profile": "en_2col_academic_paper",
-      "scan_authenticity": "digital_native",
-      "is_scanned": false,
-      "is_two_up_spread": false,
-      "pages": 6,
-      "logical_pages": 6,
-      "chapters": 4,
-      "positive_seams": 2,
-      "negative_seams": 3,
-      "hf_patterns": 3,
-      "min_figures": 2,
-      "min_tables": 2,
-      "footnotes": 4,
-      "ref_pages": 5,
-      "pdf_size_kb": 165.9,
-      "pdf_sha256": "563147f885d62d6fff4d1401ca4bae2e6d3d819a49effce5cbd0ec9526132534",
-      "truth_sha256": "eefffe416a9fce968f9504354bba9f40926100589251041d5ff5108f89b72d9f",
-      "license": "CC0-1.0 / Original Corpus v2 Synthetic",
-      "landing_url": null
-    },
-    {
-      "book_id": "v2t_en_book_1col",
-      "split": "test",
-      "track": "synthetic_exact",
-      "lang": "en",
-      "title": "Letters from the Maritime Observatory at Cape Meridian",
-      "layout_profile": "en_classic_book_1col",
-      "scan_authenticity": "digital_native",
-      "is_scanned": false,
-      "is_two_up_spread": false,
-      "pages": 11,
-      "logical_pages": 11,
-      "chapters": 4,
-      "positive_seams": 3,
-      "negative_seams": 6,
-      "hf_patterns": 3,
-      "min_figures": 0,
-      "min_tables": 0,
-      "footnotes": 4,
-      "ref_pages": 5,
-      "pdf_size_kb": 132.8,
-      "pdf_sha256": "7277b5641b8581100fb05a030acaf504abcac078b7f76b9fb3ff29c57563ba80",
-      "truth_sha256": "f598fadcf4b543f75263e53b3f11c76f590e6762ee34bafeec0556c11aa3be3b",
-      "license": "CC0-1.0 / Original Corpus v2 Synthetic",
-      "landing_url": null
-    },
-    {
-      "book_id": "v2t_en_degraded_scan",
-      "split": "test",
-      "track": "synthetic_exact",
-      "lang": "en",
-      "title": "Compendium of Botanical Taxonomy in Temperate Wetlands",
-      "layout_profile": "en_degraded_2col_scan",
-      "scan_authenticity": "synthetic_rasterized_scan",
-      "is_scanned": true,
-      "is_two_up_spread": false,
-      "pages": 6,
-      "logical_pages": 6,
-      "chapters": 5,
-      "positive_seams": 1,
-      "negative_seams": 3,
-      "hf_patterns": 3,
-      "min_figures": 1,
-      "min_tables": 2,
-      "footnotes": 3,
-      "ref_pages": 5,
-      "pdf_size_kb": 2167.6,
-      "pdf_sha256": "7e89e46fef010aa9ce3cc3a72839a272d1a4d09c5555d39f53195fa093343cc8",
-      "truth_sha256": "23f4e176a15ecc45577bb436386ab1e6d932cf98f7de7033768e9dd1020ad45e",
-      "license": "CC0-1.0 / Original Corpus v2 Synthetic",
-      "landing_url": null
-    },
-    {
-      "book_id": "v2t_ja_tategaki_digital",
-      "split": "test",
-      "track": "synthetic_exact",
-      "lang": "ja",
-      "title": "北国の雪明かりと停車場の四季",
-      "layout_profile": "ja_vertical_rl_ruby_digital",
-      "scan_authenticity": "digital_native",
-      "is_scanned": false,
-      "is_two_up_spread": false,
-      "pages": 10,
-      "logical_pages": 10,
-      "chapters": 4,
-      "positive_seams": 4,
-      "negative_seams": 5,
-      "hf_patterns": 3,
-      "min_figures": 0,
-      "min_tables": 0,
-      "footnotes": 3,
-      "ref_pages": 5,
-      "pdf_size_kb": 877.0,
-      "pdf_sha256": "366fdb7a15ae70af81515a300f5ca7705601287034f52dfb3059f41b691a8962",
-      "truth_sha256": "483ec604dcbeeb823525294894704d6957f4a9dd1a2314c355e0c090890abeb0",
-      "license": "CC0-1.0 / Original Corpus v2 Synthetic",
-      "landing_url": null
-    },
-    {
-      "book_id": "v2t_ja_tategaki_scan",
-      "split": "test",
-      "track": "synthetic_exact",
-      "lang": "ja",
-      "title": "近代活版印刷と日本語組版の変遷",
-      "layout_profile": "ja_vertical_rl_ruby_scan",
-      "scan_authenticity": "synthetic_rasterized_scan",
-      "is_scanned": true,
-      "is_two_up_spread": false,
-      "pages": 10,
-      "logical_pages": 10,
-      "chapters": 4,
-      "positive_seams": 4,
-      "negative_seams": 5,
-      "hf_patterns": 3,
-      "min_figures": 0,
-      "min_tables": 0,
-      "footnotes": 3,
-      "ref_pages": 5,
-      "pdf_size_kb": 1939.7,
-      "pdf_sha256": "34362ef50cb96d45b942aa5488e5fdc0d066b13047045bfea4de8ebcbeb196f6",
-      "truth_sha256": "e026724b82358fe9e438f634b5a5981d377ec7050282ac420e0d79039efa253e",
-      "license": "CC0-1.0 / Original Corpus v2 Synthetic",
-      "landing_url": null
-    },
-    {
-      "book_id": "v2t_ko_essay_1col",
-      "split": "test",
-      "track": "synthetic_exact",
-      "lang": "ko",
-      "title": "능선의 계절: 한반도 산길과 고개의 인문 기행",
-      "layout_profile": "ko_1col_literary_essay",
-      "scan_authenticity": "digital_native",
-      "is_scanned": false,
-      "is_two_up_spread": false,
-      "pages": 14,
-      "logical_pages": 14,
-      "chapters": 4,
-      "positive_seams": 6,
-      "negative_seams": 4,
-      "hf_patterns": 3,
-      "min_figures": 0,
-      "min_tables": 0,
-      "footnotes": 5,
-      "ref_pages": 5,
-      "pdf_size_kb": 520.2,
-      "pdf_sha256": "30b4e09adf49d7b12849612792297d03e09023031abd153abae43ddcb2059595",
-      "truth_sha256": "cb1270666c22d51dc0ea68da9d2d55025bc3632a7663e5834e6d5f98b66abe17",
-      "license": "CC0-1.0 / Original Corpus v2 Synthetic",
-      "landing_url": null
-    },
-    {
-      "book_id": "v2t_ko_journal_mixed",
-      "split": "test",
-      "track": "synthetic_exact",
-      "lang": "ko",
-      "title": "한국어 지역 방언 음성 코퍼스 구축과 음운 변이 자동 인식 연구",
-      "layout_profile": "ko_mixed_academic_journal",
-      "scan_authenticity": "digital_native",
-      "is_scanned": false,
-      "is_two_up_spread": false,
-      "pages": 6,
-      "logical_pages": 6,
-      "chapters": 5,
-      "positive_seams": 1,
-      "negative_seams": 4,
-      "hf_patterns": 3,
-      "min_figures": 2,
-      "min_tables": 3,
-      "footnotes": 3,
-      "ref_pages": 5,
-      "pdf_size_kb": 1060.9,
-      "pdf_sha256": "5a6352991777be58fbce124ad92650ddf1413b3f193a60ba2f0b9cc7f9a77bee",
-      "truth_sha256": "6f2659e6858e8823ef6edb0598a0e56a1eca6f80315f25840a6331c0c56ea5b9",
-      "license": "CC0-1.0 / Original Corpus v2 Synthetic",
-      "landing_url": null
-    },
-    {
-      "book_id": "v2t_ko_law_statute",
-      "split": "test",
-      "track": "synthetic_exact",
-      "lang": "ko",
-      "title": "해양 생태계 보전 및 연안 통합관리 특별법령 주석서",
-      "layout_profile": "ko_law_statute_hierarchy",
-      "scan_authenticity": "digital_native",
-      "is_scanned": false,
-      "is_two_up_spread": false,
-      "pages": 12,
-      "logical_pages": 12,
-      "chapters": 4,
-      "positive_seams": 3,
-      "negative_seams": 7,
-      "hf_patterns": 3,
-      "min_figures": 0,
-      "min_tables": 2,
-      "footnotes": 5,
-      "ref_pages": 5,
-      "pdf_size_kb": 1010.4,
-      "pdf_sha256": "0e020b002af5de3a4d7fa14bedbd835ea84364fd0d5aa07c98fa9f9db7c3d029",
-      "truth_sha256": "55d6958556188ac176941a1419489836f6a5210b5c91c369ce2c230b75441106",
-      "license": "CC0-1.0 / Original Corpus v2 Synthetic",
-      "landing_url": null
-    },
-    {
-      "book_id": "v2t_ko_monograph_scan",
-      "split": "test",
-      "track": "synthetic_exact",
-      "lang": "ko",
-      "title": "근대 개항장 항구 도시의 물류 창고와 철도 연결사",
-      "layout_profile": "ko_scanned_monograph",
-      "scan_authenticity": "synthetic_rasterized_scan",
-      "is_scanned": true,
-      "is_two_up_spread": false,
-      "pages": 9,
-      "logical_pages": 9,
-      "chapters": 4,
-      "positive_seams": 1,
-      "negative_seams": 6,
-      "hf_patterns": 3,
-      "min_figures": 0,
-      "min_tables": 0,
-      "footnotes": 4,
-      "ref_pages": 5,
-      "pdf_size_kb": 2029.4,
-      "pdf_sha256": "40f433b3e7681b9b28f49786544259bb2e9b9bb5f1e256a06a47a4c75589fd95",
-      "truth_sha256": "d619c63f076cc420735c4609258d6efc2260e15200162988051326e6258ba7ae",
-      "license": "CC0-1.0 / Original Corpus v2 Synthetic",
-      "landing_url": null
-    },
-    {
-      "book_id": "v2t_ko_tables_report",
-      "split": "test",
-      "track": "synthetic_exact",
-      "lang": "ko",
-      "title": "2026 국내 재생에너지 발전단가(LCOE) 및 계통연계 통계 연감",
-      "layout_profile": "ko_dense_tables_report",
-      "scan_authenticity": "digital_native",
-      "is_scanned": false,
-      "is_two_up_spread": false,
-      "pages": 8,
-      "logical_pages": 8,
-      "chapters": 4,
-      "positive_seams": 1,
-      "negative_seams": 5,
-      "hf_patterns": 3,
-      "min_figures": 2,
-      "min_tables": 7,
-      "footnotes": 4,
-      "ref_pages": 5,
-      "pdf_size_kb": 677.3,
-      "pdf_sha256": "a159f00435c7f288126f6779f6e27b20837a15baf4e7cf8074946b41a3587301",
-      "truth_sha256": "fd06912559f07ea883da310c8bf8b0bd5b945fe2e64290f1ee932d79ac7c3487",
-      "license": "CC0-1.0 / Original Corpus v2 Synthetic",
-      "landing_url": null
-    },
-    {
-      "book_id": "v2t_ko_tech_2col",
-      "split": "test",
-      "track": "synthetic_exact",
-      "lang": "ko",
-      "title": "저궤도 위성통신(LEO)과 6G 지상망 통합 아키텍처 기술 백서",
-      "layout_profile": "ko_2col_tech_report",
-      "scan_authenticity": "digital_native",
-      "is_scanned": false,
-      "is_two_up_spread": false,
-      "pages": 7,
-      "logical_pages": 7,
-      "chapters": 5,
-      "positive_seams": 4,
-      "negative_seams": 1,
-      "hf_patterns": 3,
-      "min_figures": 3,
-      "min_tables": 3,
-      "footnotes": 4,
-      "ref_pages": 5,
-      "pdf_size_kb": 1088.4,
-      "pdf_sha256": "a6e1a9d39b8e9fa52e2be657935d0825137eabd3f87dff3d064096a588ee118f",
-      "truth_sha256": "4aef3ab9f95f092bc5e10f998de5bc705f66bd889dcbd89ea4715a1dcbf0744b",
-      "license": "CC0-1.0 / Original Corpus v2 Synthetic",
-      "landing_url": null
-    },
-    {
-      "book_id": "v2t_ko_twoup_scan",
-      "split": "test",
-      "track": "synthetic_exact",
-      "lang": "ko",
-      "title": "전통 한지 제조 공정과 기록물 보존 과학",
-      "layout_profile": "ko_2up_spread_scan",
-      "scan_authenticity": "synthetic_2up_spread_scan",
-      "is_scanned": true,
-      "is_two_up_spread": true,
-      "pages": 6,
-      "logical_pages": 12,
-      "chapters": 4,
-      "positive_seams": 3,
-      "negative_seams": 7,
-      "hf_patterns": 3,
-      "min_figures": 0,
-      "min_tables": 0,
-      "footnotes": 4,
-      "ref_pages": 5,
-      "pdf_size_kb": 2779.9,
-      "pdf_sha256": "c207da0ab0fea209976696ba527214c48ee32a6b744c1ef2e3e14c4832c00108",
-      "truth_sha256": "247a15edeed7fd8abd08b6fbc4cab286f5a39f3ea6ffff228378d661b87c1fc5",
-      "license": "CC0-1.0 / Original Corpus v2 Synthetic",
-      "landing_url": null
-    },
-    {
-      "book_id": "v2t_zhs_book_digital",
-      "split": "test",
-      "track": "synthetic_exact",
-      "lang": "zh_hans",
-      "title": "流域水文监测与智慧防洪调度技术导则",
-      "layout_profile": "zhs_digital_book_tables_charts",
-      "scan_authenticity": "digital_native",
-      "is_scanned": false,
-      "is_two_up_spread": false,
-      "pages": 9,
-      "logical_pages": 9,
-      "chapters": 4,
-      "positive_seams": 2,
-      "negative_seams": 5,
-      "hf_patterns": 3,
-      "min_figures": 2,
-      "min_tables": 3,
-      "footnotes": 4,
-      "ref_pages": 5,
-      "pdf_size_kb": 761.8,
-      "pdf_sha256": "de06b856a7d034253fd7583f46b726028608185b5d8f532f55af39401fff330e",
-      "truth_sha256": "4857653ecba8037c186208360944980e0be80f1ff2eb0c1b0f40c5e517cc4472",
-      "license": "CC0-1.0 / Original Corpus v2 Synthetic",
-      "landing_url": null
-    },
-    {
-      "book_id": "v2t_zhs_mono_scan",
-      "split": "test",
-      "track": "synthetic_exact",
-      "lang": "zh_hans",
-      "title": "明清江南市镇手工业与运河漕运研究",
-      "layout_profile": "zhs_scanned_monograph",
-      "scan_authenticity": "synthetic_rasterized_scan",
-      "is_scanned": true,
-      "is_two_up_spread": false,
-      "pages": 8,
-      "logical_pages": 8,
-      "chapters": 4,
-      "positive_seams": 2,
-      "negative_seams": 4,
-      "hf_patterns": 3,
-      "min_figures": 0,
-      "min_tables": 1,
-      "footnotes": 3,
-      "ref_pages": 5,
-      "pdf_size_kb": 1823.8,
-      "pdf_sha256": "3f4f5799d4f92ef38c52a5977709f1002c45137a4c8c4386a125b31327cfd9e1",
-      "truth_sha256": "36dc34d3ffe26b092984451270b1d26d56034cab94ccc16c84e3bd4be7e4e699",
-      "license": "CC0-1.0 / Original Corpus v2 Synthetic",
-      "landing_url": null
-    },
-    {
-      "book_id": "v2t_zht_book_digital",
-      "split": "test",
-      "track": "synthetic_exact",
-      "lang": "zh_hant",
-      "title": "島嶼海岸地質演化與潮間帶生態保育誌",
-      "layout_profile": "zht_digital_book_tables_charts",
-      "scan_authenticity": "digital_native",
-      "is_scanned": false,
-      "is_two_up_spread": false,
-      "pages": 8,
-      "logical_pages": 8,
-      "chapters": 4,
-      "positive_seams": 1,
-      "negative_seams": 3,
-      "hf_patterns": 3,
-      "min_figures": 1,
-      "min_tables": 3,
-      "footnotes": 4,
-      "ref_pages": 5,
-      "pdf_size_kb": 562.0,
-      "pdf_sha256": "37849dbb1150c7980f508dd5216f61976c225526017106263e07cb90d2793234",
-      "truth_sha256": "37bcaa39f219cfafad548d33570f01955c506b91ad1e894c4d6d28859898399d",
-      "license": "CC0-1.0 / Original Corpus v2 Synthetic",
-      "landing_url": null
-    },
-    {
-      "book_id": "v2t_zht_mono_scan",
-      "split": "test",
-      "track": "synthetic_exact",
-      "lang": "zh_hant",
-      "title": "傳統木雕工藝紋飾與寺廟建築營造錄",
-      "layout_profile": "zht_scanned_monograph",
-      "scan_authenticity": "synthetic_rasterized_scan",
-      "is_scanned": true,
-      "is_two_up_spread": false,
-      "pages": 8,
-      "logical_pages": 8,
-      "chapters": 4,
-      "positive_seams": 2,
-      "negative_seams": 4,
-      "hf_patterns": 3,
-      "min_figures": 0,
-      "min_tables": 1,
-      "footnotes": 3,
-      "ref_pages": 5,
-      "pdf_size_kb": 1975.5,
-      "pdf_sha256": "68d5258d62cfa45d65ce884aecb93de5aab009247395dd654ad41d4ba99730bf",
-      "truth_sha256": "da5988bb05d28c9df573abaf033641001999122536dd3ebf658fb47697482df3",
       "license": "CC0-1.0 / Original Corpus v2 Synthetic",
       "landing_url": null
     }

@@ -201,3 +201,45 @@ python3 bench/research/eval_sealed_v2.py \
   --baseline <optional-baseline-scores.json> \
   --out-dir bench/research/raw/sealed_v2_<candidate-id>
 ```
+
+---
+
+## 7. v2.0 → v2.1 Sealed GT Changelog & SHA-256 (`visual_non_circular_v2.1`)
+
+> **Audit Scope:** All **8** `real_public` books (`108` physical pages, `40` reference pages, `85` seams across digital & authentic scan PDFs) in `corpus/v2/test/` were visually audited page-by-page at 150 DPI alongside column-aware `pdftotext -bbox-layout` geometry (and `pdftotext -layout` where Poppler's `-bbox-layout` aborted) with **strict blindness** (`unspine` and competitor tools were **never** run; no prediction files or benchmark logs were read; `$0.00` API spend).  
+> **Untouched Files:** All **24** `test/*.pdf` binaries and all **16** `synthetic_exact` `test/*.truth.json` files are **byte-for-byte identical** to `FROZEN_V2.sha256`.  
+> **Active Seal Lockfile:** `corpus/v2/FROZEN_V2.1.sha256` — **48/48 OK**  
+> **SHA-256 (`FROZEN_V2.1.sha256`):** `54e6b3d624ad696f47f433ce27cf67dc59383c1b1aa47739d14721e6ec45f260`  
+> **Legacy Archive:** `corpus/v2/FROZEN_V2.sha256` preserved read-only for provenance; `bench/research/eval_sealed_v2.py` now defaults to `FROZEN_V2.1.sha256` (global 3-run / per-candidate 2-run hard caps unchanged).
+
+### 7.1 Aggregate Defect Counts Fixed (v2.0 → v2.1)
+
+| Metric | Fixed / Updated Count | Primary Circular `pdftotext` / Curation Defect Classes Resolved |
+|---|---:|---|
+| **`reference_text_pages`** | **31 / 40** pages | 2-column line interleaving, embedded tables/chart labels/display equations/footnotes/margin watermarks leaked into prose, ligature corruptions, broken URL wraps, CJK & Korean line-wrap word splits, superscript baseline swaps, and missing parenthetical phrase on 1 scan page. |
+| **Positive seams (`sample_cross_page_seams`)** | **51** edits (`19` mod, `28` added, `4` removed) | Removed table/chart/footnote-corrupted positive seams (`4`); reclassified **9** false-negative prose continuations (interrupted by footnotes, figures, or columns) to positive; repaired interleaved/truncated endpoints (`19`); added verified cross-table/cross-figure/cross-page stitches. |
+| **Negative seams (`negative_non_stitch_seams`)** | **31** edits (`15` mod, `7` added, `9` removed) | Reclassified **9** false-negative continuations to positive; cleaned figure/table/footnote leaks in negative endpoints (`15`); added verified non-stitch boundaries (`7`, incl. **2** former false-positive table/chart/footnote seams flipped to negative). |
+| **TOC / headings (`expected_chapters` / `toc_hierarchy`)** | **6 / 8** books | Added missing L1 headings & back-matter sections (and nested L2/L3 entries in `toc_hierarchy`); removed 1 bogus title-fragment chapter (`ja`). |
+| **Media & footnote counts** | **5 / 8** books | Corrected missed figures (`+1`), tables (`+5`), and footnotes (`+43`) across real publisher PDFs. |
+| **`running_hf_patterns`** | **2 / 8** books | Eliminated false-positive prose collisions (anchored prose-colliding journal/title regexes; cleared empty HF list on 1 headerless/footerless monograph PDF where the title phrase occurs in body prose). |
+
+### 7.2 Per-Book Summary (Counts & Defect Types Only)
+
+| `book_id` | Ref Pages Fixed | Pos Seams (v2.0→v2.1) | Neg Seams (v2.0→v2.1) | Chapters / TOC (v2.0→v2.1) | Fig / Tbl / FN (v2.0→v2.1) | HF Pats | Defect Types Fixed |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `v2t_real_ko_civdef_scan` | 1/5 | 4→4 (m1) | 1→2 (+1) | 5/5 → 5/5 | 0/0/0 → 0/0/0 | 2→2 | Scan punctuation (`:`→`;`), restored parentheticals/spacing on 1 ref page, +1 neg seam |
+| `v2t_real_ko_dh_trier_scan` | 0/5 | 6→6 (m1) | 3→3 (m1) | 5/9 → 5/9 | 2/2/14 → 2/2/14 | 3→3 | Restored 1 omitted word in neg seam tail; trimmed inline superscript marker in pos seam |
+| `v2t_real_ko_phwr_hcv` | 5/5 | 6→13 (m5/+8/−1) | 4→5 (m3/+2/−1) | 11/11 → 14/26 | 1/3/0 → 2/6/0 | 4→4 | 2-col interleaving, table/chart prose leaks, KO wrap splits, broken ref URLs, missing L1/L2 headings & fig/tbl counts, chart FP seam→neg, EN FN seam→pos |
+| `v2t_real_ko_teacher_rights` | 5/5 | 6→9 (m2/+3) | 3→3 (m3) | 3/3 → 3/10 | 0/0/0 → 0/1/0 | 6→6 | KO wrap splits, quote-box/heading separation, missed table count, nested L2/L3 TOC hierarchy, trimmed seam fragments |
+| `v2t_real_en_crisp_cot` | 5/5 | 1→4 (+3) | 4→4 (m4) | 5/5 → 8/8 | 4/4/0 → 4/4/0 | 1→1 | Margin stamp/table/fig-axis/equation prose leaks, broken URLs & hyphens, +3 cross-table/fig stitches, back-matter L1 headings |
+| `v2t_real_ja_ner_uncert` | 5/5 | 3→9 (m3/+6) | 4→2 (m1/+1/−3) | 4/4 → 6/14 | 2/1/0 → 2/1/7 | 7→6 | Fig/table/eq/footnote leaks, ligatures, JP wrap splits, bogus title chapter removed & 3 missing chapters + 7 FN added, 3 FN→pos, HF patterns anchored |
+| `v2t_real_zhs_inst_econ` | 5/5 | 6→7 (m4/+3/−2) | 4→3 (m2/+1/−2) | 5/5 → 6/15 | 0/1/0 → 0/1/1 | 1→1 | FN/eq prose leaks, ZH wrap splits, 2 FN→pos, table-row & eq seams removed, refs heading + L2 TOC + 1 FN added |
+| `v2t_real_zht_class_tw` | 5/5 | 4→8 (m3/+5/−1) | 4→3 (m1/+2/−3) | 3/3 → 5/5 | 0/0/0 → 0/1/35 | 2→0 | FN prose leaks, superscript baseline swaps, ZH wrap splits, 3 FN→pos, FN FP seam→neg, missing headings + table + 35 FN added, false-positive HF cleared |
+
+### 7.3 Post-Rebuild Verification
+
+- **`unspine_eval::load_book_truth` (Rust):** `24/24` sealed `test/*.truth.json` files parsed with `0` errors (`246` physical pages).
+- **Digital seam membership vs. column-aware PDF geometry:** `70/70` exact (`0` failures); both real KO scans verified visually against 150 DPI PNGs.
+- **Automated prose/HF sweep:** `0` ligatures, `0` leaked table/chart/figure captions, `0` CJK wrap spaces, `0` HF pattern collisions on clean reference prose.
+- **SHA-256 Seal:** `cd corpus/v2 && shasum -a 256 -c FROZEN_V2.1.sha256` → **`48/48 OK`** (`FROZEN_V2.1.sha256` differs from `FROZEN_V2.sha256` strictly on the 8 `test/v2t_real_*.truth.json` lines).
+

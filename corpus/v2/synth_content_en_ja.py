@@ -3,8 +3,8 @@
 Covers:
 - dev:  v2d_en_acad_2col, v2d_en_book_1col, v2d_en_degraded_scan,
         v2d_ja_tategaki_digital, v2d_ja_tategaki_scan
-- test: v2t_en_acad_2col, v2t_en_book_1col, v2t_en_degraded_scan,
-        v2t_ja_tategaki_digital, v2t_ja_tategaki_scan
+# (sealed test split removed from git HEAD per A5 true sealing)
+# (sealed test split removed from git HEAD per A5 true sealing)
 
 Japanese vertical-rl books use explicit `vpages` (structured per-page vertical columns
 with authentic `<ruby>` furigana and explicit cross-page continuation pairs) so ground
@@ -14,7 +14,6 @@ truth is 100% exact without touching `pdftotext` on vertical CJK text.
 from __future__ import annotations
 
 from typing import Any
-
 
 def _make_en_acad_2col_dev() -> dict[str, Any]:
     return {
@@ -104,96 +103,6 @@ def _make_en_acad_2col_dev() -> dict[str, Any]:
         "critical_numeric_tokens": ["720", "336", "418", "0.784", "0.861", "61.4%", "4.7", "180", "240", "168", "48", "32", "14.2", "3.1", "11.8%", "2.9%", "0.814", "0.094", "0.043"],
     }
 
-
-def _make_en_acad_2col_test() -> dict[str, Any]:
-    return {
-        "book_id": "v2t_en_acad_2col",
-        "split": "test",
-        "lang": "en",
-        "track": "synthetic_exact",
-        "title": "Spectral Graph Coarsening for Dynamic Urban Mobility Networks",
-        "subtitle": "Preserving Multi-Modal Bottleneck Cuts Under Real-Time Demand Shocks",
-        "author": "Claire Lindholm, Kenji Takahashi, and Samuel Osei",
-        "layout_profile": "en_2col_academic_paper",
-        "page_size": "B5",
-        "font_stack": '"Baskerville", "Georgia", serif',
-        "heading_font": '"Avenir Next", "Helvetica Neue", sans-serif',
-        "running_header": "Spectral Graph Coarsening for Dynamic Urban Mobility Networks",
-        "running_footer_prefix": "Trans. Computational Urban Systems 2026",
-        "is_scanned": False,
-        "two_col": True,
-        "abstract": "Real-time multimodal transit routing across metropolitan road-and-rail graphs exceeding 180,000 directed edges cannot execute full-graph message passing within 250-millisecond dispatch budgets. Naive geographic grid pooling destroys bridge bottlenecks and tunnel capacities, inflating congestion prediction error by 29.4%. We present SpecCoarse-Mob, a streaming spectral coarsening algorithm that maintains resistance-preserving supernodes via incremental Laplacian updates. Across six metropolitan mobility benchmarks, SpecCoarse-Mob compresses active graphs by 18.5x while preserving 97.6% of low-frequency Fiedler spectrum energy and cutting travel-time MAE from 4.82 minutes to 2.94 minutes.",
-        "chapters": [
-            {
-                "title": "1. Introduction and Metropolitan Scale Constraints",
-                "sections": [
-                    {
-                        "title": "1.1 Structural Fragility of Naively Pooled Transit Graphs",
-                        "blocks": [
-                            {"kind": "p", "text": "Modern metropolitan mobility engines jointly model arterial roadways, bus rapid transit corridors, commuter rail lines, and shared micro-mobility docks as a coupled multilayer directed graph G_t = (V, E_t, W_t). During peak commute periods, edge travel-time weights W_t fluctuate every 60 seconds in response to signal phasing, weather slowdowns, and sudden lane closures. Running deep graph neural networks directly on raw street topologies containing 180,000 to 420,000 edges exceeds strict dispatch SLA budgets."},
-                            {"kind": "p", "text": "Practitioners frequently fall back on hexagonal spatial indexing (H3 resolution 7 or 8) to aggregate nearby intersections into coarse traffic zones. Although fast, purely Euclidean clustering merges opposing riverbanks separated by a single congested bridge or collapses parallel expressway and local frontage roads into one undifferentiated node. Once topological cut bottlenecks vanish from the compressed representation, downstream congestion propagators systematically miss cascading gridlock spillbacks.", "footnotes": [{"marker": "1", "body": "On the Seoul-Incheon multimodal road graph (214,600 edges), H3-r7 spatial clustering merged 14 Han River bridge approaches with adjacent shoreline arterials, doubling cross-river ETA error."}]},
-                            {"kind": "p", "text": "Spectral graph coarsening offers a principled alternative by contracting node pairs whose merge minimizes perturbation to the lowest k non-trivial Laplacian eigenvectors. However, classical eigendecomposition requires O(|V|^3) operations and must be recomputed from scratch whenever an accident halts an arterial corridor. Our paper closes this gap with a streaming effective-resistance sketch that updates coarsened hierarchies in under 19 milliseconds."},
-                            {"kind": "p", "text": "Our primary contributions are: (i) an incremental Johnson-Lindenstrauss resistance oracle updated via rank-1 Sherman-Morrison-Woodbury steps upon traffic incidents; (ii) a capacity-weighted directional contraction rule preventing illegal turn-restriction merges; and (iii) open evaluation across six global cities totaling 1.94 billion anonymized trip trajectories."},
-                        ],
-                    },
-                    {
-                        "title": "1.2 Restricted Spectral Approximation Objective",
-                        "blocks": [
-                            {"kind": "p", "text": "Let L_t denote the symmetrized flow-weighted graph Laplacian of the active mobility network at minute t, and let P in R^(n x N) be a coarsening projection mapping N original intersections into n << N supernodes with compression ratio rho = N / n. We seek a coarse Laplacian L_c = P L_t P^T minimizing relative quadratic-form distortion epsilon across the smooth congestion subspace U_k spanned by the bottom k = 64 eigenvectors."},
-                            {"kind": "equation", "text": "(1 - eps) x^T L_t x  <=  (P x)^T L_c (P x)  <=  (1 + eps) x^T L_t x,   forall x in span(U_k)"},
-                            {"kind": "p", "text": "To keep updates sub-linear in N, we maintain a sparse sketching matrix Z_t of dimension 48 x N updated incrementally whenever an edge conductance changes by more than 15%. Pairwise effective resistance R_eff(u, v) = ||Z_t(e_u - e_v)||_2^2 then accurately ranks low-resistance internal edges for contraction while forbidding merges across high-resistance bridges and rail transfer hubs."},
-                        ],
-                    },
-                ],
-            },
-            {
-                "title": "2. Streaming Coarsening and Multi-Modal Coupling",
-                "sections": [
-                    {
-                        "title": "2.1 Incident-Triggered Local Refinements",
-                        "blocks": [
-                            {"kind": "p", "text": "Full re-coarsening every 60 seconds is unnecessary because 93.2% of urban street segments exhibit slowly varying free-flow speeds outside localized bottlenecks. SpecCoarse-Mob monitors incoming probe-vehicle speed streams and triggers local supernode un-merging only within a 3-hop resistance neighborhood of any edge experiencing a speed drop exceeding 35%. Once the incident clears and variance subsides for 10 consecutive minutes, local nodes lazily re-contract."},
-                            {"kind": "p", "text": "Crucially, inter-modal transfer edges linking subway platforms to surface bus bays carry explicit dwell-time distributions rather than symmetric road conductances. We introduce mode-partition constraints guaranteeing that rail stations never merge with roadway intersections, preserving exact transfer penalties during multi-modal shortest-path search and dispatch optimization.", "footnotes": [{"marker": "2", "body": "Mode-partition constraints add less than 0.4% overhead to contraction scoring while reducing multi-modal transfer ETA bias by 41.6%."}]},
-                            {"kind": "figure", "id": "fig1", "svg_kind": "line", "caption": "Figure 1. Retained Fiedler Spectral Energy (%) Across Graph Compression Ratios (rho)", "title": "Spectral Energy Retained vs. Compression Ratio", "labels": ["4x", "8x", "12x", "18.5x", "25x", "40x"], "values": [99.6, 99.1, 98.5, 97.6, 95.8, 91.2], "color": "#4f46e5"},
-                            {"kind": "p", "text": "Figure 1 demonstrates that SpecCoarse-Mob retains 97.6% of low-frequency spectral energy even at an aggressive 18.5x compression ratio (collapsing 214,600 edges down to 11,600 super-edges). Beyond 25x compression, arterial collector hierarchies begin collapsing and travel-time MAE climbs steeply, confirming 16x to 20x as the Pareto-optimal operating band."},
-                        ],
-                    },
-                    {
-                        "title": "2.2 Six-City Experimental Evaluation",
-                        "blocks": [
-                            {"kind": "p", "text": "We benchmark SpecCoarse-Mob against uncoarsened spatio-temporal GNNs (ST-GCN Full), H3-r7 hexagonal grid pooling, Louvain modularity clustering, and offline Kron reduction across six urban networks (London, Tokyo, Chicago, Singapore, Berlin, and Busan) over 90-day autumn test windows including 142 major weather and concert demand shocks."},
-                            {"kind": "table", "id": "tbl1", "caption": "Table 1. Six-City 45-Minute Travel-Time Forecast Accuracy and Dispatch Latency", "merged": True, "headers_html": '<tr><th rowspan="2">Coarsening Method</th><th colspan="3">45-Min Forecast Error</th><th colspan="2">Runtime Profile</th></tr><tr><th>MAE(min)</th><th>Shock MAE</th><th>MAPE(%)</th><th>Update(ms)</th><th>Infer(ms)</th></tr>', "rows": [["ST-GCN Full (1x)", "3.08", "6.42", "9.8%", "—", "684.0"], ["H3-r7 Hex Pooling", "4.82", "10.95", "15.4%", "2.4", "18.2"], ["Louvain Modularity", "4.15", "8.74", "13.1%", "146.5", "24.6"], ["Offline Kron Red.", "3.26", "7.18", "10.4%", "4120.0", "21.9"], ["SpecCoarse-Mob (18.5x)", "2.94", "5.38", "9.1%", "18.4", "22.7"]]},
-                            {"kind": "p", "text": "Remarkably, Table 1 reveals that SpecCoarse-Mob not only accelerates inference by 30.1x over the full-resolution ST-GCN (22.7 ms vs. 684.0 ms), but also lowers overall MAE from 3.08 to 2.94 minutes and incident shock MAE from 6.42 to 5.38 minutes. Compressing noisy residential cul-de-sacs into clean spectral supernodes acts as an effective topological regularizer that suppresses overfitting to transient GPS probe sparsity."},
-                        ],
-                    },
-                ],
-            },
-            {
-                "title": "3. Robustness Diagnostics and Deployment Trade-offs",
-                "sections": [
-                    {
-                        "title": "3.1 Sensitivity to Probe Telemetry Dropouts",
-                        "blocks": [
-                            {"kind": "p", "text": "Real municipal traffic feeds routinely lose 15% to 40% of connected-vehicle GPS pings during heavy rainstorms or cellular tower congestion. Under synthetic random telemetry masking up to 40% dropout, SpecCoarse-Mob suffered only a 0.31-minute MAE degradation compared to 1.48 minutes for uncoarsened ST-GCN, because aggregating redundant neighborhood edges stabilizes local velocity estimates."},
-                            {"kind": "figure", "id": "fig2", "svg_kind": "bar", "caption": "Figure 2. Incident Shock MAE (Minutes) by Metropolitan Network Under 18.5x Compression", "title": "Incident Shock MAE by City (Minutes)", "labels": ["Singapore", "Busan", "Berlin", "Tokyo", "Chicago", "London"], "values": [4.42, 4.96, 5.18, 5.54, 5.88, 6.30], "color": "#0d9488"},
-                            {"kind": "p", "text": "City-level breakdown in Figure 2 indicates strongest gains in topologically constrained coastal cities (Singapore 4.42 min, Busan 4.96 min) characterized by tunnels, peninsulas, and limited bridge crossings where naive spatial grids fail most severely. Dense gridiron networks such as Chicago exhibit smaller relative margins yet still gain 1.8x faster re-routing convergence.", "footnotes": [{"marker": "3", "body": "All benchmark trajectories were anonymized into 5-minute edge-speed aggregates with minimum k-anonymity threshold k >= 15 vehicles per bin."}]},
-                        ],
-                    },
-                    {
-                        "title": "3.2 Ablations and Open Challenges",
-                        "blocks": [
-                            {"kind": "p", "text": "Ablating incident-triggered local refinement while holding compression fixed at 18.5x degraded shock MAE from 5.38 to 6.91 minutes, proving that static spectral coarsening cannot track moving congestion waves around unexpected lane closures. Disabling mode-partition guards similarly worsened rail-bus transfer accuracy by 1.12 minutes during evening rush peaks."},
-                            {"kind": "table", "id": "tbl2", "caption": "Table 2. Ablation of SpecCoarse-Mob Mechanisms (6-City Mean)", "merged": False, "headers_html": '<tr><th>Variant</th><th>Overall MAE</th><th>Shock MAE</th><th>Update(ms)</th><th>Spectral Ret.%</th></tr>', "rows": [["SpecCoarse-Mob Full", "2.94", "5.38", "18.4", "97.6%"], ["(-) Local Incident Refine", "3.21", "6.91", "3.2", "96.4%"], ["(-) Mode-Partition Guard", "3.48", "6.24", "17.9", "97.8%"], ["(-) Incremental Sketch (Rebuild)", "2.93", "5.35", "942.0", "97.9%"]]},
-                            {"kind": "p", "text": "Future extensions will incorporate asymmetric directed Laplacians to model reversible tidal commuter lanes and integrate pedestrian sidewalk accessibility graphs for wheelchair-safe multimodal dispatch. SpecCoarse-Mob demonstrates that mathematically faithful streaming graph reduction enables city-scale predictive routing on modest municipal hardware."},
-                        ],
-                    },
-                ],
-            },
-        ],
-        "critical_numeric_tokens": ["180,000", "250", "29.4%", "18.5", "97.6%", "4.82", "2.94", "214,600", "19", "1.94", "64", "48", "93.2%", "35%", "41.6%", "30.1", "22.7", "684.0", "5.38", "4.42"],
-    }
-
-
 def _make_en_book_1col_dev() -> dict[str, Any]:
     return {
         "book_id": "v2d_en_book_1col",
@@ -274,88 +183,6 @@ def _make_en_book_1col_dev() -> dict[str, Any]:
         "critical_numeric_tokens": ["1872", "420", "1,400", "380", "42", "8.5", "11", "680", "34", "22", "90", "1882", "450", "1886", "38", "260", "84", "1889", "2,940"],
     }
 
-
-def _make_en_book_1col_test() -> dict[str, Any]:
-    return {
-        "book_id": "v2t_en_book_1col",
-        "split": "test",
-        "lang": "en",
-        "track": "synthetic_exact",
-        "title": "Letters from the Maritime Observatory at Cape Meridian",
-        "subtitle": "Chronometer Trials, Tidal Gauges, and Southern Star Charts (1894–1908)",
-        "author": "Margaret E. Halstead",
-        "layout_profile": "en_classic_book_1col",
-        "page_size": "A5",
-        "font_stack": '"Hoefler Text", "Baskerville", "Georgia", serif',
-        "heading_font": '"Baskerville", "Georgia", serif',
-        "running_header": "Letters from the Maritime Observatory at Cape Meridian",
-        "running_footer_prefix": "Observatory Monograph Series · Vol. IX",
-        "is_scanned": False,
-        "chapters": [
-            {
-                "title": "Chapter 1: Raising the Limestone Transit Pier",
-                "sections": [
-                    {
-                        "title": "I. Bedrock Vibrations and Surf",
-                        "blocks": [
-                            {"kind": "p", "text": "We selected the eastern bluff of Cape Meridian in March 1894 not for its shelter—for the southwest trade wind howls uninterrupted across the headland nine months of the year—but because the exposed Devonian limestone rises directly from deep water free of industrial coal smoke. For a transit circle tasked with timing meridian passages to two hundredths of a second, clear sky transparency outweighs every domestic convenience."},
-                            {"kind": "p", "text": "Yet our first season with the six-inch brass transit telescope brought an unexpected puzzle. Whenever winter swells broke heavily against the submerged reefs four hundred yards below the lighthouse, the mercury trough used to determine the exact nadir shimmered with concentric ripples barely wider than a hair's breadth. Until we isolated the limestone pier by excavating an eighteen-inch air trench down to solid unfractured bedrock and surrounding the plinth with damp sandbags, not a single dependable zenith reflection could be logged during gale weeks.", "footnotes": [{"marker": "1", "body": "A mercury horizon trough reflects the illuminated crosshairs straight back into the eyepiece, establishing true vertical without mechanical plumb-line drift."}]},
-                            {"kind": "p", "text": "The observatory dome itself was framed from seasoned Tasmanian eucalyptus ribs sheathed in painted copper panels, rolling smoothly upon sixteen cast-iron cannonballs turned true on a harbor lathe. Two assistants could rotate the twelve-ton hemisphere a full 360 degrees in seventy seconds using an endless hemp pulley, allowing us to swing swiftly from southern circumpolar stars to occultations along the lunar limb before coastal clouds rolled ashore."},
-                            {"kind": "p", "text": "Every evening at dusk the shutters parted with a dry metallic rumble that startled nesting petrels along the cliff ledge. Inside the unheated chamber, wearing sheepskin mittens with the right forefinger cut away for the chronograph key, I learned to count pendulum beats by ear alone while tracking bright star images drifting steadily across nine fine spider-silk vertical wires."},
-                            {"kind": "p", "text": "Those spider threads—spun by garden orb-weavers collected each autumn and stretched taut across the brass micrometer frame with tiny drops of shellac—remained superior to any drawn platinum wire of the era. Measuring barely two microns in diameter, they bisected sixth-magnitude stars cleanly without obscuring the faint pinpoint of light at the decisive millisecond of transit."},
-                        ],
-                    },
-                    {
-                        "title": "II. The Time-Ball Above the Customhouse",
-                        "blocks": [
-                            {"kind": "p", "text": "Astronomical precision meant little to the harbor unless merchant captains moored three miles away could calibrate their deck chronometers before weighing anchor. Twice daily, at five minutes before noon, a galvanized copper sphere five feet across painted vermilion red was winched slowly to the top of a forty-foot iron mast atop the customhouse turret, clearly visible through brass spyglasses from every berth in the outer anchorage."},
-                            {"kind": "p", "text": "At precisely twelve hours zero minutes zero seconds local mean time, an electrical pulse dispatched by our sidereal master clock released an electromagnetic catch, dropping the bright sphere twelve feet into a pneumatic leather buffer. Should a wire fault or gale wind delay the drop by even three tenths of a second, a blue-and-white checkered pennant broke out instantly from the signal yardarm warning navigators to disregard the drop and await a corrected signal at one o'clock."},
-                            {"kind": "p", "text": "During fourteen years of uninterrupted service, the Cape Meridian time-ball missed its noon mark fewer than eleven times—seven owing to salt corrosion along the harbor telegraph insulators and four to lightning strikes during February squalls. Merchant masters bound around Cape Horn frequently sent crates of smoked tea and citrus up the cliff road in quiet gratitude for a signal that kept their longitude error within half a nautical mile after ninety days at sea."},
-                        ],
-                    },
-                ],
-            },
-            {
-                "title": "Chapter 2: Chronometer Ovens and Thermal Compensation",
-                "sections": [
-                    {
-                        "title": "I. Testing Brass Springs Against the Tropics",
-                        "blocks": [
-                            {"kind": "p", "text": "No mechanical marine chronometer keeps perfectly uniform rate across the forty-degree thermal span separating sub-Antarctic latitudes from the equatorial doldrums. Even with bimetallic brass-and-steel split balance rims designed to shrink inward as heat softens the helical hairspring, subtle secondary errors of 0.4 to 1.2 seconds per day accumulate unless each timepiece receives an individualized thermal calibration curve."},
-                            {"kind": "p", "text": "In the basement vault beneath the transit room we constructed a cedar-lined thermal chamber warmed by circulating hot-water copper pipes and chilled during summer trials with blocks of ice hauled by mule cart from the mountain reservoirs. Forty-eight ship chronometers rested inside gimbaled mahogany boxes for twelve-week trials, cycled methodically across 40, 55, 70, 85, and 95 degrees Fahrenheit while our assistants recorded daily gains against the observatory's Riefler vacuum pendulum.", "footnotes": [{"marker": "2", "body": "The Riefler precision clock operated inside a sealed glass cylinder evacuated to 610 mmHg, eliminating barometric air-drag changes on the invar pendulum rod."}]},
-                            {"kind": "p", "text": "Each captain departing Cape Meridian carried not merely a wound clock, but a hand-inked parchment certificate plotting quadratic rate coefficients against cabin temperature. When a schooner logged sixty days in the Indian Ocean, multiplying daily thermometer readings by those three tiny decimals often shaved twelve miles off her estimated landfall uncertainty—the margin between clearing an unlit coral atoll and wrecking in darkness."},
-                            {"kind": "p", "text": "Among the watchmakers whose instruments passed through our vault, a quiet rivalry developed over oil viscosity. Ordinary porpoise-jaw oil thickened sluggishly below forty-five degrees, introducing erratic pivot friction; an enterprising apprentice blended refined mineral fractions that held steady rates through three consecutive winter voyages without gumming a single jeweled bearing."},
-                        ],
-                    },
-                    {
-                        "title": "II. Recording the Pulse of the Tides",
-                        "blocks": [
-                            {"kind": "p", "text": "Three hundred steps down the cliff path, bolted inside a stone masonry well connected to the open ocean through a narrow six-inch damping pipe, stood our self-registering Kelvin tide gauge. A hollow copper float suspended by fine platinum wire rose and fell smoothly with the ocean swell—the narrow intake pipe filtering out choppy five-second surface waves while faithfully admitting the slow twelve-hour-twenty-five-minute lunar tide."},
-                            {"kind": "p", "text": "Through a reduction gear train, the float drove an aniline-ink glass pen horizontally across a rotating brass drum wrapped in ruled foolscap paper turning one inch per hour. Over ten continuous years those crimson ink curves revealed not only the familiar spring and neap cycles, but faint twenty-two-minute harbor seiche oscillations triggered by distant submarine earthquakes across the Pacific basin."},
-                            {"kind": "p", "text": "When the great Valparaiso tremor struck in August 1906, our tide pen traced a violent forty-two-inch surge across the quiet midnight sheet nearly sixteen hours later—providing oceanographers with one of the earliest exact trans-oceanic tsunami velocity measurements recorded in the Southern Hemisphere."},
-                        ],
-                    },
-                ],
-            },
-            {
-                "title": "Chapter 3: Photographic Plates of the Southern Milky Way",
-                "sections": [
-                    {
-                        "title": "I. Glass Negatives and Silver Halide Patience",
-                        "blocks": [
-                            {"kind": "p", "text": "In 1901 the Admiralty supplied Cape Meridian with a thirteen-inch twin astrographic refractor intended for the international Carte du Ciel survey. Unlike visual micrometric observing, glass-plate celestial photography demanded motionless guiding over three-hour winter exposures while the clockwork equatorial drive tracked the earth's rotation across frigid night air."},
-                            {"kind": "p", "text": "Any sudden temperature drop of four degrees contracted the brass lens cell enough to blur star disks from crisp two-arcsecond pinpoints into fuzzy comets, wasting an entire night's dry gelatin emulsion. My assistant Henrik Lind and I developed a focus-compensation scale engraved in half-millimeters along the drawtube, adjusting the plate holder between exposures by lantern light wrapped in ruby glass.", "footnotes": [{"marker": "3", "body": "Each 16-by-16-centimeter glass plate covered four square degrees of sky and recorded stars down to photographic magnitude 14.5."}]},
-                            {"kind": "p", "text": "Between 1901 and 1908 we exposed, developed, washed in rainwater cisterns, and measured 612 acceptable southern sky plates cataloging 148,400 star positions and nineteen previously unrecorded open star clusters tucked behind the dark dust lanes of Carina. Measuring those glass negatives under a traveling microscope during overcast afternoons required as much endurance as the freezing midnight exposures themselves."},
-                            {"kind": "p", "text": "Now, as wireless telegraph time signals begin replacing coastal time-balls and larger silvered reflectors rise upon desert mountains, our limestone headland already feels like a relic of quieter brass-and-ink astronomy. Yet every cataloged star coordinate and crimson tide trace packed into our cedar vaults testifies to what patient, unhurried measurement can wrest from wind, salt, and starlight."},
-                        ],
-                    },
-                ],
-            },
-        ],
-        "critical_numeric_tokens": ["1894", "18", "16", "360", "70", "9", "40", "11", "48", "610", "1906", "42", "1901", "1908", "612", "148,400", "14.5"],
-    }
-
-
 def _make_en_scan_dev() -> dict[str, Any]:
     return {
         "book_id": "v2d_en_degraded_scan",
@@ -433,86 +260,6 @@ def _make_en_scan_dev() -> dict[str, Any]:
         ],
         "critical_numeric_tokens": ["2,150", "3,450", "4.2", "900", "0.94", "64%", "138", "0.35", "0.5", "0.15", "40", "0.85", "4.5", "830", "23", "1.8", "200", "2.5", "120", "14"],
     }
-
-
-def _make_en_scan_test() -> dict[str, Any]:
-    return {
-        "book_id": "v2t_en_degraded_scan",
-        "split": "test",
-        "lang": "en",
-        "track": "synthetic_exact",
-        "title": "Compendium of Botanical Taxonomy in Temperate Wetlands",
-        "subtitle": "Sedge Identification Keys, Peatland Flora, and Herbarium Preservation",
-        "author": "Dr. Beatrice Holloway & Dr. Tomas Novak",
-        "layout_profile": "en_degraded_2col_scan",
-        "page_size": "B5",
-        "font_stack": '"PT Serif", "Georgia", serif',
-        "heading_font": '"Avenir", "Helvetica Neue", sans-serif',
-        "running_header": "Compendium of Botanical Taxonomy in Temperate Wetlands",
-        "running_footer_prefix": "Wetland Flora Reference · Vol. II",
-        "is_scanned": True,
-        "two_col": True,
-        "scan_params": {"dpi": 195, "skew_deg": 1.4, "jitter_deg": 0.4, "noise_std": 4.4, "vignette": 0.13, "seed": 202606},
-        "chapters": [
-            {
-                "title": "1. Diagnostic Keys for Wetland Cyperaceae",
-                "sections": [
-                    {
-                        "title": "1.1 Distinguishing Sedges, Rushes, and True Grasses",
-                        "blocks": [
-                            {"kind": "p", "text": "Accurate floristic surveys of temperate marshes and calcareous fens depend heavily on separating three superficially similar graminoid families: Cyperaceae (sedges), Juncaceae (rushes), and Poaceae (true grasses). While field botanists repeat the classic mnemonic that sedges have triangular solid stems and three-ranked leaves, reliable species-level identification requires inspecting microscopic floral perigynia under a 10x achromatic triplet hand lens."},
-                            {"kind": "p", "text": "In the hyper-diverse genus Carex—comprising over 2,000 recognized species worldwide and 164 obligate wetland taxa across northern temperate basins—each female achene is enclosed within a sac-like modified bract termed the perigynium. Diagnostic separation hinges on perigynium length (typically 2.2 to 7.8 millimeters), surface nervation density, beak bidentation depth, and whether stigmas occur in pairs (producing lenticular achenes) or threes (producing trigonous achenes).", "footnotes": [{"marker": "1", "body": "Immature perigynia collected prior to mid-June frequently shrink upon pressing and yield misleading width-to-length ratios; collect mature fruiting culms whenever possible."}]},
-                            {"kind": "p", "text": "Leaf-sheath morphology provides essential secondary characters when fruiting spikes have shattered late in the season. In Carex stricta and allied tussock sedges, basal sheaths break apart into intricate ladder-like fibrillose networks (ladder-fibrillose fronts), whereas Carex lacustris displays wine-red septate-nodulose sheaths bearing conspicuous transverse cross-veins visible against bright daylight."},
-                            {"kind": "table", "id": "tbl1", "caption": "Table 1. Primary Structural Characters Separating Temperate Wetland Graminoid Families", "merged": False, "headers_html": '<tr><th>Character</th><th>Cyperaceae (Sedges)</th><th>Juncaceae (Rushes)</th><th>Poaceae (Grasses)</th></tr>', "rows": [["Culm Cross-Section", "Triangular, solid", "Terete, pith-filled", "Hollow, jointed nodes"], ["Leaf Arrangement", "3-ranked", "Basal / 3-ranked", "2-ranked"], ["Leaf Sheath", "Closed tube", "Open or closed", "Usually split open"], ["Perianth Parts", "Bristles or absent", "6 chaffy tepals", "Lodicules (2–3)"]]},
-                        ],
-                    },
-                    {
-                        "title": "1.2 Aquatic Indicator Coefficients (C-Values)",
-                        "blocks": [
-                            {"kind": "p", "text": "Restoration ecologists score wetland integrity using Floristic Quality Assessment (FQA), assigning each native plant a Coefficient of Conservatism (C) ranging from 0 (disturbance-tolerant generalists) to 10 (strict specialists confined to intact remnant peatlands). Multiplying mean C by the square root of native species richness yields the Floristic Quality Index (FQI), where values above 35.0 signify regionally irreplaceable wetland habitat."},
-                            {"kind": "p", "text": "Invasive clones such as hybrid cattail (Typha x glauca) and non-native Phragmites australis drive rapid FQI collapse—from 42.6 down to 14.8 within eight years of hydrological ditching—by forming dense litter mats exceeding 18 centimeters thick that block germination of diminutive bog orchids and sundews."},
-                        ],
-                    },
-                ],
-            },
-            {
-                "title": "2. Peatland Bryophytes and Hydrochemical Gradients",
-                "sections": [
-                    {
-                        "title": "2.1 Sphagnum Micro-Topography and Acidification",
-                        "blocks": [
-                            {"kind": "p", "text": "Ombrotrophic raised bogs derive 100% of their mineral nutrition from atmospheric precipitation, maintaining pore-water pH between 3.6 and 4.3 and electrical conductivity below 45 microsiemens per centimeter. Sphagnum mosses actively engineer this acidic sanctuary through polyuronic acid cell walls that exchange hydrogen ions for dissolved calcium and magnesium cations."},
-                            {"kind": "p", "text": "Micro-habitat zonation unfolds across mere decimeters of vertical relief: Sphagnum cuspidatum floats submerged inside anoxic hollows, Sphagnum magellanicum builds mid-elevation lawns 15 to 25 centimeters above the summer water table, and Sphagnum fuscum caps dry rust-brown hummocks standing 45 centimeters high where decomposition slows to less than 0.08 millimeters per year.", "footnotes": [{"marker": "2", "body": "Hyaline water-storage cells reinforced by spiral fibrils allow living Sphagnum mats to retain 18 to 26 times their dry weight in rainwater."}]},
-                            {"kind": "figure", "id": "fig1", "svg_kind": "bar", "caption": "Figure 1. Mean Pore-Water pH Across Five Temperate Wetland Hydrochemical Classes", "title": "Wetland Pore-Water pH by Hydrochemical Class", "labels": ["Raised Bog", "Poor Fen", "Mod. Fen", "Rich Fen", "Calc. Marsh"], "values": [3.9, 4.7, 5.8, 6.9, 7.6], "color": "#059669"},
-                            {"kind": "p", "text": "Figure 1 illustrates the sharp biogeochemical transition separating rainwater-fed bogs (pH 3.9) from groundwater-fed calcareous rich fens (pH 6.9 to 7.6), where brown Amblystegiaceae mosses replace Sphagnum and calcium-loving sedges such as Carex flava reach peak density."},
-                        ],
-                    },
-                    {
-                        "title": "2.2 Carnivorous Flora and Nitrogen Limitation",
-                        "blocks": [
-                            {"kind": "p", "text": "Because cold, waterlogged, acidic peat inhibits microbial nitrification, available inorganic nitrogen remains scarce. Vascular specialists including round-leaved sundew (Drosera rotundifolia), northern pitcher plant (Sarracenia purpurea), and bladderworts (Utricularia intermedia) supplement root uptake through arthropod capture, obtaining 32% to 68% of annual foliar nitrogen from invertebrate prey."},
-                            {"kind": "p", "text": "Long-term atmospheric nitrogen deposition exceeding 10 kilograms N per hectare per year undermines this competitive niche, enabling tall Molinia grasses and birch saplings to shade out low-stature carnivorous rosettes within two decades."},
-                        ],
-                    },
-                ],
-            },
-            {
-                "title": "3. Archival Herbarium Pressing and Voucher Standards",
-                "sections": [
-                    {
-                        "title": "3.1 Pressing Aquatic Specimens Without Maceration",
-                        "blocks": [
-                            {"kind": "p", "text": "Submerged macrophytes such as Potamogeton pondweeds and fine-leaved Utricularia collapse into featureless gelatinous lumps if placed directly between dry newsprint. Proper curation requires floating each freshly collected shoot inside a shallow white enamel tray filled with clean water, slipping rag-content herbarium mounting paper underneath, and lifting gently at a 20-degree angle so delicate submerged stipules spread naturally across the sheet."},
-                            {"kind": "table", "id": "tbl2", "caption": "Table 2. Recommended Drying Temperatures and Blotter Change Intervals by Plant Guild", "merged": False, "headers_html": '<tr><th>Specimen Guild</th><th>Vent Temp (°C)</th><th>Blotter Interval</th><th>Dry Duration</th><th>Special Sheet</th></tr>', "rows": [["Sedges & Grasses", "45–50", "24 hours", "36–48 h", "Standard rag"], ["Submerged Aquatics", "38–42", "12 hours", "48–60 h", "Waxed interleaving"], ["Sphagnum Mosses", "35–40", "Air-dry packets", "72 h", "Acid-free packet"], ["Fleshy Bulbs/Rhizomes", "50–55", "12 hours", "72–96 h", "Split longitudinally"]]},
-                            {"kind": "p", "text": "Every permanent voucher label deposited in a regional herbarium must record decimal WGS84 coordinates to 0.0001-degree accuracy, substrate pH, associated dominant taxa within a 5-meter plot radius, collector number, and determination date. High-resolution archival specimens remain the irreplaceable physical anchor verifying taxonomic concepts across centuries of climate and land-use change."},
-                        ],
-                    },
-                ],
-            },
-        ],
-        "critical_numeric_tokens": ["2,000", "164", "2.2", "7.8", "35.0", "42.6", "14.8", "18", "3.6", "4.3", "45", "0.08", "26", "6.9", "7.6", "32%", "68%", "10", "20", "0.0001"],
-    }
-
 
 def _make_ja_tategaki_digital_dev() -> dict[str, Any]:
     """11-page Japanese vertical-rl + <ruby> literary novel/essay (digital-native)."""
@@ -618,112 +365,6 @@ def _make_ja_tategaki_digital_dev() -> dict[str, Any]:
         "vpages": vpages,
         "critical_numeric_tokens": ["三十二", "一・八", "七十二", "百二十", "十五", "四百", "三百四十", "二時十七分", "二十四"],
     }
-
-
-def _make_ja_tategaki_digital_test() -> dict[str, Any]:
-    """10-page Japanese vertical-rl + <ruby> literary novel/essay (digital-native, disjoint)."""
-    vpages = [
-        {
-            "page": 1,
-            "heading": {"level": 1, "text": "第一章　雪明かりの停車場"},
-            "paras": [
-                {"html": "十二月の下旬、北国の<ruby>幹線<rt>かんせん</rt></ruby>から枝分かれする単線鉄道の終着駅に降り立つと、木造駅舎の<ruby>軒先<rt>のきさき</rt></ruby>から長さ一メートル近い氷柱が簾のように垂れ下がっていた。標高四百六十メートルの盆地に位置するこの停車場は、昭和十一年の開業以来、豪雪地帯の暮らしを支える唯一の動脈として八十余年の歳月を刻んできた。午後四時を過ぎると早くも空は藍色を帯び、新雪が街灯の光を柔らかく跳ね返す雪明かりがホーム全体を包み込む。", "clean": "十二月の下旬、北国の幹線から枝分かれする単線鉄道の終着駅に降り立つと、木造駅舎の軒先から長さ一メートル近い氷柱が簾のように垂れ下がっていた。標高四百六十メートルの盆地に位置するこの停車場は、昭和十一年の開業以来、豪雪地帯の暮らしを支える唯一の動脈として八十余年の歳月を刻んできた。午後四時を過ぎると早くも空は藍色を帯び、新雪が街灯の光を柔らかく跳ね返す雪明かりがホーム全体を包み込む。"},
-                {"html": "待合室の中央には鋳鉄製のダルマストーブが据えられ、割ったナラの薪が赤い炎を立てて爆ぜている。ストーブの上のアルミ製やかんからは絶えず白い湯気が昇り、凍えた頬に温かい湿気をもたらしてくれる。駅長を退いた後もボランティアで除雪と案内を続ける篠原さんは、毎日始発の三十分前に改札の鍵を開け、雪かきスコップを手にホームの白線が", "clean": "待合室の中央には鋳鉄製のダルマストーブが据えられ、割ったナラの薪が赤い炎を立てて爆ぜている。ストーブの上のアルミ製やかんからは絶えず白い湯気が昇り、凍えた頬に温かい湿気をもたらしてくれる。駅長を退いた後もボランティアで除雪と案内を続ける篠原さんは、毎日始発の三十分前に改札の鍵を開け、雪かきスコップを手にホームの白線が", "continues_to_next": True},
-            ],
-            "footnotes": [{"marker": "※1", "body": "昭和十一年（一九三六年）建設の木造駅舎は豪雪荷重に耐えるため、太いカラマツの梁と急勾配の亜鉛鉄板屋根を備える。"}],
-        },
-        {
-            "page": 2,
-            "paras": [
-                {"html": "はっきりと見えるまで丁寧に雪を払う。「汽車が定刻に着くだけで、この谷の人は冬を越せる気持ちになるんだよ」と語る声には、雪国で鉄道を守り抜いてきた誇りが静かに滲んでいた。", "clean": "はっきりと見えるまで丁寧に雪を払う。「汽車が定刻に着くだけで、この谷の人は冬を越せる気持ちになるんだよ」と語る声には、雪国で鉄道を守り抜いてきた誇りが静かに滲んでいた。", "continued_from_prev": True},
-                {"html": "改札口横の古い黒板には、列車の発着時刻とともに峠の積雪深と翌朝の最低気温が白チョークで記されている。今日の記録は積雪百四十五センチ、予想気温は氷点下十二度である。スマートフォンの気象画面より先にこの黒板を見上げる高校生たちの姿が、この停車場の変わらぬ風景になっていた。", "clean": "改札口横の古い黒板には、列車の発着時刻とともに峠の積雪深と翌朝の最低気温が白チョークで記されている。今日の記録は積雪百四十五センチ、予想気温は氷点下十二度である。スマートフォンの気象画面より先にこの黒板を見上げる高校生たちの姿が、この停車場の変わらぬ風景になっていた。"},
-                {"html": "やがて谷の奥から二両編成のディーゼル気動車が白い雪煙を巻き上げながら姿を現した。ヘッドライトの二条の光が闇を切り裂き、鉄輪が凍った<ruby>軌条<rt>レール</rt></ruby>を噛む重厚な響きが構内へ広がる。わずかな乗客と新聞の束を降ろした列車は、五分間の停車ののち再び低いエンジン音を響かせて南の町へと折り返していった。", "clean": "やがて谷の奥から二両編成のディーゼル気動車が白い雪煙を巻き上げながら姿を現した。ヘッドライトの二条の光が闇を切り裂き、鉄輪が凍った軌条を噛む重厚な響きが構内へ広がる。わずかな乗客と新聞の束を降ろした列車は、五分間の停車ののち再び低いエンジン音を響かせて南の町へと折り返していった。"},
-            ],
-        },
-        {
-            "page": 3,
-            "heading": {"level": 1, "text": "第二章　雪解け水と木橋の記憶"},
-            "paras": [
-                {"html": "四月の半ば、南風が二日続けて吹き込むと、駅裏の<ruby>渓流<rt>けいりゅう</rt></ruby>は一晩で轟々たる濁流へと姿を変える。冬のあいだ山肌に蓄えられていた膨大な雪が一斉に融け出し、水量を平時の六倍近くまで押し上げるのである。線路沿いの土手では黒々とした泥の中からフキノトウが顔を覗かせ、長いモノトーンの季節に初めての鮮やかな黄緑色を添える。", "clean": "四月の半ば、南風が二日続けて吹き込むと、駅裏の渓流は一晩で轟々たる濁流へと姿を変える。冬のあいだ山肌に蓄えられていた膨大な雪が一斉に融け出し、水量を平時の六倍近くまで押し上げるのである。線路沿いの土手では黒々とした泥の中からフキノトウが顔を覗かせ、長いモノトーンの季節に初めての鮮やかな黄緑色を添える。"},
-                {"html": "かつてこの川には、地元の林業組合が架けた全長三十八メートルの木造トラス橋が懸かっていた。今は鉄筋コンクリートの橋に架け替えられたが、上流側の河原には当時の石積みの<ruby>橋脚<rt>きょうきゃく</rt></ruby>が二つだけ苔むした姿で残っている。春の水位が下がる五月初旬になると、古い石積みの隙間にセキレイが巣を作り、橋を渡る通学路の子どもたちを", "clean": "かつてこの川には、地元の林業組合が架けた全長三十八メートルの木造トラス橋が懸かっていた。今は鉄筋コンクリートの橋に架け替えられたが、上流側の河原には当時の石積みの橋脚が二つだけ苔むした姿で残っている。春の水位が下がる五月初旬になると、古い石積みの隙間にセキレイが巣を作り、橋を渡る通学路の子どもたちを", "continues_to_next": True},
-            ],
-            "footnotes": [{"marker": "※2", "body": "融雪出水の最盛期には、保線班が一日三回、橋脚周辺の洗掘状況と線路盛土の含水状態を巡回点検する。"}],
-        },
-        {
-            "page": 4,
-            "paras": [
-                {"html": "賑やかな囀りで見送るのだ。土地の古老によれば、昭和三十年代までこの駅から毎日三十両近い木材貨車が仕立てられ、ブナやスギの丸太が都心へ向けて出荷されていたという。", "clean": "賑やかな囀りで見送るのだ。土地の古老によれば、昭和三十年代までこの駅から毎日三十両近い木材貨車が仕立てられ、ブナやスギの丸太が都心へ向けて出荷されていたという。", "continued_from_prev": True},
-                {"html": "構内の隅には今も使われなくなった貨物用の<ruby>転車台<rt>てんしゃだい</rt></ruby>と赤錆びた給水塔が残されている。雑草に半ば埋もれた円形のピットを覗き込むと、蒸気機関車が白煙を吐きながら方向転換していた時代の熱気がかすかに蘇る気がする。産業の構造が移り変わり輸送の主役がトラックへ移った後も、これらの遺構は谷の歴史を無言で語り続ける証人となっている。", "clean": "構内の隅には今も使われなくなった貨物用の転車台と赤錆びた給水塔が残されている。雑草に半ば埋もれた円形のピットを覗き込むと、蒸気機関車が白煙を吐きながら方向転換していた時代の熱気がかすかに蘇る気がする。産業の構造が移り変わり輸送の主役がトラックへ移った後も、これらの遺構は谷の歴史を無言で語り続ける証人となっている。"},
-                {"html": "五月二十日過ぎ、ホームの端に植えられた三本のオオヤマザクラがようやく満開を迎える。都心よりひと月半も遅い春の訪れに、住民たちは駅前の広場へ折り畳みの机を並べ、山菜の天ぷらと握り飯を持ち寄って小さな花見を開く。列車の到着に合わせて一斉に手を振る光景は、都会の効率的な通勤路線では決して味わえない温かな儀式である。", "clean": "五月二十日過ぎ、ホームの端に植えられた三本のオオヤマザクラがようやく満開を迎える。都心よりひと月半も遅い春の訪れに、住民たちは駅前の広場へ折り畳みの机を並べ、山菜の天ぷらと握り飯を持ち寄って小さな花見を開く。列車の到着に合わせて一斉に手を振る光景は、都会の効率的な通勤路線では決して味わえない温かな儀式である。"},
-            ],
-        },
-        {
-            "page": 5,
-            "heading": {"level": 1, "text": "第三章　夏霧の保線点検と夜行の記憶"},
-            "paras": [
-                {"html": "盆地の夏は短いが、日中の気温が三十一度まで上がった日の夕方には、山間から冷たい<ruby>川霧<rt>かわぎり</rt></ruby>が急速に流れ下りて線路を真っ白に覆い隠す。湿度九十パーセントを超える濃霧の中、保線員たちは懐中電灯と打音ハンマーを携えて枕木と締結ボルトを一本ずつ点検して回る。日中の強い日射で金属レールが膨張し、わずかな歪みが生じやすくなる季節だからである。", "clean": "盆地の夏は短いが、日中の気温が三十一度まで上がった日の夕方には、山間から冷たい川霧が急速に流れ下りて線路を真っ白に覆い隠す。湿度九十パーセントを超える濃霧の中、保線員たちは懐中電灯と打音ハンマーを携えて枕木と締結ボルトを一本ずつ点検して回る。日中の強い日射で金属レールが膨張し、わずかな歪みが生じやすくなる季節だからである。"},
-                {"html": "保線区の詰所で見せてもらった昭和四十五年の運転時刻表には、当時まだこの線区を走っていた夜行普通列車の記録が残っていた。夜十一時に終着駅を発車し、暗い峠を三時間かけて越えて翌朝の県庁所在地へ到着する便である。木製ベンチの座席に毛布を掛けて眠った出稼ぎの労働者や、大学受験へ向かう若者たちの期待と不安を乗せて、夜行列車は", "clean": "保線区の詰所で見せてもらった昭和四十五年の運転時刻表には、当時まだこの線区を走っていた夜行普通列車の記録が残っていた。夜十一時に終着駅を発車し、暗い峠を三時間かけて越えて翌朝の県庁所在地へ到着する便である。木製ベンチの座席に毛布を掛けて眠った出稼ぎの労働者や、大学受験へ向かう若者たちの期待と不安を乗せて、夜行列車は", "continues_to_next": True},
-            ],
-        },
-        {
-            "page": 6,
-            "paras": [
-                {"html": "毎晩欠かさず鉄橋を渡っていった。今の高速バスならわずか七十五分で抜けてしまう距離だが、夜の車窓に揺られながら過ごした三時間には、人生の節目を静かに受け止める余白があったに違いない。", "clean": "毎晩欠かさず鉄橋を渡っていった。今の高速バスならわずか七十五分で抜けてしまう距離だが、夜の車窓に揺られながら過ごした三時間には、人生の節目を静かに受け止める余白があったに違いない。", "continued_from_prev": True},
-                {"html": "八月の盆踊りの夜、駅前通りには百張りの提灯が灯され、遠方から帰省した家族連れが最終列車から次々と降りてくる。普段は一日平均四十二人しか乗降しない静かな停車場が、この三日間だけは三百人を超える笑顔と荷物で溢れかえる。篠原さんは浴衣姿の子どもたちに手作りの紙切符を配りながら、誰よりも穏やかな表情で改札口に立ち続けていた。", "clean": "八月の盆踊りの夜、駅前通りには百張りの提灯が灯され、遠方から帰省した家族連れが最終列車から次々と降りてくる。普段は一日平均四十二人しか乗降しない静かな停車場が、この三日間だけは三百人を超える笑顔と荷物で溢れかえる。篠原さんは浴衣姿の子どもたちに手作りの紙切符を配りながら、誰よりも穏やかな表情で改札口に立ち続けていた。"},
-            ],
-        },
-        {
-            "page": 7,
-            "heading": {"level": 1, "text": "第四章　紅葉の鉄橋と存続への対話"},
-            "paras": [
-                {"html": "十月に入ると、線路の両脇を囲むブナとカエデの原生林が黄金色と<ruby>深紅<rt>しんく</rt></ruby>の錦を織り上げ、週末には写真愛好家や旅行者が県外からも訪れるようになる。しかし観光シーズンの賑わいとは裏腹に、赤字ローカル線の維持費は年々重荷となり、沿線自治体と鉄道事業者の間では存続かバス転換かを巡る協議会が何度も開かれてきた。", "clean": "十月に入ると、線路の両脇を囲むブナとカエデの原生林が黄金色と深紅の錦を織り上げ、週末には写真愛好家や旅行者が県外からも訪れるようになる。しかし観光シーズンの賑わいとは裏腹に、赤字ローカル線の維持費は年々重荷となり、沿線自治体と鉄道事業者の間では存続かバス転換かを巡る協議会が何度も開かれてきた。"},
-                {"html": "数字だけを見れば、輸送密度が一日二百人を下回る支線の採算は極めて厳しい。それでも冬季の暴風雪で国道が通行止めになった際、ラッセル車の除雪によって定時運行を保てる鉄道の存在は、高齢化率四十八パーセントを超えた山間集落にとって命綱に等しい。地域の高校生たちは通学定期の利用実績を自ら調査し、協議会へ二百頁の提言書を提出した。", "clean": "数字だけを見れば、輸送密度が一日二百人を下回る支線の採算は極めて厳しい。それでも冬季の暴風雪で国道が通行止めになった際、ラッセル車の除雪によって定時運行を保てる鉄道の存在は、高齢化率四十八パーセントを超えた山間集落にとって命綱に等しい。地域の高校生たちは通学定期の利用実績を自ら調査し、協議会へ二百頁の提言書を提出した。", "continues_to_next": True},
-            ],
-            "footnotes": [{"marker": "※3", "body": "上下分離方式とは、線路や駅舎などのインフラを自治体が保有・管理し、列車運行のみを鉄道事業者が担う地域交通維持モデルである。"}],
-        },
-        {
-            "page": 8,
-            "paras": [
-                {"html": "その結果、沿線三町村が線路の保守費を分担する上下分離方式と、駅舎の一部を地域の図書室・珈琲店として開放する複合活用計画が合意された。単なる移動手段から「谷の居間」へと駅舎の役割を広げたことで、平日の午後にもお年寄りや子どもが集う温かな拠点へと生まれ変わりつつある。", "clean": "その結果、沿線三町村が線路の保守費を分担する上下分離方式と、駅舎の一部を地域の図書室・珈琲店として開放する複合活用計画が合意された。単なる移動手段から「谷の居間」へと駅舎の役割を広げたことで、平日の午後にもお年寄りや子どもが集う温かな拠点へと生まれ変わりつつある。", "continued_from_prev": True},
-                {"html": "十一月の初雪が舞い降りた朝、木造駅舎の待合室では再びダルマストーブに火が入った。新しい薪の香りと珈琲の湯気が混じり合う空間で、篠原さんは黒板の積雪欄に「三センチ」と今年最初の数字を書き込んだ。", "clean": "十一月の初雪が舞い降りた朝、木造駅舎の待合室では再びダルマストーブに火が入った。新しい薪の香りと珈琲の湯気が混じり合う空間で、篠原さんは黒板の積雪欄に「三センチ」と今年最初の数字を書き込んだ。"},
-            ],
-        },
-        {
-            "page": 9,
-            "paras": [
-                {"html": "季節が一巡する間に、私はこの小さな停車場で何度もの別れと再会を見届けてきた。春に大学へ旅立った若者が盆に日焼けした顔で戻り、秋には観光客が紅葉の切符を大切に手帳へ挟んでいく。レールの幅わずか千六十七ミリの鉄の道は、効率だけでは測れない人と土地の結び目を今も確かに繋ぎ止めている。", "clean": "季節が一巡する間に、私はこの小さな停車場で何度もの別れと再会を見届けてきた。春に大学へ旅立った若者が盆に日焼けした顔で戻り、秋には観光客が紅葉の切符を大切に手帳へ挟んでいく。レールの幅わずか千六十七ミリの鉄の道は、効率だけでは測れない人と土地の結び目を今も確かに繋ぎ止めている。"},
-                {"html": "夕方五時の列車が灯りを点してホームへ滑り込む頃、屋根の雪庇からは再び細長い氷柱が伸び始めていた。雪明かりに浮かび上がる木造駅舎の輪郭を背に、私は次の冬もまたこの谷を訪れる約束を胸の内でそっと交わした。", "clean": "夕方五時の列車が灯りを点してホームへ滑り込む頃、屋根の雪庇からは再び細長い氷柱が伸び始めていた。雪明かりに浮かび上がる木造駅舎の輪郭を背に、私は次の冬もまたこの谷を訪れる約束を胸の内でそっと交わした。"},
-            ],
-        },
-        {
-            "page": 10,
-            "heading": {"level": 2, "text": "あとがき"},
-            "paras": [
-                {"html": "本書に収めた四章の記録は、二〇二四年から二〇二五年にかけて北日本の山間終着駅に滞在しながら書き溜めた観察ノートをもとに再構成したものである。取材にあたり快く保線日誌や旧時刻表の閲覧を許してくださった関係各位、ならびに冬の待合室で温かいお茶を振る舞ってくださった地域の皆さまへ心より御礼申し上げる。", "clean": "本書に収めた四章の記録は、二〇二四年から二〇二五年にかけて北日本の山間終着駅に滞在しながら書き溜めた観察ノートをもとに再構成したものである。取材にあたり快く保線日誌や旧時刻表の閲覧を許してくださった関係各位、ならびに冬の待合室で温かいお茶を振る舞ってくださった地域の皆さまへ心より御礼申し上げる。"},
-                {"html": "地方鉄道の未来を語る議論はともすれば収支計算書の数字ばかりに傾きがちだが、一本の線路が八十年以上かけて育ててきた風景と信頼の重みを忘れることなく、次の世代へ手渡す知恵をこれからも探り続けたい。", "clean": "地方鉄道の未来を語る議論はともすれば収支計算書の数字ばかりに傾きがちだが、一本の線路が八十年以上かけて育ててきた風景と信頼の重みを忘れることなく、次の世代へ手渡す知恵をこれからも探り続けたい。"},
-            ],
-        },
-    ]
-    return {
-        "book_id": "v2t_ja_tategaki_digital",
-        "split": "test",
-        "lang": "ja",
-        "track": "synthetic_exact",
-        "title": "北国の雪明かりと停車場の四季",
-        "subtitle": "単線終着駅の暮らしと記録",
-        "author": "佐藤健一",
-        "layout_profile": "ja_vertical_rl_ruby_digital",
-        "page_size": "A5",
-        "font_stack": '"Hiragino Mincho ProN", "Noto Sans CJK JP", serif',
-        "heading_font": '"Hiragino Mincho ProN", serif',
-        "running_header": "北国の雪明かりと停車場の四季",
-        "running_footer_prefix": "北国紀行双書",
-        "is_scanned": False,
-        "vertical_rl": True,
-        "vpages": vpages,
-        "critical_numeric_tokens": ["四百六十", "昭和十一", "百四十五", "十二", "三十八", "三十一", "九十", "七十五", "四十二", "四十八", "千六十七"],
-    }
-
 
 def _make_ja_tategaki_scan_dev() -> dict[str, Any]:
     """10-page Japanese vertical-rl + <ruby> historical monograph (195 DPI skewed scan)."""
@@ -831,114 +472,6 @@ def _make_ja_tategaki_scan_dev() -> dict[str, Any]:
         "critical_numeric_tokens": ["一六二七", "三百", "十二", "一六八三", "九百", "一八〇〇", "六十九", "四万", "一八二一", "二百十四", "一八七二"],
     }
 
-
-def _make_ja_tategaki_scan_test() -> dict[str, Any]:
-    """10-page Japanese vertical-rl + <ruby> typography history monograph (205 DPI skewed scan, disjoint)."""
-    vpages = [
-        {
-            "page": 1,
-            "heading": {"level": 1, "text": "第一講　鉛活字の導入と明朝体の成立"},
-            "paras": [
-                {"html": "幕末から明治初頭にかけて、日本の出版世界は二百五十年続いた木版整版から金属の<ruby>活版印刷<rt>かっぱんいんさつ</rt></ruby>へと劇的な技術転換を遂げた。その中心人物である長崎の<ruby>本木昌造<rt>もときしょうぞう</rt></ruby>は、上海の美華書館から招いた米国人技師ガンブルの指導のもと、電胎法による母型製作技術を習得し、明治三年（一八七〇年）に長崎新町活版製造所を設立した。", "clean": "幕末から明治初頭にかけて、日本の出版世界は二百五十年続いた木版整版から金属の活版印刷へと劇的な技術転換を遂げた。その中心人物である長崎の本木昌造は、上海の美華書館から招いた米国人技師ガンブルの指導のもと、電胎法による母型製作技術を習得し、明治三年（一八七〇年）に長崎新町活版製造所を設立した。"},
-                {"html": "アルファベット二十六文字で済む欧文活版と異なり、日本語の商業印刷には漢字数千字に加えてひらがな、カタカナ、約物、そして総ルビ用の極小活字まで膨大な種類を揃えねばならない。とりわけ本文の可読性を決める「五号活字」（約十・五ポイント）の<ruby>明朝体<rt>みんちょうたい</rt></ruby>は、横画を細く縦画を太く設計し、終筆に「うろこ」と呼ばれる三角形の飾りを", "clean": "アルファベット二十六文字で済む欧文活版と異なり、日本語の商業印刷には漢字数千字に加えてひらがな、カタカナ、約物、そして総ルビ用の極小活字まで膨大な種類を揃えねばならない。とりわけ本文の可読性を決める「五号活字」（約十・五ポイント）の明朝体は、横画を細く縦画を太く設計し、終筆に「うろこ」と呼ばれる三角形の飾りを", "continues_to_next": True},
-            ],
-            "footnotes": [{"marker": "※1", "body": "築地活版製造所の五号明朝体は、一辺約三・六八ミリの正方形ボディに収められ、明治期の新聞・書籍の事実上の標準書体となった。"}],
-        },
-        {
-            "page": 2,
-            "paras": [
-                {"html": "残すことで、鉛合金が摩耗しやすい印刷現場でも輪郭が潰れにくい造形美と耐久性を両立させた。これが今日の日本語書籍デザインの直接の原型となっている。", "clean": "残すことで、鉛合金が摩耗しやすい印刷現場でも輪郭が潰れにくい造形美と耐久性を両立させた。これが今日の日本語書籍デザインの直接の原型となっている。", "continued_from_prev": True},
-                {"html": "活版工場の心臓部であった文選室には、高さ二メートルを超える傾斜棚「ウマ」が幾列も並び、約七千種の鉛活字が部首と画数ごとに整然と分類されていた。熟練の<ruby>文選工<rt>ぶんせんこう</rt></ruby>は左手に木製の文選箱を抱え、右手の親指と人差し指だけで一時間に千五百字以上の活字を迷いなく拾い上げ、次の植字工へと手渡したのである。", "clean": "活版工場の心臓部であった文選室には、高さ二メートルを超える傾斜棚「ウマ」が幾列も並び、約七千種の鉛活字が部首と画数ごとに整然と分類されていた。熟練の文選工は左手に木製の文選箱を抱え、右手の親指と人差し指だけで一時間に千五百字以上の活字を迷いなく拾い上げ、次の植字工へと手渡したのである。"},
-                {"html": "明治二十年代に入ると、日刊新聞の輪転機導入によって発行部数が一挙に十万部規模へ膨らみ、大量の新聞記事を数時間で組み上げるための「総ルビ」規格や段組ルールが洗練されていった。限られた紙幅に最大量の情報を押し込みながら目の疲れを抑えるため、行間や字間のわずか〇・二ミリ単位の調整に職人の美意識が注ぎ込まれた。", "clean": "明治二十年代に入ると、日刊新聞の輪転機導入によって発行部数が一挙に十万部規模へ膨らみ、大量の新聞記事を数時間で組み上げるための「総ルビ」規格や段組ルールが洗練されていった。限られた紙幅に最大量の情報を押し込みながら目の疲れを抑えるため、行間や字間のわずか〇・二ミリ単位の調整に職人の美意識が注ぎ込まれた。"},
-            ],
-        },
-        {
-            "page": 3,
-            "heading": {"level": 1, "text": "第二講　日本語組版における禁則とルビの美学"},
-            "paras": [
-                {"html": "縦組の日本語組版には、文章の意味の流れを視覚的に妨げないための精巧な約束事が数多く存在する。句読点や閉じ括弧、促音・拗音が決して行頭へ来てはならない「行頭禁則」、開き括弧が行末で取り残されてはならない「行末禁則」は、活版時代の植字工が鉛の<ruby>込物<rt>こめもの</rt></ruby>（スペース材）を出し入れしながら一字一字追い込み・追い出しで調整してきた職人技の結晶である。", "clean": "縦組の日本語組版には、文章の意味の流れを視覚的に妨げないための精巧な約束事が数多く存在する。句読点や閉じ括弧、促音・拗音が決して行頭へ来てはならない「行頭禁則」、開き括弧が行末で取り残されてはならない「行末禁則」は、活版時代の植字工が鉛の込物（スペース材）を出し入れしながら一字一字追い込み・追い出しで調整してきた職人技の結晶である。"},
-                {"html": "また日本語特有の<ruby>振り仮名<rt>ふりがな</rt></ruby>（ルビ）は、英国の五・五ポイント活字の通称「ルビー」に由来する名称であり、難読漢字の読みを示す実用機能を超えて、近代文学においては言葉に二重の意味を重ねる表現装置としても活躍した。本文五号活字に対し、ルビにはちょうど半分の大きさにあたる七号活字を組み合わせる「二対一」の比率が最も美しい調和を生むと", "clean": "また日本語特有の振り仮名（ルビ）は、英国の五・五ポイント活字の通称「ルビー」に由来する名称であり、難読漢字の読みを示す実用機能を超えて、近代文学においては言葉に二重の意味を重ねる表現装置としても活躍した。本文五号活字に対し、ルビにはちょうど半分の大きさにあたる七号活字を組み合わせる「二対一」の比率が最も美しい調和を生むと", "continues_to_next": True},
-            ],
-            "footnotes": [{"marker": "※2", "body": "ルビが親文字より長い場合は前後の仮名文字の上へ半角分だけ張り出させる「肩付き・中付きルビ」の繊細な組版規則が定められた。"}],
-        },
-        {
-            "page": 4,
-            "paras": [
-                {"html": "されてきた。行間が狭すぎればルビが隣の行へ干渉し、広すぎれば紙面全体が間延びするため、本文一字の大きさと行送りの比率を一対一・六から一・七五の範囲に収めるのが長年の経験則であった。", "clean": "されてきた。行間が狭すぎればルビが隣の行へ干渉し、広すぎれば紙面全体が間延びするため、本文一字の大きさと行送りの比率を一対一・六から一・七五の範囲に収めるのが長年の経験則であった。", "continued_from_prev": True},
-                {"html": "さらに縦組の文中に二桁の算用数字を横並びで収める「<ruby>縦中横<rt>たてちゅうよこ</rt></ruby>」や、見開き二頁のノド側と小口側の余白配分にも細やかな計算が働いていた。読者が本を両手で開いた際、中央の綴じ代（ノド）が湾曲して文字が沈み込まないよう、ノド余白を小口より数ミリ広めに取る設計は、紙の厚みと製本様式を熟知した造本家の知恵である。", "clean": "さらに縦組の文中に二桁の算用数字を横並びで収める「縦中横」や、見開き二頁のノド側と小口側の余白配分にも細やかな計算が働いていた。読者が本を両手で開いた際、中央の綴じ代（ノド）が湾曲して文字が沈み込まないよう、ノド余白を小口より数ミリ広めに取る設計は、紙の厚みと製本様式を熟知した造本家の知恵である。"},
-                {"html": "紙の繊維方向（紙目）を書籍の背と平行に揃える「縦目」仕立てを徹底することで、頁をめくる際の反発力が抑えられ、長時間読み続けても手が疲れにくい柔らかな開き心地が実現される。良い組版とは読者にその存在を意識させず、透明な器のように言葉そのものを心へ届ける設計なのである。", "clean": "紙の繊維方向（紙目）を書籍の背と平行に揃える「縦目」仕立てを徹底することで、頁をめくる際の反発力が抑えられ、長時間読み続けても手が疲れにくい柔らかな開き心地が実現される。良い組版とは読者にその存在を意識させず、透明な器のように言葉そのものを心へ届ける設計なのである。"},
-            ],
-        },
-        {
-            "page": 5,
-            "heading": {"level": 1, "text": "第三講　写真植字からデジタル組版への跳躍"},
-            "paras": [
-                {"html": "大正十三年（一九二四年）、石井茂吉と森澤信夫が共同で邦文<ruby>写真植字機<rt>しゃしんしょくじき</rt></ruby>（写植機）の特許を出願した出来事は、鉛と熱から解放された「コールドタイプ」時代の幕開けとなった。ガラス文字盤に焼き付けた原字へ光を当て、レンズ倍率を切り替えることで一枚の盤面から大小二十段階以上の文字サイズと長体・平体の変形を自在に印画紙へ焼き付けることができた。", "clean": "大正十三年（一九二四年）、石井茂吉と森澤信夫が共同で邦文写真植字機（写植機）の特許を出願した出来事は、鉛と熱から解放された「コールドタイプ」時代の幕開けとなった。ガラス文字盤に焼き付けた原字へ光を当て、レンズ倍率を切り替えることで一枚の盤面から大小二十段階以上の文字サイズと長体・平体の変形を自在に印画紙へ焼き付けることができた。"},
-                {"html": "写植の普及に伴って「級（Q）」（一級＝〇・二五ミリ）と「歯（H）」という日本独自のメートル法系組版単位が広く定着し、広告デザインや雑誌編集の表現力は飛躍的に拡大した。一九六〇年代後半には電算写植システムが登場し、コンピュータによる自動禁則処理と高速出力が実現される一方で、職人が手動で行っていた微妙な<ruby>文字詰め<rt>カーニング</rt></ruby>の美感をいかにアルゴリズムへ", "clean": "写植の普及に伴って「級（Q）」（一級＝〇・二五ミリ）と「歯（H）」という日本独自のメートル法系組版単位が広く定着し、広告デザインや雑誌編集の表現力は飛躍的に拡大した。一九六〇年代後半には電算写植システムが登場し、コンピュータによる自動禁則処理と高速出力が実現される一方で、職人が手動で行っていた微妙な文字詰めの美感をいかにアルゴリズムへ", "continues_to_next": True},
-            ],
-            "footnotes": [{"marker": "※3", "body": "一級（〇・二五ミリ）は四級でちょうど一ミリとなるため、メートル法規格の紙面レイアウト計算と極めて相性が良い。"}],
-        },
-        {
-            "page": 6,
-            "paras": [
-                {"html": "落とし込むかが新たな研究課題となった。活版から写植、さらに一九九〇年代のDTP（卓上出版）へと道具が三度入れ替わっても、読みやすさの本質を巡る問いかけは一貫して変わらなかった。", "clean": "落とし込むかが新たな研究課題となった。活版から写植、さらに一九九〇年代のDTP（卓上出版）へと道具が三度入れ替わっても、読みやすさの本質を巡る問いかけは一貫して変わらなかった。", "continued_from_prev": True},
-                {"html": "二〇〇〇年代に入るとOpenTypeフォント仕様とUnicodeの整備が進み、異体字セレクタや縦組専用グリフ置換（vert機能）によって、括弧類や長音符「ー」、句読点の自動回転が電子環境でも高精度に再現されるようになった。さらにW3Cが策定した『日本語組版処理の要件（JLREQ）』は、百五十年近い近代組版の知見を国際ウェブ標準へ接続する記念碑的文書となった。", "clean": "二〇〇〇年代に入るとOpenTypeフォント仕様とUnicodeの整備が進み、異体字セレクタや縦組専用グリフ置換（vert機能）によって、括弧類や長音符「ー」、句読点の自動回転が電子環境でも高精度に再現されるようになった。さらにW3Cが策定した『日本語組版処理の要件（JLREQ）』は、百五十年近い近代組版の知見を国際ウェブ標準へ接続する記念碑的文書となった。"},
-            ],
-        },
-        {
-            "page": 7,
-            "heading": {"level": 1, "text": "第四講　電子書籍時代のリフロー縦組"},
-            "paras": [
-                {"html": "固定頁の紙書籍をスマートフォンや電子ペーパー端末へ移行させる際、最大の難関となるのが「文字サイズを変更しても崩れない<ruby>リフロー<rt>再流し込み</rt></ruby>縦組」の実現である。PDFのように座標を固定したままでは小さな画面で何度も拡大縮小を繰り返さねばならず、長文読書の没入感が大きく損なわれてしまう。", "clean": "固定頁の紙書籍をスマートフォンや電子ペーパー端末へ移行させる際、最大の難関となるのが「文字サイズを変更しても崩れないリフロー縦組」の実現である。PDFのように座標を固定したままでは小さな画面で何度も拡大縮小を繰り返さねばならず、長文読書の没入感が大きく損なわれてしまう。"},
-                {"html": "EPUB3規格がCSSの縦書きモードとHTMLルビ要素、さらに脚注ポップアップ参照を正式に採用したことで、日本語の電子書籍はようやく紙の文庫本に匹敵する自然な読書体験を手に入れつつある。だが既存の膨大な紙書籍や絶版学術書を正確な構造化データへ変換する工程では、縦組の列順誤認、ルビと本文の混線、頁を跨ぐ段落の分断といった課題が依然として立ち塞がっている。", "clean": "EPUB3規格がCSSの縦書きモードとHTMLルビ要素、さらに脚注ポップアップ参照を正式に採用したことで、日本語の電子書籍はようやく紙の文庫本に匹敵する自然な読書体験を手に入れつつある。だが既存の膨大な紙書籍や絶版学術書を正確な構造化データへ変換する工程では、縦組の列順誤認、ルビと本文の混線、頁を跨ぐ段落の分断といった課題が依然として立ち塞がっている。", "continues_to_next": True},
-            ],
-        },
-        {
-            "page": 8,
-            "paras": [
-                {"html": "とりわけ明治・大正期の鉛活版印刷物では、紙の黄変やインクの裏写り、活字のわずかな傾きが重なるため、単なる文字認識だけでなく「どこが見出しで、どこが柱やノンブルで、どのルビがどの親文字に属するか」という組版文法の深い理解が不可欠となる。", "clean": "とりわけ明治・大正期の鉛活版印刷物では、紙の黄変やインクの裏写り、活字のわずかな傾きが重なるため、単なる文字認識だけでなく「どこが見出しで、どこが柱やノンブルで、どのルビがどの親文字に属するか」という組版文法の深い理解が不可欠となる。", "continued_from_prev": True},
-                {"html": "本木昌造が鉛の母型に込めた工夫も、写植機の光学設計も、そして現代のEPUB3標準も、すべては「書き手の言葉を最も澄んだかたちで読者へ届ける」という一つの目的に向かって連なっている。過去の組版史を学ぶことは、未来の読書環境を設計するための最良の羅針盤にほかならない。", "clean": "本木昌造が鉛の母型に込めた工夫も、写植機の光学設計も、そして現代のEPUB3標準も、すべては「書き手の言葉を最も澄んだかたちで読者へ届ける」という一つの目的に向かって連なっている。過去の組版史を学ぶことは、未来の読書環境を設計するための最良の羅針盤にほかならない。"},
-            ],
-        },
-        {
-            "page": 9,
-            "heading": {"level": 2, "text": "付録　活字号数とポイント・級数対照"},
-            "paras": [
-                {"html": "日本の近代活版で用いられた号数制では、初号が約四十二ポイント（五十八級）、一号が二十七・五ポイント、二号が二十一ポイント、四号が十三・七五ポイント、標準本文の五号が十・五ポイント（十五級）、そして総ルビ用の七号が五・二五ポイント（七・五級）に相当する。", "clean": "日本の近代活版で用いられた号数制では、初号が約四十二ポイント（五十八級）、一号が二十七・五ポイント、二号が二十一ポイント、四号が十三・七五ポイント、標準本文の五号が十・五ポイント（十五級）、そして総ルビ用の七号が五・二五ポイント（七・五級）に相当する。"},
-                {"html": "この体系は一見不規則に見えるが、初号の半分が二号、二号の半分が五号、五号の半分が七号という厳密な二等分系列（倍数構造）をなしており、複雑な見出しや割注を隙間なく組み上げる上で驚くほど合理的な幾何学比率を備えていた。", "clean": "この体系は一見不規則に見えるが、初号の半分が二号、二号の半分が五号、五号の半分が七号という厳密な二等分系列（倍数構造）をなしており、複雑な見出しや割注を隙間なく組み上げる上で驚くほど合理的な幾何学比率を備えていた。"},
-            ],
-        },
-        {
-            "page": 10,
-            "heading": {"level": 2, "text": "結語と参照資料"},
-            "paras": [
-                {"html": "百五十年に及ぶ近代日本語組版の変遷を振り返ると、印刷媒体が鉛から光、さらに電子画素へと移り変わっても、人間の視覚が心地よいと感じる字面率や行間の黄金比には普遍的な一貫性があることがわかる。", "clean": "百五十年に及ぶ近代日本語組版の変遷を振り返ると、印刷媒体が鉛から光、さらに電子画素へと移り変わっても、人間の視覚が心地よいと感じる字面率や行間の黄金比には普遍的な一貫性があることがわかる。"},
-                {"html": "本稿の作成にあたっては、印刷博物館収蔵の築地活版見本帳、ならびにW3C技術ノート『日本語組版処理の要件』第三版の規定を参照した。", "clean": "本稿の作成にあたっては、印刷博物館収蔵の築地活版見本帳、ならびにW3C技術ノート『日本語組版処理の要件』第三版の規定を参照した。"},
-            ],
-        },
-    ]
-    return {
-        "book_id": "v2t_ja_tategaki_scan",
-        "split": "test",
-        "lang": "ja",
-        "track": "synthetic_exact",
-        "title": "近代活版印刷と日本語組版の変遷",
-        "subtitle": "鉛活字・写真植字から電子リフロー縦組まで",
-        "author": "林真由美",
-        "layout_profile": "ja_vertical_rl_ruby_scan",
-        "page_size": "A5",
-        "font_stack": '"Hiragino Mincho ProN", "Noto Sans CJK JP", serif',
-        "heading_font": '"Hiragino Mincho ProN", serif',
-        "running_header": "近代活版印刷と日本語組版の変遷",
-        "running_footer_prefix": "印刷文化史双書",
-        "is_scanned": True,
-        "vertical_rl": True,
-        "scan_params": {"dpi": 205, "skew_deg": -1.35, "jitter_deg": 0.3, "noise_std": 3.7, "vignette": 0.10, "seed": 202608},
-        "vpages": vpages,
-        "critical_numeric_tokens": ["一八七〇", "三・六八", "七千", "千五百", "十万", "一九二四", "〇・二五", "四十二", "十・五", "五・二五"],
-    }
-
-
 def get_en_ja_synthetic_books() -> list[dict[str, Any]]:
     return [
         # dev (3 EN + 2 JA)
@@ -948,9 +481,4 @@ def get_en_ja_synthetic_books() -> list[dict[str, Any]]:
         _make_ja_tategaki_digital_dev(),
         _make_ja_tategaki_scan_dev(),
         # test (3 EN + 2 JA)
-        _make_en_acad_2col_test(),
-        _make_en_book_1col_test(),
-        _make_en_scan_test(),
-        _make_ja_tategaki_digital_test(),
-        _make_ja_tategaki_scan_test(),
     ]

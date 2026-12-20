@@ -2,7 +2,7 @@
 """Guarded one-shot evaluator for unspine Sealed Corpus v2 (`corpus/v2/test/`).
 
 Guarantees & Anti-Leak Safeguards:
-  1. Verifies `corpus/v2/FROZEN_V2.sha256` (48 sealed test files) via `shasum -a 256 -c`
+  1. Verifies `corpus/v2/FROZEN_V2.1.sha256` (48 sealed test files) via `shasum -a 256 -c`
      before every evaluation; aborts immediately on any checksum drift or missing file.
   2. Enforces BOTH a global HARD MAXIMUM of 3 total sealed evaluations across all candidate IDs
      (`sealed_v2_eval_log.jsonl` line count >= 3 -> refused) AND a HARD MAXIMUM of 2 evaluations
@@ -61,7 +61,7 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CORPUS_V2_DIR = REPO_ROOT / "corpus" / "v2"
 TEST_DIR = CORPUS_V2_DIR / "test"
-FROZEN_V2_PATH = CORPUS_V2_DIR / "FROZEN_V2.sha256"
+FROZEN_V2_PATH = CORPUS_V2_DIR / "FROZEN_V2.1.sha256"
 EVAL_LOG_PATH = Path(__file__).resolve().parent / "sealed_v2_eval_log.jsonl"
 EVAL_LOCK_PATH = Path(__file__).resolve().parent / ".sealed_v2_eval.lock"
 
@@ -136,39 +136,69 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def verify_frozen_v2() -> tuple[str, int]:
-    """Strictly verify corpus/v2/FROZEN_V2.sha256 via shasum -a 256 -c."""
-    if not FROZEN_V2_PATH.is_file():
-        raise SystemExit(f"FATAL: missing sealed lockfile {FROZEN_V2_PATH}")
-    entries = [ln.strip() for ln in FROZEN_V2_PATH.read_text(encoding="utf-8").splitlines() if ln.strip()]
+def resolve_truth_dir(test_dir: Path) -> Path:
+    """Return `<test_dir>/truth` for split A5 archive layouts, else `<test_dir>`."""
+    split_truth = test_dir / "truth"
+    return split_truth if split_truth.is_dir() else test_dir
+
+
+def verify_frozen_v2(
+    test_dir: Path = TEST_DIR,
+    frozen_sha_path: Path = FROZEN_V2_PATH,
+) -> tuple[str, int]:
+    """Strictly verify FROZEN_V2.1.sha256 via shasum -a 256 -c against split (pdfs/+truth/) or flat test_dir."""
+    frozen_path = frozen_sha_path.resolve()
+    tdir = test_dir.resolve()
+    if not frozen_path.is_file():
+        raise SystemExit(f"FATAL: missing sealed lockfile {frozen_path}")
+    entries = [ln.strip() for ln in frozen_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     if not entries:
-        raise SystemExit(f"FATAL: empty lockfile {FROZEN_V2_PATH}")
+        raise SystemExit(f"FATAL: empty lockfile {frozen_path}")
+
+    locked_rel = {ln.split("  ", 1)[1] for ln in entries if "  " in ln}
+    is_split_layout = any(p.startswith(("pdfs/", "truth/")) for p in locked_rel)
+
+    if is_split_layout:
+        check_cwd = tdir
+        pdfs_dir = tdir / "pdfs"
+        truth_dir = tdir / "truth"
+        if not pdfs_dir.is_dir() or not truth_dir.is_dir():
+            raise SystemExit(
+                f"FATAL: expected unpacked split directories {pdfs_dir} and {truth_dir} "
+                f"(pass --test-dir pointing to the directory containing pdfs/ and truth/)."
+            )
+        actual_rel = {f"pdfs/{p.name}" for p in pdfs_dir.iterdir() if p.is_file() and p.name.endswith(".pdf")} | {
+            f"truth/{p.name}" for p in truth_dir.iterdir() if p.is_file() and p.name.endswith(".truth.json")
+        }
+    else:
+        check_cwd = tdir.parent
+        if not tdir.is_dir():
+            raise SystemExit(f"FATAL: sealed test directory not found: {tdir}")
+        prefix = tdir.name
+        actual_rel = {
+            f"{prefix}/{p.name}"
+            for p in tdir.iterdir()
+            if p.is_file() and (p.name.endswith(".pdf") or p.name.endswith(".truth.json"))
+        }
 
     r = subprocess.run(
-        ["shasum", "-a", "256", "-c", FROZEN_V2_PATH.name],
-        cwd=str(CORPUS_V2_DIR),
+        ["shasum", "-a", "256", "-c", str(frozen_path)],
+        cwd=str(check_cwd),
         capture_output=True,
         text=True,
         check=False,
     )
     if r.returncode != 0:
         raise SystemExit(
-            f"FATAL: FROZEN_V2.sha256 integrity verification FAILED!\n{r.stderr or r.stdout}"
+            f"FATAL: {frozen_path.name} integrity verification FAILED!\n{r.stderr or r.stdout}"
         )
-    # Also verify no untracked extra *.truth.json or *.pdf files exist in test/
-    locked_rel = {ln.split("  ", 1)[1] for ln in entries if "  " in ln}
-    actual_rel = {
-        f"test/{p.name}"
-        for p in TEST_DIR.iterdir()
-        if p.is_file() and (p.name.endswith(".pdf") or p.name.endswith(".truth.json"))
-    }
     if locked_rel != actual_rel:
         diff_missing = sorted(locked_rel - actual_rel)
         diff_extra = sorted(actual_rel - locked_rel)
         raise SystemExit(
-            f"FATAL: test/ file set differs from FROZEN_V2.sha256! missing={diff_missing} extra={diff_extra}"
+            f"FATAL: {tdir} file set differs from {frozen_path.name}! missing={diff_missing} extra={diff_extra}"
         )
-    return sha256_file(FROZEN_V2_PATH), len(entries)
+    return sha256_file(frozen_path), len(entries)
 
 
 def read_eval_log(log_path: Path = EVAL_LOG_PATH) -> list[dict[str, Any]]:
@@ -1432,7 +1462,7 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
         f"(Python SHA-256: `{summary.get('python_ruler_sha256', summary.get('ruler_sha256', python_ruler_sha256()))}`, "
         f"Rust SHA-256: `{summary.get('rust_ruler_sha256') or 'unavailable'}`)"
     )
-    lines.append(f"- **Seal Lockfile SHA-256 (`FROZEN_V2.sha256`):** `{summary['frozen_v2_sha256']}`")
+    lines.append(f"- **Seal Lockfile SHA-256 (`FROZEN_V2.1.sha256`):** `{summary['frozen_v2_sha256']}`")
     lines.append("")
 
     # 1. Track Subtotals + Combined + Explicit Sim-to-Real Gap
@@ -1591,8 +1621,11 @@ def _write_dummy_epub_from_truth(truth: dict[str, Any], out_epub: Path, degrade:
         zf.writestr("OEBPS/ch1.xhtml", xhtml)
 
 
-def run_self_test() -> int:
-    """Verify seal integrity, 2-eval hard lock, ruler v2 parity, track subtotals, sim-to-real gap, and bootstrap CI."""
+def run_self_test(
+    test_dir: Path = TEST_DIR,
+    frozen_sha_path: Path = FROZEN_V2_PATH,
+) -> int:
+    """Verify seal integrity (when unpacked), 2-eval/3-total hard lock, ruler v2.1 parity, track subtotals, sim-to-real gap, and bootstrap CI."""
     # 0. Verify ruler v2.1 fairness invariants + source SHA-256 + A1/A2 invariants
     py_sha = python_ruler_sha256()
     assert len(py_sha) == 64 and py_sha == hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
@@ -1656,9 +1689,38 @@ def run_self_test() -> int:
     assert compute_stitch_scores(p_pos, p_neg, pc_merged, "en") == (1.0, 0.0, 0.65)
     assert compute_stitch_scores([], p_neg, pc_merged, "en") == (None, 0.0, 0.0)
 
-    frozen_sha, n_locked = verify_frozen_v2()
-    truths = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(TEST_DIR.glob("*.truth.json"))]
-    assert len(truths) == 24, f"Expected 24 test truth files, got {len(truths)}"
+    truth_dir = resolve_truth_dir(test_dir)
+    has_unpacked = truth_dir.is_dir() and any(truth_dir.glob("*.truth.json"))
+    if has_unpacked:
+        frozen_sha, n_locked = verify_frozen_v2(test_dir, frozen_sha_path)
+        truths = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(truth_dir.glob("*.truth.json"))]
+        assert len(truths) >= 24, f"Expected >=24 test truth files, got {len(truths)}"
+    else:
+        frozen_sha = sha256_file(frozen_sha_path) if frozen_sha_path.is_file() else "0" * 64
+        n_locked = len([ln for ln in frozen_sha_path.read_text(encoding="utf-8").splitlines() if ln.strip()]) if frozen_sha_path.is_file() else 0
+        # Sealed corpus is externally encrypted; use minimal in-memory dummy truths to verify scoring & caps.
+        truths = [
+            {
+                "book_id": "dummy_synth_ko", "lang": "ko", "pages": 6, "is_scanned": False,
+                "track": "synthetic_exact", "scan_authenticity": "digital_native",
+                "expected_chapters": ["제1장 개요"], "toc_hierarchy": [{"level": 1, "title": "제1장 개요"}],
+                "running_hf_patterns": ["^\\s*헤더\\s*$"], "min_expected_figures": 1, "min_expected_tables": 1,
+                "expected_footnotes": 0,
+                "sample_cross_page_seams": [{"tail": "문장 꼬리", "head": "문장 머리"}],
+                "negative_non_stitch_seams": [{"tail": "끝 문장.", "head": "새 문단."}],
+                "reference_text_pages": [{"page_num": 1, "text": "표준 본문 문단입니다."}],
+            },
+            {
+                "book_id": "dummy_real_en", "lang": "en", "pages": 10, "is_scanned": False,
+                "track": "real_public", "scan_authenticity": "digital_native",
+                "expected_chapters": ["1 Introduction"], "toc_hierarchy": [{"level": 1, "title": "1 Introduction"}],
+                "running_hf_patterns": ["Running Header"], "min_expected_figures": 1, "min_expected_tables": 1,
+                "expected_footnotes": 0,
+                "sample_cross_page_seams": [{"tail": "end of page", "head": "start of next"}],
+                "negative_non_stitch_seams": [{"tail": "Full stop.", "head": "New section."}],
+                "reference_text_pages": [{"page_num": 1, "text": "Reference paragraph text."}],
+            },
+        ]
 
     with tempfile.TemporaryDirectory() as tmp:
         td = Path(tmp)
@@ -1699,18 +1761,21 @@ def run_self_test() -> int:
         summary = summarize_evaluation("selftest-cand", 1, frozen_sha, cand_rows, base_rows, "selftest-base")
         md = render_markdown_report(summary)
 
-        assert summary["synthetic_exact"]["books"] == 16
-        assert summary["real_public"]["books"] == 8
-        assert summary["combined"]["books"] == 24
+        exp_synth = sum(1 for t in truths if t["track"] == "synthetic_exact")
+        exp_real = sum(1 for t in truths if t["track"] == "real_public")
+        assert summary["synthetic_exact"]["books"] == exp_synth
+        assert summary["real_public"]["books"] == exp_real
+        assert summary["combined"]["books"] == len(truths)
         assert summary["sim_to_real_gap"]["book_composite_100"] > 0.0
-        assert summary["paired_vs_baseline"]["combined"]["paired_books"] == 24
+        assert summary["paired_vs_baseline"]["combined"]["paired_books"] == len(truths)
         assert "Sim-to-Real Gap" in md and "Paired Bootstrap 95% CI" in md
 
+    seal_note = f"{frozen_sha_path.name} verified ({n_locked} files)" if has_unpacked else f"{frozen_sha_path.name} lockfile present ({n_locked} entries; plaintext sealed externally)"
     print(
         f"SELF-TEST PASSED: ruler={RULER_VERSION} py_sha256={python_ruler_sha256()[:16]}... "
         f"rs_sha256={(rust_ruler_sha256() or 'none')[:16]}..., "
-        f"FROZEN_V2.sha256 verified ({n_locked} files), "
-        f"hard 2-eval lock blocked attempt #3, "
+        f"{seal_note}, "
+        f"hard 2-eval/3-global lock blocked extra attempts, "
         f"synth={summary['synthetic_exact']['book_composite_100']:.2f} "
         f"real={summary['real_public']['book_composite_100']:.2f} "
         f"gap={summary['sim_to_real_gap']['book_composite_100']:+.2f} "
@@ -1721,9 +1786,11 @@ def run_self_test() -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Guarded Sealed Corpus v2 Evaluator (max 2 evals/candidate).")
-    ap.add_argument("--verify-only", action="store_true", help="Verify FROZEN_V2.sha256 & print log summary.")
+    ap = argparse.ArgumentParser(description="Guarded Sealed Corpus v2 Evaluator (max 3 global / 2 per-candidate).")
+    ap.add_argument("--verify-only", action="store_true", help="Verify FROZEN_V2.1.sha256 & print log summary.")
     ap.add_argument("--self-test", action="store_true", help="Run zero-leak self-test in temp dir.")
+    ap.add_argument("--test-dir", type=Path, default=TEST_DIR, help="Directory with unpacked pdfs/+truth/ (or flat test files).")
+    ap.add_argument("--frozen-sha", type=Path, default=FROZEN_V2_PATH, help="Path to FROZEN_V2.1.sha256 lockfile.")
     ap.add_argument("--candidate", type=str, help="Unique candidate ID (max 2 sealed evals allowed).")
     ap.add_argument("--results", type=Path, help="Directory with candidate EPUB outputs / runs.jsonl.")
     ap.add_argument("--baseline", type=Path, help="Optional baseline eval_sealed_v2 JSON for paired CI + W-T-L.")
@@ -1732,10 +1799,11 @@ def main() -> int:
     args = ap.parse_args()
 
     if args.self_test:
-        return run_self_test()
+        return run_self_test(args.test_dir, args.frozen_sha)
 
-    frozen_sha, n_locked = verify_frozen_v2()
-    truth_files = sorted(TEST_DIR.glob("*.truth.json"))
+    frozen_sha, n_locked = verify_frozen_v2(args.test_dir, args.frozen_sha)
+    truth_dir = resolve_truth_dir(args.test_dir)
+    truth_files = sorted(truth_dir.glob("*.truth.json"))
     truths = [json.loads(p.read_text(encoding="utf-8")) for p in truth_files]
 
     if args.verify_only:
@@ -1746,9 +1814,9 @@ def main() -> int:
             counts[cid] = counts.get(cid, 0) + 1
         synth_n = sum(1 for t in truths if t.get("track") == "synthetic_exact")
         real_n = sum(1 for t in truths if t.get("track") == "real_public")
-        print(f"OK: FROZEN_V2.sha256 verified ({n_locked} files; sha256={frozen_sha[:16]}...).")
+        print(f"OK: {args.frozen_sha.name} verified ({n_locked} files; sha256={frozen_sha[:16]}...).")
         print(f"    Sealed test split: {len(truths)} books (synthetic_exact={synth_n}, real_public={real_n}).")
-        print(f"    Recorded sealed evaluations ({EVAL_LOG_PATH.name}): {len(rows)} total; per_candidate={counts}")
+        print(f"    Recorded sealed evaluations ({EVAL_LOG_PATH.name}): {len(rows)}/{MAX_TOTAL_EVALS} total; per_candidate={counts}")
         return 0
 
     if not args.candidate or not args.results:
