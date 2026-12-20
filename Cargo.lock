@@ -2948,6 +2948,7 @@ dependencies = [
  "base64",
  "hex",
  "image",
+ "libc",
  "lopdf",
  "quick-xml",
  "regex",

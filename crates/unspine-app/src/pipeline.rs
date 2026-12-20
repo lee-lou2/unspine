@@ -1820,17 +1820,18 @@ impl EngineHandle for PipelineEngine {
         } else {
             None
         };
-        // Validate PDF structure & page count AFTER admission, inside `spawn_blocking`
-        // holding an owned permit from the shared decode semaphore so unauthenticated/over-quota
-        // requests can never burn CPU/RAM or stall async Tokio workers before rejection.
-        let files = if cfg.server.max_pages_per_pdf > 0 {
-            let max_pages = cfg.server.max_pages_per_pdf;
-            let validated = run_blocking_with_decode_permit(
-                &UPLOAD_DECODE_SEMAPHORE,
-                UPLOAD_DECODE_PERMIT_TIMEOUT,
-                "server_busy: Server is currently validating uploaded PDFs. Please retry shortly.",
-                move || {
-                    for f in &files {
+        // Validate PDF structural safety (and page count when bounded) AFTER admission,
+        // inside `spawn_blocking` holding an owned permit from the shared decode semaphore so
+        // unauthenticated/over-quota requests or malicious PDF bombs can never burn CPU/RAM,
+        // stall Tokio workers, enter the job queue, or spawn Poppler.
+        let max_pages = cfg.server.max_pages_per_pdf;
+        let validated = run_blocking_with_decode_permit(
+            &UPLOAD_DECODE_SEMAPHORE,
+            UPLOAD_DECODE_PERMIT_TIMEOUT,
+            "server_busy: Server is currently validating uploaded PDFs. Please retry shortly.",
+            move || {
+                for f in &files {
+                    if max_pages > 0 {
                         let pages = count_pdf_pages_fast(&f.bytes)?;
                         if pages > max_pages {
                             return Err(AppError::InvalidPdf(format!(
@@ -1838,22 +1839,22 @@ impl EngineHandle for PipelineEngine {
                                 f.filename, max_pages
                             )));
                         }
+                    } else {
+                        unspine_pdf::preflight_pdf_safety_mem(&f.bytes)?;
                     }
-                    Ok(files)
-                },
-            )
-            .await;
-            match validated {
-                Ok(Ok(validated_files)) => validated_files,
-                Ok(Err(err)) | Err(err) => {
-                    if let Some(ref mut rg) = rollback_guard {
-                        rg.rollback_now().await;
-                    }
-                    return Err(err);
                 }
+                Ok(files)
+            },
+        )
+        .await;
+        let files = match validated {
+            Ok(Ok(validated_files)) => validated_files,
+            Ok(Err(err)) | Err(err) => {
+                if let Some(ref mut rg) = rollback_guard {
+                    rg.rollback_now().await;
+                }
+                return Err(err);
             }
-        } else {
-            files
         };
         let batch_id = format!(
             "batch_{}",

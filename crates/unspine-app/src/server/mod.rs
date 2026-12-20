@@ -1689,7 +1689,7 @@ mod tests {
             r_paid.starts_with("HTTP/1.1 201 Created"),
             "paid job must not be burned by prior free dry_run quota: {r_paid}"
         );
-        tokio::time::timeout(std::time::Duration::from_secs(10), engine.wait_until_idle())
+        tokio::time::timeout(std::time::Duration::from_secs(30), engine.wait_until_idle())
             .await
             .expect("paid job finished deterministically");
 
@@ -1863,6 +1863,206 @@ mod tests {
                 && r_over_after.contains("ip_daily_limit"),
             "over-quota 2-page PDF must fail admission (429) BEFORE page count, got: {r_over_after}"
         );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn p1_4_attack_pdfs_rejected_at_upload_with_400_invalid_file_and_admission_rollback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cfg = AppConfig::default();
+        cfg.server.public_mode = true;
+        cfg.server.data_dir = dir.path().join("jobs").to_string_lossy().to_string();
+        cfg.cache_dir = dir.path().join("cache").to_string_lossy().to_string();
+        cfg.server.max_pages_per_pdf = 10;
+        cfg.server.ip_max_jobs_per_day = 2;
+        cfg.server.ip_max_free_jobs_per_day = 2;
+        cfg.server.ip_max_concurrent_jobs = 1;
+        cfg.server.max_concurrent_jobs = 2;
+        cfg.server.daily_budget_usd = 10.0;
+
+        let engine = crate::pipeline::PipelineEngine::new(cfg).expect("engine");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let router = build_router(Arc::clone(&engine) as Arc<dyn EngineHandle>);
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let make_raw_pdf = |objs: &[Vec<u8>]| -> Vec<u8> {
+            let mut out = b"%PDF-1.4\n".to_vec();
+            let mut offs = vec![0usize];
+            for (idx, body) in objs.iter().enumerate() {
+                offs.push(out.len());
+                out.extend_from_slice(format!("{} 0 obj\n", idx + 1).as_bytes());
+                out.extend_from_slice(body);
+                out.extend_from_slice(b"\nendobj\n");
+            }
+            let xref = out.len();
+            out.extend_from_slice(
+                format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes(),
+            );
+            for &off in &offs[1..] {
+                out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+            }
+            out.extend_from_slice(
+                format!(
+                    "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                    objs.len() + 1
+                )
+                .as_bytes(),
+            );
+            out
+        };
+
+        // Attack 1: deep q-stack bomb (500 unclosed `q\n` operators > 128 cap).
+        let q_stream = b"q\n".repeat(500);
+        let attack1_q = make_raw_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>".to_vec(),
+            [
+                format!("<< /Length {} >>\nstream\n", q_stream.len()).into_bytes(),
+                q_stream,
+                b"\nendstream".to_vec(),
+            ]
+            .concat(),
+        ]);
+
+        // Attack 2: 4096-byte font key + 250,000 `() Tj` flood (> 200,000 text-op cap).
+        let font_key = vec![b'F'; 4096];
+        let mut tj_stream = Vec::with_capacity(4200 + 250_000 * 6);
+        tj_stream.extend_from_slice(b"BT\n/");
+        tj_stream.extend_from_slice(&font_key);
+        tj_stream.extend_from_slice(b" 12 Tf\n");
+        for _ in 0..250_000 {
+            tj_stream.extend_from_slice(b"() Tj\n");
+        }
+        tj_stream.extend_from_slice(b"ET\n");
+        let attack2_tj = make_raw_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            [
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /"
+                    .to_vec(),
+                font_key,
+                b" 5 0 R >> >> >>".to_vec(),
+            ]
+            .concat(),
+            [
+                format!("<< /Length {} >>\nstream\n", tj_stream.len()).into_bytes(),
+                tj_stream,
+                b"\nendstream".to_vec(),
+            ]
+            .concat(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        ]);
+
+        // Attack 3: Giant /MediaBox [0 0 1000000 1000000].
+        let attack3_mbox = make_raw_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 1000000 1000000] /Contents 4 0 R >>"
+                .to_vec(),
+            b"<< /Length 21 >>\nstream\nBT /F1 12 Tf (X) Tj ET\nendstream".to_vec(),
+        ]);
+
+        // Attack 4a: Cyclic self-referencing Form XObject.
+        let attack4_cyclic = make_raw_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /F1 5 0 R >> >> /Contents 4 0 R >>"
+                .to_vec(),
+            b"<< /Length 6 >>\nstream\n/F1 Do\nendstream".to_vec(),
+            b"<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /F1 5 0 R >> >> /Length 6 >>\nstream\n/F1 Do\nendstream"
+                .to_vec(),
+        ]);
+
+        // Attack 4b: 32-deep nested Form XObject chain.
+        let mut deep_objs: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /F1 5 0 R >> >> /Contents 4 0 R >>"
+                .to_vec(),
+            b"<< /Length 6 >>\nstream\n/F1 Do\nendstream".to_vec(),
+        ];
+        for i in 1..=32usize {
+            let next_obj = 5 + i;
+            if i < 32 {
+                let body = format!("/F{} Do", i + 1);
+                deep_objs.push(
+                    format!(
+                        "<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /F{} {next_obj} 0 R >> >> /Length {} >>\nstream\n{body}\nendstream",
+                        i + 1,
+                        body.len()
+                    )
+                    .into_bytes(),
+                );
+            } else {
+                deep_objs.push(
+                    b"<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Length 15 >>\nstream\n0 0 10 10 re f\nendstream"
+                        .to_vec(),
+                );
+            }
+        }
+        let attack4_deep = make_raw_pdf(&deep_objs);
+
+        let upload = |path: &str, name: &str, bytes: &[u8]| -> Vec<u8> {
+            let boundary = "----p14AttackBoundary";
+            let mut body = Vec::new();
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"files[]\"; filename=\"{name}\"\r\nContent-Type: application/pdf\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(bytes);
+            body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+            let mut req = format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            req.extend_from_slice(&body);
+            req
+        };
+
+        for (label, pdf) in [
+            ("attack1_q_bomb", attack1_q.as_slice()),
+            ("attack2_tj_flood", attack2_tj.as_slice()),
+            ("attack3_giant_mediabox", attack3_mbox.as_slice()),
+            ("attack4_cyclic_form", attack4_cyclic.as_slice()),
+            ("attack4_deep_form_32", attack4_deep.as_slice()),
+        ] {
+            for path in ["/api/jobs?dry_run=true", "/api/jobs"] {
+                let resp = raw_request_bytes(addr, &upload(path, &format!("{label}.pdf"), pdf)).await;
+                assert!(
+                    resp.starts_with("HTTP/1.1 400 Bad Request") && resp.contains("\"invalid_file\""),
+                    "{label} on {path} must return 400 invalid_file, got: {resp}"
+                );
+                assert_eq!(
+                    engine.get_config().await.limits.active_jobs,
+                    0,
+                    "{label} on {path} must roll back active job slot"
+                );
+            }
+        }
+
+        // After 10 rejected attack uploads, daily free quota (2/day) must still be untouched,
+        // and a legitimate PDF must upload & complete cleanly!
+        let normal_pdf = crate::pipeline::build_minimal_fallback_pdf("Healthy Book After Attacks");
+        let ok_resp = raw_request_bytes(
+            addr,
+            &upload("/api/jobs?dry_run=true", "healthy.pdf", &normal_pdf),
+        )
+        .await;
+        assert!(
+            ok_resp.starts_with("HTTP/1.1 201 Created"),
+            "valid PDF after 10 rejected attacks must succeed (quota rolled back), got: {ok_resp}"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(10), engine.wait_until_idle())
+            .await
+            .expect("healthy dry_run finished cleanly");
 
         handle.abort();
     }

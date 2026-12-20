@@ -583,14 +583,15 @@ fn detect_cropbox_clips_mediabox(
     if max_pages == 0 {
         return out;
     }
-    let Ok(output) = Command::new("pdfinfo")
-        .arg("-box")
+    let mut cmd = Command::new("pdfinfo");
+    cmd.arg("-box")
         .arg("-f")
         .arg("1")
         .arg("-l")
         .arg(max_pages.to_string())
-        .arg(pdf_path)
-        .output()
+        .arg(pdf_path);
+    let Ok(output) =
+        unspine_pdf::run_poppler_command(&mut cmd, std::time::Duration::from_secs(15), "pdfinfo")
     else {
         return out;
     };

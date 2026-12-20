@@ -325,6 +325,12 @@ fn default_pdfinfo_timeout_secs() -> u64 {
 fn default_max_job_wall_secs() -> u64 {
     1800
 }
+fn default_poppler_max_mem_mb() -> u64 {
+    768
+}
+fn default_max_poppler_procs() -> usize {
+    2
+}
 
 /// Unified opt-in pipeline mode configuration (`E2-NODEC` + `E3-DSL` + `E4-FUSION`).
 /// All fields default to OFF (`false` / `None`) so default baseline behavior stays untouched.
@@ -385,6 +391,10 @@ pub struct AppConfig {
     pub pdftotext_timeout_secs: u64,
     #[serde(default = "default_pdfinfo_timeout_secs")]
     pub pdfinfo_timeout_secs: u64,
+    #[serde(default = "default_poppler_max_mem_mb")]
+    pub poppler_max_mem_mb: u64,
+    #[serde(default = "default_max_poppler_procs")]
+    pub max_poppler_procs: usize,
     pub vision: VisionConfig,
     pub decisions: DecisionsConfig,
     pub supervisor: Option<VisionConfig>,
@@ -406,6 +416,8 @@ impl Default for AppConfig {
             render_timeout_secs: default_render_timeout_secs(),
             pdftotext_timeout_secs: default_pdftotext_timeout_secs(),
             pdfinfo_timeout_secs: default_pdfinfo_timeout_secs(),
+            poppler_max_mem_mb: default_poppler_max_mem_mb(),
+            max_poppler_procs: default_max_poppler_procs(),
             vision: VisionConfig::default(),
             decisions: DecisionsConfig::default(),
             supervisor: None,
@@ -567,6 +579,16 @@ impl AppConfig {
             && let Ok(n) = v.parse::<u64>()
         {
             self.pdfinfo_timeout_secs = n.max(1);
+        }
+        if let Ok(v) = std::env::var("UNSPINE_POPPLER_MAX_MEM_MB")
+            && let Ok(n) = v.parse::<u64>()
+        {
+            self.poppler_max_mem_mb = n;
+        }
+        if let Ok(v) = std::env::var("UNSPINE_MAX_POPPLER_PROCS")
+            && let Ok(n) = v.parse::<usize>()
+        {
+            self.max_poppler_procs = n.clamp(1, 16);
         }
         if let Ok(v) = std::env::var("UNSPINE_DATA_DIR")
             && !v.trim().is_empty()
@@ -874,6 +896,8 @@ mod tests {
             "UNSPINE_RENDER_TIMEOUT_SECS",
             "UNSPINE_PDFTOTEXT_TIMEOUT_SECS",
             "UNSPINE_PDFINFO_TIMEOUT_SECS",
+            "UNSPINE_POPPLER_MAX_MEM_MB",
+            "UNSPINE_MAX_POPPLER_PROCS",
             "UNSPINE_IP_MAX_JOBS_PER_DAY",
             "UNSPINE_MAX_JOBS_PER_IP_PER_DAY",
             "UNSPINE_MAX_FREE_JOBS_PER_IP_PER_DAY",
@@ -894,6 +918,8 @@ mod tests {
             std::env::set_var("UNSPINE_RENDER_TIMEOUT_SECS", "90");
             std::env::set_var("UNSPINE_PDFTOTEXT_TIMEOUT_SECS", "35");
             std::env::set_var("UNSPINE_PDFINFO_TIMEOUT_SECS", "25");
+            std::env::set_var("UNSPINE_POPPLER_MAX_MEM_MB", "512");
+            std::env::set_var("UNSPINE_MAX_POPPLER_PROCS", "4");
             std::env::remove_var("UNSPINE_IP_MAX_JOBS_PER_DAY");
             std::env::set_var("UNSPINE_MAX_JOBS_PER_IP_PER_DAY", "7");
             std::env::remove_var("UNSPINE_IP_MAX_FREE_JOBS_PER_DAY");
@@ -913,6 +939,8 @@ mod tests {
         assert_eq!(cfg.render_timeout_secs, 60);
         assert_eq!(cfg.pdftotext_timeout_secs, 20);
         assert_eq!(cfg.pdfinfo_timeout_secs, 15);
+        assert_eq!(cfg.poppler_max_mem_mb, 768);
+        assert_eq!(cfg.max_poppler_procs, 2);
         assert_eq!(cfg.server.max_pause_secs, 300);
         assert_eq!(cfg.server.ip_max_free_jobs_per_day, 20);
         cfg.apply_env();
@@ -926,6 +954,8 @@ mod tests {
         assert_eq!(cfg.render_timeout_secs, 90);
         assert_eq!(cfg.pdftotext_timeout_secs, 35);
         assert_eq!(cfg.pdfinfo_timeout_secs, 25);
+        assert_eq!(cfg.poppler_max_mem_mb, 512);
+        assert_eq!(cfg.max_poppler_procs, 4);
         assert_eq!(cfg.server.ip_max_jobs_per_day, 7);
         assert_eq!(cfg.server.ip_max_free_jobs_per_day, 35);
         assert_eq!(cfg.server.max_pause_secs, 45);
