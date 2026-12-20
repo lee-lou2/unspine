@@ -2,13 +2,15 @@
 
 pub mod guard;
 mod handlers;
+pub mod telemetry;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Request};
+use axum::extract::{DefaultBodyLimit, MatchedPath, Request};
 use axum::http::header::{
     CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderName, REFERRER_POLICY,
     X_CONTENT_TYPE_OPTIONS,
@@ -19,7 +21,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use rust_embed::RustEmbed;
 use tower_http::cors::{AllowOrigin, CorsLayer};
-use tower_http::trace::TraceLayer;
 
 use crate::engine_api::EngineHandle;
 
@@ -107,9 +108,9 @@ pub fn build_router_with_body_limit(
             get(handlers::download_batch_zip),
         )
         .fallback(serve_static)
+        .route_layer(middleware::from_fn(trace_http_privacy_safe))
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .layer(cors)
-        .layer(TraceLayer::new_for_http())
         .layer(middleware::from_fn(apply_security_headers))
         .with_state(engine)
 }
@@ -173,6 +174,28 @@ pub async fn serve(engine: Arc<dyn EngineHandle>, host: &str, port: u16) -> anyh
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
     tracing::info!("shutdown signal received, stopping Web Studio");
+}
+
+async fn trace_http_privacy_safe(req: Request<Body>, next: Next) -> Response {
+    let start = Instant::now();
+    let method = req.method().clone();
+    let matched_path = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|p| p.as_str().to_string())
+        .unwrap_or_else(|| "unmatched".to_string());
+    let resp = next.run(req).await;
+    let status = resp.status().as_u16();
+    let latency_ms = start.elapsed().as_millis() as u64;
+    tracing::debug!(
+        target: "unspine_http",
+        method = %method,
+        matched_path = %matched_path,
+        status,
+        latency_ms,
+        "http request"
+    );
+    resp
 }
 
 async fn apply_security_headers(req: Request<Body>, next: Next) -> Response {
@@ -1442,6 +1465,69 @@ mod tests {
                 "bomb PNG ({label}) error message must not leak '.pdf' suffix: {msg}"
             );
         }
+
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn http_trace_middleware_omits_query_cookies_and_client_ip() {
+        use std::io;
+        use std::sync::Mutex as StdMutex;
+        use tracing_subscriber::fmt::MakeWriter;
+
+        #[derive(Clone, Default)]
+        struct BufWriter(Arc<StdMutex<Vec<u8>>>);
+        struct W(Arc<StdMutex<Vec<u8>>>);
+        impl io::Write for W {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> MakeWriter<'a> for BufWriter {
+            type Writer = W;
+            fn make_writer(&'a self) -> Self::Writer {
+                W(Arc::clone(&self.0))
+            }
+        }
+
+        let buf = BufWriter::default();
+        let sub = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_target(true)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(buf.clone())
+            .finish();
+        let dispatch = tracing::Dispatch::new(sub);
+        let _guard = tracing::dispatcher::set_default(&dispatch);
+
+        let engine = Arc::new(MockEngine::new("vkey-1234", "dkey-5678"));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let router = build_router(engine);
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let resp = raw_request(
+            addr,
+            "GET /api/jobs/job_1?secret=SECRET_CLIENT_FILENAME_999.pdf HTTP/1.1\r\nHost: localhost\r\nCookie: unspine_owner=CONFIDENTIAL_PII_TOKEN_XYZ\r\nCF-Connecting-IP: 203.0.113.42\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let logs = String::from_utf8_lossy(&buf.0.lock().unwrap()).into_owned();
+        assert!(
+            logs.contains("/api/jobs/{id}"),
+            "expected matched route template in http trace logs: {logs}"
+        );
+        assert!(!logs.contains("SECRET_CLIENT_FILENAME_999.pdf"), "{logs}");
+        assert!(!logs.contains("CONFIDENTIAL_PII_TOKEN_XYZ"), "{logs}");
+        assert!(!logs.contains("203.0.113.42"), "{logs}");
 
         handle.abort();
     }
