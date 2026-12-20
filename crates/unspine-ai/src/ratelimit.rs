@@ -448,6 +448,12 @@ mod tests {
         assert!(!is_retryable(&AppError::TokenBudgetExhausted {
             reasoning_tokens: Some(4096),
             completion_tokens: 4096,
+            billed_cost: None,
+        }));
+        assert!(!is_retryable(&AppError::VlmInvalidOutput {
+            kind: "repetition_loop".into(),
+            message: "loop".into(),
+            billed_cost: None,
         }));
     }
 

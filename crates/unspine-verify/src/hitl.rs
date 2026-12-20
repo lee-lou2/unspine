@@ -3,7 +3,8 @@
 use unspine_core::{
     AppError, Block, DegradedReason, FigurePlacement, HitlMode, Inline, NormBox, OriginTier,
     PageDraft, PageVerifyState, RegionBox, ReviewAction, ReviewActionKind, ReviewItem, ReviewKind,
-    ReviewPhase, ReviewSeverity, ReviewStatus, SlotDisposition, SlotLedgerEntry, VerifyCheck,
+    ReviewPhase, ReviewSeverity, ReviewStatus, SlotDisposition, SlotLedgerEntry, SpreadHalf,
+    VerifyCheck,
 };
 
 use crate::tier0::{draft_plain_text, truncate_chars};
@@ -16,8 +17,26 @@ pub fn build_review_items(
     regions: &[RegionBox],
     hitl_mode: HitlMode,
 ) -> Vec<ReviewItem> {
+    build_review_items_for_spread(job_id, draft, checks, regions, hitl_mode, None)
+}
+
+/// Build HITL review items with an optional 2-up `SpreadHalf` tag (`_L` / `_R`) so left and right
+/// halves split from the same physical PDF page never collide on `rev_pXXXX_...` keys in `BTreeMap`.
+pub fn build_review_items_for_spread(
+    job_id: &str,
+    draft: &PageDraft,
+    checks: &[VerifyCheck],
+    regions: &[RegionBox],
+    hitl_mode: HitlMode,
+    spread_half: Option<SpreadHalf>,
+) -> Vec<ReviewItem> {
     let mut items = Vec::new();
     let mut next_idx = 1usize;
+    let half_suffix = match spread_half {
+        Some(SpreadHalf::Left) => "_L",
+        Some(SpreadHalf::Right) => "_R",
+        None => "",
+    };
 
     let mut push_item = |spec: ReviewSpec| {
         if hitl_mode == HitlMode::Auto && spec.severity != ReviewSeverity::Critical {
@@ -40,7 +59,7 @@ pub fn build_review_items(
         }
 
         let review_id = format!(
-            "rev_p{:04}_{:02}_{}",
+            "rev_p{:04}{half_suffix}_{:02}_{}",
             draft.page_num,
             next_idx,
             kind_slug(spec.kind)
