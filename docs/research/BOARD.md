@@ -1,17 +1,23 @@
 # Mission 2 Research & Architecture Redesign Board
 
-> **Last Updated:** 2026-12-20 21:36 KST  
-> **Current Phase:** `Phase 2 COMPLETE -> GATE-2: READY & RC DEPLOY REQUEST (0f73f03) -> Ready for Phase 3 Supervisor Sealed v2.2 Eval`  
-> **운영 SHA:** `b129f01` *(P1-4b deployed & verified 14:52 KST; rollback `9a0d8d9`)*  
-> **Frozen Release Candidate (RC) SHA:** **`0f73f03`** *(merged `m2/rc` into `main`: default VLM-first + BookEditor + Fusion + `R4b` `aged-scan-300` + `ReviewLater` + `titlepage_landmark`; `-7,015` net LOC pruned; zero Decisions/Liquid/SoM/Tier-1; `README.md` & `unspine.toml.example` overhauled)*
+> **Last Updated:** 2026-12-20 22:09 KST  
+> **Current Phase:** `GATE-2: APPROVED & RC 0f73f03 LIVE IN PROD (21:57 KST) -> Tonight: 322p Chunked Editor Verify + Competitor 5-Tool Rehearsal -> Tomorrow 09:00 KST: Phase 3 Supervisor Sealed v2.2 Eval`  
+> **운영 SHA:** `0f73f03` *(M2 RC deployed & verified 21:57 KST; rollback: k3s-ops `f3927b5` revert → `b129f01`; prod config `UNSPINE_VISION_CONCURRENCY=2`, RC default `review_later`, zero `UNSPINE_DECISIONS_*`, full smoke PASS, zero PII logs, global cache 0)*  
+> **Frozen Release Candidate (RC) SHA:** **`0f73f03`** *(frozen — zero `crates/` edits until Phase 3 sealed v2.2 eval completes; `run_sealed_v2_2.py`/`api_client.py`/`eval_sealed_v2.py` frozen at `3954222`)*
 
 ## Gate Status
 
 GATE-0: APPROVED_CONDITIONAL
 GATE-1: APPROVED_CONDITIONAL
-GATE-2: READY
-운영 SHA: b129f01
-배포 요청: 0f73f03
+GATE-2: APPROVED
+운영 SHA: 0f73f03
+- **RC `0f73f03` 운영 배포 완료 (21:57 KST, 롤백 `b129f01`, `advice-36`)**: 감독 독립 검증(292/292, 1,453 스윕 회귀 0, 공격 3종 400 `<0.2s`, 6권 플래그 없음 cold 90.04 동등, 운영 스모크 전원 통과).
+- **Loop 2 백로그 (`advice-36`, Phase 3 봉인 평가 완료 후 처리 — 현재 `crates/` 동결)**:
+  1. `compute_vlm_first_chunk_size`를 `concurrency`에서 분리해 쪽수만으로 결정 + 청크 크기 4/6/8 `dev` 절제 실험
+  2. 한글 단음절 띄어쓰기 목록 보강(`본/후/데/간/할/될/된/몇/첫/볼/뿐/바/갈/긴` 등 253/24,343 경계) + 단위 테스트
+  3. `app.js:597` 기본 HITL 모드 `"ask_on_uncertain"` → `"review_later"`
+  4. `322p` 실문서 분할 BookEditor 캐시 검증(오늘 밤 실행, 코드 무변경) & 내일 RC 기준 `dev` 29권 cold 2회·`v1/test-book` 최종 표 교체
+  5. Phase 3 BASE 실행 후 로컬 `.env` `UNSPINE_HITL_MODE` 정리 및 24시간 운영 모니터링 루프 2회+
 - **Phase 2 RC 검증 (`0f73f03`, 상세 `docs/research/p2_pruning_behavior_proof.md`)**:
   - **빌드·테스트·위생**: `cargo test --workspace` **292/292 PASS**, `cargo clippy --workspace --all-targets -- -D warnings` **0 warnings**, `node --check crates/unspine-app/web/app.js` **0 errors**, `eval-ruler-v2.1` 3파일 무변경(`a806ee9c...`), `LIQUID_API_KEY`/Decisions/Tier-1/SoM 편집 가능 파일 참조 **0건**, OSS 위생 **0건**.
   - **대청소 동작 보존 증명 (`-7,015` net LOC, `$0.00`)**: `m2_final_r1` 동일 캐시 29권 재생(`--no-titlepage-landmark` 외 플래그 0개 — 기본값 동작 검증)에서 삭제 전(`7cc9aa1`) 대 삭제 후(`cb7141b`) **`+0.0000` 점수 차(`92.16 == 92.16`)**, **`0/29` 본문·목차·제목 차이**, `29/29` W3C EPUBCheck 5.4.0 PASS, `29/29` Tier-A PASS. 결정적 보강 효과: `54f01c9 → cb7141b` 정확 히트 23권 평균 **`93.22 → 93.85` (`+0.63`, 회귀 0)**, `phwr_walk_scan +14.40`, `phwr_workforce` R2 `+9.38`로 SD **`6.31 → 0.33`** 해소.

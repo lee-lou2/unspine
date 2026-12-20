@@ -13,7 +13,7 @@
 ## Architecture Highlights (M2 Release Candidate)
 
 - **VLM-First + Chunk-Parallel Rolling State**: Zero external planner or OCR engine dependency. A single `BookContextSeed` + sliding `RollingState` coordinates parallel page chunks while post-VLM figure snapping anchors crops directly beside their captions—cutting ~7,000 net LOC (`-7,015` in `cb7141b`) versus the legacy multi-pass architecture while raising quality and lowering cost.
-- **Book-Level Editor DSL**: A structural book pass (single-call, automatically switching to overlapping chunked windows strictly under 26K tokens when a full book skeleton exceeds the 26K estimated-token cap, e.g., `300p+`) reconciles TOC hierarchy, cross-page prose seams, running headers/footers, and split tables. Every rewrite is gated by `O(N)` **`NES >= 0.995`** deterministic text-invariance verification with **atomic rollback** on failure.
+- **Book-Level Editor DSL**: A structural book pass (single-call; *experimental* overlapping chunked windows under 26K tokens when a full book skeleton exceeds 26K estimated tokens on `300p+` books, pending live 322p verification) reconciles TOC hierarchy, cross-page prose seams, running headers/footers, and split tables. Every rewrite is gated by `O(N)` **`NES >= 0.995`** deterministic text-invariance verification with **atomic rollback** on failure.
 - **Digital PDF Text-Layer Surgical Fusion**: Born-digital PDF spans are aligned onto VLM output with bounded **Myers `O(ND)`** diff only after passing **4 fail-closed Trust-Gate checks**:
   1. Rejects `/Subtype /Type3` fonts.
   2. Audits per-font and script-isolated CMap integrity.
@@ -42,17 +42,17 @@
 
 ## Benchmarks (`eval-ruler-v2.1`)
 
-All scores use the frozen deterministic **`eval-ruler-v2.1`** evaluator (`rust_ruler_sha256: a806ee9cc09cc1b9e00de21f0c71cc87072c782aaa7ec5053db0a7ebdaaf951f`) with **10,000-resample paired bootstrap 95% CIs**. Failed, crashed, or timed-out books stay in the denominator; EPUB 3.3 `titlepage` landmark separation is always reported in a separate row from raw accuracy.
+All scores use the frozen deterministic **`eval-ruler-v2.1`** evaluator (`rust_ruler_sha256: a806ee9cc09cc1b9e00de21f0c71cc87072c782aaa7ec5053db0a7ebdaaf951f`) at **`UNSPINE_VISION_CONCURRENCY=2`** with **10,000-resample paired bootstrap 95% CIs**. Failed, crashed, or timed-out books are excluded from completed means and reported separately (`timeouts == 0` gate); EPUB 3.3 `titlepage` landmark separation is always reported in a separate row from raw accuracy.
 
 ### 1. Two-Row Reporting on `corpus/v2/dev` (29 Books, 300 Pages)
 
-Measured via 2× cold repeat on `54f01c9` plus `$0` cache-verified RC `cb7141b` (`+0.63` deterministic gain):
+Measured via 2× cold repeat on frozen pre-RC `54f01c9` (`UNSPINE_VISION_CONCURRENCY=2`; pruned RC `0f73f03` verified at `$0` cache parity `+0.63` on 23 exact-hit books + 6-book cold check `90.04`; full 29-book RC cold 2× refresh scheduled alongside Phase 3):
 
 | Pipeline | Mode | **Book/100** | Δ vs `BASE-v2.1` | 95% Bootstrap CI | Key Sub-Slices | Rev/100p | Silent True-Defect | API $/p | EPUBCheck 5.4.0 |
 |---|---|---:|---:|---:|---|---:|---:|---:|---:|
-| `BASE-v2.1` | Legacy reference | `87.32 ± 0.45` | — | — | — | `133.0` | — | `$0.00206` | — |
-| **M2 RC — Row A** | `--no-titlepage-landmark` *(raw accuracy)* | **`92.47 ± 0.26`** | **`+5.15`** | **`[+3.43, +6.86]` `SIG_HIGHER`** | `dev-B` holdout `+4.37` · `real_public` `+5.51` · `ko` `+4.91` | **`0.2`** | **`0.0%`** | **`$0.00189`** *(`$0.113/60p`)* | **`29/29` PASS** |
-| **M2 RC — Row B** | Default `--titlepage-landmark` | **`93.93`** | *(includes `+1.11` isolated W3C `landmarks` titlepage separation)* | — | — | **`0.2`** | **`0.0%`** | **`$0.00189`** | **`29/29` PASS** |
+| `BASE-v2.1` (`da0e54c`) | Legacy reference | `87.32 ± 0.45` | — | — | — | `133.0` | — | `$0.00206` | `29/29` PASS |
+| **M2 Pre-RC (`54f01c9`) — Row A** | `--no-titlepage-landmark` *(raw accuracy)* | **`92.47 ± 0.26`** | **`+5.15`** | **`[+3.43, +6.86]` `SIG_HIGHER`** | `dev-B` holdout `+4.37` · `real_public` `+5.51` · `ko` `+4.91` | **`0.2`** | **`0.0%`** | **`$0.00189`** *(`$0.113/60p`)* | **`29/29` PASS** |
+| **M2 Pre-RC (`54f01c9`) — Row B** | Default `--titlepage-landmark` | **`93.93`** | *(includes `+1.11` isolated W3C `landmarks` titlepage separation)* | — | — | **`0.2`** | **`0.0%`** | **`$0.00189`** | **`29/29` PASS** |
 
 ### 2. Full Multi-Page Books (`corpus/v1/test-book` — 8 Real CC BY 4.0 Books, 247 Pages)
 
@@ -85,7 +85,7 @@ Position-swapped blind comparison of Wave C (`017d24d`) vs `BASE-v2.1`:
 - **Mega-books (`>= 300p`)**: VLM cost scales linearly (`~$0.64` for `322p`, exceeding the `$0.50` / `60p` public demo budget), and self Peak RSS reaches `~310 MiB` at `322p`.
 - **Run-to-run VLM variance**: Complex scanned journals show `mean SD 1.09` with occasional `3–5 pt` swings driven by single-character OCR or heading-level differences.
 - **`titlepage` landmark convention (`+1.11` pts)**: Separating page-1 cover/titlepage from `nav[epub:type="toc"]` into `landmarks` is a W3C EPUB 3.3 convention choice and is always reported separately (`Row B`) from raw accuracy (`Row A`).
-- **Pending verification**: The `v1/test-book` numbers above come from Wave C (`017d24d`); final RC (`cb7141b`) re-benchmark and sealed `test v2.2` evaluation are still in progress.
+- **Pending verification**: The `v2/dev` cold 2× numbers (`54f01c9`) and `v1/test-book` numbers (`017d24d`) predate the pruned RC (`0f73f03`); full RC cold 2× re-benchmarks and supervisor-executed sealed `test v2.2` evaluation are scheduled in Phase 3. Chunked BookEditor (`>26K` tokens / `300p+`) is currently marked experimental pending live 322p verification.
 
 ---
 
