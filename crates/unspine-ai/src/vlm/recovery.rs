@@ -23,8 +23,8 @@ use super::schema::{
     lower_to_page_draft_with_options, reconcile_special_cjk_from_anchor, stitch_tile_transcriptions,
 };
 use super::som::{
-    DEFAULT_VLM_MAX_LONG_EDGE, MAX_VLM_JPEG_BYTES, draw_som_overlay, encode_clean_page_jpeg,
-    project_regions_to_tile, requires_slot_accounting, split_page_tiles,
+    DEFAULT_VLM_MAX_LONG_EDGE, MAX_VLM_JPEG_BYTES, draw_som_overlay_with_max_edge,
+    encode_clean_page_jpeg, project_regions_to_tile, requires_slot_accounting, split_page_tiles,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +56,9 @@ pub struct RecoveryInput<'a> {
     pub open_thead_hint: Option<Vec<Vec<String>>>,
     pub context_hint: Option<PageContextHint>,
     pub full_page_raster_asset_id: Option<String>,
+    /// Optional explicit long-edge override (e.g. `Some(3200)` for 300 DPI aged-scan retry or
+    /// `Some(2400)` for 200 DPI archival escalation). `None` uses `DEFAULT_VLM_MAX_LONG_EDGE` (1600).
+    pub max_long_edge_override: Option<u32>,
 }
 
 pub struct RecoveryOutput {
@@ -184,14 +187,13 @@ pub async fn transcribe_with_recovery(
     let mut failure_codes: Vec<&'static str> = Vec::new();
     let mut running_spent = ctx.spent_usd;
 
+    let max_long_edge = input
+        .max_long_edge_override
+        .unwrap_or(DEFAULT_VLM_MAX_LONG_EDGE);
     let som_jpeg = if input.plan.regions.is_empty() {
-        encode_clean_page_jpeg(
-            input.page_img,
-            DEFAULT_VLM_MAX_LONG_EDGE,
-            MAX_VLM_JPEG_BYTES,
-        )?
+        encode_clean_page_jpeg(input.page_img, max_long_edge, MAX_VLM_JPEG_BYTES)?
     } else {
-        draw_som_overlay(input.page_img, &input.plan.regions)?
+        draw_som_overlay_with_max_edge(input.page_img, &input.plan.regions, max_long_edge)?
     };
     let allow_deferred_figures = input
         .context_hint
@@ -412,14 +414,14 @@ pub async fn transcribe_with_recovery(
         let slots_a = project_regions_to_tile(&input.plan.regions, two_col, false);
         let slots_b = project_regions_to_tile(&input.plan.regions, two_col, true);
         let jpeg_a = if slots_a.is_empty() {
-            encode_clean_page_jpeg(&tile_a_img, DEFAULT_VLM_MAX_LONG_EDGE, MAX_VLM_JPEG_BYTES)?
+            encode_clean_page_jpeg(&tile_a_img, max_long_edge, MAX_VLM_JPEG_BYTES)?
         } else {
-            draw_som_overlay(&tile_a_img, &slots_a)?
+            draw_som_overlay_with_max_edge(&tile_a_img, &slots_a, max_long_edge)?
         };
         let jpeg_b = if slots_b.is_empty() {
-            encode_clean_page_jpeg(&tile_b_img, DEFAULT_VLM_MAX_LONG_EDGE, MAX_VLM_JPEG_BYTES)?
+            encode_clean_page_jpeg(&tile_b_img, max_long_edge, MAX_VLM_JPEG_BYTES)?
         } else {
-            draw_som_overlay(&tile_b_img, &slots_b)?
+            draw_som_overlay_with_max_edge(&tile_b_img, &slots_b, max_long_edge)?
         };
         let (label_a, label_b) = if two_col {
             ("left_column", "right_column")
@@ -771,6 +773,7 @@ fn build_native_fallback_draft(
         slot_accounting,
         dropped_elements: Vec::new(),
         anchor_discrepancies: Vec::new(),
+        uncertainty_flags: Vec::new(),
         degraded: Some(degraded),
     }
 }
@@ -828,6 +831,7 @@ fn build_raster_fallback_draft(
         slot_accounting,
         dropped_elements: Vec::new(),
         anchor_discrepancies: Vec::new(),
+        uncertainty_flags: Vec::new(),
         degraded: Some(degraded),
     }
 }

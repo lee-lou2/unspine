@@ -25,6 +25,8 @@ pub enum HitlMode {
     #[default]
     AskOnUncertain,
     AlwaysReviewComplex,
+    #[serde(alias = "review-later")]
+    ReviewLater,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -332,9 +334,30 @@ fn default_max_poppler_procs() -> usize {
     2
 }
 
-/// Unified opt-in pipeline mode configuration (`E2-NODEC` + `E3-DSL` + `E4-FUSION`).
-/// All fields default to OFF (`false` / `None`) so default baseline behavior stays untouched.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub const DEFAULT_ESCALATION_BUDGET_PCT: u8 = 15;
+
+fn default_escalation_budget_pct() -> u8 {
+    DEFAULT_ESCALATION_BUDGET_PCT
+}
+
+/// Normalize `--cascade` / `UNSPINE_CASCADE_MODE` (`"off"` / blank -> `None`).
+pub fn normalize_cascade_mode(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed == "0"
+    {
+        None
+    } else {
+        Some(trimmed.to_ascii_lowercase())
+    }
+}
+
+/// Unified opt-in pipeline mode configuration (`E2-NODEC` + `E3-DSL` + `E4-FUSION` + `E5-CASCADE`).
+/// All opt-in modes default to OFF (`false` / `None`) so default baseline behavior stays untouched.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PipelineOptions {
     /// Bypass Decisions planning & Tier-1 verification; run VLM-First chunk-parallel rolling state (`--vlm-first`).
     #[serde(default)]
@@ -345,6 +368,24 @@ pub struct PipelineOptions {
     /// Opt-in E4 digital PDF text-layer surgical alignment fusion onto VLM structural output (`--digital-fusion`).
     #[serde(default)]
     pub digital_fusion: bool,
+    /// Opt-in E5 aged-scan 300 DPI retry & targeted model cascade (`None` / `"off"`, `"auto"`, `"archival"`).
+    #[serde(default)]
+    pub cascade_mode: Option<String>,
+    /// Maximum percentage of book pages allowed for Tier-2 model escalation (default: `15`).
+    #[serde(default = "default_escalation_budget_pct")]
+    pub escalation_budget_pct: u8,
+}
+
+impl Default for PipelineOptions {
+    fn default() -> Self {
+        Self {
+            vlm_first: false,
+            book_editor: None,
+            digital_fusion: false,
+            cascade_mode: None,
+            escalation_budget_pct: DEFAULT_ESCALATION_BUDGET_PCT,
+        }
+    }
 }
 
 impl From<&AppConfig> for PipelineOptions {
@@ -353,6 +394,8 @@ impl From<&AppConfig> for PipelineOptions {
             vlm_first: cfg.vlm_first || cfg.pipeline.vlm_first,
             book_editor: cfg.pipeline.book_editor.clone(),
             digital_fusion: cfg.pipeline.digital_fusion,
+            cascade_mode: cfg.pipeline.cascade_mode.clone(),
+            escalation_budget_pct: cfg.pipeline.escalation_budget_pct.min(100),
         }
     }
 }
@@ -361,6 +404,11 @@ impl PipelineOptions {
     /// Merge explicit caller-supplied options with `AppConfig` settings so all opt-in flags
     /// compose cleanly whether configured via `AppConfig`/env vars or explicit `PipelineOptions`.
     pub fn merged_with_config(&self, cfg: &AppConfig) -> Self {
+        let escalation_budget_pct = if self.escalation_budget_pct != DEFAULT_ESCALATION_BUDGET_PCT {
+            self.escalation_budget_pct.min(100)
+        } else {
+            cfg.pipeline.escalation_budget_pct.min(100)
+        };
         Self {
             vlm_first: self.vlm_first || cfg.vlm_first || cfg.pipeline.vlm_first,
             book_editor: self
@@ -368,6 +416,11 @@ impl PipelineOptions {
                 .clone()
                 .or_else(|| cfg.pipeline.book_editor.clone()),
             digital_fusion: self.digital_fusion || cfg.pipeline.digital_fusion,
+            cascade_mode: self
+                .cascade_mode
+                .clone()
+                .or_else(|| cfg.pipeline.cascade_mode.clone()),
+            escalation_budget_pct,
         }
     }
 }
@@ -552,6 +605,7 @@ impl AppConfig {
                 "auto" => self.hitl_mode = HitlMode::Auto,
                 "ask_on_uncertain" => self.hitl_mode = HitlMode::AskOnUncertain,
                 "always_review_complex" => self.hitl_mode = HitlMode::AlwaysReviewComplex,
+                "review_later" | "review-later" => self.hitl_mode = HitlMode::ReviewLater,
                 _ => {}
             }
         }
@@ -695,6 +749,14 @@ impl AppConfig {
         if let Ok(v) = std::env::var("UNSPINE_DIGITAL_FUSION") {
             self.pipeline.digital_fusion = parse_bool_env(&v);
         }
+        if let Ok(v) = std::env::var("UNSPINE_CASCADE_MODE") {
+            self.pipeline.cascade_mode = normalize_cascade_mode(&v);
+        }
+        if let Ok(v) = std::env::var("UNSPINE_ESCALATION_BUDGET_PCT")
+            && let Ok(n) = v.trim().parse::<u8>()
+        {
+            self.pipeline.escalation_budget_pct = n.min(100);
+        }
         // Enforce server-configured per-job cost cap regardless of lower-precedence settings.
         if self.server.max_cost_usd_cap > 0.0
             && (self.max_cost_usd <= 0.0 || self.max_cost_usd > self.server.max_cost_usd_cap)
@@ -712,6 +774,14 @@ impl AppConfig {
                     "deprecated Liquid model '{m}'; use 'd1.3-ultra' (or 'd1.2-ultra' / 'd1.2')"
                 )));
             }
+        }
+        if let Some(raw_cascade) = self.pipeline.cascade_mode.as_deref()
+            && let Some(norm) = normalize_cascade_mode(raw_cascade)
+            && !matches!(norm.as_str(), "auto" | "archival")
+        {
+            return Err(AppError::Config(format!(
+                "invalid cascade_mode '{raw_cascade}'; expected 'off', 'auto', or 'archival'"
+            )));
         }
         Ok(())
     }
@@ -906,6 +976,9 @@ mod tests {
             "UNSPINE_VLM_FIRST",
             "UNSPINE_BOOK_EDITOR",
             "UNSPINE_DIGITAL_FUSION",
+            "UNSPINE_CASCADE_MODE",
+            "UNSPINE_ESCALATION_BUDGET_PCT",
+            "UNSPINE_HITL_MODE",
             "UNSPINE_MAX_JOB_WALL_SECS",
         ];
         let saved: Vec<(&str, Option<String>)> =
@@ -928,6 +1001,9 @@ mod tests {
             std::env::set_var("UNSPINE_VLM_FIRST", "true");
             std::env::set_var("UNSPINE_BOOK_EDITOR", "spark");
             std::env::set_var("UNSPINE_DIGITAL_FUSION", "true");
+            std::env::set_var("UNSPINE_CASCADE_MODE", "archival");
+            std::env::set_var("UNSPINE_ESCALATION_BUDGET_PCT", "20");
+            std::env::set_var("UNSPINE_HITL_MODE", "review-later");
             std::env::set_var("UNSPINE_MAX_JOB_WALL_SECS", "420");
         }
         let mut cfg = AppConfig::default();
@@ -935,6 +1011,11 @@ mod tests {
         assert!(!cfg.pipeline.vlm_first);
         assert!(cfg.pipeline.book_editor.is_none());
         assert!(!cfg.pipeline.digital_fusion);
+        assert!(cfg.pipeline.cascade_mode.is_none());
+        assert_eq!(
+            cfg.pipeline.escalation_budget_pct,
+            DEFAULT_ESCALATION_BUDGET_PCT
+        );
         assert_eq!(cfg.max_job_wall_secs, 1800);
         assert_eq!(cfg.render_timeout_secs, 60);
         assert_eq!(cfg.pdftotext_timeout_secs, 20);
@@ -948,6 +1029,9 @@ mod tests {
         assert!(cfg.pipeline.vlm_first);
         assert_eq!(cfg.pipeline.book_editor.as_deref(), Some("spark"));
         assert!(cfg.pipeline.digital_fusion);
+        assert_eq!(cfg.pipeline.cascade_mode.as_deref(), Some("archival"));
+        assert_eq!(cfg.pipeline.escalation_budget_pct, 20);
+        assert_eq!(cfg.hitl_mode, HitlMode::ReviewLater);
         assert_eq!(cfg.max_job_wall_secs, 420);
         assert_eq!(cfg.vision.timeout_secs, 75);
         assert_eq!(cfg.decisions.timeout_secs, 20);
@@ -999,5 +1083,31 @@ mod tests {
         cfg.vlm_first = true;
         assert!(cfg.validate().is_ok());
         assert!(cfg.safe_view().vlm_first);
+    }
+
+    #[test]
+    fn cascade_mode_and_hitl_review_later_serde_and_validation() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.pipeline.cascade_mode, None);
+        assert_eq!(cfg.pipeline.escalation_budget_pct, 15);
+        assert!(cfg.validate().is_ok());
+
+        // Legacy PipelineOptions JSON without cascade fields deserializes with default budget 15.
+        let legacy: PipelineOptions = serde_json::from_str(r#"{"vlm_first":true}"#).unwrap();
+        assert!(legacy.vlm_first);
+        assert_eq!(legacy.cascade_mode, None);
+        assert_eq!(legacy.escalation_budget_pct, 15);
+
+        cfg.pipeline.cascade_mode = Some("auto".into());
+        assert!(cfg.validate().is_ok());
+        cfg.pipeline.cascade_mode = Some("archival".into());
+        assert!(cfg.validate().is_ok());
+        cfg.pipeline.cascade_mode = Some("bogus".into());
+        assert!(cfg.validate().is_err());
+
+        let h1: HitlMode = serde_json::from_str("\"review_later\"").unwrap();
+        let h2: HitlMode = serde_json::from_str("\"review-later\"").unwrap();
+        assert_eq!(h1, HitlMode::ReviewLater);
+        assert_eq!(h2, HitlMode::ReviewLater);
     }
 }

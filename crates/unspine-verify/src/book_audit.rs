@@ -255,6 +255,10 @@ pub fn run_tier3_book_audit(
         fusion_pages_applied: 0,
         fusion_pages_rejected_untrusted: 0,
         fusion_char_edits: 0,
+        cascade_dpi300_retries: 0,
+        cascade_spark_escalations: 0,
+        cascade_wonder_escalations: 0,
+        cascade_accepted: 0,
         caveats,
     }
 }

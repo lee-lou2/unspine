@@ -1988,6 +1988,7 @@ mod tests {
             slot_accounting: Vec::new(),
             dropped_elements: Vec::new(),
             anchor_discrepancies: Vec::new(),
+            uncertainty_flags: Vec::new(),
             degraded: None,
         }
     }

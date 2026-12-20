@@ -10,9 +10,10 @@ pub mod review;
 pub mod types;
 
 pub use config::{
-    AppConfig, DecisionsConfig, DecisionsProviderKind, EpubConfig, HitlMode, PhotoCodec,
-    PipelineOptions, Preset, ReaderProfile, SafeConfigView, SafeDecisionsConfigView,
-    SafeLimitsView, SafeVisionConfigView, ServerConfig, USER_AGENT, VisionConfig,
+    AppConfig, DEFAULT_ESCALATION_BUDGET_PCT, DecisionsConfig, DecisionsProviderKind, EpubConfig,
+    HitlMode, PhotoCodec, PipelineOptions, Preset, ReaderProfile, SafeConfigView,
+    SafeDecisionsConfigView, SafeLimitsView, SafeVisionConfigView, ServerConfig, USER_AGENT,
+    VisionConfig, normalize_cascade_mode,
 };
 pub use error::AppError;
 pub use event::{BatchSnapshot, JobEvent, JobEventKind, JobSnapshot, JobStatus};

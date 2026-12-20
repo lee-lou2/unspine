@@ -11,6 +11,8 @@ use image::{DynamicImage, Rgb, RgbImage};
 use unspine_core::{AppError, RegionBox, RegionKind};
 
 pub const DEFAULT_VLM_MAX_LONG_EDGE: u32 = 1600;
+pub const CASCADE_DPI300_MAX_LONG_EDGE: u32 = 3200;
+pub const CASCADE_DPI200_MAX_LONG_EDGE: u32 = 2400;
 pub const MAX_VLM_JPEG_BYTES: usize = 2_800_000;
 const MIN_RESIZE_LONG_EDGE: u32 = 800;
 
@@ -52,7 +54,18 @@ fn slot_color(kind: RegionKind) -> Rgb<u8> {
 /// Draw crisp 2px color-coded borders and 5x7 bitmap labels onto a disposable copy of `page_img`,
 /// resize long edge to `<= 1600px`, and encode JPEG strictly under `2.8 MB`.
 pub fn draw_som_overlay(page_img: &DynamicImage, slots: &[RegionBox]) -> Result<Vec<u8>, AppError> {
-    let mut canvas = resize_rgb_copy(page_img, DEFAULT_VLM_MAX_LONG_EDGE)?;
+    draw_som_overlay_with_max_edge(page_img, slots, DEFAULT_VLM_MAX_LONG_EDGE)
+}
+
+/// Draw crisp 2px color-coded borders and 5x7 bitmap labels onto a disposable copy of `page_img`,
+/// resize long edge to `<= max_long_edge`, and encode JPEG strictly under `2.8 MB`.
+/// Used with explicit `max_long_edge = 3200` (300 DPI) or `2400` (200 DPI) ONLY on E5 cascade retries.
+pub fn draw_som_overlay_with_max_edge(
+    page_img: &DynamicImage,
+    slots: &[RegionBox],
+    max_long_edge: u32,
+) -> Result<Vec<u8>, AppError> {
+    let mut canvas = resize_rgb_copy(page_img, max_long_edge.max(MIN_RESIZE_LONG_EDGE))?;
     let (w, h) = canvas.dimensions();
 
     for slot in slots {

@@ -66,6 +66,7 @@ const I18N = {
     hitlAuto: "Auto (minimal pauses)",
     hitlUncertain: "Ask when uncertain",
     hitlComplex: "Review complex pages",
+    hitlReviewLater: "Review later (non-blocking)",
     readerProfileLabel: "Reader Profile",
     horizontalizeLabel: "Convert vertical CJK to horizontal",
     visionLabel: "Vision LLM (OpenAI Schema)",
@@ -102,6 +103,7 @@ const I18N = {
     visualFigurePlaceholder: "(Visual figure / cropped region)",
     textCheckHint: "Some digits or symbols differ slightly from the source PDF. Inspect the left crop and click Approve or Edit Text.",
     reviewWaitingPill: (n) => `Review (${n})`,
+    reviewLaterPill: (n) => `Optional Review (${n})`,
     reviewFoundToast: (n) => `${n} region${n > 1 ? "s" : ""} flagged for quick review`,
     routes: {
       native_fast_path: "Fast Text",
@@ -213,6 +215,7 @@ const I18N = {
     hitlAuto: "자동 (최소 개입)",
     hitlUncertain: "불확실한 영역만 확인",
     hitlComplex: "복잡한 페이지 확인",
+    hitlReviewLater: "나중에 확인 (즉시 완료)",
     readerProfileLabel: "리더 프로필",
     horizontalizeLabel: "세로쓰기 문서를 가로쓰기로 변환",
     visionLabel: "비전 LLM (OpenAI 스키마)",
@@ -249,6 +252,7 @@ const I18N = {
     visualFigurePlaceholder: "(이미지·그림 영역)",
     textCheckHint: "원본과 일부 숫자·기호 차이가 감지되었습니다. 왼쪽 원본을 확인한 뒤 승인하거나 텍스트를 수정하세요.",
     reviewWaitingPill: (n) => `검수 대기 (${n})`,
+    reviewLaterPill: (n) => `선택 검수 (${n})`,
     reviewFoundToast: (n) => `확인이 필요한 영역 ${n}건이 감지되었습니다`,
     routes: {
       native_fast_path: "고속 텍스트",
@@ -1746,12 +1750,13 @@ function updateJobControls() {
   const pendingRev = Math.max(state.reviews.length, snap.pending_reviews || 0);
   const isWaitingReview = snap.status === "waiting_review" || (pendingRev > 0 && snap.completed_pages >= snap.total_pages && snap.total_pages > 0 && snap.status !== "completed");
   const isWorking = !isWaitingReview && (snap.status === "running" || snap.status === "queued" || snap.status === "paused");
-  const isCompleted = snap.status === "completed" && snap.epub_ready && pendingRev === 0;
+  const isCompleted = snap.status === "completed" && snap.epub_ready;
+  const hasOptionalReviewLater = isCompleted && pendingRev > 0;
   const rasterPages = getDegradedRasterPages(snap, state.latestReport);
   const textFallbackPages = getTextLayerFallbackPages(snap, state.latestReport);
 
   ctrlGroup.hidden = !isWorking;
-  topReviewPill.hidden = !(isWaitingReview && pendingRev > 0);
+  topReviewPill.hidden = !((isWaitingReview || hasOptionalReviewLater) && pendingRev > 0);
   verifiedPill.hidden = !isCompleted;
 
   if (isCompleted && (rasterPages.length > 0 || textFallbackPages.length > 0)) {
@@ -1777,7 +1782,9 @@ function updateJobControls() {
     $("jobPauseLabel").textContent = isPaused ? t("resumeJob") : t("pauseJob");
   }
 
-  if (isWaitingReview && pendingRev > 0) {
+  if (hasOptionalReviewLater) {
+    $("topReviewPillText").textContent = t("reviewLaterPill")(pendingRev);
+  } else if (isWaitingReview && pendingRev > 0) {
     $("topReviewPillText").textContent = t("reviewWaitingPill")(pendingRev);
   }
 

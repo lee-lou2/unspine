@@ -410,6 +410,8 @@ pub struct PageDraft {
     pub slot_accounting: Vec<SlotLedgerEntry>,
     pub dropped_elements: Vec<DroppedElement>,
     pub anchor_discrepancies: Vec<AnchorDiscrepancy>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncertainty_flags: Vec<String>,
     pub degraded: Option<DegradedReason>,
 }
 

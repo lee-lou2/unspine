@@ -8,7 +8,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 use unspine_ai::book_editor::normalize_book_editor_mode;
 use unspine_ai::decisions::build_decisions_provider;
 use unspine_ai::vlm::{OpenAiVlmClient, VlmProvider};
-use unspine_core::{AppConfig, DecisionsProviderKind, EpubCheckStatus, Preset, ReaderProfile};
+use unspine_core::{
+    AppConfig, DecisionsProviderKind, EpubCheckStatus, HitlMode, Preset, ReaderProfile,
+};
 use unspine_epub::validate::{IssueSeverity, run_epubcheck_cli, validate_epub_bytes};
 use unspine_eval::{
     BookRunLedger, RunLedger, generate_book_markdown_report, generate_markdown_report,
@@ -81,6 +83,18 @@ pub enum Commands {
         /// Opt-in Book-Level Editor DSL mode: off, same, spark, wonder, or explicit model ID.
         #[arg(long, default_value = "off")]
         book_editor: String,
+        /// Opt-in E5 aged-scan 300 DPI retry & targeted model cascade (default: off; env: UNSPINE_CASCADE_MODE).
+        #[arg(long, value_enum)]
+        cascade: Option<CascadeArg>,
+        /// Max percentage of book pages allowed for Tier-2 model escalation (default: 15; 0..=100).
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
+        escalation_budget_pct: Option<u8>,
+        /// Human-in-the-loop review mode (auto, ask-on-uncertain, always-review-complex, review-later).
+        #[arg(long, value_enum)]
+        hitl: Option<HitlArg>,
+        /// Non-blocking review mode: complete & build EPUB immediately while keeping review cards inspectable.
+        #[arg(long, default_value_t = false)]
+        review_later: bool,
     },
 
     /// Start the local Axum visual Web Studio server.
@@ -210,6 +224,45 @@ impl From<ProfileArg> for ReaderProfile {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum CascadeArg {
+    Off,
+    Auto,
+    Archival,
+}
+
+impl CascadeArg {
+    pub fn as_option_string(self) -> Option<String> {
+        match self {
+            Self::Off => None,
+            Self::Auto => Some("auto".into()),
+            Self::Archival => Some("archival".into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum HitlArg {
+    Auto,
+    #[value(name = "ask-on-uncertain", alias = "ask_on_uncertain")]
+    AskOnUncertain,
+    #[value(name = "always-review-complex", alias = "always_review_complex")]
+    AlwaysReviewComplex,
+    #[value(name = "review-later", alias = "review_later")]
+    ReviewLater,
+}
+
+impl From<HitlArg> for HitlMode {
+    fn from(v: HitlArg) -> Self {
+        match v {
+            HitlArg::Auto => Self::Auto,
+            HitlArg::AskOnUncertain => Self::AskOnUncertain,
+            HitlArg::AlwaysReviewComplex => Self::AlwaysReviewComplex,
+            HitlArg::ReviewLater => Self::ReviewLater,
+        }
+    }
+}
+
 pub async fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let default_toml = Path::new("unspine.toml");
@@ -234,6 +287,10 @@ pub async fn run() -> anyhow::Result<()> {
             replay,
             vlm_first,
             book_editor,
+            cascade,
+            escalation_budget_pct,
+            hitl,
+            review_later,
         } => {
             if let Some(p) = preset {
                 config.preset = p.into();
@@ -258,6 +315,10 @@ pub async fn run() -> anyhow::Result<()> {
                 vlm_first,
                 &book_editor,
                 digital_fusion,
+                cascade,
+                escalation_budget_pct,
+                hitl,
+                review_later,
             );
             config.validate()?;
             let (verify_report, telemetry) =
@@ -326,6 +387,20 @@ pub async fn run() -> anyhow::Result<()> {
                     telemetry.fusion_pages_applied,
                     telemetry.fusion_pages_rejected_untrusted,
                     telemetry.fusion_char_edits,
+                );
+            }
+            if config.pipeline.cascade_mode.is_some()
+                || telemetry.cascade_dpi300_retries > 0
+                || telemetry.cascade_spark_escalations > 0
+                || telemetry.cascade_wonder_escalations > 0
+            {
+                println!(
+                    "Cascade: mode={} | dpi300_retries={} | spark={} | wonder={} | accepted={}",
+                    config.pipeline.cascade_mode.as_deref().unwrap_or("off"),
+                    telemetry.cascade_dpi300_retries,
+                    telemetry.cascade_spark_escalations,
+                    telemetry.cascade_wonder_escalations,
+                    telemetry.cascade_accepted,
                 );
             }
             for caveat in &verify_report.caveats {
@@ -1192,11 +1267,16 @@ fn epub_valid_score(report: &unspine_epub::validate::ValidationReport) -> f64 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_convert_pipeline_options(
     config: &mut AppConfig,
     vlm_first: bool,
     book_editor: &str,
     digital_fusion: bool,
+    cascade: Option<CascadeArg>,
+    escalation_budget_pct: Option<u8>,
+    hitl: Option<HitlArg>,
+    review_later: bool,
 ) -> PipelineOptions {
     if vlm_first {
         config.vlm_first = true;
@@ -1207,6 +1287,18 @@ fn build_convert_pipeline_options(
     }
     if let Some(mode) = normalize_book_editor_mode(book_editor) {
         config.pipeline.book_editor = Some(mode);
+    }
+    if let Some(c) = cascade {
+        config.pipeline.cascade_mode = c.as_option_string();
+    }
+    if let Some(pct) = escalation_budget_pct {
+        config.pipeline.escalation_budget_pct = pct.min(100);
+    }
+    if let Some(h) = hitl {
+        config.hitl_mode = h.into();
+    }
+    if review_later {
+        config.hitl_mode = HitlMode::ReviewLater;
     }
     PipelineOptions::from(&*config)
 }
@@ -1240,14 +1332,18 @@ mod tests {
     }
 
     #[test]
-    fn cli_convert_composes_all_three_flags_and_defaults_off() {
-        // 1. Default OFF: all three flags stay disabled cleanly.
+    fn cli_convert_composes_all_flags_and_defaults_off() {
+        // 1. Default OFF: all opt-in flags stay disabled cleanly.
         let default_cli = Cli::try_parse_from(["unspine", "convert", "in.pdf", "-o", "out.epub"])
             .expect("parse default convert");
         let Commands::Convert {
             vlm_first,
             book_editor,
             digital_fusion,
+            cascade,
+            escalation_budget_pct,
+            hitl,
+            review_later,
             ..
         } = default_cli.command
         else {
@@ -1259,13 +1355,20 @@ mod tests {
             vlm_first,
             &book_editor,
             digital_fusion,
+            cascade,
+            escalation_budget_pct,
+            hitl,
+            review_later,
         );
         assert_eq!(opts_default, PipelineOptions::default());
         assert!(!cfg_default.vlm_first);
         assert!(cfg_default.pipeline.book_editor.is_none());
         assert!(!cfg_default.pipeline.digital_fusion);
+        assert!(cfg_default.pipeline.cascade_mode.is_none());
+        assert_eq!(cfg_default.pipeline.escalation_budget_pct, 15);
+        assert_eq!(cfg_default.hitl_mode, HitlMode::AskOnUncertain);
 
-        // 2. All three combined: `--vlm-first --book-editor spark --digital-fusion`.
+        // 2. All flags combined: `--vlm-first --book-editor spark --digital-fusion --cascade archival --escalation-budget-pct 20 --hitl review-later`.
         let combined_cli = Cli::try_parse_from([
             "unspine",
             "convert",
@@ -1276,12 +1379,22 @@ mod tests {
             "--book-editor",
             "spark",
             "--digital-fusion",
+            "--cascade",
+            "archival",
+            "--escalation-budget-pct",
+            "20",
+            "--hitl",
+            "review-later",
         ])
         .expect("parse combined flags");
         let Commands::Convert {
             vlm_first,
             book_editor,
             digital_fusion,
+            cascade,
+            escalation_budget_pct,
+            hitl,
+            review_later,
             ..
         } = combined_cli.command
         else {
@@ -1293,11 +1406,57 @@ mod tests {
             vlm_first,
             &book_editor,
             digital_fusion,
+            cascade,
+            escalation_budget_pct,
+            hitl,
+            review_later,
         );
         assert!(opts_combined.vlm_first);
         assert_eq!(opts_combined.book_editor.as_deref(), Some("spark"));
         assert!(opts_combined.digital_fusion);
+        assert_eq!(opts_combined.cascade_mode.as_deref(), Some("archival"));
+        assert_eq!(opts_combined.escalation_budget_pct, 20);
+        assert_eq!(cfg_combined.hitl_mode, HitlMode::ReviewLater);
         assert!(cfg_combined.vlm_first);
         assert_eq!(cfg_combined.pipeline, opts_combined);
+
+        // 3. `--review-later` convenience flag sets HitlMode::ReviewLater.
+        let rl_cli = Cli::try_parse_from([
+            "unspine",
+            "convert",
+            "in.pdf",
+            "-o",
+            "out.epub",
+            "--review-later",
+            "--cascade",
+            "auto",
+        ])
+        .expect("parse --review-later");
+        let Commands::Convert {
+            vlm_first,
+            book_editor,
+            digital_fusion,
+            cascade,
+            escalation_budget_pct,
+            hitl,
+            review_later,
+            ..
+        } = rl_cli.command
+        else {
+            panic!("expected Convert");
+        };
+        let mut cfg_rl = AppConfig::default();
+        let opts_rl = build_convert_pipeline_options(
+            &mut cfg_rl,
+            vlm_first,
+            &book_editor,
+            digital_fusion,
+            cascade,
+            escalation_budget_pct,
+            hitl,
+            review_later,
+        );
+        assert_eq!(cfg_rl.hitl_mode, HitlMode::ReviewLater);
+        assert_eq!(opts_rl.cascade_mode.as_deref(), Some("auto"));
     }
 }

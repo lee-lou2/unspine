@@ -161,6 +161,7 @@ fn vlm_draft_paragraphs(paragraphs: &[&str]) -> PageDraft {
         slot_accounting: Vec::new(),
         dropped_elements: Vec::new(),
         anchor_discrepancies: Vec::new(),
+        uncertainty_flags: Vec::new(),
         degraded: None,
     }
 }
@@ -1105,6 +1106,7 @@ fn positive_surgical_fusion_on_real_clean_digital_pdf_fixes_digits_and_tech_term
             },
         ],
         anchor_discrepancies: Vec::new(),
+        uncertainty_flags: Vec::new(),
         degraded: None,
     };
 
@@ -1261,6 +1263,7 @@ fn positive_surgical_fusion_on_korean_proper_nouns_and_hanja_table_cells() {
         slot_accounting: Vec::new(),
         dropped_elements: Vec::new(),
         anchor_discrepancies: Vec::new(),
+        uncertainty_flags: Vec::new(),
         degraded: None,
     };
 

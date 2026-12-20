@@ -89,6 +89,7 @@ mod tests {
             slot_accounting: vec![],
             dropped_elements: vec![],
             anchor_discrepancies: vec![],
+            uncertainty_flags: vec![],
             degraded: None,
         }
     }

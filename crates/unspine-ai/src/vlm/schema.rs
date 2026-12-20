@@ -67,7 +67,7 @@ SCHEMA `PageTranscriptionV1`:
   - `slot_accounting`: `[{"slot":"fig_1","action":"placed","reason":null}]`
   - `dropped_elements`: `[{"kind":"running_header"|"running_footer"|"page_number"|"watermark","text_preview":"...","reason":"..."}]`
   - `anchor_discrepancies`: `[{"native_excerpt":"...","visual_excerpt":"...","note":"..."}]`
-  - `uncertainty_flags`: `["illegible_scan"|"dense_table"|"complex_math"|"missing_glyph"|...]`
+  - `uncertainty_flags`: emit compact tags ONLY when genuinely uncertain (otherwise `[]`): `["illegible_scan"|"dense_table"|"complex_layout"|"reading_order_uncertain"|"math_formula"|"broken_table"|"low_confidence"|"missing_glyph"]`
   - `continues_prev_page`: bool, `continues_next_page`: bool, `is_chapter_break`: bool
   - `chapter_title`: string|null, `printed_folio`: string|null
 
@@ -127,7 +127,7 @@ SCHEMA `PageTranscriptionV1`:
   - `slot_accounting`: `[]` (leave empty when no pre-drawn slots exist)
   - `dropped_elements`: `[{"kind":"running_header"|"running_footer"|"page_number"|"watermark","text_preview":"...","reason":"..."}]`
   - `anchor_discrepancies`: `[{"native_excerpt":"...","visual_excerpt":"...","note":"..."}]`
-  - `uncertainty_flags`: `["illegible_scan"|"dense_table"|"complex_math"|"missing_glyph"|...]`
+  - `uncertainty_flags`: emit compact tags ONLY when genuinely uncertain (otherwise `[]`): `["illegible_scan"|"dense_table"|"complex_layout"|"reading_order_uncertain"|"math_formula"|"broken_table"|"low_confidence"|"missing_glyph"]`
   - `continues_prev_page`: bool, `continues_next_page`: bool, `is_chapter_break`: bool
   - `chapter_title`: string|null, `printed_folio`: string|null
 
@@ -1554,6 +1554,18 @@ pub fn lower_to_page_draft_with_options(
         })
         .collect();
 
+    let mut uncertainty_flags: Vec<String> = Vec::new();
+    for raw in tx.uncertainty_flags {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty()
+            && !uncertainty_flags
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            uncertainty_flags.push(trimmed.to_string());
+        }
+    }
+
     let verify_state = if origin == OriginTier::VlmRepaired {
         PageVerifyState::Repaired
     } else {
@@ -1576,6 +1588,7 @@ pub fn lower_to_page_draft_with_options(
         slot_accounting,
         dropped_elements,
         anchor_discrepancies,
+        uncertainty_flags,
         degraded: None,
     })
 }

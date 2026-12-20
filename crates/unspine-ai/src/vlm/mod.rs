@@ -1,12 +1,22 @@
 //! OpenAI-schema Vision LLM client, Set-of-Mark overlays, typed `PageTranscriptionV1` schema,
 //! and 4-rung recovery state machine.
 
+pub mod cascade;
 pub mod client;
 pub mod context;
 pub mod recovery;
 pub mod schema;
 pub mod som;
 
+pub use cascade::{
+    CASCADE_SPARK_INPUT_USD_PER_1M, CASCADE_SPARK_MODEL_SUFFIX, CASCADE_SPARK_OUTPUT_USD_PER_1M,
+    CASCADE_WONDER_INPUT_USD_PER_1M, CASCADE_WONDER_MODEL_SUFFIX, CASCADE_WONDER_OUTPUT_USD_PER_1M,
+    CascadeMode, Tier2EscalationTarget, Tier2TriggerInput, draft_non_ws_chars, has_aged_scan_flag,
+    has_critical_tier0_mismatch, has_structural_escalation_flag, is_scan_or_low_char_page,
+    max_tier2_escalations, release_tier2_escalation_slot, resolve_spark_escalation_config,
+    resolve_wonder_escalation_config, select_tier2_escalation, should_accept_dpi300_retry,
+    should_accept_tier2_escalation, should_trigger_dpi300_retry, try_reserve_tier2_escalation_slot,
+};
 pub use client::{
     OpenAiVlmClient, TextJsonOutcome, TextJsonRequest, VlmPageOutcome, VlmPageRequest, VlmProvider,
     detect_repetition_loop, parse_chat_completion_response, parse_text_json_response,
@@ -29,7 +39,8 @@ pub use schema::{
     system_prompt_v1, system_prompt_vlm_first,
 };
 pub use som::{
-    DEFAULT_VLM_MAX_LONG_EDGE, MAX_VLM_JPEG_BYTES, draw_som_overlay, encode_clean_page_jpeg,
+    CASCADE_DPI200_MAX_LONG_EDGE, CASCADE_DPI300_MAX_LONG_EDGE, DEFAULT_VLM_MAX_LONG_EDGE,
+    MAX_VLM_JPEG_BYTES, draw_som_overlay, draw_som_overlay_with_max_edge, encode_clean_page_jpeg,
     is_som_slot, project_regions_to_tile, requires_slot_accounting, split_page_tiles,
 };
 
@@ -141,6 +152,17 @@ mod tests {
             .expect("decode jpeg")
             .to_rgb8();
         assert!(decoded.width().max(decoded.height()) <= DEFAULT_VLM_MAX_LONG_EDGE);
+
+        // Explicit 300 DPI cascade override (`3200px`) must preserve high resolution above 1600px!
+        let hd_orig = white_page(2200, 3000);
+        let hd_jpeg = draw_som_overlay_with_max_edge(
+            &hd_orig,
+            &slots,
+            CASCADE_DPI300_MAX_LONG_EDGE,
+        )
+        .expect("som overlay 3200 encode");
+        let hd_decoded = image::load_from_memory(&hd_jpeg).expect("decode hd jpeg");
+        assert_eq!(hd_decoded.width().max(hd_decoded.height()), 3000);
         // Fig border near top-left (10%, 10%) must be tinted blue-ish, not pure white.
         let (fx, fy, _, _) = slots[0]
             .snapped_bbox
@@ -450,6 +472,7 @@ mod tests {
                 open_thead_hint: None,
                 context_hint: None,
                 full_page_raster_asset_id: None,
+                max_long_edge_override: None,
             },
         )
         .await
@@ -523,6 +546,7 @@ mod tests {
                 open_thead_hint: None,
                 context_hint: None,
                 full_page_raster_asset_id: None,
+                max_long_edge_override: None,
             },
         )
         .await
@@ -565,6 +589,7 @@ mod tests {
                 open_thead_hint: None,
                 context_hint: None,
                 full_page_raster_asset_id: None,
+                max_long_edge_override: None,
             },
         )
         .await
@@ -607,6 +632,7 @@ mod tests {
                 open_thead_hint: None,
                 context_hint: None,
                 full_page_raster_asset_id: Some("asset-full-p8".into()),
+                max_long_edge_override: None,
             },
         )
         .await
@@ -657,6 +683,7 @@ mod tests {
                 open_thead_hint: None,
                 context_hint: None,
                 full_page_raster_asset_id: None,
+                max_long_edge_override: None,
             },
         )
         .await
@@ -723,6 +750,7 @@ mod tests {
                     open_thead_hint: None,
                     context_hint: None,
                     full_page_raster_asset_id: None,
+                    max_long_edge_override: None,
                 },
             )
             .await
@@ -1306,6 +1334,7 @@ mod tests {
                 open_thead_hint: None,
                 context_hint: None,
                 full_page_raster_asset_id: None,
+                max_long_edge_override: None,
             },
         )
         .await
@@ -1375,6 +1404,7 @@ mod tests {
                 open_thead_hint: None,
                 context_hint: None,
                 full_page_raster_asset_id: None,
+                max_long_edge_override: None,
             },
         )
         .await
@@ -1478,6 +1508,7 @@ mod tests {
                 open_thead_hint: None,
                 context_hint: None,
                 full_page_raster_asset_id: None,
+                max_long_edge_override: None,
             },
         )
         .await
@@ -1520,6 +1551,7 @@ mod tests {
                 open_thead_hint: None,
                 context_hint: None,
                 full_page_raster_asset_id: None,
+                max_long_edge_override: None,
             },
         )
         .await
@@ -1684,6 +1716,7 @@ mod tests {
             slot_accounting: Vec::new(),
             dropped_elements: Vec::new(),
             anchor_discrepancies: Vec::new(),
+            uncertainty_flags: Vec::new(),
             degraded: None,
         };
         state.update_from_draft(&draft5);

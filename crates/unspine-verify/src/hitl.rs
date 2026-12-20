@@ -241,7 +241,7 @@ pub fn build_review_items_for_spread(
 fn passes_hitl_mode(severity: ReviewSeverity, hitl_mode: HitlMode) -> bool {
     match hitl_mode {
         HitlMode::Auto => severity == ReviewSeverity::Critical,
-        HitlMode::AskOnUncertain => severity != ReviewSeverity::Info,
+        HitlMode::AskOnUncertain | HitlMode::ReviewLater => severity != ReviewSeverity::Info,
         HitlMode::AlwaysReviewComplex => true,
     }
 }

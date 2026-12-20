@@ -195,5 +195,13 @@ pub struct VerifyReport {
     pub fusion_pages_rejected_untrusted: u32,
     #[serde(default)]
     pub fusion_char_edits: u32,
+    #[serde(default)]
+    pub cascade_dpi300_retries: u32,
+    #[serde(default)]
+    pub cascade_spark_escalations: u32,
+    #[serde(default)]
+    pub cascade_wonder_escalations: u32,
+    #[serde(default)]
+    pub cascade_accepted: u32,
     pub caveats: Vec<String>,
 }

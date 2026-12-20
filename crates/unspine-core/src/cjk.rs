@@ -659,6 +659,12 @@ pub fn score_cross_page(tail: &LineBoundary, head: &LineBoundary) -> StitchScore
         return StitchScore::Join;
     }
 
+    // Hard negative guard: short unpunctuated title/caption tail with low measured fill ratio
+    // (e.g. `"그림 1. 요약"` at `fill_ratio = 0.30`) must strictly Split.
+    if tail_trim.chars().count() < 20 && tail.fill_ratio > 0.0 && tail.fill_ratio < 0.50 {
+        return StitchScore::Split;
+    }
+
     let starts_lower_or_close = head_trim
         .chars()
         .next()
@@ -2076,7 +2082,7 @@ fn looks_like_mid_word_ko_split(prev_no_sp: &str, next_no_sp: &str) -> bool {
             .is_some_and(is_hangul_syllable_or_jamo)
 }
 
-fn ends_with_terminal_punct(s: &str) -> bool {
+pub fn ends_with_terminal_punct(s: &str) -> bool {
     if s.ends_with(['.', '!', '?', '。', '！', '？']) {
         return true;
     }
@@ -2126,7 +2132,7 @@ fn has_unclosed_opener(s: &str) -> bool {
     paren > 0 || corner > 0 || dbl_corner > 0 || curly > 0
 }
 
-fn is_scene_break(s: &str) -> bool {
+pub fn is_scene_break(s: &str) -> bool {
     let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
     !compact.is_empty()
         && compact
@@ -2354,6 +2360,30 @@ mod tests {
                 &mk("* * *", 0.2, false, false)
             ),
             StitchScore::Split
+        );
+        // Short unpunctuated title/caption tail with low fill ratio must strictly Split.
+        assert_eq!(
+            score_cross_page(
+                &mk("그림 1. 요약", 0.30, false, false),
+                &mk("다음 문단이 이어진다.", 0.80, false, false)
+            ),
+            StitchScore::Split
+        );
+        // Absent-geometry scan mid-sentence seam (fill_ratio = 0.0) without indent joins cleanly.
+        assert_eq!(
+            score_cross_page(
+                &mk("근대 국가론의 형성 과정에서 가장 중요한 전환점은", 0.0, false, false),
+                &mk("종교 개혁 이후 세속 권력의 확립이었다.", 0.0, false, false)
+            ),
+            StitchScore::Join
+        );
+        // Digital paragraph ending mid-sentence at fill_ratio = 0.65 yields Uncertain(0.65) >= 0.55.
+        assert_eq!(
+            score_cross_page(
+                &mk("The committee reviewed every regional submission across", 0.65, false, false),
+                &mk("Metropolitan districts during the fiscal quarter.", 0.80, false, false)
+            ),
+            StitchScore::Uncertain(0.65)
         );
     }
 
