@@ -1,16 +1,23 @@
 # Mission 2 Research & Architecture Redesign Board
 
-> **Last Updated:** 2026-12-20 14:56 KST  
-> **Current Phase:** `Phase 1 (P1-4b Deployed b129f01; Wave B dev-A 19-Book Causal Ablations & A5 v2.2 Clean-Room Sealing Running)`  
-> **운영 SHA:** `b129f01` *(P1-4b deployed & verified 14:52 KST; rollback `9a0d8d9`; independent 1,453-PDF sweep 0 non-cyclic regressions, 3/3 attack PDFs 400 in <0.1s, 0 pod restarts, 600DPI A4 & arXiv p7-9 OK under Linux RLIMIT_AS)*
+> **Last Updated:** 2026-12-20 20:08 KST  
+> **Current Phase:** `Phase 1 COMPLETE -> GATE-1: READY (Frozen Candidate m2/final 54f01c9; All advice-34 Items Fulfilled)`  
+> **운영 SHA:** `b129f01` *(P1-4b deployed & verified 14:52 KST; rollback `9a0d8d9`)*  
+> **GATE-1 Frozen Candidate SHA:** `54f01c9` (`m2/final`, `314/314` tests PASS, `0` clippy warnings, `eval-ruler-v2.1` untouched) | **Dossier:** `docs/research/p1_gate1_dossier.md`
 
 ## Gate Status
 
 GATE-0: APPROVED_CONDITIONAL
-GATE-1: PENDING
+GATE-1: READY
 GATE-2: PENDING
 운영 SHA: b129f01
-- **P1-4b 운영 배포 완료 (`b129f01`, 롤백 `9a0d8d9`, `advice-30`)**: 감독 독립 1,453-PDF 스윕 일치(순환 1건 외 0건), 운영 파드 공격 3종 0.1초 400·재시작 0, Linux `RLIMIT_AS` 하 600DPI A4 및 arXiv p7–9 정상 통과(`resource_limit` 0건). `advice-30` 참고 2건(arXiv p7–8 `repetition_loop` 후보 대조·폴백 확인, 사전 검사 거절 사유 T11 계측 및 상한 검토)은 `GATE-1` 보고에 포함 예정.
+- **GATE-1 검증 요약 (`54f01c9`, 상세 `docs/research/p1_gate1_dossier.md`)**:
+  - **Cold 2× Repeat (`ALL 29 dev / 300p`, `timeouts=0`, `58/58` EPUBCheck PASS)**: Row A (표지 분리 미적용) **`92.47 ± 0.26`** vs `BASE-v2.1` `87.32 ± 0.45` → **`+5.15 [+3.43, +6.86]` `SIG_HIGHER`** (`24-1-4`, 4/4 실행 쌍 전부 유의) | **홀드아웃 `dev-B` 10권**: **`89.25 ± 0.18`** (**`+4.37 [+1.16, +7.53]` `SIG_HIGHER`**) | `real_public` 13권: **`88.32`** (**`+5.51` `SIG_HIGHER`**) | `ko` 14권: **`91.75`** (**`+4.91` `SIG_HIGHER`**) | Row B (`+#2 --titlepage-landmark`): **`93.93`** (격리 효과 `+1.11`점) | 검수 **`133.0 → 0.2`/100쪽**, 실제 결함 완전 무표시율 **`0.0%`**, 비용 **`-8.3%`** (`$0.00189/p`, `60p` = `$0.113`).
+  - **회귀 3건·흔들림·RSS·오염**: `zhs_book_digital 85.4→98.41`, `hanzi1956 92.1→96.15`, `ko_twoup 94.2→96.13`; 책별 SD 평균 `1.774→1.090` (`ko_journal 9.84→0.64`, `zht_mono 9.57→0.48`, 잔여 최악 `6.31` 투명 공개); `travel_scan` p1 `말라리아` 복원·`mid_word_splice_warning` FPR `0.33%`; `althusius` 300 DPI RSS `277.4→101.5 MiB` 본체(`171.0` 트리), 2-up 최대 `228.9 MiB` 본체(`336.7` 트리, Phase 2에서 `<250` 트리 절감 예정).
+  - **`v1/test-book` (8권 247p) & `arXiv p7–9`**: Row A **`68.31`** vs **`pdf-craft 2.7.1` `65.37`** → **`+2.94 [+2.04, +3.88]` `8W–0T–0L` `SIG_HIGHER`** (`8/8` EC, 중립 TOC 규칙 확인); `arXiv p7–9` **1회 3/3 통과 `$0.0072`**(`3.57×` 절감).
+  - **2계열 블라인드 A/B Judge (`dev-B` 10권)**: Meta **`7W–0T–3L`** (`100%` 위치 일관성, TOC `+1.25`), Gemini **`7W–1T–2L`** (`100%` 일관성, TOC `+1.30`), 계열 간 상관 **ρ=`0.916` / r=`0.915`**, TOC κ=`0.756`.
+  - **긴 문서 계층 (`21/21`권, `2,453p`)**: 5권 라이브(`668p`, `$1.288`, `phwr_translate 205.5s` `8.2×` 가속, `157p` RSS `221.7 MiB`, `322p` 원자적 롤백 `inv=1.0`, `5/5` EC `0/0/0/0`) + 16권 오프라인(`1,785p`, `492p` NIST 포함, `16/16` EC `0/0/0/0`).
+  - **Phase 2 삭제 예정 (`~6,000+ LOC`)·골든 10권 보호·운영 기본값 제안**: `docs/research/p1_gate1_dossier.md` §3–§4 참조.
 
 - **Frozen Ruler (`eval-ruler-v2.1`, true source SHA-256)**:
   - `rust_ruler_sha256`: `a806ee9cc09cc1b9e00de21f0c71cc87072c782aaa7ec5053db0a7ebdaaf951f` (framed SHA-256 of `book.rs` + `metrics.rs` + `adapter.rs`, byte-identical in Rust & Python)
@@ -32,15 +39,9 @@ GATE-2: PENDING
 
 - **Spend Log:** `bench/spend.jsonl` (enforced via `bench/research/api_client.py` with `fcntl.flock`)
 - **Hard Caps:** **$25.00 USD** cumulative (unchanged) / **$12.00 USD** per UTC day *(감독 승인 `advice-33`, 총액 불변)*
-- **Cumulative Spend (pre-Wave C):** `$5.0859 / $25.00` (remaining `$19.9141`)
-- **Today (UTC) Spend (pre-Wave C):** `$5.0859 / $12.00` (remaining `$6.9141`)
-- **GATE-1 Package Pre-Execution Budget Estimate (`<= $6.00` ceiling):** **`~$3.54`** *(cumulative est. `~$8.63 / $25.00`, UTC day est. `~$8.63 / $12.00`)*:
-  - Candidate Cold Run 1 (`29b`, `300p`): `~$0.54` + Row B `--titlepage-landmark` (`$0.00` cache hit)
-  - Candidate Cold Run 2 (`29b`, `300p`): `~$0.54` + `travel_scan` p1–3 (`$0.006`)
-  - `BASE-v2.1` (`da0e54c`) Cold Run 2 (`29b`, `300p`): `~$0.62`
-  - `v1/test-book` (8 books / `147p` vs `pdf-craft 64.31`): `~$0.28`
-  - Long-Doc Stratified Subset (`advice-33` #2: 5 diverse books `~600p` live — 60–100p KO digital, authentic real scan, 150p+, 300p+, 2-col academic + `advice-30` `pub_en_arxiv_0009` p7–9; remaining 16/21 offline preflight/inspect/render/replay `$0`): `~$1.25`
-  - 2-Family Blind A/B Judge (`A6`, all 10 `dev-B` holdout books, position-swapped `20` `muse-wonder-full-1.0` + `20` Gemini Helium visual inspections): `~$0.30`
+- **Cumulative Spend (at GATE-1: READY):** **`$10.1826 / $25.00`** (`675` logged rows, `0` cap breaches; remaining **`$14.8174`**)
+- **Today (UTC) Spend:** **`$10.1826 / $12.00`** (remaining `$1.8174`)
+- **GATE-1 Package Actual Spend:** `$5.0967` across Wave C cold 2× (`$1.7477`), `v1/test-book`+arXiv (`$0.5643`), 2-Family Blind Judge (`$0.3282`), Long-Doc 5 live (`$1.2879`), and final frozen `54f01c9` cold 2× (`$1.1686`) — cleanly under the `$6.00` ceiling!
 - **Available Runtime Vision Ladder:** `muse-ember-1.1`, `muse-spark-1.3`, `muse-wonder-1.0`, `muse-wonder-full-1.0`, plus `d1.3-ultra` (prefix configured exclusively via `UNSPINE_VISION_MODEL` env)
 - **Strict Policy:** Helium / Neon XHigh are used strictly as researchers, visual auditors, GT labelers, and dev-only oracle upper-bound / judge — **never** as per-page runtime inference backends.
 
@@ -89,6 +90,12 @@ GATE-2: PENDING
 | `WAVEB-B3a` | `E2+E3(ember)` (`--book-editor same`) | Single-call Book-Level Editor DSL (`muse-ember-1.1`) + `O(N)` `NES >= 0.995` invariance on `E2` cache (`19 dev-A`) | `p1_waveb_e2_e3_ember_deva.md` | **`dev-A 89.84`** (`+1.31` vs BASE-v2.1, `10-6-3`), **`real_public 86.43` (`+3.12` vs `E2`!)**, **`ko 90.39` (`+2.32` SIG_HIGHER)**, **`TOC 0.789 (+0.100!)`**, **`HF 0.4%`**, `inv=1.0000`, **`$0.0014`/book** (`+$0.0262`); beats `E3-spark` by `+1.37` at `2.68×` lower cost; tightening `SetSeam` Neg% guard (`96.9→90.2%`) | `$0.0812` | **KEEP (`--book-editor same`)** |
 | `WAVEB-B3b` | `E2+E3(spark)` (`--book-editor spark`) | Single-call Book-Level Editor DSL (`muse-spark-1.3`) on `E2` cache (`19 dev-A`) | `p1_waveb_e2_e3_spark_deva.md` | `dev-A 88.47` (`-1.37` vs `E3-ember`, `real 83.68`, `Neg% 88.2%`), `2.68×` cost (`+$0.0701`), `2.24×` slower (`31.4s` vs `14.0s`) | `$0.1245` | **REJECT (dominated by `E3-ember`)** |
 | `WAVEB-B4` | `E2+E5(auto)` (`--cascade auto 15%`) | 300-DPI aged-scan retry + `<=15%` `spark` structural escalation on `E2` cache (`19 dev-A`) | `p1_waveb_e2_e5_auto_deva.md` | `dev-A 88.29` (`-0.22` vs `E2`, `0-18-1`), `+$0.0618` (`+17.5%`), `spark=16` (`phwr_workforce 78.96→74.62`), `dpi300_retries=0` | `$0.1372` | **REJECT default-on (keep opt-in)** |
+| `WAVEC-AGED` | Layer B Aged Scans (`advice-32` #3) | `R4b` pixel detector (`n_unique_lum<=16`) + 15p `ember 150/300` vs `wonder 200` (`45/45` calls) | `run_wavec_aged_scans.py`, `p1_wavec_aged_scan_validation.md` | `R4b` **`99.1%` recall / `0/53` synth FP**; Layer B KO (`n=10`): `ember 300` **`fCER -58.6%` (`SIG_LOWER`), `Rec +0.138` (`SIG_HIGHER`)** @ `+$0.000032/p` 1-pass; `wonder 200` TIED (`+150%` cost) | `$0.3200` | **ADOPT `aged-scan-300` 1-pass** |
+| `WAVEC-2X` | Wave C Cold 2× (`017d24d`) | Block H1 split, float seams, 3-level TOC, `R4b` 1-pass `aged-scan-300`, 4 badges across ALL `29 dev` (`2×` cold + `BASE R2`) | `p1_wavec_2x_cold_summary.md` | Row A **`91.27 ± 0.18`** (`+3.95 [+2.02, +5.91]` `SIG_HIGHER`, **`dev-B +4.63` `SIG_HIGHER`**), Row B **`92.55`**, `0` TO, `0.0` rev/100p | `$1.7477` | **Promoted to `m2/final` stabilization** |
+| `GATE1-V1` | `v1/test-book` + `arXiv p7–9` (`017d24d`) | All 8 real books (`247p`) vs `pdf-craft 2.7.1` & `BASE-v2` on `eval-ruler-v2.1` + `pub_en_arxiv_0009` p7–9 | `p1_gate1_v1_testbook_and_arxiv.md` | Row A **`68.31`** vs **`pdf-craft 65.37`** (**`+2.94 [+2.04, +3.88]` `8W–0T–0L` `SIG_HIGHER`**), vs `BASE-v2 64.28` (`+4.03` `SIG_HIGHER`), `8/8` EC; `arXiv p7–9` **1-shot 3/3 `$0.0072`** (`3.57×` cheaper) | `$0.5643` | **PASS (GATE-1)** |
+| `GATE1-JUDGE` | 2-Family Blind Judge (`dev-B` 10b) | Position-swapped `20` `muse-wonder-full-1.0` + `20` Gemini Helium visual blind A/B (`WAVEC Row A` vs `BASE-v2.1`) | `run_gate1_blind_judge.py`, `p1_gate1_blind_judge_devb.md` | Meta **`7W–0T–3L`** (`100%` consistent, TOC `+1.25`), Gemini **`7W–1T–2L`** (`100%` consistent, TOC `+1.30`), inter-family **ρ=`0.916` / r=`0.915`**, TOC κ=`0.756` | `$0.3282` | **PASS (GATE-1)** |
+| `GATE1-LONG` | Long-Doc Stress Tier (`21/21` books) | 5 stratified live (`668p`: 31p/60p/98p scan/157p/322p) + 16 offline (`1,785p` incl. 492p NIST) | `p1_gate1_longdoc_stress.md` | **`21/21` EPUBCheck 5.4.0 `0/0/0/0`**, `0` TO (`phwr_translate 205.5s` `8.2×` faster), `0` dropped/degraded, `$0.00193/p` (`$0.50` covers `211–259p`), `157p` RSS `221.7 MiB` | `$1.2879` | **PASS (GATE-1)** |
+| `M2-FINAL-2X` | **Frozen GATE-1 Candidate (`54f01c9`)** | Stabilized `E2+E3-ember+E4+R4b` (3 regressions fixed, jitter stabilized, mid-word splice healed, RSS trimmed) cold 2× ALL `29 dev` | `p1_m2_final_2x_cold_summary.md`, `p1_gate1_dossier.md` | **Row A `92.47 ± 0.26` (`+5.15 [+3.43, +6.86]` `SIG_HIGHER`, `24-1-4`)**, **`dev-B 89.25 (+4.37 SIG_HIGHER)`**, `real 88.32 (+5.51)`, `ko 91.75 (+4.91)`, Row B **`93.93`**, `0.2 rev/100p`, **`0.0%` fully-silent true defects**, **`$0.00189/p`** (`$0.113/60p`), `althusius` RSS `101.5/171.0 MiB` | `$1.1686` | **FROZEN FOR GATE-1: READY** |
 
 ---
 
