@@ -8,8 +8,9 @@ pub mod teds;
 
 pub use adapter::{
     EvalBlock, EvalBlockKind, EvalDoc, EvalFigure, EvalTable, FootnoteEdge, GroundTruthDoc,
-    GtAssertion, GtBlock, GtFigure, GtFootnote, GtTable, NoiseItem, RubyPair, load_ground_truth,
-    parse_epub_to_eval_doc, parse_markdown_str_to_eval_doc, parse_markdown_to_eval_doc,
+    GtAssertion, GtBlock, GtFigure, GtFootnote, GtTable, NoiseItem, RubyPair, TocEntry,
+    load_ground_truth, parse_epub_to_eval_doc, parse_markdown_str_to_eval_doc,
+    parse_markdown_to_eval_doc,
 };
 pub use book::{
     BookRunLedger, BookScore, BookTruthDoc, CrossPageSeam, ReferenceTextPage,
@@ -430,6 +431,19 @@ mod tests {
         let doc = parse_epub_to_eval_doc(&epub_path, "nav_scope", LangTag::En)?;
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(doc.toc_entries, vec!["Chapter 1", "Chapter 2"]);
+        assert_eq!(
+            doc.toc_hierarchy,
+            vec![
+                TocEntry {
+                    level: 1,
+                    title: "Chapter 1".into(),
+                },
+                TocEntry {
+                    level: 1,
+                    title: "Chapter 2".into(),
+                },
+            ]
+        );
         Ok(())
     }
 
@@ -514,6 +528,7 @@ mod tests {
             raw_dot_leader_hits: 0,
             raw_figure_placeholder_hits: 0,
             toc_entries: Vec::new(),
+            toc_hierarchy: Vec::new(),
         };
         let sc = score_document(&gt, &pred_missing_fn, 1.0);
         assert!(
@@ -546,7 +561,11 @@ mod tests {
                 lang: LangTag::En,
                 pages: 10,
                 toc_chapter_f1: Some(0.9),
+                toc_h1_f1: Some(0.9),
+                toc_full_f1: None,
                 cross_page_stitch_rate: Some(1.0),
+                neg_non_stitch_acc: None,
+                stitch_score: Some(1.0),
                 hf_leak_rate: Some(0.0),
                 hf_leak_hits: 0,
                 footnote_bijection_rate: 0.75,
@@ -678,6 +697,7 @@ mod tests {
             raw_dot_leader_hits: 0,
             raw_figure_placeholder_hits: 0,
             toc_entries: Vec::new(),
+            toc_hierarchy: Vec::new(),
         };
         let sc = score_document(&gt, &pred_with_kangxi, 1.0);
         assert!(!sc.binary_assertions.zero_kangxi, "raw zero_kangxi must stay strict");
@@ -749,5 +769,66 @@ mod tests {
         assert!(md.contains(&ruler_sha256()), "{md}");
         // macro=0.030, median=0.030, micro=14/400=0.035, empty_gt=5810 (3d)
         assert!(md.contains("| 0.030 | 0.030 | 0.035 | 5810 (3d) |"), "{md}");
+    }
+
+    #[test]
+    fn ruler_sha256_matches_actual_scoring_source_files_on_disk() {
+        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut hasher = Sha256::new();
+        for name in ["book.rs", "metrics.rs", "adapter.rs"] {
+            let bytes = std::fs::read(src_dir.join(name)).expect("read scoring source file");
+            hasher.update(name.as_bytes());
+            hasher.update([0u8]);
+            hasher.update((bytes.len() as u64).to_be_bytes());
+            hasher.update(&bytes);
+            hasher.update([0u8]);
+        }
+        assert_eq!(ruler_sha256(), hex::encode(hasher.finalize()));
+        assert_eq!(RULER_VERSION, "eval-ruler-v2.1");
+    }
+
+    #[test]
+    fn epub_adapter_extracts_nested_ol_toc_levels() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("unspine_eval_nav_lvl_{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let epub_path = dir.join("nested_nav.epub");
+        {
+            let file = std::fs::File::create(&epub_path)?;
+            let mut zip = ZipWriter::new(file);
+            let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            let deflated =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zip.start_file("mimetype", stored)?;
+            zip.write_all(b"application/epub+zip")?;
+            zip.start_file("META-INF/container.xml", deflated)?;
+            zip.write_all(
+                br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
+            )?;
+            zip.start_file("OEBPS/content.opf", deflated)?;
+            zip.write_all(
+                br#"<?xml version="1.0"?><package version="3.0" xmlns="http://www.idpf.org/opf" unique-identifier="id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">urn:uuid:navlvl</dc:identifier><dc:title>NavLvl</dc:title><dc:language>ko</dc:language></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>"#,
+            )?;
+            zip.start_file("OEBPS/nav.xhtml", deflated)?;
+            zip.write_all(
+                br#"<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body><nav epub:type="toc"><ol><li><a href="ch1.xhtml">Ch 1</a><ol><li><a href="ch1.xhtml#s1">1.1 Sub</a><ol><li><a href="ch1.xhtml#s11">1.1.1 Deep</a></li></ol></li></ol></li><li><a href="ch1.xhtml#c2">Ch 2</a></li></ol></nav></body></html>"#,
+            )?;
+            zip.start_file("OEBPS/ch1.xhtml", deflated)?;
+            zip.write_all(
+                br#"<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Ch 1</h1><p>Body.</p></body></html>"#,
+            )?;
+            zip.finish()?;
+        }
+        let doc = parse_epub_to_eval_doc(&epub_path, "nav_lvl", LangTag::Ko)?;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            doc.toc_hierarchy,
+            vec![
+                TocEntry { level: 1, title: "Ch 1".into() },
+                TocEntry { level: 2, title: "1.1 Sub".into() },
+                TocEntry { level: 3, title: "1.1.1 Deep".into() },
+                TocEntry { level: 1, title: "Ch 2".into() },
+            ]
+        );
+        Ok(())
     }
 }
