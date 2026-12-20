@@ -1,0 +1,178 @@
+{
+  "schema_version": "2.0",
+  "book_id": "v2d_real_en_genzh_scan",
+  "title": "General Chinese / 通字方案 — Part One: General Report (Yuen Ren Chao)",
+  "track": "real_public",
+  "split": "dev",
+  "lang": "en",
+  "pages": 10,
+  "logical_pages": 10,
+  "is_scanned": true,
+  "is_two_up_spread": false,
+  "source_kind": "authentic_real_scan",
+  "scan_authenticity": "authentic_real_scan",
+  "gt_method": "visual_non_circular_v2.1",
+  "gt_verified_by": "visual_png_audit_v2.1",
+  "dpi": 150,
+  "skew_deg": 0.4,
+  "layout_profile": "facing_page_bilingual_en_zh_linguistics_monograph_scan",
+  "source_provenance": {
+    "source": "Internet Archive scan of Yuen Ren Chao, General Chinese / 通字方案 (Part One)",
+    "url": "https://archive.org/details/ia_general_zh",
+    "license": "Public scholarly monograph scan (Internet Archive)",
+    "origin_slice": "10-page excerpt (Part One facing-page EN/ZH pp. 1-10), verified 0 native text chars"
+  },
+  "expected_chapters": [
+    "PART ONE GENERAL REPORT",
+    "I The Nature of General Chinese",
+    "II Relation to Other Works on Chinese",
+    "III Further Works on General Chinese",
+    "IV Sample Text"
+  ],
+  "toc_hierarchy": [
+    {
+      "level": 1,
+      "title": "PART ONE GENERAL REPORT",
+      "start_page": 2
+    },
+    {
+      "level": 1,
+      "title": "I The Nature of General Chinese",
+      "start_page": 2
+    },
+    {
+      "level": 2,
+      "title": "1.1 Phonology",
+      "start_page": 2
+    },
+    {
+      "level": 2,
+      "title": "1.2 Vocabulary",
+      "start_page": 2
+    },
+    {
+      "level": 2,
+      "title": "1.3 Style",
+      "start_page": 2
+    },
+    {
+      "level": 2,
+      "title": "1.4 Orthography",
+      "start_page": 4
+    },
+    {
+      "level": 2,
+      "title": "1.5 General Chinese Romanization (GCR)",
+      "start_page": 4
+    },
+    {
+      "level": 1,
+      "title": "II Relation to Other Works on Chinese",
+      "start_page": 4
+    },
+    {
+      "level": 2,
+      "title": "2.1 The Teaching of Chinese Phonology",
+      "start_page": 4
+    },
+    {
+      "level": 2,
+      "title": "2.2 Basic Chinese",
+      "start_page": 6
+    },
+    {
+      "level": 2,
+      "title": "2.3 Romanization Schemes",
+      "start_page": 6
+    },
+    {
+      "level": 2,
+      "title": "2.4 Simplified Characters",
+      "start_page": 8
+    },
+    {
+      "level": 1,
+      "title": "III Further Works on General Chinese",
+      "start_page": 8
+    },
+    {
+      "level": 1,
+      "title": "IV Sample Text",
+      "start_page": 10
+    }
+  ],
+  "running_hf_patterns": [
+    "Relation to Other Works on Chinese",
+    "Further Works on General Chinese",
+    "^\\s*Sample Text\\s*$",
+    "跟其他中文研究的關係",
+    "通字的進一步的工作",
+    "^\\s*\\d{1,2}\\s*$"
+  ],
+  "min_expected_figures": 0,
+  "min_expected_tables": 0,
+  "expected_footnotes": 5,
+  "sample_cross_page_seams": [],
+  "negative_non_stitch_seams": [
+    {
+      "id": "neg_p2_p3",
+      "page_from": 2,
+      "page_to": 3,
+      "tail": "No limit is to be placed on the formation of compounds from the monosyllables.",
+      "head": "所謂通字 (General Chinese) 是爲了研究和寫作的方便"
+    },
+    {
+      "id": "neg_p4_p5",
+      "page_from": 4,
+      "page_to": 5,
+      "tail": "The teaching and study of historical Chinese phonology (with one or two notable exceptions) both in China and in the West has so far been",
+      "head": "通字有漢字和羅馬字兩套系統"
+    },
+    {
+      "id": "neg_p6_p7",
+      "page_from": 6,
+      "page_to": 7,
+      "tail": "The slogan of GCR is \"one word one spelling,\" or, more strictly, \"one morpheme one spelling.\" We can say that sim is 'he-",
+      "head": "零一年的一千零七年的《廣韻》。真奇怪的，雖然有少數的專攻音韻學的學生"
+    },
+    {
+      "id": "neg_p8_p9",
+      "page_from": 8,
+      "page_to": 9,
+      "tail": "Thus, in proposing the idea of a system of General Chinese, I claim nothing new. On",
+      "head": "是“物”，ho 是“河”或“何”，xop 是“喝”，hop 是“合”"
+    }
+  ],
+  "critical_numeric_tokens": [
+    "2085",
+    "3877",
+    "1277",
+    "1850",
+    "3.39",
+    "1100",
+    "850",
+    "1931"
+  ],
+  "reference_text_pages": [
+    {
+      "page_num": 2,
+      "text": "By General Chinese I shall mean a representative part of the Chinese language, which is to be selected as a convenient basis for the study and use of the language as a whole. In Chinese, I shall call it 通字, in the sense that such and such a character is 通 (i.e. etymologically identical) with another, as used in some dictionaries.\n1.1 Phonology — General Chinese may be compared with the idea of the so-called \"overall pattern\", in the Henry Lee Smith sense, of American English, which is a kind of least common multiple of all the dialects of English spoken in North America, except that in the case of Chinese dialects the base is much wider and the differences may be as far apart as French from Spanish or German from Dutch. In the preliminary sketch as outlined here, the geographical distribution will include approximately the main features of the initial consonants of the Wu dialects (e.g. Shanghai and Ningpo), the vowels of Mandarin, and the endings of Cantonese. It can however be pronounced in any dialect, as it is meant to be, by a relatively short list of rules of pronunciation. It may also be useful for students of phonology to pronounce the romanized forms more or less as an approximation to reconstructed forms of recent centuries, the precise date of which cannot be specified, as the dialects differ as to the antiquity of various features.\n1.2 Vocabulary — In the (accompanying) Technical Report (Part Two), a draft syllabary of 2085 syllables will be proposed, of which about 80% have no homophones, so that kai means 'open' (開), men means 'door' (門), cut means 'bone' (骨), lip means 'to stand' (立), lit means 'chestnut' (栗), lic means 'strength' (力), sam means 'three' (三), etc. These then are morphemes, or words with definite meanings, or clusters of meanings related lables by extensions. About 20% of the syllables are homophones under each of which there will be more than one morpheme, usually written with different characters, as in Luu 魯 'proper name', 鹵 'brine'; gien 乾 'male principle', 虔 'devout'; cien 肩 'shoulder', 堅 'solid'. The degree of homophony is so low that it will be possible to write text either in literary or colloquial Chinese with the same character for each syllable, without distinguishing 1f from di, etc. as shown in the accompanying texts below. (Cf. English bear 'to carry' or 'the animal', in- as 'inside' or 'not', bow, the last even phonetically ambiguous.) The above figures may be compared with the 3877 syllables of the dictionary Kuangyün (1007 A. D.) and the 1277 syllables of Standard Mandarin.\n1.3 Style — General Chinese is to be used for both Mandarin colloquial and for the classical style, and with a few additions, probably less than 5%, for writing dialectal colloquial text. No limit is to be placed on the formation of compounds from the monosyllables."
+    },
+    {
+      "page_num": 4,
+      "text": "1.4 Orthography — There will be a system of General Chinese Characters (GCC) and a General Chinese Romanization (GCR). The system of characters is based on the following principles: (1) Legalize modern usage, such as 閘 for 牐 'canal lock', 閂 for 欗 'bolt'. (2) Treat enlarged characters as extensions of the same linguistic form, as 返 'to return', enlarged from 反 faan 'to reverse, reversed'; 伸 'to stretch' from 申 shen 'to extend'; 源 'source' from 原 'plateau' and 元 qiuan 'primary'; 仁 'humanity, humanitarian' from 人 ren 'man'. In all these cases the primary character (unless it is a rare character) is chosen to stand for the group. Where there is a difference in pronunciation in the major dialects, then the characters will also be distinguished, e.g. 宣 siuan 'proclaim', but 喧 xiuan 'to be noisy', 古 cuu 'ancient', but 苦 kuu 'bitter'. When a character has more than one pronunciation with a difference in meaning or grammatical function, both forms will be used, the semi-circled form being regarded as a different character, e.g. 空 kung 'empty': 空’ kuq 'vacant, space, leisure'; 看 konn 'to look at': ˛看 kon 'to watch'; 長 dhyang 'long' : ˛長 dyag 'elder, grow'. (3) It is anticipated that if 80% of the syllables are unique morphemes, it will probably not be a difficult next step to write the other 20% with only one and the same character for each syllable even if not etymologically related. This amounts to a 100% use of writing Chinese by \"phonetic loan\" which was one of the six traditional categories of formation of characters. The situation is that when the ancients wrote a character by sound regardless of meaning, it was a \"loan character\", while if a modern school boy writes one, he is punished for writing the wrong character! If a list of 2085 characters are used, one character to a syllable, it happens that it comes quite close to the number of characters used in present-day Japanese newspapers, for which there is a standard list of 1850 characters, but with this important difference: while the Japanese characters list is admittedly only a part of the language (the rest of the language being written in kana), General Chinese is designed to write Chinese in general, without limitation as to style or vacabulary.\n1.5 General Chinese Romanization (GCR) - The romanization for General Chinese will take into account distinctions of the major dialects, as stated above. The average length of a syllable as tried out in the present sketch, has been found to be 3.39 letters. By means of \"zero\" and \"negative\" symbols (eg. no change for the Even Tone, -g instead of -ng for the Rising Tone and -q for the Going Tone), the \"cost\" of spelling all the tones comes to less than 1/3 of a letter per syllable. The chief feature of the romanization is that it is largely a transliteration of the words of morphemes and not merely sounds [see (3) above and sample text below].\n2.1 The Teaching of Chinese Phonology - The teaching and study of historical Chinese phonology (with one or two notable exceptions) both in China and in the West has so far been"
+    },
+    {
+      "page_num": 6,
+      "text": "done on the basis of the dictionary Ch'iehyün of 601 A.D. or of Kuangyün of 1007 A.D. small number of students specializing in Chinese phonology sooner or later, usualWhile a ly later, get to know the system, nothing is acquired by the usual student of Chinese, after having taken such a course, that is comparable to what a student of Old English may get by taking, say, a course in Beowulf. A system of General Chinese of the phase outlined here, with the aid of the romanization without new phonetic symbols or diacritics will make it possible for the non-linguistic student of Chinese to make part of his equipment a more \"general\" knowledge of the Chinese than can be obtained from the knowledge of any one single dialect, instead of having to be satisfied with a useless smattering of the names of books and lists of rhymes, as one usually carries away, if at all, after a course in historical Chinese phonology. Applications of a knowledge of General Chinese may also be found in the distinctions of the so-called sharp and rounded initial consonants in traditional Peking opera and in the reading and appreciation of the classical forms of poetry, which are still not only being read, but also being composed.\n2.2 Basic Chinese — In analogy with Basic English, various proposals have been made in constructing a system of Basic Chinese, among them the list in Hung Shen's booklet (in Chinese) On The Teaching and Using of 1100 Basic Chinese Characters, Shanghai 1935. Judging from the naturalness of the resulting sample texts, Hung's list of 1100 seems to be very much less drastic than C. K. Ogden's list of 850, in other words, to attain the naturalness one finds in Basic English texts, one can get along with rather fewer than 1100. In the present list of General Chinese, there is no motive for or attempt at limiting the vocabulary at all. It is meant to represent the language as a whole. If a word is part of the general vocabulary, e.g. 再 zay 'again', 想 siag 'to think', it would be an added burden for the common person to remember to refrain from using the words on the ground that X yew 'again' and 思 si 'to think' are close enough synonyms. (There is no 再 zay in Hung's list, and C. K. Ogden had no wife, which he did not.) As for the foreign student of Chinese, his interest will also demand that he learn those synonyms which he will come across all the time in his reading and talking.\n2.3 Romanization Schemes — The work of les Pères Lamasse and Jasmin' who found romanized Mandarin unsuitable for classical Chinese or the dialects, consisted in using the maximum distinguishable syllabary on the basis of Bernhard Karlgren's reconstructed Ancient Chinese, thus introducing many distinctions which seem quite arbitrary from the point of view of all modern dialects. In the GCR outlined here, without going out of the way or far from distinctions already native to speakers of some of the great cultural dialects of today, it is possible to start with written forms which will already be meaningful. The slogan of the Romanisation Interdialectique is \"one character one spelling.\" The slogan of GCR is \"one word one spelling,\" or, more strictly, \"one morpheme one spelling.\" We can say that sim is 'he-"
+    },
+    {
+      "page_num": 8,
+      "text": "art', zay is 'again', dzae is 'at', vu is 'have not', vut is 'thing', ho is 'river' or 'what', xop is 'to drink', hop is 'to close up' (hence 'a box'), and so on ad 2085.\n2.4 Simplified Characters — The present scheme has nothing to do with the so-called simplified characters which have been promoted recently, except in so far as some of the simplified characters happen to be the same as those included here. Historically, the simplification of characters has been going on all the time, though at varying speeds at various times. The present happens to be one in which proposals for rapid changes are on a large scale. If and when there is a relatively stabilized set of simplified characters generally available in fonts in China and abroad, the set of General Chinese Characters can easily be readjusted by a manageable list of equivalents.!\nFollowing are some possible future activities in continuation of the present 1978 list of 2085 characters and syllabary. (1) Revision of First Draft —Opinions and suggestions have been sought among sinologists and linguists with a view to refine and revise the present scheme as sketched in the Technical Report. Among the questions to be raised will be the desirability of updating certain obsolescent distinctions, such as Anc. Chin. palatal stops from the africates (still kept in the Min dial., e.g. in Fukien and Taiwan, 61 cases), the separation of the Rising from Going Tone for Anc. Chin. voiced stops (kept only desultorily in Cant., 68 cases), the separation of ing and ieng (kept only partially in Wu and Cant., 25 cases). The elimination of these : distinctions will amount to a loss of 154 forms, which will reduce the total from 2085 to 1931. It will take extensive composition of texts and trial teaching to decide whether 2085 or 1931 or some other number will be the best to work with. (2) Compilation of monolingual and bilingual dictionaries for reference and for teaching. (3) Compilation of textbooks on historical phonology for Chinese as well as for nonChinese students. (4) Compilation of textbooks for studying the Chinese language (with accompanying recordings in \"General\" pronunciation).2 (5) Transliteration and adaptation of existing texts. (6) Designing of typelists for linguistic survey based on General, rather than Ancient, Chinese. The list of Li Rong, Peking 1957 and 1963, is an approximation, but very much overmodernized for many of the dialects. On the other hand, George A. Kennedy's romanization of Anc. Chin., with which he tried once (c. 1944) to teach Mencius, like that of Lamasse and Jasmin, was too conservative. Thus, in proposing the idea of a system of General Chinese, I claim nothing new. On"
+    },
+    {
+      "page_num": 10,
+      "text": "the contrary, I claim that it is old. It is already in the air, or rather, it is already in the land. Various activities seem to converge toward some such thing, if only implicitly. What I have tried to do is to integrate such activities into explicit consciousness. It is because General : Chinese is general that it will be adequate for all general purposes. Sample Text"
+    }
+  ]
+}

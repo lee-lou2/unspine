@@ -5,13 +5,21 @@
   "is_scanned": false,
   "expected_chapters": [
     "초 록",
+    "서 론",
+    "방 법",
     "1. 조사 개요",
     "2. 주요 조사 내용",
+    "결 과",
     "1. 광역지방자치단체 현황",
     "2. 기초지방자치단체(보건소) 현황",
+    "논 의",
     "Introduction",
     "Methods",
+    "1. Overview of the Survey",
+    "2. Main Content of the Survey",
     "Results",
+    "1. Status of Metropolitan and Provincial Governments",
+    "2. Status in Local Municipal Governments (Community Health Centers)",
     "Discussion"
   ],
   "running_hf_patterns": [
@@ -25,68 +33,82 @@
   "expected_footnotes": 0,
   "sample_cross_page_seams": [
     {
-      "id": "seam_p2_p3",
-      "page_from": 2,
-      "page_to": 3,
-      "tail": "응 업무를 담당하고 있는 광역, 기초지자체의 과장, 팀장, 실무자 등 관계자 면담을 통",
-      "head": "2) 법정 감염병 대응 인력 률」에서 규정하고 있는 감염병 대응 인력으로, 이번 조사에"
+      "id": "seam_p3_p4",
+      "page_from": 3,
+      "page_to": 4,
+      "tail": "직역·직렬별 법정 감염병 대응 인력 현황은 보건직이 가장 많았고, 다음으로 간호직, 기타 인력, 행정직 등의 순이었",
+      "head": "다. 보건직은 주로 기타 감염병 대응 업무(2명)와 감염병 총괄(1.19명) 업무를 담당하는 경우가 많았으며,"
+    },
+    {
+      "id": "seam_p5_p6",
+      "page_from": 5,
+      "page_to": 6,
+      "tail": "조사 결과, 광역지자체와 기초지자체 모두 감염병 대응 조직과 인력이 2019년에 비하여 2023년에 증가함을",
+      "head": "알 수 있었다. 지자체의 법정 감염병 대응 인력을 업무 분류에 따라 조사한 결과,"
     },
     {
       "id": "seam_p6_p7",
       "page_from": 6,
       "page_to": 7,
-      "tail": "해 오미크론 시기에 증가하였 병관리청장, 시ㆍ도지사에 한정되었으나, 개정된 법에서는 시",
-      "head": "장ㆍ군수ㆍ구청장까지 확대되었다. 특히 실태조사에 규정하 Conflict of Inter"
+      "tail": "기존에는 실태조사의 시행 및 공표 주체가 질병관리청장, 시ㆍ도지사에 한정되었으나, 개정된 법에서는 시",
+      "head": "장ㆍ군수ㆍ구청장까지 확대되었다. 특히 실태조사에 규정하는 세 가지 조사 중 의료기관의 감염관리 실태조사의 경우"
+    },
+    {
+      "id": "seam_p8_p9",
+      "page_from": 8,
+      "page_to": 9,
+      "tail": "and their operating system. Following the",
+      "head": "amendment of Article 17, the first fact-finding survey on infectious diseases conducted in 2023 mainly aimed to identify"
     },
     {
       "id": "seam_p9_p10",
       "page_from": 9,
       "page_to": 10,
-      "tail": "us disease response personnel, and 3) nationally",
-      "head": "notifiable infectious disease personnel. 2) \u0007Nat"
+      "tail": "2) nationally notifiable infectious disease response personnel, and 3) nationally",
+      "head": "notifiable infectious disease personnel."
     },
     {
       "id": "seam_p10_p11",
       "page_from": 10,
       "page_to": 11,
-      "tail": "ve roles in areas other than infectious diseases",
-      "head": "and vice versa. In other words, ‘infectious dise"
+      "tail": "may also have roles in areas other than infectious diseases",
+      "head": "and vice versa. In other words, ‘infectious disease response team personnel’"
     },
     {
       "id": "seam_p11_p12",
       "page_from": 11,
       "page_to": 12,
-      "tail": "mining the full-time jobs that accounted for the",
-      "head": "Table 1. Status of infectious disease response o"
+      "tail": "When examining the full-time jobs that accounted for the",
+      "head": "largest proportion of employment by infectious disease tasks, general tasks and administrative support for infectious diseases"
     },
     {
       "id": "seam_p15_p16",
       "page_from": 15,
       "page_to": 16,
-      "tail": "Act, partially amended on January 30, 2024, the",
-      "head": "role of local governments will be more strongly"
+      "tail": "partially amended on January 30, 2024, the",
+      "head": "role of local governments will be more strongly emphasized in the future."
     }
   ],
   "reference_text_pages": [
     {
       "page_num": 1,
-      "text": "조사/감시 보고 eISSN 2586-0860 https://doi.org/10.56786/PHWR.2025.18.1.1 코로나바이러스감염증-19 유행 전후 지역 감염병 대응 인력 현황 채수미1* , 윤강재1 , 전진아1 , 신지영1 , 이수빈1 , 하진2 , 김유미2 , 권민정2 한국보건사회연구원 보건정책연구실, 2질병관리청 감염병정책국 감염병정책과 초 록 「감염병의 예방 및 관리에 관한 법률」 이 개정됨에 따라 감염병의 관리 및 감염 실태 파악 등을 위한 ‘감염병 실태조사’의 실시 및 공표 가 3년 주기로 의무화되었다. 제1기 감염병 실태조사는 코로나바이러스감염증-19(코로나19) 유행 전과 후의 법정 감염병의 발생 현황과 지자체 감염병 대응 인력 현황에 대한 기초자료를 산출하는 것을 주요 목적으로 실시되었다. 이 논문에서는 지자체 감염병 대응 인력 현 황의 주요 결과를 다루고자 한다. 감염병 대응 인력 조사에 전국 광역지자체 전체, 기초지자체(보건소)의 93.3%가 참여하였다. 주요 조 사 내용은 코로나19 유행 전(2019년 12월 31일 기준)과 후(2023년 12월 31일 기준)의 감염병 대응 조직, 법정 감염병 인력(방역관, 역 학조사관) 현황과 현재 시점(2023년 12월 31일 기준)의 법정 감염병 대응 인력 현황이다. 조사 결과, 광역지자체와 기초지자체 모두 감 염병 조직이 2019년에 대비 2023년에 증가하였다. 이번 조사는 법률 개정 이후에 실시된 첫 조사로 코로나19 유행이라는 특수한 상황 이 반영되었다. 향후 감염병 실태조사의 목적과 내용을 구체화하고, 안정적 조사 체계를 구축할 수 있도록 광역 및 기초지자체와 협력과 소통이 필요할 것으로 보인다.\n주요 검색어: 감염병; 코로나바이러스감염증-19; 인력; 감염병 실태조사 서 론 에 실시된 제1기 감염병 실태조사에서는 코로나바이러스감염 증-19(코로나19) 유행 전과 후의 법정 감염병의 발생 현황과 「감염병의 예방 및 관리에 관한 법률(감염병예방법)」 제 지자체 감염병 대응 인력을 파악하는 것을 주요 목적으로 하 17조(실태조사)가 개정(2020년 9월 5일 시행)됨에 따라 감 였다[2]. 이 연구에서는 전국 지자체의 감염병 대응 인력 현황 염병의 관리 및 감염 실태 파악 등을 위한 ‘감염병 실태조사’ 의 주요 결과를 제시하고자 한다.\n의 실시 및 공표가 3년 주기로 의무화되었다[1]. 동법 시행규 칙에서 실태조사의 내용과 방법은 명시하고 있으나, 실태조 사의 목적과 활용 방안, 실태조사의 운영체계는 추가로 마련 되어야 한다. 「감염병예방법」 제17조가 개정된 이후 2023년 Received November 5, 2024 Revised November 24, 2024 Accepted November 27, 2024 *Corresponding author: 채수미, Tel: +82-44-287-8120, E-mail: csm1030@kihasa.re.kr Copyright Ⓒ Korea Disease Control and Prevention Agency This is an Open Access aritcle distributed under the terms of the Creative Commons Attribution License (https://creativecommons.org/ licenses/by/4.0/) which permits unrestricted distribution, and reproduction in any medium, provided the original work is properly cited."
+      "text": "「감염병의 예방 및 관리에 관한 법률」이 개정됨에 따라 감염병의 관리 및 감염 실태 파악 등을 위한 ‘감염병 실태조사’의 실시 및 공표가 3년 주기로 의무화되었다. 제1기 감염병 실태조사는 코로나바이러스감염증-19(코로나19) 유행 전과 후의 법정 감염병의 발생 현황과 지자체 감염병 대응 인력 현황에 대한 기초자료를 산출하는 것을 주요 목적으로 실시되었다. 이 논문에서는 지자체 감염병 대응 인력 현황의 주요 결과를 다루고자 한다. 감염병 대응 인력 조사에 전국 광역지자체 전체, 기초지자체(보건소)의 93.3%가 참여하였다. 주요 조사 내용은 코로나19 유행 전(2019년 12월 31일 기준)과 후(2023년 12월 31일 기준)의 감염병 대응 조직, 법정 감염병 인력(방역관, 역학조사관) 현황과 현재 시점(2023년 12월 31일 기준)의 법정 감염병 대응 인력 현황이다. 조사 결과, 광역지자체와 기초지자체 모두 감염병 조직이 2019년에 대비 2023년에 증가하였다. 이번 조사는 법률 개정 이후에 실시된 첫 조사로 코로나19 유행이라는 특수한 상황이 반영되었다. 향후 감염병 실태조사의 목적과 내용을 구체화하고, 안정적 조사 체계를 구축할 수 있도록 광역 및 기초지자체와 협력과 소통이 필요할 것으로 보인다.\n「감염병의 예방 및 관리에 관한 법률(감염병예방법)」 제17조(실태조사)가 개정(2020년 9월 5일 시행)됨에 따라 감염병의 관리 및 감염 실태 파악 등을 위한 ‘감염병 실태조사’의 실시 및 공표가 3년 주기로 의무화되었다[1]. 동법 시행규칙에서 실태조사의 내용과 방법은 명시하고 있으나, 실태조사의 목적과 활용 방안, 실태조사의 운영체계는 추가로 마련되어야 한다. 「감염병예방법」 제17조가 개정된 이후 2023년에 실시된 제1기 감염병 실태조사에서는 코로나바이러스감염증-19(코로나19) 유행 전과 후의 법정 감염병의 발생 현황과 지자체 감염병 대응 인력을 파악하는 것을 주요 목적으로 하였다[2]. 이 연구에서는 전국 지자체의 감염병 대응 인력 현황의 주요 결과를 제시하고자 한다."
     },
     {
       "page_num": 5,
-      "text": "표 2. 광역지자체의 법정 감염병 인력 현황 방역관 구분 2019년 오미크론 확산기 역학조사관 2023년 2019년 오미크론 확산기 정식 수습 2023년 한시 정식 수습 한시 평균 0.9 1.0 0.9 2.0 0.9 6.2 9.2 1.8 4.1 0.8 표준편차 0.2 0.4 0.3 1.6 1.5 6.5 23.2 3.1 3.1 2.4 단위: 명. ‘정식’은 역학조사관 교육 이수 후 정식 역학조사관으로 임명된 경우를 의미하며, ‘한시’는 「감염병예방법(제60조3(한시적 종사명령))」의 정 의에 따름. ‘오미크론 확산기’의 인력 수는 2022년 1월 30일부터 2022년 4월 24일 사이 최대 인력 수임.\n2. 기초지방자치단체(보건소) 현황 원을 담당하는 경우가 많았다. 의료기술직은 감염병 총괄 업 1) 감염병 대응 조직 무와 기타 감염병 대응 업무에 가장 많이 투입되고 있었다(보 기초지자체의 감염병 대응 조직은 2019년에 비하여 충 그림 6; available online).\n2023년에 과 단위 부서, 팀 개수, 팀 총인원 수가 모두 증가 보건소의 고용형태별 법정 감염병 대응 인력은 대다수가 하였다. 지역의 인구수(10만 미만/10만 이상–50만 미만/50 정규직으로 구성되어 있었으며, 광역지자체에서 나타난 것처 만 이상)별로 구분해 보면, 2019년에는 ‘인구 10만 이상–50 럼 감염병 총괄과 감염병 행정지원의 대부분 업무를 담당하고 만 미만’ 지역에서 과 단위 감염병 대응 부서와 인력 수가 가 있었다. 보건소에서는 결핵, 예방접종, 소독 업무에서 비정규 장 많았으나, 2023년에는 인구수가 큰 보건소일수록 부서 직 비중이 큰 것으로 나타났다.\n와 담당 인력이 많은 것으로 나타났다(보충 그림 4; available online). 3) 법정 감염병 인력(방역관, 역학조사관) 시기별 법정 감염병 인력 현황을 살펴본 결과, 방역관은 2) 법정 감염병 대응 인력 2019년에 0.3명 수준이었으나, 오미크론 확산기에 0.7명으 기초지자체의 법정 감염병 대응 인력은 ‘기타 감염병 대응 로 약 2.3배 증가하였고, 2023년에는 0.5명으로 감소하였다.\n업무’가 3.06명으로 가장 많았고, 다음으로 ‘예방접종’ 2.98 역학조사관 또한 2019년에 0.2명 수준이었으나, 오미크론 시 명, ‘제2급(결핵)’ 2.17명 등의 순으로 앞서 광역지자체의 인 기에 정식 0.3명, 수습 1.2명, 한시 1.5명으로 증가하였다.\n력 비중과 유사하게 나타났다(보충 그림 5; available online). 2023년에는 정식 역학조사관이 0.5명으로 2019년에 비해 다\n직역ㆍ직렬별 인력은 광역지자체에서 보건, 간호, 행정직 소 확충되었다(표 3). 의 순서로 많았던 것과 달리 기초지자체에서는 간호직이 가 장 많았고, 다음으로 기타 인력, 보건직 등의 순이었다. 또한 논 의 광역지자체에서는 비율이 적었던 의료기술직이 보건소에서는 많이 배치되어 있는 것으로 확인되었다. 간호직은 예방접종 감염병 대응 인력조사는 전국의 광역지자체, 기초지자체 (평균 1.65명) 업무를 가장 많이 담당하고 있었으며, 다음으 (보건소)의 코로나 19 유행 전(2019년 12월 31일 기준)과 후 로 결핵 업무(평균 0.91명)에 많이 배치된 것으로 나타났다.\n(2023년 12월 31일 기준)의 감염병 대응 조직, 인력 현황을 보건직은 감염병 총괄 또는 기타 감염병 대응 업무를 많이 담 조사하였다. 조사 결과, 광역지자체와 기초지자체 모두 감염 당하고 있었으며, 행정직은 감염병 총괄 또는 감염병 행정지 병 대응 조직과 인력이 2019년에 비하여 2023년에 증가함을"
+      "text": "기초지자체의 감염병 대응 조직은 2019년에 비하여 2023년에 과 단위 부서, 팀 개수, 팀 총인원 수가 모두 증가하였다. 지역의 인구수(10만 미만/10만 이상–50만 미만/50만 이상)별로 구분해 보면, 2019년에는 ‘인구 10만 이상–50만 미만’ 지역에서 과 단위 감염병 대응 부서와 인력 수가 가장 많았으나, 2023년에는 인구수가 큰 보건소일수록 부서와 담당 인력이 많은 것으로 나타났다(보충 그림 4; available online).\n기초지자체의 법정 감염병 대응 인력은 ‘기타 감염병 대응 업무’가 3.06명으로 가장 많았고, 다음으로 ‘예방접종’ 2.98명, ‘제2급(결핵)’ 2.17명 등의 순으로 앞서 광역지자체의 인력 비중과 유사하게 나타났다(보충 그림 5; available online).\n직역ㆍ직렬별 인력은 광역지자체에서 보건, 간호, 행정직의 순서로 많았던 것과 달리 기초지자체에서는 간호직이 가장 많았고, 다음으로 기타 인력, 보건직 등의 순이었다. 또한 광역지자체에서는 비율이 적었던 의료기술직이 보건소에서는 많이 배치되어 있는 것으로 확인되었다. 간호직은 예방접종(평균 1.65명) 업무를 가장 많이 담당하고 있었으며, 다음으로 결핵 업무(평균 0.91명)에 많이 배치된 것으로 나타났다. 보건직은 감염병 총괄 또는 기타 감염병 대응 업무를 많이 담당하고 있었으며, 행정직은 감염병 총괄 또는 감염병 행정지원을 담당하는 경우가 많았다. 의료기술직은 감염병 총괄 업무와 기타 감염병 대응 업무에 가장 많이 투입되고 있었다(보충 그림 6; available online).\n보건소의 고용형태별 법정 감염병 대응 인력은 대다수가 정규직으로 구성되어 있었으며, 광역지자체에서 나타난 것처럼 감염병 총괄과 감염병 행정지원의 대부분 업무를 담당하고 있었다. 보건소에서는 결핵, 예방접종, 소독 업무에서 비정규직 비중이 큰 것으로 나타났다.\n시기별 법정 감염병 인력 현황을 살펴본 결과, 방역관은 2019년에 0.3명 수준이었으나, 오미크론 확산기에 0.7명으로 약 2.3배 증가하였고, 2023년에는 0.5명으로 감소하였다. 역학조사관 또한 2019년에 0.2명 수준이었으나, 오미크론 시기에 정식 0.3명, 수습 1.2명, 한시 1.5명으로 증가하였다. 2023년에는 정식 역학조사관이 0.5명으로 2019년에 비해 다소 확충되었다(표 3).\n감염병 대응 인력조사는 전국의 광역지자체, 기초지자체(보건소)의 코로나 19 유행 전(2019년 12월 31일 기준)과 후(2023년 12월 31일 기준)의 감염병 대응 조직, 인력 현황을 조사하였다. 조사 결과, 광역지자체와 기초지자체 모두 감염병 대응 조직과 인력이 2019년에 비하여 2023년에 증가함을"
     },
     {
       "page_num": 9,
-      "text": "Key messages ① What is known previously? Infectious disease response personnel during the coronavirus disease 2019 (COVID-19) pandemic were examined in sample regions, with increased workloads and large staffing levels in response to the pandemic.\nMethods 1. Overview of the Survey The survey was conducted using a structured questionnaire for metropolitan, provincial, and local municipal (community health centers) governments nationwide for about 50 days ② What new information is presented?\nfrom February 16 to April 5, 2024. Local municipal govern- This study assessed the status of infectious disease response organizations and personnel in all metropolitan and local municipal governments (health centers) before (as of December 31, 2019) and after (as of December 31, 2023) the COVID-19 pandemic. It demonstrated that local governments have expanded their infectious disease response organizations and personnel following the pandemic.\nments were sent an electronic official letter with a structured ③ What are implications?\nPolicy decisions should be implemented to ensure the preparedness and operation of response personnel for future large-scale infectious disease outbreaks. In addition, a stable survey system should be established through the collaboration and coordination between the central government and local authorities to build evidence.\nquestionnaire in Excel format, which they were asked to fill out and submit by email. In addition, follow-up letters were sent 1 and 2 weeks after the survey initiation to encourage participation and additional reminders were sent to nonparticipating governments. All metropolitan and provincial governments and 93.3% of local municipal governments (community health centers) in the country responded.\n2. Main Content of the Survey Before surveying the current status of personnel in charge of infectious disease response in metropolitan, provincial, and local municipal (community health centers) governments, a amendment of Article 17, the first fact-finding survey on in- standardized questionnaire was developed and revised through fectious diseases conducted in 2023 mainly aimed to identify interviews with relevant individuals, including managers, team the outbreak status of nationally notifiable infectious diseases leaders, and staff currently in charge of infectious disease re- before and after the coronavirus disease 2019 (COVID-19) sponse tasks in metropolitan, provincial, and local municipal pandemic and the personnel in charge of infectious disease re- governments. Interviews at the metropolitan and provincial sponse in municipal local governments [2]. This study mainly government level were conducted in person at all ten locations, aimed to present the current status of personnel for infec- each lasting between 1–2 hours and involving 2–3 staff mem- tious disease response in local municipal governments in the bers. Interviews at the local municipal government level were country.\nconducted similarly for 14 municipalities, with some interviews conducted remotely. The main topics discussed were the status of 1) infectious disease response teams, 2) nationally notifiable infectious disease response personnel, and 3) nationally"
+      "text": "amendment of Article 17, the first fact-finding survey on infectious diseases conducted in 2023 mainly aimed to identify the outbreak status of nationally notifiable infectious diseases before and after the coronavirus disease 2019 (COVID-19) pandemic and the personnel in charge of infectious disease response in municipal local governments [2]. This study mainly aimed to present the current status of personnel for infectious disease response in local municipal governments in the country.\nThe survey was conducted using a structured questionnaire for metropolitan, provincial, and local municipal (community health centers) governments nationwide for about 50 days from February 16 to April 5, 2024. Local municipal governments were sent an electronic official letter with a structured questionnaire in Excel format, which they were asked to fill out and submit by email. In addition, follow-up letters were sent 1 and 2 weeks after the survey initiation to encourage participation and additional reminders were sent to nonparticipating governments. All metropolitan and provincial governments and 93.3% of local municipal governments (community health centers) in the country responded.\nBefore surveying the current status of personnel in charge of infectious disease response in metropolitan, provincial, and local municipal (community health centers) governments, a standardized questionnaire was developed and revised through interviews with relevant individuals, including managers, team leaders, and staff currently in charge of infectious disease response tasks in metropolitan, provincial, and local municipal governments. Interviews at the metropolitan and provincial government level were conducted in person at all ten locations, each lasting between 1–2 hours and involving 2–3 staff members. Interviews at the local municipal government level were conducted similarly for 14 municipalities, with some interviews conducted remotely. The main topics discussed were the status of 1) infectious disease response teams, 2) nationally notifiable infectious disease response personnel, and 3) nationally"
     },
     {
       "page_num": 12,
-      "text": "Table 1. Status of infectious disease response organizations in metropolitan local governments Metropolitan local governments Seoul Metropolitan City Gyeonggi-do Incheon Metropolitan City Gangwon State Chungcheongbuk-do Chungcheongnam-do Daejeon Metropolitan City Sejong City Jeonbuk state Jeollanam-do Gwangju Metropolitan City Daegu Metropolitan City Busan Metropolitan City Ulsan Metropolitan City Gyeongsangbuk-do Gyeongsangnam-do Jeju Special SelfGoverning Province Total average Total standard deviation Change from 2019 No. of legal Total no.\nNo. No. Total no. infectious No. No. of team of of of team disease of of memdivisions teams members response divisions teams bers personnel No. of divisions No. of teams Total no. of team members ▲ ▲ ▲ ▲ ▲ ▲ - ▲ ▲ ▲ ▲ ▲ ▲ ▲ ▲ - ▲ ▲ - ▲ ▲ - ▲ ▲ - –1 ▽ ▲ - –1 ▽ –10 ▽ - ▲ ▲ - ▲ ▲ - ▲ ▲ - ▲ ▲ - ▲ ▲ - ▲ ▲ - ▲ ▲ 0.9 1.9 9.9 1.1 3.5 22.8 22.5 0.2 ▲ 1.6 ▲ 12.9 0.3 1.3 6.4 0.3 1.7 12.5 - - ▲ - The “personnel assigned to infectious disease response organizations” and “personnel actually performing infectious disease tasks” in the main text correspond to “ total team personnel ” and “ legal infectious disease response personnel ” in the table. ▲= increase, ▽= decrease.\nlargest proportion of employment by infectious disease tasks, 1 to 4 nationally notifiable infectious diseases, with the highest general tasks and administrative support for infectious diseases proportion of part-time workers in Class 2 (tuberculosis) tasks had the largest proportion. On the other hand, all disinfection (Supplementary Figure 3; available online).\ntasks were assigned to full-time workers. Part-time workers had a large proportion in the general management of Classes"
+      "text": "largest proportion of employment by infectious disease tasks, general tasks and administrative support for infectious diseases had the largest proportion. On the other hand, all disinfection tasks were assigned to full-time workers. Part-time workers had a large proportion in the general management of Classes 1 to 4 nationally notifiable infectious diseases, with the highest proportion of part-time workers in Class 2 (tuberculosis) tasks (Supplementary Figure 3; available online)."
     },
     {
       "page_num": 16,
-      "text": "role of local governments will be more strongly emphasized in Funding Source: This research is supported Korea Disease the future. Previously, subjects of investigations of actual con- Control and Prevention Agency (No. 11-1790387-001001-01).\nditions and publication were limited to the Commissioner of Acknowledgments: This paper is a reconfiguration of the the Korea Disease Control and Prevention Agency, mayors of Study on First Fact-Finding Survey on Infectious Diseases by metropolitan cities, and provincial governors. The revised law the Korea Disease Control and Prevention Agency and the has extended this to mayors, county governors, and heads of Korea Institute for Health and Social Affairs.\ngu (borough). Of the three types of investigations stipulated in Conflict of Interest: The authors have no conflicts of inter- investigations of actual conditions, mayors, county governors, est to declare.\nand heads of gu are now authorized to conduct and publish in- Author Contributions: Investigation: SMC, GJY, JAJ, JYS, fection control investigations in medical institutions. This was SBL. Writing – original draft: SMC, SBL, JH, YMK, MJK.\nthe first survey conducted after the revision of the act, reflect- Writing – review & editing: SMC, SBL, JH, YMK, MJK.\ning the special circumstances of the COVID-19 pandemic. In Supervision: SMC.\nthe future, the purpose and content of the second round of investigations of actual conditions of infectious disease should Supplementary Materials be further specified to provide essential data for the increase in the number of infectious disease personnel and the operation Supplementary data are available online.\nby local municipal governments. To this end, it is necessary to establish a stable investigation system through cooperation References and communication between the central and local municipal governments.\nDeclarations Ethics Statement: Approval by the Institutional Review Board of the Korea Institute for Health and Social Affairs (No.\n2024-0212). 1. Act on the Prevention and Control of Infectious Dis- eases [ Internet ]. The Korean Law Information Center ; 2024 [ updated 2024 Sep 14; cited 2024 Oct 2].\nAvailable from : https :// www. law.go. kr/ LSW/ lsInfoP. do?lsiSeq=254851#0000 2. Chae SM, Yun GJ, Jun J, et al. First fact-finding survey on infectious diseases. Cheongju: Korea Disease Control and Prevention Agency, Sejong: Korea Institute for Health and Social Affairs; 2024 June. Report No.: 11-1790387001001-01."
+      "text": "role of local governments will be more strongly emphasized in the future. Previously, subjects of investigations of actual conditions and publication were limited to the Commissioner of the Korea Disease Control and Prevention Agency, mayors of metropolitan cities, and provincial governors. The revised law has extended this to mayors, county governors, and heads of gu (borough). Of the three types of investigations stipulated in investigations of actual conditions, mayors, county governors, and heads of gu are now authorized to conduct and publish infection control investigations in medical institutions. This was the first survey conducted after the revision of the act, reflecting the special circumstances of the COVID-19 pandemic. In the future, the purpose and content of the second round of investigations of actual conditions of infectious disease should be further specified to provide essential data for the increase in the number of infectious disease personnel and the operation by local municipal governments. To this end, it is necessary to establish a stable investigation system through cooperation and communication between the central and local municipal governments."
     }
   ],
   "schema_version": "corpus_v2.0",
@@ -107,23 +129,43 @@
     },
     {
       "level": 1,
+      "title": "서 론",
+      "start_page": 1
+    },
+    {
+      "level": 1,
+      "title": "방 법",
+      "start_page": 2
+    },
+    {
+      "level": 2,
       "title": "1. 조사 개요",
       "start_page": 2
     },
     {
-      "level": 1,
+      "level": 2,
       "title": "2. 주요 조사 내용",
       "start_page": 2
     },
     {
       "level": 1,
+      "title": "결 과",
+      "start_page": 3
+    },
+    {
+      "level": 2,
       "title": "1. 광역지방자치단체 현황",
       "start_page": 3
     },
     {
-      "level": 1,
+      "level": 2,
       "title": "2. 기초지방자치단체(보건소) 현황",
       "start_page": 5
+    },
+    {
+      "level": 1,
+      "title": "논 의",
+      "start_page": 6
     },
     {
       "level": 1,
@@ -136,9 +178,29 @@
       "start_page": 9
     },
     {
+      "level": 2,
+      "title": "1. Overview of the Survey",
+      "start_page": 9
+    },
+    {
+      "level": 2,
+      "title": "2. Main Content of the Survey",
+      "start_page": 9
+    },
+    {
       "level": 1,
       "title": "Results",
       "start_page": 11
+    },
+    {
+      "level": 2,
+      "title": "1. Status of Metropolitan and Provincial Governments",
+      "start_page": 11
+    },
+    {
+      "level": 2,
+      "title": "2. Status in Local Municipal Governments (Community Health Centers)",
+      "start_page": 13
     },
     {
       "level": 1,
@@ -151,33 +213,29 @@
       "id": "neg_p1_p2",
       "page_from": 1,
       "page_to": 2,
-      "tail": "리 및 감염 실태 파악 등을 위한 ‘감염병 실태조사’ 의 주요 결과를 제시하고자 한다.",
-      "head": "핵심요약 ① 이전에 알려진 내용은? 코로나바이러스감염증-19(코로나19) 유행 상황의",
-      "should_stitch": false
+      "tail": "이 연구에서는 전국 지자체의 감염병 대응 인력 현황의 주요 결과를 제시하고자 한다.",
+      "head": "전국 광역 및 기초지방자치단체(보건소)를 대상으로 2024년 2월 16일부터 4월 5일까지 약 50일간 구조화된 설문으로 조사를 실시했다."
+    },
+    {
+      "id": "neg_p2_p3",
+      "page_from": 2,
+      "page_to": 3,
+      "tail": "수시로 변경이 이루어진 조직과 인력 현황에 대한 코로나19 유행 당시의 문서를 검토해야 하는 부담이 있다.",
+      "head": "법정 감염병 대응 인력은 국가가 지정한 법정 감염병 대응과 관련해 업무를 담당하는 인력에 대한 사항이다."
     },
     {
       "id": "neg_p4_p5",
       "page_from": 4,
       "page_to": 5,
-      "tail": "는 인력의 비정규직 비율이 가장 높았다(보충 그림 3; avail- 나타났다(표 2).",
-      "head": "표 2. 광역지자체의 법정 감염병 인력 현황 방역관 구분 2019년 오미크론 확산기 역",
-      "should_stitch": false
+      "tail": "코로나19 유행 전보다는 많은 수준으로 유지되었으며, 정식보다는 수습의 비중이 큰 것으로 나타났다(표 2).",
+      "head": "기초지자체의 감염병 대응 조직은 2019년에 비하여 2023년에 과 단위 부서, 팀 개수, 팀 총인원 수가 모두 증가하였다."
     },
     {
       "id": "neg_p7_p8",
       "page_from": 7,
       "page_to": 8,
-      "tail": "Korea Institute for Health and Social Affairs.",
-      "head": "State of Local Infectious Disease Response Perso",
-      "should_stitch": false
-    },
-    {
-      "id": "neg_p8_p9",
-      "page_from": 8,
-      "page_to": 9,
-      "tail": "se surveys and establish a stable survey system.",
-      "head": "Key messages ① What is known previously? Infecti",
-      "should_stitch": false
+      "tail": "Report No.: 11-1790387-001001-01.",
+      "head": "State of Local Infectious Disease Response Personnel Before and After the Coronavirus Disease 2019 Pandemic"
     }
   ],
   "critical_numeric_tokens": [
@@ -203,6 +261,9 @@
     "landing_url": "https://www.phwr.org/journal/view.html?doi=10.56786/PHWR.2025.18.1.1",
     "raw_source_sha256": "d60338eaf6673ff66ed6764c4bafd1a058aa1d49e5fd572d15f14d3950ec85e4",
     "slice_pages": null,
-    "gt_method": "outlines_and_hf_stripped_digital_before_rasterization"
-  }
+    "gt_method": "visual_non_circular_v2.1",
+    "gt_note": "Visually verified from 150 DPI PNGs + sanitized bbox-layout (stripping control byte U+0007). Added 4 missing top-level headings (서 론, 방 법, 결 과, 논 의) and fixed level=2 subheadings; removed 2-col interleaving, Table 1/2 cells, Key messages box, copyright/correspondence boilerplate, and Declarations/References noise from ref pages; rebuilt 8 clean positive seams (removing U+0007, Conflict of Interest, and Table 1 pollution) and 4 genuine negative seams; joined Korean line-wrap splits."
+  },
+  "gt_method": "visual_non_circular_v2.1",
+  "gt_verified_by": "visual_column_bbox_audit"
 }

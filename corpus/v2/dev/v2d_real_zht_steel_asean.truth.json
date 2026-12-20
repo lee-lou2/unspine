@@ -5,9 +5,7 @@
   "is_scanned": false,
   "expected_chapters": [
     "壹、前言",
-    "貳、越南鋼鐵產業的「依賴發展」",
-    "一、透過保護政策吸引外資",
-    "二、設立貿易障礙"
+    "貳、越南鋼鐵產業的「依賴發展」"
   ],
   "running_hf_patterns": [
     "超越依賴與互賴",
@@ -18,36 +16,64 @@
   ],
   "min_expected_figures": 1,
   "min_expected_tables": 6,
-  "expected_footnotes": 1,
+  "expected_footnotes": 24,
   "sample_cross_page_seams": [
+    {
+      "id": "seam_p2_p3",
+      "page_from": 2,
+      "page_to": 3,
+      "tail": "台灣目前生產的鋼鐵製造業產品，35％用於國內製造業，25％用於國內的營建業，30",
+      "head": "％出口到其他國家。在對外出口的國家中，以到中國最多，"
+    },
+    {
+      "id": "seam_p4_p5",
+      "page_from": 4,
+      "page_to": 5,
+      "tail": "這兩個國家都尋求透過國際合作，不僅是在「製造端」著墨，更上升延",
+      "head": "續至「鋼鐵原料端」，都有發展「高爐」（Blast Furnace）建立「一貫化煉鋼廠」的企圖心。"
+    },
     {
       "id": "seam_p5_p6",
       "page_from": 5,
       "page_to": 6,
-      "tail": "大國泰國，因為環保問題，並沒有進行高爐的規劃。合钢铁在马来西亚 的 350 万吨/年项目已经完成",
-      "head": "外關係的重要理論依據，並以解釋台灣與東南亞的政治經濟連結。 （註十） 「互 賴發展」是由美國學者"
+      "tail": "在學術上，建立「互賴發展關係」，一直是學界認為現階段台灣發展對",
+      "head": "外關係的重要理論依據，並以解釋台灣與東南亞的政治經濟連結。"
+    },
+    {
+      "id": "seam_p7_p8",
+      "page_from": 7,
+      "page_to": 8,
+      "tail": "1986年「革新開放」後，「金屬製造大國」的理念持續",
+      "head": "深化，1990年成立越南鋼鐵總公司。"
+    },
+    {
+      "id": "seam_p9_p10",
+      "page_from": 9,
+      "page_to": 10,
+      "tail": "韓國在越南的產業佈局主要是龍頭產業「浦項鋼鐵」（POSCO）帶動的",
+      "head": "「水平整合」，而且是強調在地化生產。"
     }
   ],
   "reference_text_pages": [
     {
-      "page_num": 1,
-      "text": "連結的政治經濟分析 戴萬平*、劉一郎** 綱 壹、前 言 要 陸、產業互賴與地緣政治經濟 貳、越南鋼鐵產業的「依賴發展」 一、越南 參、印尼鋼鐵產業的「進口替代」 二、印尼 一、透過保護政策吸引外資 二、設立貿易障礙 肆、台灣對越印鋼鐵的產業連結： 互賴發展 柒、結論與建議：建立「超越依賴 與互賴」的產業連結 一、深化台日產業聯盟 二、國家隊：從貿易互賴到投 一、越南 ：原料帶動市場互賴 二、印尼 ：貿易互賴 伍、產業互賴與地主國國家自主性 一、越南 ：河靜鋼鐵的系列事 件 二、印尼 ：設立貿易障礙 資互賴 三、產業合作不能輕忽略政經風 險 四、產業佈局需有地緣政治經 濟的整體思考 五、從經濟連結到政治經濟連 結 * 正修科技大學 國際企業系 ** 財團法人金屬工業研究發展中心"
+      "page_num": 2,
+      "text": "鋼鐵產業為國家建設的基本工業，為經濟發展必須重視的關鍵產業。（註一）舉凡運輸工具、機械、造船、建築、電機等無疑以鋼鐵為根基，與其他產業的關聯性極高，因此鋼鐵產業被稱為重工業之母。汽車、電子零組件、機殼、機械工具…等方面。鋼胚價格隨國際市場流動，更是所有金屬製造業的原料基礎。鋼鐵市場需求，像是汽車、建築、機械、造船四大產業相關，（註二）更與一國經濟增長緊密結合。近年來，國際鋼鐵業紛紛對鋼鐵產業的競爭策略進行戰略性調整，以兼併、聯合擴大產能、跨國產業鏈合作等方式參與全球競爭。\n鋼鐵產業在政治經濟上分析具有特殊性。因為鋼鐵的操作溫度、鋼鐵產業多是因應客戶需求量身訂製，規格多、加工程度各異，更尤其大規模的一貫作業鋼廠，所牽涉到巨額投資與上下游供應關係，必須仰賴國家的支持與批准。在國際市場上，有關於國家之間因為鋼鐵貿易的糾紛，出現貿易制裁以及貿易爭端的消息也時有所聞，往往成為貿易大戰。（註三）對於一個發展中國家來說，鋼鐵產業不僅是產業問題，更是產業研究的政治經濟議題。（註四）\n在台灣，根據蔣經國總統的「十大建設」規劃，鋼鐵產業奠定台灣製造業的基礎。然而，台灣鋼鐵產業受國際市場影響甚鉅。根據統計，台灣目前生產的鋼鐵製造業產品，35％用於國內製造業，25％用於國內的營建業，30"
     },
     {
-      "page_num": 4,
-      "text": "國家 排名 產量(百萬噸) 中國 803.8 日本 105.2 印度 89.4 韓國 69.7 台灣 21.4 越南 6.1 印尼 4.2 馬來西亞 4.1 資料來源：Worldsteel (世界鋼鐵協會) https://www.worldsteel.org/steel-by-topic/statistics.html 表 2：東南亞鋼協成員國鋼材消費量排名 單位：公噸、% 排名 2015 2016 年成長率 1.越南 18,254,000 22,328,000 22.30% 2.泰國 16,686,331 19,212,310 15.10% 12,565,094 10.50% 3.印尼 11,375,467 4.馬來西亞 10,000,135 11,190,066 11.90% 5.菲律賓 8,759,700 ，9,726,140 11.00% 6.新加坡 4,015,522 2,964,487 26.20% 東協 6 國 69,091,155 77,986,097 12.90% 資料來源：SEAISI（東南亞鋼鐵協會）, http://www.seaisi.org/Statistics_Updates/ 表 3：東南亞鋼協成員國人均鋼材消費量與預測 單位：公斤/人 國家 2016 2017 2018 2019 越南 泰國 印尼 馬來西亞 菲律賓 新加坡 東協 6 國 資料來源：SEAISI（東南亞鋼鐵協會）, http://www.seaisi.org/Statistics_Updat 這兩個國家都尋求透過國際合作，不僅是在「製造端」著墨，更上升延"
+      "page_num": 5,
+      "text": "續至「鋼鐵原料端」，都有發展「高爐」（Blast Furnace）建立「一貫化煉鋼廠」的企圖心。這是因為除勞動成本外，發展製造業，必須有相當穩定的原物料支持！興建「高爐」等於「鋼鐵產業供應鏈是否完整」的指標。（註六）在東亞，台灣擁有六座高爐，中國有高爐的鋼廠有首鋼、包鋼、寶鋼、鞍鋼；日本包括：「新日鐵住金」（Nippon Steel & Sumitomo Metal Corporation, NSSMC）、「JFE」、「神戶」、「日新製鋼」等；韓國的「浦項鋼鐵」（POSCO）…等。仿效這樣的發展路徑，目前在東南亞國家也積極透過建置「高爐」發展鋼鐵產業。包括：台塑河靜鋼鐵在越南已建成一年 700 萬噸產能年的高爐；和發集團在越南的一年 400 萬噸產能的高爐近期將完成；陝西鋼鐵公司和陝煤集團計畫在印尼設置年產能 1000 萬噸的高爐；韓國浦項與印尼國營鋼鐵 350 萬噸/年高爐…等（註七）。\n前巴西總統 Cardoso 在 1970 年代提出開發中國家 「依賴發展」（Dependent Development）的發展模式。（註八）該理論認為：開發中國家所以能在依賴中獲得發展，可以透過「國際分工」的形成和「跨國公司生產轉移」至開發中國家。由這些規劃可以得知，當東南亞的越、印兩國都想成為「製造大國」的目標下，透過外資，特別是跨國公司協助，以「由上而下」的建構產業，進而達成「邀請來的發展」。（註九）\n在學術上，建立「互賴發展關係」，一直是學界認為現階段台灣發展對"
+    },
+    {
+      "page_num": 6,
+      "text": "外關係的重要理論依據，並以解釋台灣與東南亞的政治經濟連結。（註十）「互賴發展」是由美國學者 Robert Keohane 和 Joseph Nye 提出，理論在於解釋國家之間的關係，即不同國家的行為者彼此相互影響的狀態。Keohane 與 Nye 則認為國家會從「互賴關係」之中獲得利益，尤其是在「複合互賴」(complex interdependence)之下，國家不會只受剝削而無獲利。（註十一）Keohane 和 Nye 兩位學者將互賴關係區分為 「敏感性」 (sensitivity) 與 「脆弱性」 (vulnerability)互賴。簡單來說，兩位學者認為：彼此的關係一旦建立，即不大可能改變；（註十二）如果改變，其所造成雙方的損失，比改變之後所得到的利益更大，在國家利益考量的前提下，國家會維護「相互依賴」的關係 （註十三）。因為越、印兩國都有發展鋼鐵產業的需求；受到環保團體壓力，在「台灣鋼鐵政策白皮書」已載明台灣不會有新的煉鐵煉鋼，但是台灣又有對外擴張鋼鐵產能與市場的壓力；兩個因素作用下，政府規劃的「新南向產業合作」中，發展與越、印鋼鐵的產業連結「互賴發展」成為建立「新南向產業合作」的重點。（註十四）\n「依賴發展加上複合互賴」應是產業合作完美的結合，也會是台灣推動新南向產業連結的中心思想。但是在台灣特殊的國際地位以及東亞地緣政治經濟兩個因素的交互作用下，台越與台印的鋼鐵產業的互賴連結並不如預期的「相互依賴」，甚至出現挑戰。"
     },
     {
       "page_num": 7,
-      "text": "本文主要是根據作者的實地調查與個案訪談的資料作為基礎，分析「台 越」及「台印」鋼鐵產業的連結關係。本文發現：討論台灣與東協國家的產 業連結，除經濟與貿易上的契合，尚須考慮政治經濟風險：這包括「地主國 的國家自主性」、「地緣政治經濟」的競爭。因此，「深化台日聯盟」、「組成 國家隊」 、 「留意政經環境」 、 「地緣政治經濟的考量」 、 「從經濟連結走向政治 經濟連結」，是台灣產業新南向佈局或可思考的方向。\n貳、越南鋼鐵產業的「依賴發展」 越南鋼鐵產業是透過依賴外資而得到發展的最好案例。 越南從 1986 年開始實施「革新開放」(Doi Mai)政策，由傳統的計畫經 濟體制向市場經濟體制轉型。（註十五）對越南而言，發展模式模仿中國的 漸進式發展，藉由引進外資，帶動國內製造業；並以外資企業來擴張出口貿 易，獲得貿易順差和外匯。當中國勞動力成本提高，包括台商在內的國際製 造業也轉移到越南生產，逐漸讓越南成為世界另一個生產基地。（註十六） 從產業發展歷程觀察，越南很早就發展鋼鐵產業。越南的鋼鐵產業是二 十世紀五、六十年代在中國援助下建立：1959 年成立太原鋼鐵公司並動工興 建鋼鐵廠，1963 年 11 月 29 日投產。越南發展鋼鐵業的目標就是將自己定位 為「金屬製造大國」 。1986 年「革新開放」後， 「金屬製造大國」的理念持續 註十五： 中國與越南經濟結構轉型之研究比較，國立中興大學國際政治研究所碩士論文， 2010。Robert Wade, Governing the Marketing：Market：Economic Theory and Role of Government in East Asian Industrialization (Princeton, NJ ： Princeton University Press,1989) ; Ezra F. Vogel, The Four Little Dragon：the Spread of Industrialization in East Asia (Cambridge, MD：Harvard University Press,1991).\n註十六： Quan Hoang Vuong, Vietnam's Political Economy in Transition (1986-2016), Stratfor Worldview, 2016.\nhttps://worldview.stratfor.com/the-hub/vietnams-political-economy-transition-1986-2016 (2017/12/20)"
+      "text": "本文主要是根據作者的實地調查與個案訪談的資料作為基礎，分析「台越」及「台印」鋼鐵產業的連結關係。本文發現：討論台灣與東協國家的產業連結，除經濟與貿易上的契合，尚須考慮政治經濟風險：這包括「地主國的國家自主性」、「地緣政治經濟」的競爭。因此，「深化台日聯盟」、「組成國家隊」、「留意政經環境」、「地緣政治經濟的考量」、「從經濟連結走向政治經濟連結」，是台灣產業新南向佈局或可思考的方向。\n越南鋼鐵產業是透過依賴外資而得到發展的最好案例。\n越南從 1986 年開始實施「革新開放」(Doi Mai)政策，由傳統的計畫經濟體制向市場經濟體制轉型。（註十五）對越南而言，發展模式模仿中國的漸進式發展，藉由引進外資，帶動國內製造業；並以外資企業來擴張出口貿易，獲得貿易順差和外匯。當中國勞動力成本提高，包括台商在內的國際製造業也轉移到越南生產，逐漸讓越南成為世界另一個生產基地。（註十六）\n從產業發展歷程觀察，越南很早就發展鋼鐵產業。越南的鋼鐵產業是二十世紀五、六十年代在中國援助下建立：1959 年成立太原鋼鐵公司並動工興建鋼鐵廠，1963 年 11 月 29 日投產。越南發展鋼鐵業的目標就是將自己定位為「金屬製造大國」。1986 年「革新開放」後，「金屬製造大國」的理念持續"
     },
     {
       "page_num": 9,
-      "text": "加上越南政府將「鋼鐵業列為優先發展工業」、「獎勵外人 100%持股」、「東 協經濟共同體（ASEAN Economic Community，AEC）成立取消東協境內關 稅」 、 「美國取消對越南鋼鐵產品徵收反傾銷和反補貼稅」…種種條件讓越南 鋼鐵市場充滿吸引力。但是產量不足，境內原料與高端產品的生產能力欠 缺；生產所需高級鋼材需完全依賴進口。對於一個定位為「製造大國」的越 南而言，必須要有新的產業規劃。\n在越南政府對製造業的政策扶植與高級鋼鐵產品的需求，就必須仰賴外 資提供原料與技術，建立「依賴發展策略」。眾多外資中，日本、韓國與台 灣扮演重要角色。日本在越南的鋼鐵產業佈局，主要是採取「產品與原料雙 向步局」的方式。所謂的雙向佈局，指的是日商主攻的鋼鐵業集中在「終端 應用產品」與「鋼材原料」 。在終端產品端，在產業策略主要有兩項。首先， 由於越南公共建設不發達，日本是透過政府的「政府開發援助」（Official Development Assistance，ODA）以「援助」的方式帶動日本產業進入越南。\n舉例而言，胡志明市第一條捷運，即是日本政府以 ODA 方式出資 23 億美元， 日本「住友集團」（Sumitomo Metals）統包，帶動周邊發展。\n此外，日本本田（HONDA）與山葉（YAMAHA）主導越南機車市場， 更是鋼鐵應用端的主要使用者。在越南，HONDA 就是機車的代名詞，擁有 50%市場的佔有率，工廠集中在北越。在過去，這些日本大廠透過統購與認 證的方式與台灣機車供應練合作，很多台灣的機車零配件廠商，例如：「越 南精密機械」 （VPIC，主要在南越） 、「越南第一精密機械」 （VPIC1，主要在 北越）（註二十一），就是依附日本母廠供應鏈體系而壯大。此外，由於近年 來泰國工資上漲造成的缺工，讓過去以泰國為投資主力的日系家電廠也開始 計劃性的移往越南。\n韓國在越南的產業佈局主要是龍頭產業「浦項鋼鐵」（POSCO）帶動的 註二十一： VPIC 是台商「豐祥集團」在越南設立的公司，至今已有 10 多年歷史，產品有 「機 車零件」 、 「汽車零件」 、 「休閒車零件」與「醫療器材」等四大產品領域的生產銷售， 旗下包含台灣與越南二個生產基地。"
-    },
-    {
-      "page_num": 12,
-      "text": "表 6：外資在越南鋼鐵的投資計劃與金額 Company name Formosa Ha Tinh Steel (FHS) Hoa Sen Group China Steel Sumikin Vietnam (CSVC) POSCO Vietnam Vina Comin Vietnam Steel Corporation and Danieli Lao Cai Cast Iron &Steel Plant Maruichi Sun Steel Company (SUNSCO) Kyoei Steel Vietnam Fuco Steel Corporation NS BlueScope Steel Vietnam Vina Kyoei Steel Nippon Steel & Sumikin Pipe Vietnam (NPV) Investor** Country ◎ Formosa Plastic Corporation (75%) ◎ China Steel Corporation (CSC,25%) ◎ JFE Steel Corporation (5%) ◎ E-United ◎ China Steel Corporation (CSC) ◎ Nippon Steel & Sumitomo Corporation (NSSMC) Metal POSCO Kobe Steel ◎ Danieli Taiwan Taiwan Japan 10,500 Taiwan 3,000 Taiwan Japan 1,150 South Korea Japan 1,100 1,000 Italy China Japan Japan Taiwan Australia Japan Japan Japan Kunming Iron & Steel Group Company ◎ Maruichi Steel Tube (72.53%) ◎ Toyota Tsusho Corporation (9.73%) ◎ R&S Memorial International (9.49%) ◎ JEF Steel Corporation (8%) ◎ Kyoei Steel Group ◎ Metal One Corporation ◎ Marubeni-Itochu Steel Inc.(MISI) ◎ Tung Ho Steel (100%) ◎ BlueScope Steel ◎ Nippon Steel & Sumitomo Metal Corporation (NSSMC) ◎ Kyoei Steel Group ◎ Mitsui & Co.\n◎ Itochu Corporation ◎ Nippon Steel &Sumikin Metal Corporation (NSSMC,76.28%) ◎ Metal One Corporation (7.69%) ◎ Nippon Steel &Sumikin Bussan Corporation (4.26%) ◎ Marubeni-Itochu Steel Inc. (MISI,4.26%) ◎ Hanwa Co. (1.83%) ◎ Sumitomo Corporation (1.83%) 資料來源：Metal Expert Vietnam in Focus 2016 *steel projects already launched or underway, according to Metal Expert **investment share is marked in brackets 單位:百萬美元 Investment, $million"
+      "text": "加上越南政府將「鋼鐵業列為優先發展工業」、「獎勵外人 100%持股」、「東協經濟共同體（ASEAN Economic Community，AEC）成立取消東協境內關稅」、「美國取消對越南鋼鐵產品徵收反傾銷和反補貼稅」…種種條件讓越南鋼鐵市場充滿吸引力。但是產量不足，境內原料與高端產品的生產能力欠缺；生產所需高級鋼材需完全依賴進口。對於一個定位為「製造大國」的越南而言，必須要有新的產業規劃。\n在越南政府對製造業的政策扶植與高級鋼鐵產品的需求，就必須仰賴外資提供原料與技術，建立「依賴發展策略」。眾多外資中，日本、韓國與台灣扮演重要角色。日本在越南的鋼鐵產業佈局，主要是採取「產品與原料雙向步局」的方式。所謂的雙向佈局，指的是日商主攻的鋼鐵業集中在「終端應用產品」與「鋼材原料」。在終端產品端，在產業策略主要有兩項。首先，由於越南公共建設不發達，日本是透過政府的「政府開發援助」（Official Development Assistance，ODA）以「援助」的方式帶動日本產業進入越南。舉例而言，胡志明市第一條捷運，即是日本政府以 ODA 方式出資 23 億美元，日本「住友集團」（Sumitomo Metals）統包，帶動周邊發展。\n此外，日本本田（HONDA）與山葉（YAMAHA）主導越南機車市場，更是鋼鐵應用端的主要使用者。在越南，HONDA 就是機車的代名詞，擁有 50%市場的佔有率，工廠集中在北越。在過去，這些日本大廠透過統購與認證的方式與台灣機車供應練合作，很多台灣的機車零配件廠商，例如：「越南精密機械」（VPIC，主要在南越）、「越南第一精密機械」（VPIC1，主要在北越）（註二十一），就是依附日本母廠供應鏈體系而壯大。此外，由於近年來泰國工資上漲造成的缺工，讓過去以泰國為投資主力的日系家電廠也開始計劃性的移往越南。\n韓國在越南的產業佈局主要是龍頭產業「浦項鋼鐵」（POSCO）帶動的"
     }
   ],
   "schema_version": "corpus_v2.0",
@@ -64,56 +90,35 @@
     {
       "level": 1,
       "title": "壹、前言",
-      "start_page": 1
+      "start_page": 2
     },
     {
       "level": 1,
       "title": "貳、越南鋼鐵產業的「依賴發展」",
-      "start_page": 1
-    },
-    {
-      "level": 1,
-      "title": "一、透過保護政策吸引外資",
-      "start_page": 1
-    },
-    {
-      "level": 1,
-      "title": "二、設立貿易障礙",
-      "start_page": 1
+      "start_page": 7
     }
   ],
   "negative_non_stitch_seams": [
     {
-      "id": "neg_p2_p3",
-      "page_from": 2,
-      "page_to": 3,
-      "tail": "電爐煉鋼兩種方式。高爐煉鋼是以鐵 礦砂等原料經由高爐燒成鐵水，再經轉爐精煉成鋼液，為最上游原料。",
-      "head": "％出口到其他國家。在對外出口的國家中，以到中國最多，約佔總生產的 6 ％，其次是越南 4％。 面",
-      "should_stitch": false
+      "id": "neg_p1_p2",
+      "page_from": 1,
+      "page_to": 2,
+      "tail": "財團法人金屬工業研究發展中心",
+      "head": "鋼鐵產業為國家建設的基本工業，為經濟發展必須重視的關鍵產業。"
     },
     {
       "id": "neg_p6_p7",
       "page_from": 6,
       "page_to": 7,
-      "tail": "台印產業合作」的會議中， 原先都有「鋼鐵產業」或「金屬製造」的「分項論壇」邀請雙方代表商討合作。",
-      "head": "本文主要是根據作者的實地調查與個案訪談的資料作為基礎，分析「台 越」及「台印」鋼鐵產業的連結關係",
-      "should_stitch": false
+      "tail": "台越與台印的鋼鐵產業的互賴連結並不如預期的「相互依賴」，甚至出現挑戰。",
+      "head": "本文主要是根據作者的實地調查與個案訪談的資料作為基礎，分析「台越」及「台印」鋼鐵產業的連結關係。"
     },
     {
-      "id": "neg_p7_p8",
-      "page_from": 7,
-      "page_to": 8,
-      "tail": "ransition (1986-2016), Stratfor Worldview, 2016.",
-      "head": "深化，1990 年成立越南鋼鐵總公司。後續：有包括 Viet Nhat Steel（越南-日 本",
-      "should_stitch": false
-    },
-    {
-      "id": "neg_p8_p9",
-      "page_from": 8,
-      "page_to": 9,
-      "tail": "oomberg Markets 雜誌所作調查，全球前 15 名最有前景的市場之 中，越南居首位。",
-      "head": "加上越南政府將「鋼鐵業列為優先發展工業」、「獎勵外人 100%持股」、「東 協經濟共同體（ASE",
-      "should_stitch": false
+      "id": "neg_p10_p11",
+      "page_from": 10,
+      "page_to": 11,
+      "tail": "讓越南成為東協最大的鋼鐵生產國（後續會有說明）。",
+      "head": "表 4：浦項在越南的產業網路"
     }
   ],
   "critical_numeric_tokens": [
@@ -139,6 +144,9 @@
       1,
       12
     ],
-    "gt_method": "outlines_and_hf_stripped_digital_before_rasterization"
-  }
+    "gt_method": "visual_non_circular_v2.1",
+    "gt_note": "Visually verified from 150 DPI PNGs + bbox-layout; removed bogus TOC-scraped headings (一、透過保護政策吸引外資 and 二、設立貿易障礙 from Ch.3 outside slice) and fixed start_page (all 1 -> p2 and p7); replaced TOC-box/Table 1-3/Table 6 ref pages (p1,p4,p12) with pure prose pages (p2,p5,p6,p7,p9) excluding all footnotes (註一–註二十四); fixed bogus Simplified-Chinese footnote seam_p5_p6 into 5 clean body-prose seams (3 jumping over footnotes) and 3 genuine negative boundaries; updated expected_footnotes (1->24)."
+  },
+  "gt_method": "visual_non_circular_v2.1",
+  "gt_verified_by": "visual_column_bbox_audit"
 }
