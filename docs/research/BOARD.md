@@ -1,16 +1,37 @@
 # Mission 2 Research & Architecture Redesign Board
 
-> **Last Updated:** 2026-12-20 20:24 KST  
-> **Current Phase:** `Phase 2 IN PROGRESS (GATE-1 APPROVED_CONDITIONAL -> RC Polish, ~6,000 LOC Pruning w/ Behavior-Preservation Proof, Docs Overhaul, run_sealed_v2_2.py)`  
+> **Last Updated:** 2026-12-20 21:36 KST  
+> **Current Phase:** `Phase 2 COMPLETE -> GATE-2: READY & RC DEPLOY REQUEST (0f73f03) -> Ready for Phase 3 Supervisor Sealed v2.2 Eval`  
 > **운영 SHA:** `b129f01` *(P1-4b deployed & verified 14:52 KST; rollback `9a0d8d9`)*  
-> **GATE-1 Frozen Candidate SHA:** `54f01c9` (`m2/final`, `314/314` tests PASS, `0` clippy warnings, `eval-ruler-v2.1` untouched) | **Dossier:** `docs/research/p1_gate1_dossier.md`
+> **Frozen Release Candidate (RC) SHA:** **`0f73f03`** *(merged `m2/rc` into `main`: default VLM-first + BookEditor + Fusion + `R4b` `aged-scan-300` + `ReviewLater` + `titlepage_landmark`; `-7,015` net LOC pruned; zero Decisions/Liquid/SoM/Tier-1; `README.md` & `unspine.toml.example` overhauled)*
 
 ## Gate Status
 
 GATE-0: APPROVED_CONDITIONAL
 GATE-1: APPROVED_CONDITIONAL
-GATE-2: PENDING
+GATE-2: READY
 운영 SHA: b129f01
+배포 요청: 0f73f03
+- **Phase 2 RC 검증 (`0f73f03`, 상세 `docs/research/p2_pruning_behavior_proof.md`)**:
+  - **빌드·테스트·위생**: `cargo test --workspace` **292/292 PASS**, `cargo clippy --workspace --all-targets -- -D warnings` **0 warnings**, `node --check crates/unspine-app/web/app.js` **0 errors**, `eval-ruler-v2.1` 3파일 무변경(`a806ee9c...`), `LIQUID_API_KEY`/Decisions/Tier-1/SoM 편집 가능 파일 참조 **0건**, OSS 위생 **0건**.
+  - **대청소 동작 보존 증명 (`-7,015` net LOC, `$0.00`)**: `m2_final_r1` 동일 캐시 29권 재생(`--no-titlepage-landmark` 외 플래그 0개 — 기본값 동작 검증)에서 삭제 전(`7cc9aa1`) 대 삭제 후(`cb7141b`) **`+0.0000` 점수 차(`92.16 == 92.16`)**, **`0/29` 본문·목차·제목 차이**, `29/29` W3C EPUBCheck 5.4.0 PASS, `29/29` Tier-A PASS. 결정적 보강 효과: `54f01c9 → cb7141b` 정확 히트 23권 평균 **`93.22 → 93.85` (`+0.63`, 회귀 0)**, `phwr_walk_scan +14.40`, `phwr_workforce` R2 `+9.38`로 SD **`6.31 → 0.33`** 해소.
+  - **골든 10권 (`docs/research/golden_manifest.json`)**: `10/10` W3C EPUBCheck 5.4.0 **`0/0/0/0`**, `dev` 8권 전부 `BASE-v2-LIVE` 대비 `+4.53 ~ +15.70`점.
+  - **실서버 보안 E2E (`bench/campaign/test_p1_4_poppler_dos_e2e.py`)**: 공격 PDF 5종(10/10) HTTP **`400 invalid_file`** (`1.0–26.7ms`, `poppler=0`), 서버 생존·최대 RSS **`47.91 MiB`**, 직후 정상 PDF EPUBCheck 0 PASS.
+  - **1,453-PDF `unspine inspect` 스윕**: `v2_dev` 29/29 PASS + `layer_a` 1,396/1,424 PASS (**비순환 회귀 0건**, 순환 Form XObject 1건만 차단).
+  - **2-up RSS 실측 (`v2d_ko_twoup_scan.pdf`, 40ms 폴링)**: **`179.14 MiB` 본체 / `229.92 MiB` 트리**(`336.7 → 229.9 MiB`, `-106.8 MiB`, `< 250 MiB` 달성).
+  - **문서 갱신 (`01d47f0`)**: `README.md`, `unspine.toml.example`, `.env.example` 최신화(표지 분리 전/후 2줄 보고, 실제 스캔·300p+·노후 스캔 ~10% CER 한계 명시, 구 Decisions/Liquid 설명 삭제).
+
+## Frozen Phase 3 Supervisor Sealed Evaluation Spec (`advice-35`)
+
+- **Frozen RC SHA:** `0f73f03` (default runtime flags = `--vlm-first --book-editor same --digital-fusion --cascade aged-scan-300 --hitl review-later --titlepage-landmark`)
+- **Runner Script:** `bench/research/run_sealed_v2_2.py` (self-test PASS: SHA verify, zero truth leak, Rust `eval-book` authoritative, `--score-only` competitor mode, `MAX_TOTAL_EVALS=3`)
+- **Frozen Ruler:** `eval-ruler-v2.1` (`rust_ruler_sha256: a806ee9cc09cc1b9e00de21f0c71cc87072c782aaa7ec5053db0a7ebdaaf951f`)
+- **Active Sealed Test Bundle (`v2.2`, `0/3` accesses):** `corpus/v2/FROZEN_V2.2.sha256` (`422db794...`), `test_v2.2_pdfs.tar.gz.age` (`99ef71a5...`), `test_v2.2_truth.tar.gz.age` (`a79f3b7e...`)
+- **Pinned Env:** `UNSPINE_VISION_MODEL` (configured proxy prefix + `muse-ember-1.1`), `UNSPINE_VISION_REASONING_EFFORT=low`, `UNSPINE_VISION_CONCURRENCY=2`, `UNSPINE_MAX_COST_USD=1.50`, `UNSPINE_POPPLER_MAX_MEM_MB=768`, `UNSPINE_MAX_POPPLER_PROCS=2`
+- **Exact Supervisor Commands (sharing 1 access token `sealed-v22-batch-1`):**
+  - RC Row A (no `#2`): `python3 bench/research/run_sealed_v2_2.py --pdf-dir <PDFS> --truth-dir <TRUTH> --binary <RC_BIN> --out-dir <OUT_R1> --frozen-sha corpus/v2/FROZEN_V2.2.sha256 --run-name rc_r1_rowa --exp-id SEALED-V2.2-RC-R1 --concurrency 2 --timeout-s 600 --max-cost-usd 1.50 --access-token sealed-v22-batch-1 --record-access --extra-args --no-titlepage-landmark` (repeat cold for `rc_r2_rowa`, plus `$0` cache-hit Row B default without `--no-titlepage-landmark`)
+  - Baseline (`BASE-v2.1` `da0e54c` 1×): same flags with `--binary <BASE_BIN> --run-name base_v2_1 --exp-id SEALED-V2.2-BASE --access-token sealed-v22-batch-1 --record-access`
+  - Competitors (`--score-only`): `python3 bench/research/run_sealed_v2_2.py --truth-dir <TRUTH> --epub-dir <COMP_EPUBS> --binary <RC_BIN> --out-dir <OUT_COMP> --frozen-sha corpus/v2/FROZEN_V2.2.sha256 --run-name <TOOL> --score-only`
 - **GATE-1 검증 요약 (`54f01c9`, 상세 `docs/research/p1_gate1_dossier.md`)**:
   - **Cold 2× Repeat (`ALL 29 dev / 300p`, `timeouts=0`, `58/58` EPUBCheck PASS)**: Row A (표지 분리 미적용) **`92.47 ± 0.26`** vs `BASE-v2.1` `87.32 ± 0.45` → **`+5.15 [+3.43, +6.86]` `SIG_HIGHER`** (`24-1-4`, 4/4 실행 쌍 전부 유의) | **홀드아웃 `dev-B` 10권**: **`89.25 ± 0.18`** (**`+4.37 [+1.16, +7.53]` `SIG_HIGHER`**) | `real_public` 13권: **`88.32`** (**`+5.51` `SIG_HIGHER`**) | `ko` 14권: **`91.75`** (**`+4.91` `SIG_HIGHER`**) | Row B (`+#2 --titlepage-landmark`): **`93.93`** (격리 효과 `+1.11`점) | 검수 **`133.0 → 0.2`/100쪽**, 실제 결함 완전 무표시율 **`0.0%`**, 비용 **`-8.3%`** (`$0.00189/p`, `60p` = `$0.113`).
   - **회귀 3건·흔들림·RSS·오염**: `zhs_book_digital 85.4→98.41`, `hanzi1956 92.1→96.15`, `ko_twoup 94.2→96.13`; 책별 SD 평균 `1.774→1.090` (`ko_journal 9.84→0.64`, `zht_mono 9.57→0.48`, 잔여 최악 `6.31` 투명 공개); `travel_scan` p1 `말라리아` 복원·`mid_word_splice_warning` FPR `0.33%`; `althusius` 300 DPI RSS `277.4→101.5 MiB` 본체(`171.0` 트리), 2-up 최대 `228.9 MiB` 본체(`336.7` 트리, Phase 2에서 `<250` 트리 절감 예정).
