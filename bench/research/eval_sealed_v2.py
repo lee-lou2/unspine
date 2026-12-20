@@ -2,7 +2,7 @@
 """Guarded one-shot evaluator for unspine Sealed Corpus v2 (`corpus/v2/test/`).
 
 Guarantees & Anti-Leak Safeguards:
-  1. Verifies `corpus/v2/FROZEN_V2.sha256` (48 sealed test files) via `shasum -a 256 -c`
+  1. Verifies `corpus/v2/FROZEN_V2.1.sha256` (48 sealed test files) via `shasum -a 256 -c`
      before every evaluation; aborts immediately on any checksum drift or missing file.
   2. Enforces BOTH a global HARD MAXIMUM of 3 total sealed evaluations across all candidate IDs
      (`sealed_v2_eval_log.jsonl` line count >= 3 -> refused) AND a HARD MAXIMUM of 2 evaluations
@@ -61,7 +61,7 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CORPUS_V2_DIR = REPO_ROOT / "corpus" / "v2"
 TEST_DIR = CORPUS_V2_DIR / "test"
-FROZEN_V2_PATH = CORPUS_V2_DIR / "FROZEN_V2.sha256"
+FROZEN_V2_PATH = CORPUS_V2_DIR / "FROZEN_V2.1.sha256"
 EVAL_LOG_PATH = Path(__file__).resolve().parent / "sealed_v2_eval_log.jsonl"
 EVAL_LOCK_PATH = Path(__file__).resolve().parent / ".sealed_v2_eval.lock"
 
@@ -113,7 +113,7 @@ def sha256_file(path: Path) -> str:
 
 
 def verify_frozen_v2() -> tuple[str, int]:
-    """Strictly verify corpus/v2/FROZEN_V2.sha256 via shasum -a 256 -c."""
+    """Strictly verify corpus/v2/FROZEN_V2.1.sha256 via shasum -a 256 -c."""
     if not FROZEN_V2_PATH.is_file():
         raise SystemExit(f"FATAL: missing sealed lockfile {FROZEN_V2_PATH}")
     entries = [ln.strip() for ln in FROZEN_V2_PATH.read_text(encoding="utf-8").splitlines() if ln.strip()]
@@ -129,7 +129,7 @@ def verify_frozen_v2() -> tuple[str, int]:
     )
     if r.returncode != 0:
         raise SystemExit(
-            f"FATAL: FROZEN_V2.sha256 integrity verification FAILED!\n{r.stderr or r.stdout}"
+            f"FATAL: FROZEN_V2.1.sha256 integrity verification FAILED!\n{r.stderr or r.stdout}"
         )
     # Also verify no untracked extra *.truth.json or *.pdf files exist in test/
     locked_rel = {ln.split("  ", 1)[1] for ln in entries if "  " in ln}
@@ -142,7 +142,7 @@ def verify_frozen_v2() -> tuple[str, int]:
         diff_missing = sorted(locked_rel - actual_rel)
         diff_extra = sorted(actual_rel - locked_rel)
         raise SystemExit(
-            f"FATAL: test/ file set differs from FROZEN_V2.sha256! missing={diff_missing} extra={diff_extra}"
+            f"FATAL: test/ file set differs from FROZEN_V2.1.sha256! missing={diff_missing} extra={diff_extra}"
         )
     return sha256_file(FROZEN_V2_PATH), len(entries)
 
@@ -1256,7 +1256,7 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
     lines.append(
         f"- **Ruler:** `{summary.get('ruler_version', RULER_VERSION)}` (SHA-256: `{summary.get('ruler_sha256', ruler_sha256())}`)"
     )
-    lines.append(f"- **Seal Lockfile SHA-256 (`FROZEN_V2.sha256`):** `{summary['frozen_v2_sha256']}`")
+    lines.append(f"- **Seal Lockfile SHA-256 (`FROZEN_V2.1.sha256`):** `{summary['frozen_v2_sha256']}`")
     lines.append("")
 
     # 1. Track Subtotals + Combined + Explicit Sim-to-Real Gap
@@ -1480,7 +1480,7 @@ def run_self_test() -> int:
 
     print(
         f"SELF-TEST PASSED: ruler={RULER_VERSION} sha256={ruler_sha256()[:16]}..., "
-        f"FROZEN_V2.sha256 verified ({n_locked} files), "
+        f"FROZEN_V2.1.sha256 verified ({n_locked} files), "
         f"hard 2-eval lock blocked attempt #3, "
         f"synth={summary['synthetic_exact']['book_composite_100']:.2f} "
         f"real={summary['real_public']['book_composite_100']:.2f} "
@@ -1493,7 +1493,7 @@ def run_self_test() -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Guarded Sealed Corpus v2 Evaluator (max 2 evals/candidate).")
-    ap.add_argument("--verify-only", action="store_true", help="Verify FROZEN_V2.sha256 & print log summary.")
+    ap.add_argument("--verify-only", action="store_true", help="Verify FROZEN_V2.1.sha256 & print log summary.")
     ap.add_argument("--self-test", action="store_true", help="Run zero-leak self-test in temp dir.")
     ap.add_argument("--candidate", type=str, help="Unique candidate ID (max 2 sealed evals allowed).")
     ap.add_argument("--results", type=Path, help="Directory with candidate EPUB outputs / runs.jsonl.")
@@ -1517,7 +1517,7 @@ def main() -> int:
             counts[cid] = counts.get(cid, 0) + 1
         synth_n = sum(1 for t in truths if t.get("track") == "synthetic_exact")
         real_n = sum(1 for t in truths if t.get("track") == "real_public")
-        print(f"OK: FROZEN_V2.sha256 verified ({n_locked} files; sha256={frozen_sha[:16]}...).")
+        print(f"OK: FROZEN_V2.1.sha256 verified ({n_locked} files; sha256={frozen_sha[:16]}...).")
         print(f"    Sealed test split: {len(truths)} books (synthetic_exact={synth_n}, real_public={real_n}).")
         print(f"    Recorded sealed evaluations ({EVAL_LOG_PATH.name}): {len(rows)} total; per_candidate={counts}")
         return 0

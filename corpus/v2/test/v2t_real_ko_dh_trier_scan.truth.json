@@ -44,8 +44,8 @@
       "id": "seam_p7_p8",
       "page_from": 7,
       "page_to": 8,
-      "tail": "성균관대학교 대동문화연구원의 호적데이터 전산화 프로젝트(호적DB)는",
-      "head": "'스마트 빅데이터'의 좋은 예시라고 할 수 있다."
+      "tail": "성균관대학교 대동문화연구원의 호적데이터 전산화 프로젝트(호적DB)",
+      "head": "‘스마트 빅데이터’의 좋은 예시라고 할 수 있다."
     },
     {
       "id": "seam_p8_p9",
@@ -160,7 +160,7 @@
       "id": "neg_p9_p10",
       "page_from": 9,
       "page_to": 10,
-      "tail": "RAG는 LLM에 외부 지식베이스를 연동하여 더욱 정확하고 풍부한 정보를 가능케 한다(Lewis et al., 2020).",
+      "tail": "RAG는 LLM에 외부 지식베이스를 연동하여 더욱 정확하고 풍부한 정보 생성을 가능케 한다(Lewis et al., 2020).",
       "head": "국내 DH 연구자들도 이러한 기술의 중요성을 인식하고 있다.",
       "should_stitch": false
     }
@@ -259,5 +259,6 @@
     "raw_source_sha256": "d74a2aed7e9bd168596dcc25d71e43d17309e040654a8e36164789332e9f9195",
     "slice_pages": null,
     "gt_method": "visually_curated_from_page_images_non_circular"
-  }
+  },
+  "gt_method": "visual_non_circular_v2.1"
 }

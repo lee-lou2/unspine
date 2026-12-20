@@ -4,17 +4,20 @@
   "pages": 19,
   "is_scanned": false,
   "expected_chapters": [
-    "초 록",
-    "1. 신고 기준",
-    "2. 분석 대상",
-    "3. 분석 방법",
-    "1. 경남권 지역 C형간염 인구학적 특성",
-    "2. 경남권 지역 C형간염 임상적 특성",
-    "3. 경남권 지역 C형간염 발생 추이",
+    "초록",
+    "서론",
+    "방법",
+    "결과",
+    "논의",
+    "Declarations",
+    "References",
+    "ABSTRACT",
     "Introduction",
     "Methods",
     "Results",
-    "Discussion"
+    "Discussion",
+    "Declarations",
+    "References"
   ],
   "running_hf_patterns": [
     "www\\.phwr\\.org",
@@ -22,73 +25,122 @@
     "^\\s*\\d{1,4}\\s*$",
     "Vol\\ \\d+,\\ No\\ \\d+,\\ \\d+"
   ],
-  "min_expected_figures": 1,
-  "min_expected_tables": 3,
+  "min_expected_figures": 2,
+  "min_expected_tables": 6,
   "expected_footnotes": 0,
   "sample_cross_page_seams": [
+    {
+      "id": "seam_p1_p2",
+      "page_from": 1,
+      "page_to": 2,
+      "tail": "만성 C형간염에서 간경변증",
+      "head": "및 간암으로 진행할 위험은 연령이 높아질수록 증가하는 것으로 알려져 있다."
+    },
     {
       "id": "seam_p2_p3",
       "page_from": 2,
       "page_to": 3,
       "tail": "transcription polymerase chain reaction)으로 특이 유",
-      "head": "전자(5’ UTR, NS5B 등)가 검출된 경우, 24시간 이내에 신고 또한, 경남권"
+      "head": "전자(5’ UTR, NS5B 등)가 검출된 경우, 24시간 이내에 신고"
     },
     {
-      "id": "seam_p5_p6",
-      "page_from": 5,
-      "page_to": 6,
-      "tail": "남도의 C형간염 발생이 매년 전국 대비 높았고, 부산광역시는",
-      "head": "3,500 40.9 270 (23.6) 3,000 1,333 (39.8) 2,500 1"
+      "id": "seam_p3_p4",
+      "page_from": 3,
+      "page_to": 4,
+      "tail": "병원체보유자는 80.0%(10,071명)로 확인되었다. C형간염 환자",
+      "head": "및 병원체보유자의 진단경위는 무응답이 92.7%(11,670명)로 가장 많았으며,"
+    },
+    {
+      "id": "seam_p4_p5",
+      "page_from": 4,
+      "page_to": 5,
+      "tail": "2018년 29.3명, 2019년 27.3명, 2020년 40.9명으로 증가하여",
+      "head": "2020년도에 가장 높았으나, 이후 2021년 34.4명, 2022년"
     },
     {
       "id": "seam_p6_p7",
       "page_from": 6,
       "page_to": 7,
-      "tail": "함한 전국 C형간염 볼 수 있다. 2007–2017년 국내 C형간염 코호트 연구 결과에",
-      "head": "서는 남성 대비 여성에서 피어싱, 문신, 침 시술, 내시경 등의 전자형에 따라 적절한"
+      "tail": "2007–2017년 국내 C형간염 코호트 연구 결과에",
+      "head": "서는 남성 대비 여성에서 피어싱, 문신, 침 시술, 내시경 등의"
     },
     {
       "id": "seam_p7_p8",
       "page_from": 7,
       "page_to": 8,
-      "tail": "게 높은 것으로 확인되어, 유 안지역에 위치한 부산광역시의 경우 정맥주사 약물 남용과의",
-      "head": "연관성을 보고하였으며[11], 국내 C형간염 코호트 연구 결과 검진 및 치료 지원 확대"
+      "tail": "해안지역에 위치한 부산광역시의 경우 정맥주사 약물 남용과의",
+      "head": "연관성을 보고하였으며[11], 국내 C형간염 코호트 연구 결과"
+    },
+    {
+      "id": "seam_p10_p11",
+      "page_from": 10,
+      "page_to": 11,
+      "tail": "According to the Korean Association for the Study of the Liver, hepatitis C accounts for",
+      "head": "approximately 10% of all liver cancer cases in the Republic of Korea (ROK)."
     },
     {
       "id": "seam_p11_p12",
       "page_from": 11,
       "page_to": 12,
-      "tail": "litan City (hereafter referred to as Ulsan), and",
-      "head": "Gyeongsangnam-do, second only to the Capital reg"
+      "tail": "Ulsan Metropolitan City (hereafter referred to as Ulsan), and",
+      "head": "Gyeongsangnam-do, second only to the Capital region"
     },
     {
       "id": "seam_p12_p13",
       "page_from": 12,
       "page_to": 13,
-      "tail": "ations, past infections, genotypes, and clinical",
-      "head": "symptoms of 12,592 cases based on epidemiologica"
+      "tail": "past infections, genotypes, and clinical",
+      "head": "symptoms of 12,592 cases based on epidemiological"
+    },
+    {
+      "id": "seam_p14_p15",
+      "page_from": 14,
+      "page_to": 15,
+      "tail": "In 2020, the highest number",
+      "head": "of cases was reported, with an average of 2,376 reports over the 6 years."
+    },
+    {
+      "id": "seam_p16_p17",
+      "page_from": 16,
+      "page_to": 17,
+      "tail": "and the National Viral Hepatitis Management",
+      "head": "Plan (Korea Disease Control and Prevention Agency [KDCA], 2019) [6]."
+    },
+    {
+      "id": "seam_p17_p18",
+      "page_from": 17,
+      "page_to": 18,
+      "tail": "Furthermore, the 2019 Korean Viral",
+      "head": "Hepatitis Awareness Survey determined that public awareness"
+    },
+    {
+      "id": "seam_p18_p19",
+      "page_from": 18,
+      "page_to": 19,
+      "tail": "These findings provide",
+      "head": "a valuable foundation for decision-making in the development"
     }
   ],
   "reference_text_pages": [
     {
       "page_num": 1,
-      "text": "조사/감시 보고 eISSN 2586-0860 https://doi.org/10.56786/PHWR.2025.18.6.1 부산광역시, 울산광역시, 경상남도 지역의 C형간염 발생 현황 및 특성, 2018–2023년 김선태1 , 엄지은1 , 이혁진1 , 조유진1 , 강슬기2 , 이동한1 , 이상은1* 질병관리청 경남권질병대응센터 감염병대응과, 2질병관리청 감염병정책국 감염병관리과 초 록 세계보건기구는 2030년까지 바이러스 간염( B형ㆍC형)의 글로벌 퇴치를 목표로 하는 세계 보건 부문 전략(Global Health Sector Strategy)을 수립하였고, 이에 우리나라는 2023년부터 ‘2023–2027 제1차 바이러스 간염( B형ㆍC형) 관리 기본계획’을 수립하여 추진 중이다. 본 보고에서는 C형간염 전수감시 전환 이후 최근 6년간 경남권 지역(부산광역시, 울산광역시, 경상남도)에서 C형간염으로 수 집된 신고 및 역학조사서 자료를 분석한 결과를 공유하고자 하였다. 2018년부터 2023년까지 경남권 지역에서는 총 14,256건의 C형간 염 환자 및 병원체보유자가 질병보건통합관리시스템을 통해 신고되어, 인구 10만 명당 발생률은 2018년 29.3명에서 2020년 40.9명으 로 증가하여 정점을 이루었고 이후 지속 감소하여 2023년 22.7명으로 확인되었다. 특히, 인구 10만 명당 C형간염 연령표준화 발생률은 부산광역시(1.6–2.0배)와 경상남도(1.3–1.7배)가 전국 대비 매우 높은 수준으로 나타났다. 경남권 지역 C형간염 발생은 50대(30.6%) 와 60대(24.1%)에서 가장 높은 분포를 보였고, 직업별 분포는 주부(18.4%)가 가장 많았다. 또한, 진단경위는 입원 시 검사(2.7%)가 가 장 많은 것으로 조사되어 조기 검진의 필요성과 입원 환자 관리의 중요성을 확인할 수 있었다. 유전자형은 1b형(8.5%)과 2형(4.0%)이 가 장 많았는데, 이는 국내에서 보고되고 있는 가장 흔한 유전자형으로 기존 보고와 유사했다. 본 분석 결과는 경남권 지역의 C형간염 예방 및 관리대책 수립 등 의사결정 지원을 위한 유용한 기초자료로 활용될 수 있으며, 향후 경남권 지역의 C형간염 위험요인과 유병률이 높 은 특정 지역을 파악하고 지역사회 기반의 검진 및 치료 지원 확대를 통해 국내 C형간염 퇴치에 적극 기여할 수 있을 것이다.\n주요 검색어: 바이러스 간염; C형간염; 역학; 공중보건감시; 발생률 서 론 증 간 질환으로 진행될 수 있는 감염병이다[1]. 대한간학회에 따르면 C형간염은 국내 간암 발생의 약 10%를 차지하며, C C형간염은 환자의 혈액이나 체액을 통해 C형간염 바이러 형간염 환자의 54–86%는 만성 간염으로 진행되고, 이들 중 스(hepatitis C virus)에 감염되어 발생하는 간 질환으로, 적시 15–51%는 간견병증으로 진행된다. 간경변증에서 간암 발생 에 치료하지 않으면 만성 간염, 간경변증, 간부전, 간암 등 중 위험도는 연간 1–5%에 달하며, 만성 C형간염에서 간경변증 Received December 4, 2024 Revised December 24, 2024 Accepted December 24, 2024 *Corresponding author: 이상은, Tel: +82-51-260-3720, E-mail: ondalgl@korea.kr Copyright Ⓒ Korea Disease Control and Prevention Agency This is an Open Access aritcle distributed under the terms of the Creative Commons Attribution License (https://creativecommons.org/ licenses/by/4.0/) which permits unrestricted distribution, and reproduction in any medium, provided the original work is properly cited."
+      "text": "세계보건기구는 2030년까지 바이러스 간염(B형ㆍC형)의 글로벌 퇴치를 목표로 하는 세계 보건 부문 전략(Global Health Sector Strategy)을 수립하였고, 이에 우리나라는 2023년부터 ‘2023–2027 제1차 바이러스 간염(B형ㆍC형) 관리 기본계획’을 수립하여 추진 중이다. 본 보고에서는 C형간염 전수감시 전환 이후 최근 6년간 경남권 지역(부산광역시, 울산광역시, 경상남도)에서 C형간염으로 수집된 신고 및 역학조사서 자료를 분석한 결과를 공유하고자 하였다. 2018년부터 2023년까지 경남권 지역에서는 총 14,256건의 C형간염 환자 및 병원체보유자가 질병보건통합관리시스템을 통해 신고되어, 인구 10만 명당 발생률은 2018년 29.3명에서 2020년 40.9명으로 증가하여 정점을 이루었고 이후 지속 감소하여 2023년 22.7명으로 확인되었다. 특히, 인구 10만 명당 C형간염 연령표준화 발생률은 부산광역시(1.6–2.0배)와 경상남도(1.3–1.7배)가 전국 대비 매우 높은 수준으로 나타났다. 경남권 지역 C형간염 발생은 50대(30.6%)와 60대(24.1%)에서 가장 높은 분포를 보였고, 직업별 분포는 주부(18.4%)가 가장 많았다. 또한, 진단경위는 입원 시 검사(2.7%)가 가장 많은 것으로 조사되어 조기 검진의 필요성과 입원 환자 관리의 중요성을 확인할 수 있었다. 유전자형은 1b형(8.5%)과 2형(4.0%)이 가장 많았는데, 이는 국내에서 보고되고 있는 가장 흔한 유전자형으로 기존 보고와 유사했다. 본 분석 결과는 경남권 지역의 C형간염 예방 및 관리대책 수립 등 의사결정 지원을 위한 유용한 기초자료로 활용될 수 있으며, 향후 경남권 지역의 C형간염 위험요인과 유병률이 높은 특정 지역을 파악하고 지역사회 기반의 검진 및 치료 지원 확대를 통해 국내 C형간염 퇴치에 적극 기여할 수 있을 것이다.\nC형간염은 환자의 혈액이나 체액을 통해 C형간염 바이러스(hepatitis C virus)에 감염되어 발생하는 간 질환으로, 적시에 치료하지 않으면 만성 간염, 간경변증, 간부전, 간암 등 중증 간 질환으로 진행될 수 있는 감염병이다[1]. 대한간학회에 따르면 C형간염은 국내 간암 발생의 약 10%를 차지하며, C형간염 환자의 54–86%는 만성 간염으로 진행되고, 이들 중 15–51%는 간견병증으로 진행된다. 간경변증에서 간암 발생 위험도는 연간 1–5%에 달하며, 만성 C형간염에서 간경변증"
     },
     {
       "page_num": 5,
-      "text": "표 2. 2018–2023년 역학조사서 기반 경남권 지역 C형간염 환자 및 병원체보유자 임상적 특성a) 구분 전체 전체 환자 병원체보유자b) 12,592 (100.0) 2,521 (100.0) 10,071 (100.0) 진단경위c) (타 질환으로)입원 시 검사 337 (2.7) 39 (1.5) 298 (3.0) 건강검진 189 (1.5) 29 (1.2) 160 (1.6) 151 (1.5) 175 (1.4) 24 (1.0) 증상으로 진료/검사 136 (1.1) 118 (4.7) 18 (0.2) 간수치 상승에 대한 평가 131 (1.0) 27 (1.1) 104 (1.0) 11,670 (92.7) 2,308 (91.6) 9,362 (93.0) 모름 5,417 (43.0) 1,049 (41.6) 4,368 (43.4) 없음 4,100 (32.6) 916 (36.3) 3,184 (31.6) 있음 3,075 (24.4) 556 (22.1) 2,519 (25.0) 1b 1,073 (8.5) 226 (9.0) 847 (8.4) 2a 438 (3.5) 92 (3.6) 346 (3.4) 2b 58 (0.5) 17 (0.7) 41 (0.4) 기타 d) 무응답(모름) 과거감염 유전자형 1a 40 (0.3) 12 (0.5) 28 (0.3) 기타e) 492 (3.9) 89 (3.5) 403 (4.0) 미실시f ) 10,491 (83.3) 2,085 (82.7) 8,406 (83.5) 임상증상g) 피로ㆍ권태감 - 1,686 (66.9) - 복부불편감(상복부통증) - 673 (26.7) - 식욕감소 - 390 (15.5) - 메스꺼움 - 348 (13.8) - 황달 - 197 (7.8) - 부종 - 159 (6.3) 구토 - 150 (6.0) - 기타 h) - 883 (35.0) - 단위: 건(%). –= not available. a)신고자료 14,256건 중 역학조사서 확인 완료된 12,592건을 대상으로 분석. b)역학조사 검토 결과 C형간염 관련 증상 이 없는 환자 368명 병원체보유자로 사례 재분류함. c)역학조사를 통해 조사된 C형간염 진단경위로 여러 가지 항목 복수 응답 가능. d) 수술 전 검사, 외 래 및 진료 목적 검사, 과거감염 확인 검사, 자발적 검사 등. e) 세부 아형을 확인할 수 없는 1ㆍ2형, 3형, 6형 등. f ) 유전자형 확인 검사 미실시, 진행 중, 진 행 예정 포함. g)2,521명 환자의 역학학조사를 통해 조사된 증상으로 여러 가지 증상 복수 응답 가능. h)호흡곤란, 혈변, 체중 감소, 오한, 어지러움, 소 화불량, 설사, 복수, 간수치 상승 등.\n2020년도에 가장 높았으나, 이후 2021년 34.4명, 2022년 전국 대비 1.6–2.0배, 경상남도는 전국 대비 1.3–1.7배 높았 26.9명, 2023년 22.7명으로 감소 추세를 보였다. 그러나, 인 다. 반면 울산광역시는 전국 대비 0.8–1.1배로 나타났다. 특 구 10만 명당 발생률을 비교해 볼 때, 2018년부터 2023년까 히 2023년의 C형간염 연령표준화 발생률의 경우, 전국(13.3 지 경남권 지역의 C형간염 발생은 매년 전국 대비 매우 높은 명/10만 명) 대비 부산광역시 1.8배(24.6명/10만 명), 경상 수준으로 나타났다(그림 1). 특히, 인구 10만 명당 연령표준 남도 1.4배(19.2명/10만 명), 울산광역시 0.9배(11.8명/10 화 발생률을 분석한 결과, 경남권 지역 중 부산광역시와 경상 만 명) 순이었다(표 3).\n남도의 C형간염 발생이 매년 전국 대비 높았고, 부산광역시는"
+      "text": "2020년도에 가장 높았으나, 이후 2021년 34.4명, 2022년 26.9명, 2023년 22.7명으로 감소 추세를 보였다. 그러나, 인구 10만 명당 발생률을 비교해 볼 때, 2018년부터 2023년까지 경남권 지역의 C형간염 발생은 매년 전국 대비 매우 높은 수준으로 나타났다(그림 1). 특히, 인구 10만 명당 연령표준화 발생률을 분석한 결과, 경남권 지역 중 부산광역시와 경상남도의 C형간염 발생이 매년 전국 대비 높았고, 부산광역시는 전국 대비 1.6–2.0배, 경상남도는 전국 대비 1.3–1.7배 높았다. 반면 울산광역시는 전국 대비 0.8–1.1배로 나타났다. 특히 2023년의 C형간염 연령표준화 발생률의 경우, 전국(13.3명/10만 명) 대비 부산광역시 1.8배(24.6명/10만 명), 경상남도 1.4배(19.2명/10만 명), 울산광역시 0.9배(11.8명/10만 명) 순이었다(표 3)."
     },
     {
       "page_num": 10,
-      "text": "Incidence and Characteristics of Hepatitis C Virus in Busan Metropolitan City, Ulsan Metropolitan City, and Gyeongsangnam-do, Republic of Korea, 2018–2023 Seontae Kim1 , Jieun Aum1 , Hyeokjin Lee1 , U Jin Cho1 , Seul-Ki Kang2 , Donghan Lee1 , Sang-Eun Lee1* Division of Infectious Disease Control and Response, Gyeongnam Regional Center for Disease Control and Prevention, Korea Disease Control and Prevention Agency, Busan, Korea, 2Division of Infectious Disease Control, Department of Infectious Disease Policy, Korea Disease Control and Prevention Agency, Cheongju, Korea ABSTRACT The World Health Organization has proposed the Global Health Sector Strategy aimed at eliminating viral hepatitis ( hepatitis B and C). In response, the Republic of Korea ( ROK) established the “First Basic Plan for the Management of Viral Hepatitis ( hepatitis B and C), 2023–2027.” This report analyzes hepatitis C data from the Gyeongnam region (including Busan, Ulsan, and Gyeongsangnam- do) over the last six years, based on case reports and epidemiological investigations collected since hepatitis C surveillance became mandatory. From 2018 to 2023, 14,256 hepatitis C cases, both patients and pathogen carriers, were reported in the Gyeongnam region through the Disease and Health Integrated Management System. The incidence rate per 100,000 population increased from 29.3 cases in 2018 to 40.9 cases in 2020, peaked, and then steadily decreased to 22.7 cases in 2023. The age-standardized incidence rates in Busan (1.6 to 2.0 times) and Gyeongsangnam-do (1.3 to 1.7 times) were significantly higher than the national average. The highest incidence was observed in individuals in their 50 s (30.6%) and 60 s (24.1%), with housewives (18.4%) being the most common occupation. The primary testing indication was hospitalization for other conditions (2.7%), highlighting the need for early screening and management of hospitalized patients. The most prevalent genotypes were type 1b (8.5%) and type 2 (4.0%), consistent with the most common genotypes reported in the ROK.\nThese findings will guide the development of hepatitis C prevention and management strategies in the Gyeongnam region. In future, identifying high-prevalence areas and risk factors, along with expanding community-based screening and treatment programs, will aid in eliminating hepatitis C.\nKey words: Viral hepatitis; Hepatitis C; Epidemiology; Public health surveillance; Incidence *Corresponding author: Sang-Eun Lee, Tel: +82-51-260-3720, E-mail: ondalgl@korea.kr Introduction infected blood. If left untreated, this condition can lead to severe liver diseases including chronic hepatitis, cirrhosis, Hepatitis C is a liver disease caused by infection with liver failure, and liver cancer [1]. According to the Korean the hepatitis C virus (HCV), primarily transmitted through Association for the Study of the Liver, hepatitis C accounts for"
+      "text": "The World Health Organization has proposed the Global Health Sector Strategy aimed at eliminating viral hepatitis (hepatitis B and C). In response, the Republic of Korea (ROK) established the “First Basic Plan for the Management of Viral Hepatitis (hepatitis B and C), 2023–2027.” This report analyzes hepatitis C data from the Gyeongnam region (including Busan, Ulsan, and Gyeongsangnam-do) over the last six years, based on case reports and epidemiological investigations collected since hepatitis C surveillance became mandatory. From 2018 to 2023, 14,256 hepatitis C cases, both patients and pathogen carriers, were reported in the Gyeongnam region through the Disease and Health Integrated Management System. The incidence rate per 100,000 population increased from 29.3 cases in 2018 to 40.9 cases in 2020, peaked, and then steadily decreased to 22.7 cases in 2023. The age-standardized incidence rates in Busan (1.6 to 2.0 times) and Gyeongsangnam-do (1.3 to 1.7 times) were significantly higher than the national average. The highest incidence was observed in individuals in their 50s (30.6%) and 60s (24.1%), with housewives (18.4%) being the most common occupation. The primary testing indication was hospitalization for other conditions (2.7%), highlighting the need for early screening and management of hospitalized patients. The most prevalent genotypes were type 1b (8.5%) and type 2 (4.0%), consistent with the most common genotypes reported in the ROK. These findings will guide the development of hepatitis C prevention and management strategies in the Gyeongnam region. In future, identifying high-prevalence areas and risk factors, along with expanding community-based screening and treatment programs, will aid in eliminating hepatitis C.\nHepatitis C is a liver disease caused by infection with the hepatitis C virus (HCV), primarily transmitted through infected blood. If left untreated, this condition can lead to severe liver diseases including chronic hepatitis, cirrhosis, liver failure, and liver cancer [1]. According to the Korean Association for the Study of the Liver, hepatitis C accounts for"
     },
     {
       "page_num": 15,
-      "text": "of cases was reported, with an average of 2,376 reports over the the patients, consultation for symptoms and testing were the 6 years. Concerning sex, 52.0% (7,415 cases) were males and most prevalent testing indications (4.7%), whereas carriers 48.0% (6,841 cases) were females. Concerning age, patients were more likely to undergo testing during hospitalization for and pathogen carriers in their 50s, 60s, and 70s comprised other conditions (3.0%). Furthermore, patients and carriers 30.6% (4,363 cases), 24.1% (3,442 cases), and 17.6% (2,502 who reported a history of hepatitis C infection at the time of cases), respectively. Regarding occupation, 18.4% (2,621) were the epidemiological investigation accounted for 22.1% (556 homemakers, 5.9% (834) were office workers, and 2.6% (366) cases) and 25.0% (2,519 cases) of the reports, respectively. In were self-employed. The remaining responses, constituting the Gyeongnam region, the most commonly reported geno- 71.2% (10,152 cases) of the total, were categorized as “other” type in both patients and carriers of hepatitis C was 1b (8.5%, (Table 1).\n1,073 cases), followed by 2a (3.5%, 438 cases) and 2b (0.5%, 58 cases). However, the untested rate, including ongoing and 2. \u0007Clinical Characteristics of Hepatitis C in the planned genotype confirmation tests at the time of the epi- Gyeongnam Region demiological investigation, was significantly high, at 83.3% An analysis of 12,592 cases of hepatitis C epidemiologi- (10,491 cases). Among the patients with hepatitis C (n = cal investigation data from the Gyeongnam region over 6 years 2,521), the most prevalent clinical symptoms included fatigue determined that 20.0% (2,521 cases) were patients and 80.0% or malaise (66.9%, 1,686 cases), followed by abdominal dis- (10,071 cases) were pathogen carriers. Regarding testing indi- comfort (26.7%, 673 cases) and decreased appetite (15.5%, cations for hepatitis C patients and carriers, 92.7% were non- 390 cases; Table 2).\nresponsive cases (11,670 cases), and 2.7% were tested during hospitalization for other conditions (337 cases). Among Busan Gyeongsangnam-do Ulsan The number of cases (incidence rate per 100,000) 40.9 270 (23.6) 3,000 1,333 (39.8) 2,500 2,000 34.4 229 (20.3) 29.3 178 (15.3) 27.3 923 (27.3) 150 (13.0) 929 (27.6) 1,063 (32.0) 22.9 20.9 19.6 18.9 1,500 26.9 163 (14.6) 783 (23.8) 16.1 22.7 131 (11.8) 701 (21.5) 14.1 1,000 1,625 (47.8) 1,241 (35.9) 1,401 (41.6) 1,087 (31.7) 1,139 (34.2) 910 (27.5) Incidence rate per 100,000 population 3,500 The Gyeongnam region Nationwide Year Figure 1. Trend of hepatitis C patients and pathogen carriers in the Gyeongnam region based on case reports, Republic of Korea, 2018–2023"
+      "text": "ofcaseswasreported,withanaverageof2,376 reportsoverthe 6 years. Concerning sex, 52.0% (7,415 cases) were males and 48.0% (6,841 cases) were females. Concerning age, patients and pathogen carriers in their 50s, 60s, and 70s comprised 30.6% (4,363 cases), 24.1% (3,442 cases), and 17.6% (2,502 cases),respectively.Regardingoccupation,18.4%(2,621)were homemakers,5.9% (834) were office workers, and2.6% (366) were self-employed. The remaining responses, constituting 71.2% (10,152 cases) of the total, were categorized as “other” (Table1).\nAn analysis of 12,592 cases of hepatitis C epidemiological investigation data from the Gyeongnam region over6 years determined that 20.0% (2,521 cases) were patients and 80.0% (10,071 cases) were pathogen carriers. Regarding testing indications for hepatitis C patients and carriers, 92.7% were nonresponsive cases (11,670 cases), and 2.7% were tested dur- the patients, consultation for symptoms and testing were the most prevalent testing indications (4.7%), whereas carriers were more likely to undergo testing during hospitalization for other conditions (3.0%). Furthermore, patients and carriers who reported a history of hepatitis C infection at the time of the epidemiological investigation accounted for 22.1% (556 cases) and 25.0% (2,519 cases) of the reports, respectively. In the Gyeongnam region, the most commonly reported genotype in both patients and carriers of hepatitis C was 1b (8.5%, 1,073 cases), followed by 2a (3.5%, 438 cases) and 2b (0.5%, 58 cases). However, the untested rate, including ongoing and planned genotype confirmation tests at the time of the epidemiological investigation, was significantly high, at 83.3% (10,491 cases). Among the patients with hepatitis C (n = 2,521), the most prevalent clinical symptoms included fatigue or malaise (66.9%, 1,686 cases), followed by abdominal discomfort (26.7%, 673 cases) and decreased appetite (15.5%, 390 cases;Table2)."
     },
     {
       "page_num": 19,
-      "text": "a valuable foundation for decision-making in the development of hepatitis C prevention and management strategies in the Gyeongnam region. Identifying specific areas with a high prevalence and risk factors for hepatitis C in the region, along with expanding community-based screening and treatment support programs, will contribute to the elimination of hepatitis C in the ROK.\nDeclarations Ethics Statement: Not applicable. Funding Source: None. Acknowledgments: None.\nConflict of Interest: The authors have no conflicts of interest to declare.\nAuthor Contributions: Conceptualization: STK, HJL, UJC. Data curation: STK, JEA, SKK. Investigations: STK, JEA, UJC, SEL. Methodology: STK, HJL, DHL. Supervision: DHL, SEL. Writing – original draft: STK, SEL. Writing – review & editing: STK, JEA, HJL, UJC, SKK, DHL, SEL.\nReferences 1. Korea Disease Control and Prevention Agency (KDCA). 2024 Guidelines for investigation and control of viral hepatitis: hepatitis A, B, C, E. KDCA; 2024.\n2. Korean Association for the Study of the Liver. 2024 Up- date: white paper on liver diseases in Korea. YDNP; 2024.\n3. The 1st basic plan for the management of viral hepatitis ( hepatitis B and C), 2023-2027 [Internet]. Korea Disease Control and Prevention Agency ; 2023 [cited 2024 Oct 13]. Available from: https://www.kdca.go.kr/gallery.es?mi d=a20503010000&bid=0002& list_no=146088&act= view 4. Gamkrelidze I, Pawlotsky JM, Lazarus JV, et al. Progress towards hepatitis C virus elimination in high-income countries: an updated analysis. Liver Int 2021;41:456-63.\n5. Korea Disease Control and Prevention Agency (KDCA). Annual report on the notified infectious diseases in Korea, 2023. KDCA; 2024.\n6. Korea Disease Control and Prevention Agency (KDCA) press release ( July 3 2024) [Internet]. KDCA; 2024 [cited 2024 Nov 1]. Available from: https://www.kdca.go.kr/filepath/ boardSyview.es?bid=0015& list_no=725589&seq=2 7. Korea Disease Control and Prevnetion Agency (KDCA).\n2022 National health statistics: 9 th national health and nutrition examination survey, 1st year. KDCA; 2023.\n8. Analysis for characteristics of hepatitis C virus over 5 years in Gyeonggi-do (2018-2022) [Internet]. Gyeonggi Infectious Disease Control Center; 2023 [cited 2024 Nov 3]. Available from: https://www.gidcc.or.kr/SUB/330 9. Nam JY, Jang ES, Kim YS, et al . Epidemiological and clinical characteristics of hepatitis C virus infection in South Korea from 2007 to 2017: a prospective multicenter cohort study. Gut Liver 2020;14:207-17.\n10. Midgard H, Weir A , Palmateer N, et al . HCV epidemiology in high-risk groups and the risk of reinfection . J Hepatol 2016;65(1 Suppl):S33-45.\n11. Seong MH, Kil H, Kim YS, et al. Clinical and epidemiological features of hepatitis C virus infection in South Korea: a prospective, multicenter cohort study. J Med Virol 2013;85:1724-33.\n12. Kim SN, Seo AY, Bahk HJ, Lee HM, Lee SW. Hepatitis C awareness survey results and the development of a self checklist. Public Health Wkly Rep 2020;13:18-26.\n13. Kwon GY, Lee H, Gwack J, Lee SW, Ki M, Youn SK. Regional distribution of hepatitis C virus infection in the Republic of Korea, 2007-2011. Gut Liver 2014;8:428-32.\n14. The treatment trend of hepatitis B and hepatitis C in the last 5 years [Internet]. Health Insurance Review and Assessment Service ; 2020 [cited 2024 Nov 3]. Available from: https://repository.hira.or.kr/handle/2019.oak /2324 15. Korean Association for the Study of the Live. Efficacy of national screening program for hepatitis C virus. Cheongju: Korea Disease Control and Prevention Agency; 2021 Apr. Report No.: 11-1790387-000365-01.\n16. Kim KA, Jeong SH, Jang ES, et al. Geographic differences in the epidemiological features of HCV infection in Korea.\nClin Mol Hepatol 2014;20:361-7."
+      "text": "a valuable foundation for decision-making in the development of hepatitis C prevention and management strategies in the Gyeongnam region. Identifying specific areas with a high prevalence and risk factors for hepatitis C in the region, along with expanding community-based screening and treatment support programs, will contribute to the elimination of hepatitis C in theROK.\n1. Korea Disease Control and Prevention Agency (KDCA). 2024 Guidelines for investigation and control of viral hepatitis: hepatitis A, B, C, E. KDCA; 2024.\n2. Korean Association for the Study of the Liver. 2024 Update: white paper on liver diseases in Korea. YDNP; 2024.\n3. The 1st basic plan for the management of viral hepatitis (hepatitis B and C), 2023-2027 [Internet]. Korea Disease Control and Prevention Agency; 2023 [cited 2024 Oct 13]. Available from: https://www.kdca.go.kr/gallery.es?mid=a20503010000&bid=0002&list_no=146088&act=view\n4. Gamkrelidze I, Pawlotsky JM, Lazarus JV, et al. Progress towards hepatitis C virus elimination in high-income countries: an updated analysis. Liver Int 2021;41:456-63.\n5. Korea Disease Control and Prevention Agency (KDCA). Annual report on the notified infectious diseases in Korea, 2023. KDCA; 2024.\n6. Korea Disease Control and Prevention Agency (KDCA) press release (July 3 2024) [Internet]. KDCA; 2024 [cited 2024 Nov 1]. Available from: https://www.kdca.go.kr/filepath/boardSyview.es?bid=0015&list_no=725589&seq=2\n7. Korea Disease Control and Prevnetion Agency (KDCA). 2022 National health statistics: 9th national health and nutrition examination survey, 1st year. KDCA; 2023.\n8. Analysis for characteristics of hepatitis C virus over 5 years in Gyeonggi-do (2018-2022) [Internet]. Gyeonggi Infectious Disease Control Center; 2023 [cited 2024 Nov 3]. Available from: https://www.gidcc.or.kr/SUB/330\n9. Nam JY, Jang ES, Kim YS, et al. Epidemiological and clinical characteristics of hepatitis C virus infection in South Korea from 2007 to 2017: a prospective multicenter cohort study. Gut Liver 2020;14:207-17.\n10.Midgard H, Weir A, Palmateer N, et al. HCV epidemiology in high-risk groups and the risk of reinfection. J Hepatol 2016;65(1 Suppl):S33-45.\n11. Seong MH, Kil H, Kim YS, et al. Clinical and epidemiological features of hepatitis C virus infection in South Korea: a prospective, multicenter cohort study. J Med Virol 2013;85:1724-33.\n12.Kim SN, Seo AY, Bahk HJ, Lee HM, Lee SW. Hepatitis C awareness survey results and the development of a self checklist. Public Health Wkly Rep 2020;13:18-26.\n13.Kwon GY, Lee H, Gwack J, Lee SW, Ki M, Youn SK. Regional distribution of hepatitis C virus infection in the Republic of Korea, 2007-2011. Gut Liver 2014;8:428-32.\n14. The treatment trend of hepatitis B and hepatitis C in the last 5 years [Internet]. Health Insurance Review and Assessment Service; 2020 [cited 2024 Nov 3]. Available from: https://repository.hira.or.kr/handle/2019.oak/2324\n15. Korean Association for the Study of the Live. Efficacy of national screening program for hepatitis C virus. Cheongju: Korea Disease Control and Prevention Agency; 2021 Apr. Report No.: 11-1790387-000365-01.\n16. Kim KA, Jeong SH, Jang ES, et al. Geographic differences in the epidemiological features of HCV infection in Korea. Clin Mol Hepatol 2014;20:361-7."
     }
   ],
   "schema_version": "corpus_v2.0",
@@ -104,38 +156,73 @@
   "toc_hierarchy": [
     {
       "level": 1,
-      "title": "초 록",
+      "title": "초록",
       "start_page": 1
     },
     {
       "level": 1,
+      "title": "서론",
+      "start_page": 1
+    },
+    {
+      "level": 1,
+      "title": "방법",
+      "start_page": 2
+    },
+    {
+      "level": 2,
       "title": "1. 신고 기준",
       "start_page": 2
     },
     {
-      "level": 1,
+      "level": 2,
       "title": "2. 분석 대상",
       "start_page": 3
     },
     {
-      "level": 1,
+      "level": 2,
       "title": "3. 분석 방법",
       "start_page": 3
     },
     {
       "level": 1,
+      "title": "결과",
+      "start_page": 3
+    },
+    {
+      "level": 2,
       "title": "1. 경남권 지역 C형간염 인구학적 특성",
       "start_page": 3
     },
     {
-      "level": 1,
+      "level": 2,
       "title": "2. 경남권 지역 C형간염 임상적 특성",
       "start_page": 3
     },
     {
-      "level": 1,
+      "level": 2,
       "title": "3. 경남권 지역 C형간염 발생 추이",
       "start_page": 4
+    },
+    {
+      "level": 1,
+      "title": "논의",
+      "start_page": 6
+    },
+    {
+      "level": 1,
+      "title": "Declarations",
+      "start_page": 8
+    },
+    {
+      "level": 1,
+      "title": "References",
+      "start_page": 8
+    },
+    {
+      "level": 1,
+      "title": "ABSTRACT",
+      "start_page": 10
     },
     {
       "level": 1,
@@ -148,47 +235,95 @@
       "start_page": 12
     },
     {
+      "level": 2,
+      "title": "1. Case Reporting Criteria",
+      "start_page": 12
+    },
+    {
+      "level": 2,
+      "title": "2. Study Subjects",
+      "start_page": 12
+    },
+    {
+      "level": 2,
+      "title": "3. Statistical Analysis",
+      "start_page": 12
+    },
+    {
       "level": 1,
       "title": "Results",
       "start_page": 14
     },
     {
+      "level": 2,
+      "title": "1. Demographic Characteristics of Hepatitis C in the Gyeongnam Region",
+      "start_page": 14
+    },
+    {
+      "level": 2,
+      "title": "2. Clinical Characteristics of Hepatitis C in the Gyeongnam Region",
+      "start_page": 15
+    },
+    {
+      "level": 2,
+      "title": "3. Trends of Hepatitis C in the Gyeongnam Region",
+      "start_page": 16
+    },
+    {
       "level": 1,
       "title": "Discussion",
       "start_page": 16
+    },
+    {
+      "level": 1,
+      "title": "Declarations",
+      "start_page": 19
+    },
+    {
+      "level": 1,
+      "title": "References",
+      "start_page": 19
     }
   ],
   "negative_non_stitch_seams": [
     {
+      "id": "neg_p5_p6",
+      "page_from": 5,
+      "page_to": 6,
+      "tail": "울산광역시 0.9배(11.8명/10만 명) 순이었다(표 3).",
+      "head": "이번 보고는 C형간염 전수감시 전환(2017년 6월) 이후",
+      "should_stitch": false
+    },
+    {
       "id": "neg_p8_p9",
       "page_from": 8,
       "page_to": 9,
-      "tail": "infectious diseases in Korea, 2023. KDCA; 2024.",
-      "head": "7. Korea Disease Control and Prevnetion Agency (",
+      "tail": "Available from: https://www.kdca.go.kr/filepath/boardSyview.es?bid=0015&list_no=725589&seq=2",
+      "head": "7. Korea Disease Control and Prevnetion Agency (KDCA).",
       "should_stitch": false
     },
     {
       "id": "neg_p9_p10",
       "page_from": 9,
       "page_to": 10,
-      "tail": "enter cohort study. J Med Virol 2013;85:1724-33.",
-      "head": "Incidence and Characteristics of Hepatitis C Vir",
-      "should_stitch": false
-    },
-    {
-      "id": "neg_p10_p11",
-      "page_from": 10,
-      "page_to": 11,
-      "tail": "t programs, will aid in eliminating hepatitis C.",
-      "head": "Key messages ① What is known previously? The Gye",
+      "tail": "a prospective, multicenter cohort study. J Med Virol 2013;85:1724-33.",
+      "head": "Incidence and Characteristics of Hepatitis C Virus",
       "should_stitch": false
     },
     {
       "id": "neg_p13_p14",
       "page_from": 13,
       "page_to": 14,
-      "tail": "g, manual labor (temporary workers), and others.",
-      "head": "Results cases of hepatitis C patients and pathog",
+      "tail": "All analyses were performed using Microsoft Excel 2021 software (Microsoft).",
+      "head": "From January 1, 2018, to December 31, 2023, 14,256",
+      "should_stitch": false
+    },
+    {
+      "id": "neg_p15_p16",
+      "page_from": 15,
+      "page_to": 16,
+      "tail": "and decreased appetite (15.5%, 390 cases; Table 2).",
+      "head": "3. Trends of Hepatitis C in the Gyeongnam Region",
       "should_stitch": false
     }
   ],
@@ -214,5 +349,6 @@
     "raw_source_sha256": "3840236cdf6ca738ce9b6073632a7e923b8b1e5870b29be494c93a25e79251fa",
     "slice_pages": null,
     "gt_method": "outlines_and_hf_stripped_digital_before_rasterization"
-  }
+  },
+  "gt_method": "visual_non_circular_v2.1"
 }

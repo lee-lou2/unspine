@@ -36,7 +36,7 @@
       "id": "seam_p8_p9",
       "page_from": 8,
       "page_to": 9,
-      "tail": "1956년, 1970-71년, 그리고 1976년의 폴란드 운동 : 독립노조와 정치",
+      "tail": "1956년, 1970-71년, 그리고 1976년의 폴란드 운동 ; 독립노조와 정치",
       "head": "민주화를 위한 1980-89년의 폴란드 노동자운동"
     },
     {
@@ -58,7 +58,7 @@
     },
     {
       "page_num": 6,
-      "text": "이와 같은 방위 정책을 미국에서는 민간주도의 방위(civilian-based defense)라 하며 유럽에서는 흔히 시민방위(civilian defense) 또는 사회적 방위(social defense) 라고 부르고 있다. 이런 용어는 민간인의 투쟁수단을 사용하는 민간인에 의한 방위를 의미한다. 이것은 외국군대의 침략이나 점령, 국내의 권력탈취를 억제하거나 실패하게 만드는 정책이다."
+      "text": "이와 같은 방위 정책을 미국에서는 민간주도의 방위(civilian-based defense)라 하며 유럽에서는 흔히 시민방위(civilian defense) 또는 사회적 방위(social defense)라고 부르고 있다. 이런 용어는 민간인의 투쟁수단(군사적이고 준군사적 수단과는 구별되는)을 사용하는 민간인(군인과 구별하여)에 의한 방위를 의미한다. 이것은 외국군대의 침략이나 점령, 국내의 권력탈취를 억제하거나 실패하게 만드는 정책이다."
     },
     {
       "page_num": 10,
@@ -105,6 +105,14 @@
     }
   ],
   "negative_non_stitch_seams": [
+    {
+      "id": "neg_p3_p4",
+      "page_from": 3,
+      "page_to": 4,
+      "tail": "침략자의 영토를 반격할 능력도, 준비도 갖추고 있지 않다.",
+      "head": "여러 변형을 가지고는 있으나 방어적 방위에 관한 모든 개념들은",
+      "should_stitch": false
+    },
     {
       "id": "neg_p11_p12",
       "page_from": 11,
@@ -165,5 +173,6 @@
       27
     ],
     "gt_method": "visually_curated_from_page_images_non_circular"
-  }
+  },
+  "gt_method": "visual_non_circular_v2.1"
 }
