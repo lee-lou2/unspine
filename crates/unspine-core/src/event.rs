@@ -135,7 +135,11 @@ pub struct JobSnapshot {
     #[serde(default)]
     pub degraded_raster_pages: Vec<u32>,
     #[serde(default)]
+    pub intentional_raster_pages: Vec<u32>,
+    #[serde(default)]
     pub blank_skipped_pages: Vec<u32>,
+    #[serde(default)]
+    pub text_layer_fallback_pages: Vec<u32>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }

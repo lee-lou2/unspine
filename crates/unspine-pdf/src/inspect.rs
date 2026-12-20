@@ -29,15 +29,67 @@ use crate::render::{
     run_command_with_timeout,
 };
 
-const MAX_CONTENT_DECOMPRESS_BYTES: usize = 32 * 1024 * 1024;
+const MAX_CONTENT_DECOMPRESS_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DOC_CONTENT_DECOMPRESS_BYTES: usize = 64 * 1024 * 1024;
-const MAX_FORM_DECOMPRESS_BYTES: usize = 16 * 1024 * 1024;
+const MAX_FORM_DECOMPRESS_BYTES: usize = 4 * 1024 * 1024;
 const MAX_OBJSTM_DECOMPRESS_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ANNOT_ARRAY_KEEP: usize = 256;
 const MAX_FORM_DEPTH: usize = 16;
 const MAX_PARENT_DEPTH: usize = 16;
 pub const MAX_GSTATE_DEPTH: usize = 128;
 pub const MAX_OPS_PER_PAGE: usize = 500_000;
+/// PDF 1.7 / ISO 32000-1 Annex C maximum Name object length.
+pub const MAX_FONT_KEY_BYTES: usize = 127;
+const MAX_INTERNED_FONT_KEYS: usize = 4_096;
+const EMPTY_FONT_KEY: u32 = 0;
+
+/// Per-page font resource name interner: caps names at `MAX_FONT_KEY_BYTES` (127 B)
+/// and maps them to compact `Copy` `u32` IDs so `q` pushes and `Tj`/`TJ` entries
+/// never clone font key buffers on the heap.
+#[derive(Debug)]
+struct FontKeyInterner {
+    keys: Vec<Box<[u8]>>,
+    index: HashMap<Box<[u8]>, u32>,
+}
+
+impl FontKeyInterner {
+    fn new() -> Self {
+        let mut keys = Vec::with_capacity(16);
+        keys.push(Box::from(&b""[..]));
+        Self {
+            keys,
+            index: HashMap::new(),
+        }
+    }
+
+    fn intern(&mut self, raw: &[u8]) -> u32 {
+        let capped = &raw[..raw.len().min(MAX_FONT_KEY_BYTES)];
+        if capped.is_empty() {
+            return EMPTY_FONT_KEY;
+        }
+        if let Some(&id) = self.index.get(capped) {
+            return id;
+        }
+        if self.keys.len() >= MAX_INTERNED_FONT_KEYS {
+            return EMPTY_FONT_KEY;
+        }
+        let id = self.keys.len() as u32;
+        let owned: Box<[u8]> = Box::from(capped);
+        self.keys.push(owned.clone());
+        self.index.insert(owned, id);
+        id
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    #[cfg(test)]
+    fn resolve(&self, id: u32) -> &[u8] {
+        self.keys.get(id as usize).map(|b| &**b).unwrap_or(&[])
+    }
+}
 
 #[derive(Debug, Default, Clone, Copy)]
 struct ContentWalkStats {
@@ -86,7 +138,7 @@ struct FontMeta {
 #[derive(Debug, Clone)]
 pub(crate) struct StreamTextEntry {
     pub(crate) bbox: NormBox,
-    pub(crate) font_key: Vec<u8>,
+    pub(crate) font_key: u32,
     pub(crate) size_pt: f32,
     pub(crate) tr_mode: u8,
     pub(crate) fill_alpha: f32,
@@ -104,13 +156,13 @@ struct FilledRect {
     z_index: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct GraphicsState {
     ctm: [f32; 6],
     tr_mode: u8,
     fill_alpha: f32,
     fill_lum: f32,
-    font_key: Vec<u8>,
+    font_key: u32,
     font_size: f32,
     clip_box: Option<[f32; 4]>,
 }
@@ -122,7 +174,7 @@ impl Default for GraphicsState {
             tr_mode: 0,
             fill_alpha: 1.0,
             fill_lum: 0.0,
-            font_key: Vec::new(),
+            font_key: EMPTY_FONT_KEY,
             font_size: 10.0,
             clip_box: None,
         }
@@ -330,7 +382,8 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
             cropbox_clips_mediabox: false,
         };
         let mut has_lopdf_geom = false;
-        let mut font_map: HashMap<Vec<u8>, FontMeta> = HashMap::new();
+        let mut font_interner = FontKeyInterner::new();
+        let mut font_map: HashMap<u32, FontMeta> = HashMap::new();
         let mut text_entries: Vec<StreamTextEntry> = Vec::new();
         let mut filled_rects: Vec<FilledRect> = Vec::new();
         let mut images: Vec<ImageObjectHint> = Vec::new();
@@ -345,7 +398,7 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
                 geom = g;
                 has_lopdf_geom = true;
             }
-            font_map = extract_page_fonts(doc, page_id);
+            font_map = extract_page_fonts(doc, page_id, &mut font_interner);
             if font_map.values().any(|f| f.is_embedded) {
                 metadata.has_embedded_fonts = true;
             }
@@ -358,6 +411,7 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
                 page_id,
                 &geom,
                 &font_map,
+                &mut font_interner,
                 &mut visited_forms,
                 0,
                 GraphicsState::default(),
@@ -1411,12 +1465,17 @@ fn obj_as_f32(obj: &Object) -> Option<f32> {
     }
 }
 
-fn extract_page_fonts(doc: &Document, page_id: ObjectId) -> HashMap<Vec<u8>, FontMeta> {
+fn extract_page_fonts(
+    doc: &Document,
+    page_id: ObjectId,
+    font_interner: &mut FontKeyInterner,
+) -> HashMap<u32, FontMeta> {
     let mut map = HashMap::new();
     let Ok(fonts) = doc.get_page_fonts(page_id) else {
         return map;
     };
     for (key, dict) in fonts {
+        let key_id = font_interner.intern(&key);
         let base_raw = dict
             .get(b"BaseFont")
             .and_then(Object::as_name)
@@ -1467,7 +1526,7 @@ fn extract_page_fonts(doc: &Document, page_id: ObjectId) -> HashMap<Vec<u8>, Fon
             || (flags & 0x01) != 0;
 
         map.insert(
-            key,
+            key_id,
             FontMeta {
                 name,
                 weight_est: if is_bold { 700 } else { 400 },
@@ -1540,7 +1599,8 @@ fn walk_page_content(
     doc: &Document,
     page_id: ObjectId,
     geom: &PageGeom,
-    font_map: &HashMap<Vec<u8>, FontMeta>,
+    font_map: &HashMap<u32, FontMeta>,
+    font_interner: &mut FontKeyInterner,
     visited_forms: &mut HashSet<ObjectId>,
     depth: usize,
     init_state: GraphicsState,
@@ -1577,6 +1637,7 @@ fn walk_page_content(
         resources,
         geom,
         font_map,
+        font_interner,
         visited_forms,
         depth,
         init_state,
@@ -1600,7 +1661,8 @@ fn walk_content_bytes(
     raw_bytes: &[u8],
     resources: Option<&Dictionary>,
     geom: &PageGeom,
-    font_map: &HashMap<Vec<u8>, FontMeta>,
+    font_map: &HashMap<u32, FontMeta>,
+    font_interner: &mut FontKeyInterner,
     visited_forms: &mut HashSet<ObjectId>,
     depth: usize,
     init_state: GraphicsState,
@@ -1619,9 +1681,6 @@ fn walk_content_bytes(
     if depth > MAX_FORM_DEPTH || walk_stats.ops_processed >= MAX_OPS_PER_PAGE {
         return;
     }
-    let Ok(content) = Content::decode(raw_bytes) else {
-        return;
-    };
 
     let mut stack: Vec<GraphicsState> = Vec::new();
     let mut overflow_depth = 0usize;
@@ -1634,7 +1693,10 @@ fn walk_content_bytes(
     let mut cur_path_has_rect = false;
     let mut pending_clip = false;
 
-    for op in content.operations {
+    for op_res in Content::decode_iter(raw_bytes) {
+        let Ok(op) = op_res else {
+            break;
+        };
         if walk_stats.ops_processed >= MAX_OPS_PER_PAGE {
             walk_stats.truncated_ops = true;
             tracing::warn!(
@@ -1648,7 +1710,7 @@ fn walk_content_bytes(
         match op.operator.as_str() {
             "q" => {
                 if stack.len() < MAX_GSTATE_DEPTH {
-                    stack.push(gs.clone());
+                    stack.push(gs);
                     if stack.len() > walk_stats.peak_gstate_depth {
                         walk_stats.peak_gstate_depth = stack.len();
                     }
@@ -1708,7 +1770,7 @@ fn walk_content_bytes(
             }
             "Tf" if op.operands.len() >= 2 => {
                 if let Ok(name) = op.operands[0].as_name() {
-                    gs.font_key = name.to_vec();
+                    gs.font_key = font_interner.intern(name);
                 }
                 if let Some(sz) = obj_as_f32(&op.operands[1]) {
                     gs.font_size = sz.abs().max(1.0);
@@ -1785,7 +1847,7 @@ fn walk_content_bytes(
                     let text_hint = extract_text_op_hint(&op.operands);
                     text_entries.push(StreamTextEntry {
                         bbox,
-                        font_key: gs.font_key.clone(),
+                        font_key: gs.font_key,
                         size_pt: eff_sz,
                         tr_mode: gs.tr_mode,
                         fill_alpha: gs.fill_alpha,
@@ -1935,7 +1997,7 @@ fn walk_content_bytes(
                             }
                         };
                         *remaining_doc_bytes = remaining_doc_bytes.saturating_sub(form_bytes.len());
-                        let mut next_gs = gs.clone();
+                        let mut next_gs = gs;
                         if let Ok(m_obj) = xobj.dict.get(b"Matrix")
                             && let Some(arr) = m_obj.as_array().ok()
                             && let Some(m) = operands_to_mat(arr)
@@ -1958,6 +2020,7 @@ fn walk_content_bytes(
                             form_res,
                             geom,
                             font_map,
+                            font_interner,
                             visited_forms,
                             depth + 1,
                             next_gs,
@@ -2480,6 +2543,65 @@ mod tests {
     use lopdf::{Stream, dictionary};
     use tempfile::NamedTempFile;
 
+    fn current_rss_kib() -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+                for line in status.lines() {
+                    if let Some(rest) = line.strip_prefix("VmRSS:")
+                        && let Some(num) = rest.split_whitespace().next()
+                        && let Ok(kib) = num.parse::<u64>()
+                    {
+                        return Some(kib);
+                    }
+                }
+            }
+        }
+        let out = Command::new("ps")
+            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u64>()
+            .ok()
+    }
+
+    fn build_single_page_pdf_bytes(raw_stream: Vec<u8>, compress: bool) -> Vec<u8> {
+        let mut doc = Document::with_version("1.4");
+        let pages_id = doc.new_object_id();
+        let mut stream = Stream::new(dictionary! {}, raw_stream);
+        if compress {
+            let _ = stream.compress();
+        }
+        let content_id = doc.add_object(stream);
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.0.into(), 0.0.into(), 612.0.into(), 792.0.into()],
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Count" => 1i64,
+                "Kids" => vec![page_id.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        let mut pdf_bytes = Vec::new();
+        doc.save_to(&mut pdf_bytes).expect("save pdf");
+        pdf_bytes
+    }
+
     #[test]
     fn malicious_deep_q_stack_caps_at_max_gstate_depth_without_oom() {
         let mut raw = Vec::with_capacity(100_050);
@@ -2519,6 +2641,7 @@ mod tests {
             height_pt: 792.0,
             cropbox_clips_mediabox: false,
         };
+        let mut font_interner = FontKeyInterner::new();
         let font_map = HashMap::new();
         let mut visited_forms = HashSet::new();
         let mut z_counter = 0usize;
@@ -2539,6 +2662,7 @@ mod tests {
             None,
             &geom,
             &font_map,
+            &mut font_interner,
             &mut visited_forms,
             0,
             GraphicsState::default(),
@@ -2579,6 +2703,7 @@ mod tests {
             height_pt: 792.0,
             cropbox_clips_mediabox: false,
         };
+        let mut font_interner = FontKeyInterner::new();
         let font_map = HashMap::new();
         let mut visited_forms = HashSet::new();
         let mut z_counter = 0usize;
@@ -2604,6 +2729,7 @@ mod tests {
             None,
             &geom,
             &font_map,
+            &mut font_interner,
             &mut visited_forms,
             0,
             GraphicsState::default(),
@@ -2622,5 +2748,195 @@ mod tests {
         assert_eq!(walk_stats.ops_processed, MAX_OPS_PER_PAGE);
         assert!(walk_stats.truncated_ops);
         assert_eq!(walk_stats.peak_gstate_depth, 5);
+    }
+
+    #[test]
+    fn p1_3_bounded_interned_font_key_4kb_100k_tj_stays_low_rss() {
+        const TJ_COUNT: usize = 120_000;
+        let huge_font = vec![b'F'; 4096];
+        let mut raw = Vec::with_capacity(4200 + TJ_COUNT * 6);
+        raw.extend_from_slice(b"BT\n/");
+        raw.extend_from_slice(&huge_font);
+        raw.extend_from_slice(b" 12 Tf\n");
+        for _ in 0..TJ_COUNT {
+            raw.extend_from_slice(b"() Tj\n");
+        }
+        raw.extend_from_slice(b"ET\n");
+
+        let doc = Document::with_version("1.4");
+        let geom = PageGeom {
+            media_box: [0.0, 0.0, 612.0, 792.0],
+            visible_box: [0.0, 0.0, 612.0, 792.0],
+            rotation_deg: 0,
+            width_pt: 612.0,
+            height_pt: 792.0,
+            cropbox_clips_mediabox: false,
+        };
+        let mut font_interner = FontKeyInterner::new();
+        let font_map = HashMap::new();
+        let mut visited_forms = HashSet::new();
+        let mut z_counter = 0usize;
+        let mut remaining_doc_bytes = MAX_DOC_CONTENT_DECOMPRESS_BYTES;
+        let mut walk_stats = ContentWalkStats::default();
+        let mut text_entries = Vec::new();
+        let mut filled_rects = Vec::new();
+        let mut images = Vec::new();
+        let mut raw_vec_boxes = Vec::new();
+        let mut total_text_ops = 0usize;
+        let mut tr3_text_ops = 0usize;
+        let mut missing_tu_ops = 0usize;
+        let mut vector_op_count = 0u32;
+
+        let rss_before_kib = current_rss_kib();
+        walk_content_bytes(
+            &doc,
+            &raw,
+            None,
+            &geom,
+            &font_map,
+            &mut font_interner,
+            &mut visited_forms,
+            0,
+            GraphicsState::default(),
+            &mut z_counter,
+            &mut remaining_doc_bytes,
+            &mut walk_stats,
+            &mut text_entries,
+            &mut filled_rects,
+            &mut images,
+            &mut raw_vec_boxes,
+            &mut total_text_ops,
+            &mut tr3_text_ops,
+            &mut missing_tu_ops,
+            &mut vector_op_count,
+        );
+        let rss_after_kib = current_rss_kib();
+
+        assert_eq!(total_text_ops, TJ_COUNT);
+        assert_eq!(text_entries.len(), TJ_COUNT);
+        assert!(!walk_stats.truncated_ops);
+        assert_eq!(
+            font_interner.len(),
+            2,
+            "4KB font name must be interned exactly once alongside empty sentinel"
+        );
+        let interned_id = text_entries[0].font_key;
+        assert_ne!(interned_id, EMPTY_FONT_KEY);
+        assert_eq!(
+            font_interner.resolve(interned_id).len(),
+            MAX_FONT_KEY_BYTES,
+            "font key must be capped at PDF spec 127-byte maximum"
+        );
+        assert!(
+            text_entries.iter().all(|e| e.font_key == interned_id),
+            "all Tj entries must share the same Copy u32 interned font_key"
+        );
+        assert!(
+            std::mem::size_of::<GraphicsState>() <= 64,
+            "GraphicsState must stay compact Copy without heap Vec"
+        );
+        if let (Some(before), Some(after)) = (rss_before_kib, rss_after_kib) {
+            let delta_mib = after.saturating_sub(before) as f64 / 1024.0;
+            eprintln!(
+                "[P1-3 #1 RSS] 4KB font x {TJ_COUNT} Tj: before={before} KiB, after={after} KiB, delta={delta_mib:.2} MiB"
+            );
+            assert!(
+                delta_mib < 128.0,
+                "4KB font x {TJ_COUNT} Tj spiked RSS by {delta_mib:.2} MiB (expected << 128 MiB)"
+            );
+        }
+
+        // End-to-end inspect_pdf on the same 4KB-font x 120k Tj PDF completes cleanly.
+        let pdf_bytes = build_single_page_pdf_bytes(raw, true);
+        let tmp = NamedTempFile::new().expect("tempfile");
+        std::fs::write(tmp.path(), &pdf_bytes).expect("write pdf");
+        let (meta, pages) = inspect_pdf(tmp.path()).expect("inspect 4kb font bomb pdf");
+        assert_eq!(meta.page_count, 1);
+        assert_eq!(pages.len(), 1);
+    }
+
+    #[test]
+    fn p1_3_streaming_decode_huge_q_stream_stays_low_rss() {
+        // 32 MiB of `q\n` = 16,777,216 operators (previously ~1.1-1.3 GB via eager Content::decode!).
+        let huge_q_32mib = b"q\n".repeat(16 * 1024 * 1024);
+        assert_eq!(huge_q_32mib.len(), 32 * 1024 * 1024);
+
+        let doc = Document::with_version("1.4");
+        let geom = PageGeom {
+            media_box: [0.0, 0.0, 612.0, 792.0],
+            visible_box: [0.0, 0.0, 612.0, 792.0],
+            rotation_deg: 0,
+            width_pt: 612.0,
+            height_pt: 792.0,
+            cropbox_clips_mediabox: false,
+        };
+        let mut font_interner = FontKeyInterner::new();
+        let font_map = HashMap::new();
+        let mut visited_forms = HashSet::new();
+        let mut z_counter = 0usize;
+        let mut remaining_doc_bytes = MAX_DOC_CONTENT_DECOMPRESS_BYTES;
+        let mut walk_stats = ContentWalkStats::default();
+        let mut text_entries = Vec::new();
+        let mut filled_rects = Vec::new();
+        let mut images = Vec::new();
+        let mut raw_vec_boxes = Vec::new();
+        let mut total_text_ops = 0usize;
+        let mut tr3_text_ops = 0usize;
+        let mut missing_tu_ops = 0usize;
+        let mut vector_op_count = 0u32;
+
+        let rss_before_kib = current_rss_kib();
+        walk_content_bytes(
+            &doc,
+            &huge_q_32mib,
+            None,
+            &geom,
+            &font_map,
+            &mut font_interner,
+            &mut visited_forms,
+            0,
+            GraphicsState::default(),
+            &mut z_counter,
+            &mut remaining_doc_bytes,
+            &mut walk_stats,
+            &mut text_entries,
+            &mut filled_rects,
+            &mut images,
+            &mut raw_vec_boxes,
+            &mut total_text_ops,
+            &mut tr3_text_ops,
+            &mut missing_tu_ops,
+            &mut vector_op_count,
+        );
+        let rss_after_kib = current_rss_kib();
+
+        assert_eq!(walk_stats.ops_processed, MAX_OPS_PER_PAGE);
+        assert!(walk_stats.truncated_ops);
+        assert_eq!(walk_stats.peak_gstate_depth, MAX_GSTATE_DEPTH);
+        if let (Some(before), Some(after)) = (rss_before_kib, rss_after_kib) {
+            let delta_mib = after.saturating_sub(before) as f64 / 1024.0;
+            eprintln!(
+                "[P1-3 #2 RSS] 32 MiB q-stream (16.7M ops): before={before} KiB, after={after} KiB, delta={delta_mib:.2} MiB"
+            );
+            assert!(
+                delta_mib < 64.0,
+                "32 MiB q-stream spiked RSS by {delta_mib:.2} MiB (expected << 64 MiB)"
+            );
+        }
+
+        // End-to-end inspect_pdf on (a) 3.5 MiB compressed q-stream (under 4 MiB cap, >1.8M ops)
+        // and (b) 5 MiB compressed q-stream (exceeds 4 MiB decompress cap).
+        for (label, raw_stream) in [
+            ("3.5MiB_q_stream", b"q\n".repeat(1_800_000)),
+            ("5MiB_q_over_cap", b"q\n".repeat(2_600_000)),
+        ] {
+            let pdf_bytes = build_single_page_pdf_bytes(raw_stream, true);
+            let tmp = NamedTempFile::new().expect("tempfile");
+            std::fs::write(tmp.path(), &pdf_bytes).expect("write pdf");
+            let (meta, pages) =
+                inspect_pdf(tmp.path()).unwrap_or_else(|e| panic!("inspect {label} failed: {e}"));
+            assert_eq!(meta.page_count, 1, "{label}");
+            assert_eq!(pages.len(), 1, "{label}");
+        }
     }
 }

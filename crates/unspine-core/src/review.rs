@@ -180,6 +180,14 @@ pub struct VerifyReport {
     pub epub_tier_a_passed: bool,
     pub epubcheck_status: EpubCheckStatus,
     pub degraded_pages: Vec<DegradedPage>,
+    #[serde(default)]
+    pub degraded_raster_pages: Vec<u32>,
+    #[serde(default)]
+    pub intentional_raster_pages: Vec<u32>,
+    #[serde(default)]
+    pub blank_skipped_pages: Vec<u32>,
+    #[serde(default)]
+    pub text_layer_fallback_pages: Vec<u32>,
     pub cost_by_tier_usd: TierCostBreakdown,
     pub caveats: Vec<String>,
 }

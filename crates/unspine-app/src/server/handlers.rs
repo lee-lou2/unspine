@@ -1,7 +1,7 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use axum::Json;
@@ -15,7 +15,6 @@ use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use futures::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Semaphore;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use unspine_core::{
@@ -27,13 +26,11 @@ use unspine_pdf::image_pack::{
     pack_images_to_pdf_with_max_pages,
 };
 
-/// Process-wide bound on concurrent image decodes so simultaneous large image uploads
-/// cannot OOM the container before admission completes.
-static IMAGE_DECODE_SEMAPHORE: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(2));
-const IMAGE_DECODE_PERMIT_TIMEOUT: Duration = Duration::from_secs(30);
-
 use crate::engine_api::{ConfigPatch, EngineHandle, JobUploadOptions, UploadedPdf};
-use crate::server::guard::{REQUEST_CLIENT_IP, extract_client_ip, format_usd};
+use crate::server::guard::{
+    REQUEST_CLIENT_IP, UPLOAD_DECODE_PERMIT_TIMEOUT, UPLOAD_DECODE_SEMAPHORE, extract_client_ip,
+    format_usd, run_blocking_with_decode_permit,
+};
 
 pub(crate) type AppState = Arc<dyn EngineHandle>;
 
@@ -422,7 +419,10 @@ pub(crate) async fn submit_jobs(
 
         if bytes.is_empty() {
             let safe_name = sanitize_display_filename(display_label);
-            return bad_request("empty_file", format!("uploaded file '{safe_name}' is empty"));
+            return bad_request(
+                "empty_file",
+                format!("uploaded file '{safe_name}' is empty"),
+            );
         }
 
         if max_file_bytes > 0 && bytes.len() as u64 > max_file_bytes {
@@ -498,41 +498,19 @@ pub(crate) async fn submit_jobs(
         {
             return ApiError(err).into_response();
         }
-        let _decode_permit =
-            match tokio::time::timeout(IMAGE_DECODE_PERMIT_TIMEOUT, IMAGE_DECODE_SEMAPHORE.acquire())
-                .await
-            {
-                Ok(Ok(permit)) => permit,
-                Ok(Err(_)) => {
-                    return ApiError(AppError::Other("image decode limiter unavailable".into()))
-                        .into_response();
-                }
-                Err(_) => {
-                    return ApiError(AppError::RateLimited {
-                        status: 429,
-                        retry_after_secs: Some(15),
-                        message: "server_busy: Server is currently decoding uploaded images. Please retry shortly."
-                            .into(),
-                    })
-                    .into_response();
-                }
-            };
         image_files.sort_by(|a, b| natural_cmp(&a.0, &b.0));
         let combined_filename = build_image_bundle_filename(&image_files);
-        let packed = tokio::task::spawn_blocking(move || {
-            pack_images_to_pdf_with_max_pages(&image_files, max_pages)
-        })
+        let packed = run_blocking_with_decode_permit(
+            &UPLOAD_DECODE_SEMAPHORE,
+            UPLOAD_DECODE_PERMIT_TIMEOUT,
+            "server_busy: Server is currently decoding uploaded images. Please retry shortly.",
+            move || pack_images_to_pdf_with_max_pages(&image_files, max_pages),
+        )
         .await;
         let pdf_bytes = match packed {
             Ok(Ok(bytes)) => bytes,
             Ok(Err(AppError::InvalidPdf(msg))) => return bad_request("invalid_file", msg),
-            Ok(Err(err)) => return ApiError(err).into_response(),
-            Err(err) => {
-                return ApiError(AppError::Other(format!(
-                    "image packaging task failed: {err}"
-                )))
-                .into_response();
-            }
+            Ok(Err(err)) | Err(err) => return ApiError(err).into_response(),
         };
         files.push(UploadedPdf {
             filename: combined_filename,
@@ -614,12 +592,12 @@ fn sanitize_display_filename(raw: &str) -> String {
 }
 
 fn sanitize_upload_filename(raw: &str, is_image: bool) -> String {
-    let fallback = if is_image { "image.png" } else { "document.pdf" };
-    let base = raw
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(fallback)
-        .trim();
+    let fallback = if is_image {
+        "image.png"
+    } else {
+        "document.pdf"
+    };
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(fallback).trim();
     let cleaned: String = base
         .chars()
         .filter(|c| !c.is_control() && *c != '"' && *c != '\'')

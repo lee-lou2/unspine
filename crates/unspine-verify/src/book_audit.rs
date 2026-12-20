@@ -247,6 +247,10 @@ pub fn run_tier3_book_audit(
         epub_tier_a_passed,
         epubcheck_status,
         degraded_pages: degraded,
+        degraded_raster_pages: Vec::new(),
+        intentional_raster_pages: Vec::new(),
+        blank_skipped_pages: Vec::new(),
+        text_layer_fallback_pages: Vec::new(),
         cost_by_tier_usd: costs,
         caveats,
     }
