@@ -9,12 +9,13 @@
 //! - Rung 4: Lossless Raster Fallback (`Block::Figure` full page, `DegradedReason::RasterFallback`)
 
 use std::collections::HashMap;
+use std::sync::Mutex;
 
 use image::DynamicImage;
 use unspine_core::{
     AnchorTrust, AppError, Block, ColumnLayout, CostEntry, DegradedReason, FigurePlacement, Inline,
-    NormBox, OriginTier, PageDraft, PagePlan, PageRoute, PageSignals, PageVerifyState,
-    SlotDisposition, SlotLedgerEntry, VisionConfig,
+    LangTag, NormBox, OriginTier, PageDraft, PagePlan, PageRoute, PageSignals, PageVerifyState,
+    RegionKind, SlotDisposition, SlotLedgerEntry, VisionConfig, WritingDirection,
 };
 
 use super::client::{VlmPageRequest, VlmProvider};
@@ -64,6 +65,43 @@ pub struct RecoveryOutput {
     pub attempts: Vec<String>,
 }
 
+/// Compute an adaptive Rung 0 `max_tokens` floor to eliminate avoidable Rung 0 -> Rung 1
+/// length-truncation retries on dense tables, dense CJK pages, and multi-column layouts.
+///
+/// - Default floor: `8_192`
+/// - Dense / table / multi-column floor: `16_384` (clamped to the configured ceiling)
+pub fn adaptive_attempt0_max_tokens(
+    cfg: &VisionConfig,
+    plan: &PagePlan,
+    signals: &PageSignals,
+) -> u32 {
+    let ceiling = cfg.max_tokens_ceiling.max(cfg.max_tokens).max(16_384);
+    let has_tables = plan.has_tables || plan.regions.iter().any(|r| r.kind == RegionKind::Table);
+    let is_multi_col = matches!(
+        plan.column_layout,
+        ColumnLayout::TwoColumn | ColumnLayout::MultiColumn | ColumnLayout::Mixed
+    ) || signals.likely_two_column;
+    let char_count = signals
+        .sanitized_text
+        .chars()
+        .count()
+        .max(signals.text_health.char_count);
+    let is_cjk = matches!(
+        signals.detected_lang,
+        LangTag::Ko | LangTag::Ja | LangTag::ZhHans | LangTag::ZhHant | LangTag::Mixed
+    );
+    let is_dense_cjk =
+        (is_cjk && char_count >= 900) || plan.writing_direction == WritingDirection::VerticalRl;
+    let is_dense_general = char_count >= 2_400;
+
+    let floor = if has_tables || is_multi_col || is_dense_cjk || is_dense_general {
+        16_384
+    } else {
+        8_192
+    };
+    cfg.max_tokens.max(floor).min(ceiling)
+}
+
 /// Execute the 4-rung recovery state machine for a single VLM-routed page.
 ///
 /// Only fatal auth/quota errors (`401`, `402`, `403`) abort immediately; all token-exhaustion,
@@ -87,8 +125,9 @@ pub async fn transcribe_with_recovery(
 
     let within_budget = |spent: f64| ctx.max_cost_usd <= 0.0 || spent < ctx.max_cost_usd;
 
-    // Attempt 0 — Primary VLM call
-    let attempt0_max_tokens = ctx.primary_cfg.max_tokens.max(6144);
+    // Attempt 0 — Primary VLM call with adaptive token budget
+    let attempt0_max_tokens =
+        adaptive_attempt0_max_tokens(ctx.primary_cfg, input.plan, input.signals);
     let req0 = VlmPageRequest {
         page_num: input.page_num,
         image_jpeg: som_jpeg.clone(),
@@ -165,12 +204,15 @@ pub async fn transcribe_with_recovery(
             .max_tokens_ceiling
             .max(ctx.primary_cfg.max_tokens)
             .max(16_384);
-        let bumped_tokens = ctx
-            .primary_cfg
-            .max_tokens
-            .saturating_mul(2)
-            .max(14_336)
-            .min(ceiling);
+        let bumped_tokens = if attempt0_max_tokens >= 16_384 {
+            ceiling
+        } else {
+            ctx.primary_cfg
+                .max_tokens
+                .saturating_mul(2)
+                .max(14_336)
+                .min(ceiling)
+        };
         let stepped_effort = if ctx.primary_cfg.reasoning_effort.is_some() {
             Some("low".to_string())
         } else {
@@ -305,60 +347,74 @@ pub async fn transcribe_with_recovery(
             is_supervisor: false,
         };
 
-        let res_a = ctx.primary.transcribe_page(req_a).await;
-        match res_a {
-            Err(e) if is_fatal_auth_or_quota(&e) => return Err(e),
-            Ok(out_a) => {
-                running_spent += out_a.cost.estimated_usd;
-                costs.push(out_a.cost);
-                match ctx.primary.transcribe_page(req_b).await {
-                    Err(e) if is_fatal_auth_or_quota(&e) => return Err(e),
-                    Ok(out_b) => {
-                        running_spent += out_b.cost.estimated_usd;
-                        costs.push(out_b.cost);
-                        let merged =
-                            stitch_tile_transcriptions(out_a.transcription, out_b.transcription);
-                        match lower_to_page_draft_with_origin_and_dir(
-                            merged,
-                            input.page_num,
-                            PageRoute::VlmImageOnly,
-                            AnchorTrust::None,
-                            OriginTier::VlmRepaired,
-                            input.plan.writing_direction,
-                            &input.plan.regions,
-                            input.asset_map,
-                        ) {
-                            Ok(mut draft) => {
-                                if anchor_available {
-                                    reconcile_special_cjk_from_anchor(
-                                        &mut draft,
-                                        &input.signals.sanitized_text,
-                                    );
-                                }
-                                attempts.push(format!("rung2:ok(two_col={two_col})"));
-                                return Ok(RecoveryOutput {
-                                    draft,
-                                    costs,
-                                    rung_used: RecoveryRung::Rung2SplitStitch,
-                                    attempts,
-                                });
-                            }
-                            Err(e) => attempts.push(format!("rung2:lower_err({e})")),
-                        }
+        let completed_tile_costs = Mutex::new(Vec::new());
+        let call_tile = |tag: &'static str, req: VlmPageRequest| {
+            let primary = ctx.primary;
+            let completed_tile_costs = &completed_tile_costs;
+            async move {
+                match primary.transcribe_page(req).await {
+                    Ok(out) => {
+                        completed_tile_costs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(out.cost.clone());
+                        Ok(out)
                     }
-                    Err(e) => {
-                        if is_upstream_unavailable(&e) {
-                            upstream_down = true;
-                        }
-                        attempts.push(format!("rung2_b:err({e})"));
-                    }
+                    Err(e) => Err((tag, e)),
                 }
             }
-            Err(e) => {
+        };
+
+        let tile_res = tokio::try_join!(call_tile("rung2_a", req_a), call_tile("rung2_b", req_b),);
+        match tile_res {
+            Ok((out_a, out_b)) => {
+                running_spent += out_a.cost.estimated_usd + out_b.cost.estimated_usd;
+                costs.push(out_a.cost);
+                costs.push(out_b.cost);
+                let merged = stitch_tile_transcriptions(out_a.transcription, out_b.transcription);
+                match lower_to_page_draft_with_origin_and_dir(
+                    merged,
+                    input.page_num,
+                    PageRoute::VlmImageOnly,
+                    AnchorTrust::None,
+                    OriginTier::VlmRepaired,
+                    input.plan.writing_direction,
+                    &input.plan.regions,
+                    input.asset_map,
+                ) {
+                    Ok(mut draft) => {
+                        if anchor_available {
+                            reconcile_special_cjk_from_anchor(
+                                &mut draft,
+                                &input.signals.sanitized_text,
+                            );
+                        }
+                        attempts.push(format!("rung2:ok(two_col={two_col})"));
+                        return Ok(RecoveryOutput {
+                            draft,
+                            costs,
+                            rung_used: RecoveryRung::Rung2SplitStitch,
+                            attempts,
+                        });
+                    }
+                    Err(e) => attempts.push(format!("rung2:lower_err({e})")),
+                }
+            }
+            Err((tag, e)) => {
+                for cost in completed_tile_costs
+                    .into_inner()
+                    .unwrap_or_else(|p| p.into_inner())
+                {
+                    running_spent += cost.estimated_usd;
+                    costs.push(cost);
+                }
+                if is_fatal_auth_or_quota(&e) {
+                    return Err(e);
+                }
                 if is_upstream_unavailable(&e) {
                     upstream_down = true;
                 }
-                attempts.push(format!("rung2_a:err({e})"));
+                attempts.push(format!("{tag}:err({e})"));
             }
         }
         budget_hit = !within_budget(running_spent);

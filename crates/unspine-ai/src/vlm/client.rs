@@ -399,8 +399,9 @@ pub fn parse_chat_completion_response(
     used_reasoning_effort: Option<String>,
     downgraded_params: Vec<String>,
 ) -> Result<VlmPageOutcome, AppError> {
-    let parsed: ChatCompletionResp = serde_json::from_str(raw_body)
-        .map_err(|e| AppError::Transient(format!("invalid chat completions JSON: {e}")))?;
+    let parsed: ChatCompletionResp = serde_json::from_str(raw_body).map_err(|e| {
+        AppError::model_output_defect(format!("invalid chat completions JSON: {e}"))
+    })?;
 
     let usage = parsed.usage.unwrap_or_default();
     let cached_tokens = usage
@@ -451,8 +452,8 @@ pub fn parse_chat_completion_response(
     }
 
     if detect_repetition_loop(&content) {
-        return Err(AppError::Transient(
-            "repetition loop detected in VLM output".into(),
+        return Err(AppError::model_output_defect(
+            "repetition loop detected in VLM output",
         ));
     }
 

@@ -1062,13 +1062,14 @@ pub fn detect_dominant_lang(text: &str) -> LangTag {
         LangTag::Ko
     } else if ja_kana > 0 && (ja_kana + han) * 4 >= total && (ja_kana + han) >= arabic {
         LangTag::Ja
-    } else if ko >= 15
-        && ko * 4 >= latin
+    } else if ko >= 12
+        && ko * 5 >= latin
         && ko * 100 >= cjk_total * 15
         && ko >= arabic
         && ko >= ja_kana
     {
-        // Bilingual KO/EN papers: each Hangul syllable carries ~2.5-3x Latin char density.
+        // Bilingual KO/EN papers: 1 Hangul syllable carries ~3.5-5x Latin char density,
+        // so 50/50 KO-EN pages (latin up to ~5*ko, >= 15% of CJK+Latin) stay Korean.
         LangTag::Ko
     } else if ja_kana >= 10 && (ja_kana + han) * 4 >= latin && (ja_kana + han) >= arabic {
         LangTag::Ja
@@ -2028,9 +2029,32 @@ mod tests {
         );
         assert_eq!(detect_dominant_lang(bilingual_ko), LangTag::Ko);
 
-        // Pure English paper with 3 CJK author names (< 15 CJK chars) stays En.
+        // 50/50 bilingual KO-EN journal page (~4.5x Latin/Hangul ratio, e.g. phwr_ko_digital_691) -> Ko.
+        // 3 * 79 = 237 Latin letters vs 52 Hangul syllables (~4.56x ratio, 18.0% Hangul).
+        let bilingual_ko_4_5x = format!(
+            "{} {}",
+            "Epidemiological surveillance and vaccination coverage evaluation across regional cohorts. "
+                .repeat(3),
+            "주간건강과질병 감염병 감시와 예방접종률 변화 분석 보고서입니다. 지역 코호트별 발생 추이 평가 결과를 요약합니다. 추가 검토함."
+        );
+        assert_eq!(detect_dominant_lang(&bilingual_ko_4_5x), LangTag::Ko);
+
+        // Compact bilingual KO-EN title/header with >= 12 Hangul syllables (ko=12, latin=42) -> Ko.
+        let short_bilingual_ko =
+            "Public Health Weekly Report Surveillance Summary 주간건강과질병감시보고서";
+        assert_eq!(detect_dominant_lang(short_bilingual_ko), LangTag::Ko);
+
+        // Pure English paper with 3 CJK author names (< 12 Hangul chars) stays En.
         let en_with_authors = "This benchmark paper evaluates cross-platform document reconstruction quality over multi-column layouts, complex tables, and embedded vector graphics authored by 金철수, 佐藤花子, and 王小明 in 2026.";
         assert_eq!(detect_dominant_lang(en_with_authors), LangTag::En);
+
+        // Pure English paper quoting a brief Korean phrase (< 15% ratio, latin > 5*ko) stays En.
+        let en_with_short_ko_quote = format!(
+            "{} 한국어짧은인용문구입니다",
+            "This English methodology section explains statistical calibration and baseline verification across public datasets. "
+                .repeat(2)
+        );
+        assert_eq!(detect_dominant_lang(&en_with_short_ko_quote), LangTag::En);
 
         // Bilingual ZH-Hant + EN and JA + EN stay ZhHant / Ja when density-weighted.
         let bilingual_tc = format!(

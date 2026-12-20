@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 use regex::Regex;
-use unicode_normalization::UnicodeNormalization;
 use unspine_core::{
     AnchorTrust, Block, DegradedReason, Inline, LangTag, NormBox, PageDraft, PageRoute,
     PageSignals, PageVerifyState, RawTextSpan, RegionBox, RegionKind, SlotDisposition, VerifyCheck,
@@ -128,12 +127,12 @@ fn check_weight(name: &str) -> f32 {
     }
 }
 
-/// Returns true if `s` contains canonically composable NFD sequences (such as decomposed modern Hangul).
-/// Valid Old Hangul (non-composable Jamo) and Ideographic Variation Selectors (U+E0100..=U+E01EF)
-/// remain unchanged under NFC and therefore return `false`.
+/// Returns true if `s` contains canonically composable NFD sequences (such as decomposed modern Hangul)
+/// outside protected CJK sequences. Preserved JIS compatibility ideographs (`U+FA0E..=U+FA2D`,
+/// `U+FA6B..=U+FA6D`), valid Old Hangul (archaic Jamo clusters), and Ideographic/Standard Variation
+/// Selectors (`U+E0100..=U+E01EF`, `U+FE00..=U+FE0F`) remain unchanged and therefore return `false`.
 pub fn has_composable_nfd(s: &str) -> bool {
-    let nfc: String = s.nfc().collect();
-    nfc != s
+    unspine_core::cjk::nfc_preserving_protected(s) != s
 }
 
 fn is_kangxi_radical(c: char) -> bool {
@@ -1453,5 +1452,46 @@ pub(crate) fn truncate_chars(s: &str, max_chars: usize) -> String {
         format!("{collected}…")
     } else {
         collected
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn has_composable_nfd_preserves_jis_compat_ideographs_and_catches_real_nfd() {
+        // JIS-protected compat ideographs (including U+FA2D 鶴) must NOT be flagged as NFD.
+        let jis = "鶴見\u{FA2D}町 \u{FA10}野 \u{FA20}山 \u{FA6B}谷";
+        assert!(!has_composable_nfd(jis));
+        let check_jis = check_unicode_nfc_and_mojibake(jis);
+        assert!(
+            check_jis.passed,
+            "JIS compat ideographs should pass tier0 NFC check, got: {}",
+            check_jis.detail
+        );
+        assert_eq!(check_jis.score, Some(1.0));
+
+        // Old Hangul and IVS remain protected and pass cleanly.
+        let old_ivs = "\u{1112}\u{119E}\u{11AB} 葛\u{E0101}飾区";
+        assert!(!has_composable_nfd(old_ivs));
+        assert!(check_unicode_nfc_and_mojibake(old_ivs).passed);
+
+        // Genuine modern NFD Hangul, voiced kana NFD, and unprotected compat ideographs still fail.
+        for bad in [
+            "\u{1112}\u{1161}\u{11AB}글",
+            "か\u{3099}き",
+            "\u{F90A}沢",
+            "鶴見\u{FA2D}町 \u{1112}\u{1161}\u{11AB}",
+        ] {
+            assert!(has_composable_nfd(bad), "expected NFD failure for {bad:?}");
+            let check = check_unicode_nfc_and_mojibake(bad);
+            assert!(
+                !check.passed,
+                "expected tier0 NFC check to fail for {bad:?}, got: {}",
+                check.detail
+            );
+            assert!(check.detail.contains("composable_nfd"));
+        }
     }
 }
