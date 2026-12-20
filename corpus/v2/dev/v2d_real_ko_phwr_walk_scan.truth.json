@@ -1,0 +1,201 @@
+{
+  "book_id": "v2d_real_ko_phwr_walk_scan",
+  "lang": "ko",
+  "pages": 14,
+  "is_scanned": true,
+  "expected_chapters": [
+    "초 록",
+    "서 론",
+    "방 법",
+    "결 과",
+    "논 의",
+    "Introduction",
+    "Methods",
+    "Results",
+    "Discussion"
+  ],
+  "running_hf_patterns": [
+    "www\\.phwr\\.org",
+    "Vol\\.?\\s*18,?\\s*No\\.?\\s*2,?\\s*2025",
+    "^\\s*\\d{1,4}\\s*$",
+    "Vol\\ \\d+,\\ No\\ \\d+,\\ \\d+"
+  ],
+  "min_expected_figures": 2,
+  "min_expected_tables": 0,
+  "expected_footnotes": 1,
+  "sample_cross_page_seams": [
+    {
+      "id": "seam_p2_p3",
+      "page_from": 2,
+      "page_to": 3,
+      "tail": "나, 현재 지면 의 제한 상 모두 담을 수 없으므로 자세한 내용은 보고서의 참조를 요망",
+      "head": "- - - - - - - - - - - - - The CSDH (commission o"
+    },
+    {
+      "id": "seam_p5_p6",
+      "page_from": 5,
+      "page_to": 6,
+      "tail": "가량 증가한 것으로 운영한 걷기실천율을 높일 수 있다는 것을 확인하였다. 지역의 물리",
+      "head": "적 환경을 바꾸는 일은 장기간에 걸쳐 이루어져야 하지만, 일 Visualization:"
+    },
+    {
+      "id": "seam_p8_p9",
+      "page_from": 8,
+      "page_to": 9,
+      "tail": "ith pivotal elements encompassing structural and",
+      "head": "mediating factors. The structural factors that c"
+    },
+    {
+      "id": "seam_p12_p13",
+      "page_from": 12,
+      "page_to": 13,
+      "tail": "nt times, because of the barefooting trend, many",
+      "head": "ordinances to promote barefoot walking and walki"
+    },
+    {
+      "id": "seam_p13_p14",
+      "page_from": 13,
+      "page_to": 14,
+      "tail": "d the implementation of legislative measures can",
+      "head": "Dongseo University; 2022. 3. World Health Organi"
+    }
+  ],
+  "reference_text_pages": [
+    {
+      "page_num": 1,
+      "text": "연구 논문 eISSN 2586-0860 https://doi.org/10.56786/PHWR.2025.18.2.1 건강의 사회적 결정요인 모형을 적용한 지역사회 걷기실천율 개선을 위한 중재 사례 이효영1 , 주효준2 , 구효진2 , 박수정3 , 김유정4 , 박병건5 , 황호평2* 동서대학교 보건행정학과, 2질병관리청 만성질환관리국 만성질환총괄과, 3질병관리청 경남권질병대응센터 만성질환관리과, 4 부산광역시 북구보건소, 부산광역시 수영구보건소 초 록 본 연구는 세계보건기구의 건강의 사회적 결정요인 모형을 적용하여, 부산광역시에서 걷기실천율이 가장 낮은 지역(구)과 가장 높은 지 역(구)의 걷기실천율 차이의 원인을 확인하고, 확인한 원인을 근거로 걷기실천율 개선을 위한 중재 전략을 세우며, 이에 따라 시범 사업 을 실시하여 걷기실천율을 높이는 효과가 있었는지를 확인하고자 이루어졌다. 차이의 원인을 확인하기 위해 지역사회건강조사 통합분석 (2015–2020), 다양한 2차 자료원을 통한 건강프로파일 도출, 걷기 환경 및 선호도 설문조사, 관련 정책 및 사업 분석, 전문가 및 지역 주민 대상의 초점집단 인터뷰, 포토보이스 및 관찰법을 활용한 현장 조사 등 다양한 방법이 동원되었다. 이를 바탕으로 지역사회 걷기실 천율 개선을 위한 중재가 이루어졌으며, 마을건강센터의 건강지킴이와 동아리 단원들의 역량 강화, 걷기지도자 양성, 지역의 온라인 걷기 프로그램 활성화, 다른 건강프로그램들과의 연계 활동, 지역축제와 복지관, 임대주택단지 등을 활용한 지역 주민의 인식 개선, 걷기 활성 화 지원 조례 제정, 지역의 좋은 길 안내 책자와 걷기의 건강 효과에 대한 소책자와 브로셔 발간 및 홍보 등을 중재로 활용하였다. 이러한 과정은 2022년부터 2024년까지 이루어졌으며, 부산광역시의 걷기실천율이 가장 낮은 지역(구)의 걷기실천율은 2022년에는 52.1%에 서 2024년에는 59.2%로 상승한 것으로 확인하였다.\n주요 검색어: 걷기실천율; 건강의 사회적 결정요인; 건강 격차; 지역사회 중재 서 론 분 이상 주 5일 이상 실천한 분율을 의미한다[1]. 질병관리 청은 2008년부터 시행한 지역사회건강조사를 통해 전국 질병관리청에 의해 생산되고 있는 건강지표 중 걷기실 시ㆍ군ㆍ구 단위의 건강행태 및 건강 수준에 대한 대표 통계 천율은 최근 1주일 동안 걷기를 1회 10분 이상, 1일 총 30 를 생산 중이며, 이를 통해 지역 간 건강 격차를 확인하고 있 Received November 13, 2024 Revised December 9, 2024 Accepted December 10, 2024 *Corresponding author: 황호평, Tel: +82-43-719-7380, E-mail: innasaco@korea.kr 주효준 현재 소속: 질병관리청 기획조정관 정보통계데이터담당관 구효진 현재 소속: 질병관리청 국립보건연구원 연구기획조정부 운영지원과 박수정 현재 소속: 질병관리청 경남권질병대응센터 만성질환사업과 황호평 현재 소속: 질병관리청 Copyright Ⓒ Korea Disease Control and Prevention Agency This is an Open Access aritcle distributed under the terms of the Creative Commons Attribution License (https://creativecommons.org/ licenses/by/4.0/) which permits unrestricted distribution, and reproduction in any medium, provided the original work is properly cited."
+    },
+    {
+      "page_num": 4,
+      "text": "결과를 통해 파악된 원인이다. 또한, 설문조사로 원인으로 밝 요 내용은 걷기 활성화 지원에 관한 사항, 인센티브 사용과 제 혀진 것은 Q로, 초점집단 인터뷰를 통해 확인된 원인은 F로, 한에 관한 사항, 업무의 위탁 및 포상 등에 대한 사항을 규정 현장 조사 결과 확인된 원인은 R로 표시하였다. 다양한 구조 하였다. 또한, 추가적으로 「맨발 걷기 활성화를 위한 맨발 산 적 요인 및 중재요인이 걷기실천율과 관련되어 있음을 확인할 책로 조성 등에 관한 조례」가 함께 제정되었고 맨발 걷기 활 수 있었다.\n성화 사업과 포상 등이 포함되어 걷기실천율을 높이기 위한 낮은 걷기실천율과 관련된 요인들은 사회경제적 맥락에서 노력이 이루어졌다. 는 마을건강센터 미설치, 적은 건강 증진 예산, 인센티브 및 두 번째 중재에서는 ‘지역사회 걷기 사업 및 교육’을 확대 걷기 활성화 정책 부족, 다른 사업과의 연계 부족 등이 확인되 하기 위해 지역 보건소에서 사용 중인 워크온 걷기 앱을 활용 었다. 또한 사회경제적 지위에서는 독거노인, 이혼ㆍ별거ㆍ사 하여 이벤트와 인센티브를 확대 제공하였고, 각 소지역별로 8 별을 겪은 사람, 사회자본에서는 낮은 사회 참여, 건강행태 및 주의 ‘걷기 활성화 프로그램’을 운영하였으며, 이 프로그램에 심리적 요인에서는 흡연자, 고위험 음주자, 높은 우울 및 스트 267명의 사람들이 참여하여 걷기실천율의 개선을 보였다.\n레스, 건강 인식 부족 등이 확인되었으며, 여성이 남성에 비해 걷기실천율이 낮았다(그림 1) [4]. ‘지원 조직의 형성’을 위해서는 마을건강센터의 주민 조직 인 건강지킴이와 동아리 단원을 적극적으로 활용하여 홍보와 낮은 걷기실천율의 원인을 근거로 그림 2 [4]에서는 시범 확산 효과를 꾀하였으며, 마을건강센터가 없는 동은 복지관과 사업에서 진행할 수 있는 중재 활동을 제시하였다. 모든 요인 주민센터를 적극적으로 활용하여 새로운 주민들을 걷기실천 을 다 담아서 중재 활동을 계획하지는 못하였으나, 지역의 다\n을 위해 조직화하였다. 동시에 ‘걷기지도자를 양성’하여 걷기 양한 이해관계자들과의 논의 후 중재의 가능성을 고려하여 중 활성화에 기여할 수 있도록 하였고, 민간 자격증 과정으로 이 재 계획을 세우고, 가능한 한 범위에서의 활동과 산출 및 결과 들에게도 성취감을 느낄 수 있게 하였다. 이 지도자들은 현재 지표를 설정한 후 시범 사업을 진행하였다.\n지역에서 활동 중인 문화 해설사, 생태 해설사 및 주민 리더를 첫 번째 중재는 「걷기 활성화 지원 조례」 제정으로 지역의 주대상으로 하였다. 이들을 걷기지도자로 양성한 것은 지역의 구의회, 보건소 사업 담당부서 등의 협력으로 이루어졌고, 주 다양한 축제나 행사 속에서 생활 속의 걷기 활성화를 이루기 그림 2. 낮은 걷기실천율의 원인과 원인에 따른 중재 사업 활동 Reused from Korea Disease Control and Prevention Agency (KDCA) and Dongseo University (2023) [4]."
+    },
+    {
+      "page_num": 7,
+      "text": "Community Intervention to Improve Walking Practices Applying the Model of Social Determinants of Health Hyo Young Lee1 , Hyojun Ju2 , Hyojin Gu2 , Soo-Jung Park3 , Yu Jung Kim4 , Byung Gun Park5 , Hopyeong Hwang2* Department of Health Administration, Dongseo University, Busan, Korea, 2Division of Chronic Disease Control, Department of Chronic Disease Prevention and Control, Korea Disease Control and Prevention Agency, Cheongju, Korea, 3Division of Chronic Disease Management, Gyeongnam Regional Center for Disease Control and Prevention, Korea Disease Control and Prevention Agency, Busan, Korea, 4Busan Buk-Gu Public Health Center, Busan, Korea, 5Busan Suyeong-Gu Public Health Center, Busan, Korea ABSTRACT This study utilized the World Health Organization’s social determinants of health model to identify the causes of differences in walking practice rates between districts (‘gu’s) with the lowest and highest rates in Busan city. Based on these findings, an intervention strategy was developed to improve walking practice rates. A pilot project was then implemented to confirm its effectiveness in increasing walking practice rates. To identify the causes of the difference, various methods were applied. These included an integrated analysis of the Community Health Survey (2015–2020), the derivation of health profiles from various secondary data sources, a survey on walking environment and preferences, an analysis of related policies and projects, focus group interviews with experts and local residents, and field research using photovoice and observation. Based on this, the following interventions were made to improve the walking practice rate in the community: strengthening the capacity of health guardians and club members of village health centers; training instructors for walking practices; activating walking programs by walking applications; linking activities with other health programs; improving awareness of local residents by utilizing local festivals, welfare centers, rental housing complexes, etc.; enacting a walking promotion support ordinance; and publishing and promoting local good road guidebooks, booklets, and brochures on the health effects of walking practice. Thus, the walking practice rate was confirmed to have increased from 52.1% in 2022 to 59.2% in 2024.\nKey words: Walking practice rates; Social determinants of health; Health inequities; Community interventions *Corresponding author: Hopyeong Hwang, Tel: +82-43-719-7380, E-mail: innasaco@korea.kr Hyojun Ju’s current affiliation: Division of Information, Statistics and Data, Department of Planning and Coordination, Korea Disease Control and Prevention Agency Hyojin Gu’s current affiliation: Division of General Affairs, Department of Research Planning and Coordination, National Institute of Health, Korea Disease Control and Prevention Agency Soo-Jung Park’s current affiliation: Division of Chronic Disease Management, Gyeongnam Regional Center for Disease Control and Prevention, Korea Disease Control and Prevention Agency Hopyeong Hwang’s current affiliation: Korea Disease Control and Prevention Agency Introduction by the Korea Disease Control and Prevention Agency (KDCA), which represents the percentage of individuals who have en- The walking practice rate is a health indicator established gaged in at least 10 min of walking on a daily basis, 5 days"
+    },
+    {
+      "page_num": 11,
+      "text": "stress, and individuals lacking healthy occupations based on Barefoot Trails to Promote Barefoot Walking” was also enact- health behaviors and psychological factors (Figure 1) [4].\ned. Efforts were made to increase the rate of barefoot walking In light of the underlying factors contributing to the low by including projects and rewards to promote this practice.\nrates of walking practice, Figure 2 [4] presents potential inter- In the second intervention, the WalkON application, uti- vention strategies that could be employed in the pilot project.\nlized by local health centers, was employed to expand events Although it was not feasible to incorporate all potential factors and incentives with the objective of increasing community into the intervention activities, following consultations with walking outreach and education. Additionally, an 8-week key stakeholders in the region, the intervention plan was de- “walking promotion program” was conducted in each subdis- vised by considering the practicalities of the intervention, and trict, with 267 individuals participating in the program and ex- the activities, outputs, and outcome indicators were defined to hibiting improvements in walking practice rates.\nthe maximum extent possible. To facilitate the formation of support organizations, the The initial intervention was the enactment of the “Ordinance health guardians and club members of village health centers for Supporting the Promotion of Walking,” which was per- were engaged in active promotion and dissemination of the formed in collaboration with local ward councils and public program. Additionally, welfare and community centers were health care centers. This ordinance outlined the regulations utilized to recruit new residents for walking practice in neigh- pertaining to walking promotion support, utilization and limi- borhoods without village health centers. At the same time, tations of incentives, and delegation and recognition of re- “walking instructors” were trained to facilitate walking, and sponsibilities. Furthermore, the “Ordinance on the Creation of private certification courses were provided to give them a sense Problems Sub-problems 1) Lack of walk-on activation policies Low walking practice rate 2) Health awareness and the importance of walking are not recognized 3) Low health concerns 4) Various socioeconomic factors Goal Community improvement of walking practice rate Objective Output Outcome 1) Various activities for the enactment of the walking activation ordinance 1) Proposed ordinance to support walking activation Short-term 2) Various walking programs and capacity building education 2) Number of participants in public health centers and village health center walking programs, number of walking education Activities 3) Formation of support organizations such as walking clubs and related activists of public health centers and village health centers 4) Promote walking and walkable paths 5) Manage your walk using the WalkON application Community activate walking activities 3) Number of walking leaders 4) Number of WalkON application subscribers and challenge subscribers 1) Enactment of the walking activation support ordinance 2) Increase the number of walks Long-term Improvement of walking practice rate 3) Increased daytime walking time 4) Increased awareness of the importance of walking 6) Activities in conjunction with apartments and related health programs Figure 2. Causes of low walking practice rates and intervention activities based on the causes Reused from Korea Disease Control and Prevention Agency (KDCA) and Dongseo University (2023) [4]."
+    },
+    {
+      "page_num": 14,
+      "text": "Dongseo University; 2022. 3. World Health Organization (WHO). Social determinants of health [Internet]. WHO; 2008 [cited 2015 Nov 1].\nAvailable from: http://www.who.int/social_determinants/ thecommission/finalreport/en/ 4. Korea Disease Control and Prevention Agency (KDCA) and Dongseo University. Identifying the risk factors and developing the interventions for lightening the gap of walking practice rates [second year report]. KDCA and Dongseo University; 2023.\n5. Lee HY, Jang SN, Lee S, Cho SI, Park EO. The relation- ship between social participation and self-rated health by sex and age: a cross-sectional survey. Int J Nurs Stud 2008;45:1042-54.\n6. Ministry of Government Legislation (MOLEG). Enforce- ment decree of the local autonomy act [Internet]. MOLEG; 2024 [cited 2024 Nov 3]. Available from: https://www.\nlaw.go.kr/ lsSc.do?menuId=1& subMenuId=15&tabMenuId =81&query =# undefined"
+    }
+  ],
+  "schema_version": "corpus_v2.0",
+  "split": "dev",
+  "track": "real_public",
+  "title": "건강의 사회적 결정요인 모형을 적용한 지역사회 걷기실천율 개선을 위한 중재 사례",
+  "layout_profile": "real_ko_2col_scan",
+  "scan_authenticity": "real_layout_rasterized",
+  "is_two_up_spread": false,
+  "logical_pages": 14,
+  "dpi": 190,
+  "skew_deg": 1.15,
+  "toc_hierarchy": [
+    {
+      "level": 1,
+      "title": "초 록",
+      "start_page": 1
+    },
+    {
+      "level": 1,
+      "title": "서 론",
+      "start_page": 1
+    },
+    {
+      "level": 1,
+      "title": "방 법",
+      "start_page": 1
+    },
+    {
+      "level": 1,
+      "title": "결 과",
+      "start_page": 2
+    },
+    {
+      "level": 1,
+      "title": "논 의",
+      "start_page": 3
+    },
+    {
+      "level": 1,
+      "title": "Introduction",
+      "start_page": 7
+    },
+    {
+      "level": 1,
+      "title": "Methods",
+      "start_page": 8
+    },
+    {
+      "level": 1,
+      "title": "Results",
+      "start_page": 10
+    },
+    {
+      "level": 1,
+      "title": "Discussion",
+      "start_page": 12
+    }
+  ],
+  "negative_non_stitch_seams": [
+    {
+      "id": "neg_p4_p5",
+      "page_from": 4,
+      "page_to": 5,
+      "tail": "Agency (KDCA) and Dongseo University (2023) [4].",
+      "head": "위한 전략이었다. ‘걷기 활성화를 위한 홍보’에서는 지역의 걷기 좋은 길을 현장 조사를",
+      "should_stitch": false
+    },
+    {
+      "id": "neg_p6_p7",
+      "page_from": 6,
+      "page_to": 7,
+      "tail": "oject administration : HYL . Supervision : HYL .",
+      "head": "Community Intervention to Improve Walking Practi",
+      "should_stitch": false
+    },
+    {
+      "id": "neg_p7_p8",
+      "page_from": 7,
+      "page_to": 8,
+      "tail": "e increased from 52.1% in 2022 to 59.2% in 2024.",
+      "head": "Key messages ① What is known previously? The wal",
+      "should_stitch": false
+    },
+    {
+      "id": "neg_p9_p10",
+      "page_from": 9,
+      "page_to": 10,
+      "tail": "Agency (KDCA) and Dongseo University (2023) [4].",
+      "head": "were considered. These included perceptions of s",
+      "should_stitch": false
+    }
+  ],
+  "critical_numeric_tokens": [
+    "2024",
+    "2022",
+    "2015",
+    "2023",
+    "2020",
+    "2008",
+    "30",
+    "2,4",
+    "16",
+    "19",
+    "52.1%",
+    "59.2%",
+    "82",
+    "43",
+    "719"
+  ],
+  "source_provenance": {
+    "publisher": "KDCA 질병관리청 (PHWR Vol.18 No.2, 2025)",
+    "license": "CC BY 4.0",
+    "landing_url": "https://www.phwr.org/journal/view.html?doi=10.56786/PHWR.2025.18.2.1",
+    "raw_source_sha256": "e2ffa5a993c721fdf5f434910e0726b3fb2a37f3d862ff273e93c7fde0770882",
+    "slice_pages": null,
+    "gt_method": "outlines_and_hf_stripped_digital_before_rasterization"
+  }
+}

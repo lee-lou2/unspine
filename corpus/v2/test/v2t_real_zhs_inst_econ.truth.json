@@ -1,0 +1,181 @@
+{
+  "book_id": "v2t_real_zhs_inst_econ",
+  "lang": "zh_hans",
+  "pages": 13,
+  "is_scanned": false,
+  "expected_chapters": [
+    "一、传统制度理论的反思：外生、静态、孤立的“机械制度”",
+    "二、量子制度理论的构建：内生、动态、关联的“量子制度”",
+    "三、外生制度VS量子制度——制度理论的范式升级",
+    "四、应用案例：量子制度视角下的中国制度改革解析",
+    "五、研究结论与展望"
+  ],
+  "running_hf_patterns": [
+    "^\\s*\\d{1,3}\\s*$"
+  ],
+  "min_expected_figures": 0,
+  "min_expected_tables": 1,
+  "expected_footnotes": 0,
+  "sample_cross_page_seams": [
+    {
+      "id": "seam_p2_p3",
+      "page_from": 2,
+      "page_to": 3,
+      "tail": "统内生演化的结果。它无 法解释制度是如何在经济系统内部产生的，也无法解释制度与经济系统之间的双向",
+      "head": "互动关系。第二，静态孤立视角。新制度经济学通常孤立地分析单个制度的作用， 忽视了制度之间的相互关"
+    },
+    {
+      "id": "seam_p3_p4",
+      "page_from": 3,
+      "page_to": 4,
+      "tail": "0）。第四，制度突然变 迁悖论。历史上许多制度变迁是突然发生的，在很短的时间内彻底改变了整个社会",
+      "head": "的制度架构。例如，1978 年中国的改革开放、1989 年的东欧剧变，这些制度变迁无 法用传统的"
+    },
+    {
+      "id": "seam_p5_p6",
+      "page_from": 5,
+      "page_to": 6,
+      "tail": "的整体效果越好。当正式 规则与非正式规则、实施机制高度一致时，相干强度为正，制度的总效果大于各部",
+      "head": "分效果之和；当它们之间相互矛盾时，相干强度为负，制度的总效果小于各部分效 果之和，甚至会产生负面"
+    },
+    {
+      "id": "seam_p7_p8",
+      "page_from": 7,
+      "page_to": 8,
+      "tail": "为序参量ϕ的幂级数： F(ϕ, λ) = F0 + a(λ − λc )ϕ2 + bϕ4 + …",
+      "head": "其中λ是控制参数（如社会矛盾的激烈程度），λc 是临界阈值，ϕ是序参量（表 示新制度的成熟程度）"
+    },
+    {
+      "id": "seam_p8_p9",
+      "page_from": 8,
+      "page_to": 9,
+      "tail": "制度（传统范式） 量子制度（量子范式） 哲学基础 机械论、决定论、还原论 量子论、概率论、系统论",
+      "head": "制度本质 外生给定的约束条件，独立 经济系统内生演化的关系态，与经济系 于经济系统 统不可分割"
+    },
+    {
+      "id": "seam_p9_p10",
+      "page_from": 9,
+      "page_to": 10,
+      "tail": "的制度变革之一，为检验 制度理论提供了绝佳的自然实验。传统制度理论无法解释中国渐进式改革的成功，",
+      "head": "因为按照传统理论，渐进式改革会导致制度不协调与寻租行为泛滥，最终阻碍经济 发展。而量子制度理论能"
+    }
+  ],
+  "reference_text_pages": [
+    {
+      "page_num": 1,
+      "text": "制度：从“外生制度”到“量子制度” 赵恢林 (1.汕头大学，广东汕头，515063) 摘 要：传统制度理论依托经典机械论世界观，将制度视作外生于经济社会系 统的静态规则，始终秉持孤立、割裂的分析逻辑，既无法解释大量制度运行中的非 线性变迁现象，也难以适配当代复杂关联的经济社会发展实践。本文在批判传统外 生静态制度理论的基础上，以人类真实社会实践为出发点，借用量子语言，原创构 建了量子制度理论。该理论提出量子制度的三大核心定律：第一，制度本质上是多 规则叠加的态函数，可以用态函数表征其多元属性叠加的存在形态；第二，不同制 度之间始终存在量子纠缠，会在互动中实现协同演化；第三，制度变迁并非线性渐 进的调整过程，而是满足临界条件后发生的量子跃迁与相变。本文进一步指出，量 子制度实现了制度研究从外生到内生、从静态到动态、从孤立到关联的范式升级， 并以中国制度改革实践为案例，验证了这一理论框架的解释力，为复杂语境下的制 度研究与改革实践提供了新的分析思路。\n关键词：外生制度；量子制度；制度变迁；范式升级 一、传统制度理论的反思：外生、静态、孤立的“机械制度” 传统制度经济学的发展经历了从旧制度经济学到新制度经济学的演进过程，其 核心贡献在于打破了新古典经济学“制度无关”的假设，将制度视为影响经济绩效 的重要变量。然而，所有传统制度理论都建立在机械论世界观之上，将制度视为外 基金项目：教育部人文社会科学研究青年项目“深度转型时期公共风险的经济影响：理论框架、测度方法 和实证研究”（23YGC790197）。\n作者简介：赵恢林，男，湖北黄石人，博士，汕头大学商学院讲师，研究方向：量子经济学；通讯邮箱： E-mail：hlzhao@stu.edu.cn"
+    },
+    {
+      "page_num": 4,
+      "text": "的制度架构。例如，1978 年中国的改革开放、1989 年的东欧剧变，这些制度变迁无 法用传统的渐进变迁理论来解释。 （四）传统制度理论的根本缺陷：机械论世界观的必然结果 传统制度理论的所有缺陷，本质上都是其机械论世界观的必然结果。机械论世 界观将整个宇宙视为一个巨大的机械装置，由独立的零部件组成，按照确定的力学 规律运行。在这种世界观下，制度被视为经济机器中的一个零部件，其功能是固定 的、可预测的，制度之间的关系是线性的、可加总的。\n然而，制度系统本质上是一个复杂的自组织系统，具有与机械系统完全不同的 特征：它是由大量相互作用的异质主体组成的，制度之间存在着复杂的非线性反馈 与网络关联；它的演化是路径依赖的、非确定性的，具有涌现性与自组织性；它与 经济系统是不可分割的，制度塑造经济行为，经济行为也反过来塑造制度。机械论 的制度观无法理解制度系统的这些本质特征，必然会与现实产生严重的背离。\n本文可能的三个创新点如下：第一，世界观层面实现了对传统机械制度观的突 破，以人类真实实践为基础，将量子思维概念引入制度研究，改变了制度外生给定 的基本假设，确立了制度内生、动态和关联的核心属性，为制度研究搭建了新的哲 学基础与分析框架。第二，原创提出了量子制度的三大核心定律，从本质存在形态、 互动关系、变迁逻辑三个维度完成了量子制度理论的体系化构建，填补了传统制度 理论在解释非线性制度现象上的空白。第三，实现了理论框架对本土实践的适配， 能够更清晰地解释中国制度改革的内在逻辑，为进一步深化制度改革提供了更贴合 复杂实践的理论工具。\n二、量子制度理论的构建：内生、动态、关联的“量子制度”"
+    },
+    {
+      "page_num": 7,
+      "text": "例如，产权制度与法律制度是互补的，完善的法律制度会提高产权制度的执行效果。 替代性制度之间的纠缠会产生负的竞争效应，一个制度的强化会削弱另一个制度的 作用。例如，政府管制与市场机制是替代的，过度的政府管制会抑制市场机制的作 用。\n第二，整体涌现性。当大量制度相互纠缠形成一个有机的整体时，会产生单个 制度所不具有的整体功能，这就是制度系统的涌现性。例如，市场经济制度不是产 权制度、价格制度、企业制度等单个制度的简单加总，而是这些制度相互纠缠形成 的有机整体，具有单个制度所不具有的资源配置功能。\n制度纠缠定律解释了为什么制度移植往往会失败。当一个国家从国外移植某个 制度时，这个制度与本国的其他制度之间缺乏纠缠，无法融入本国的制度网络，因 此难以发挥应有的作用。只有当移植的制度与本国的制度系统建立起紧密的纠缠关 系，形成协同演化的机制时，制度移植才能成功。\n（三）量子制度第三定律：制度变迁的量子跃迁与临界相变 定义：制度变迁是连续渐进调整与非连续量子跃迁的统一。在临界阈值以下， 制度系统处于相对稳定的状态，制度变迁表现为边际调整与渐进演化；当系统内部 的矛盾积累到临界阈值时，制度系统会发生量子跃迁，从旧的制度态突然相变到新 的制度态，表现为制度革命与激进改革。\n传统制度理论认为制度变迁是一个渐进的、连续的过程，而量子制度理论认为， 制度变迁具有双重模式：在大多数时间里，制度系统处于渐进演化阶段，各种规则 缓慢调整，制度纠缠结构逐渐变化；当系统的控制参数（如技术进步、经济发展、 社会矛盾）积累到临界阈值时，原有的制度结构变得不稳定，系统会在极短的时间 内发生相变，跃迁到新的制度结构。\n制度变迁的量子跃迁本质上是一种非平衡相变，可以用朗道相变理论来描述。 系统的自由能（对应制度系统的总交易成本）可以展开为序参量ϕ的幂级数： F(ϕ, λ) = F0 + a(λ − λc )ϕ2 + bϕ4 + …"
+    },
+    {
+      "page_num": 10,
+      "text": "因为按照传统理论，渐进式改革会导致制度不协调与寻租行为泛滥，最终阻碍经济 发展。而量子制度理论能够完美解释中国改革的成功逻辑。 （一）中国市场经济体制改革：制度叠加态的逐步坍缩 中国的市场经济体制改革不是一蹴而就的，而是一个制度叠加态逐步坍缩的过 程。改革开放前，中国实行计划经济体制，制度叠加态几乎完全坍缩为计划经济规 则，市场经济规则的权重几乎为零。1978 年的十一届三中全会开启了改革开放的进 程，中国经济系统进入了计划经济与市场经济的叠加态，两种规则同时存在并相互 作用。\n在改革的初期（1978-1992 年），计划经济规则仍然占据主导地位，但市场经 济规则的权重逐渐上升。家庭联产承包责任制的推行、乡镇企业的兴起、经济特区 的建立，都是市场经济规则逐步扩大的表现。在这个阶段，两种规则之间存在着一 定的矛盾与冲突，但也形成了互补关系，共同推动了经济的发展。\n1992 年的邓小平南方谈话与党的十四大确立了社会主义市场经济体制的改革 目标，这是一个关键的观测行为，引导制度叠加态向市场经济规则坍缩。此后，市 场经济规则的权重迅速上升，计划经济规则的权重逐渐下降。2001 年中国加入世界 贸易组织，进一步推动了制度叠加态的坍缩，中国的市场经济体制基本确立。\n中国渐进式改革的成功，本质上是因为它避免了休克疗法那种突然的制度切换， 而是通过逐步调整制度叠加态中各规则的权重，让市场经济规则与中国的非正式规 则、实施机制逐步建立起纠缠关系，形成了协同演化的机制。这种渐进式的制度变 迁，减少了制度变革的阻力与震荡，实现了经济的平稳快速增长。\n（二）农村家庭联产承包责任制：制度纠缠的连锁反应 农村家庭联产承包责任制是中国改革开放的起点，也是制度纠缠效应的典型例 证。传统制度理论将家庭联产承包责任制视为一个孤立的农业生产制度改革，而量 子制度理论认为，家庭联产承包责任制不仅改变了农业生产制度，还通过制度纠缠 网络，引发了整个中国经济制度的连锁反应。"
+    },
+    {
+      "page_num": 13,
+      "text": "practices of contemporary times. On the basis of criticizing the traditional exogenous static institutional theory, this article takes the real social practice of human beings as the starting point and uses quantum language to construct the original quantum institutional theory. This theory proposes three core laws of quantum systems: firstly, the system is essentially a state function of multiple rule superposition, which can be used to characterize the existence form of its multivariate attribute superposition; Secondly, there is always quantum entanglement between different systems, which will achieve collaborative evolution through interaction; Thirdly, institutional change is not a non-linear and gradual adjustment process, but rather a quantum transition and phase transition that occurs after meeting critical conditions. This article further points out that quantum systems have achieved a paradigm upgrade in institutional research from exogenous to endogenous, from static to dynamic, and from isolation to correlation.\nTaking China's institutional reform practice as a case study, the explanatory power of this theoretical framework is verified, providing new analytical ideas for institutional research and reform practice in complex contexts.\nKeywords: exogenous system; Quantum system; Institutional change; Paradigm upgrade"
+    }
+  ],
+  "schema_version": "corpus_v2.0",
+  "split": "test",
+  "track": "real_public",
+  "title": "制度：从“外生制度”到“量子制度”",
+  "layout_profile": "real_zhs_academic_monograph",
+  "scan_authenticity": "digital_native",
+  "is_two_up_spread": false,
+  "logical_pages": 13,
+  "dpi": null,
+  "skew_deg": null,
+  "toc_hierarchy": [
+    {
+      "level": 1,
+      "title": "一、传统制度理论的反思：外生、静态、孤立的“机械制度”",
+      "start_page": 1
+    },
+    {
+      "level": 1,
+      "title": "二、量子制度理论的构建：内生、动态、关联的“量子制度”",
+      "start_page": 4
+    },
+    {
+      "level": 1,
+      "title": "三、外生制度VS量子制度——制度理论的范式升级",
+      "start_page": 8
+    },
+    {
+      "level": 1,
+      "title": "四、应用案例：量子制度视角下的中国制度改革解析",
+      "start_page": 9
+    },
+    {
+      "level": 1,
+      "title": "五、研究结论与展望",
+      "start_page": 11
+    }
+  ],
+  "negative_non_stitch_seams": [
+    {
+      "id": "neg_p1_p2",
+      "page_from": 1,
+      "page_to": 2,
+      "tail": "目“深度转型时期公共风险的经济影响：理论框架、测度方法 和实证研究”（23YGC790197）。",
+      "head": "生给定的、静态的、孤立的规则体系，这种机械论的制度观与现实制度的复杂演化 特征存在根本性的矛盾。",
+      "should_stitch": false
+    },
+    {
+      "id": "neg_p4_p5",
+      "page_from": 4,
+      "page_to": 5,
+      "tail": "能够更清晰地解释中国制度改革的内在逻辑，为进一步深化制度改革提供了更贴合 复杂实践的理论工具。",
+      "head": "量子制度理论以人类真实社会实践为出发点，借用量子语言，将制度系统视为 由大量相互纠缠规则组成的复",
+      "should_stitch": false
+    },
+    {
+      "id": "neg_p6_p7",
+      "page_from": 6,
+      "page_to": 7,
+      "tail": "也存在替代关系。互补性 制度之间的纠缠会产生正的协同效应，一个制度的完善会提高另一个制度的效果。",
+      "head": "例如，产权制度与法律制度是互补的，完善的法律制度会提高产权制度的执行效果。 替代性制度之间的纠缠",
+      "should_stitch": false
+    },
+    {
+      "id": "neg_p10_p11",
+      "page_from": 10,
+      "page_to": 11,
+      "tail": "庭联产承包责任制不仅改变了农业生产制度，还通过制度纠缠 网络，引发了整个中国经济制度的连锁反应。",
+      "head": "家庭联产承包责任制的实施，首先改变了农村的生产关系，极大地提高了农业 生产效率，解决了中国的粮食",
+      "should_stitch": false
+    }
+  ],
+  "critical_numeric_tokens": [
+    "1978",
+    "515063",
+    "20",
+    "1899",
+    "1934",
+    "1937",
+    "1981",
+    "1975",
+    "1990",
+    "1992",
+    "19",
+    "60",
+    "1989",
+    "40",
+    "2001"
+  ],
+  "source_provenance": {
+    "publisher": "Zenodo 20687421 (汕头大学, 2026)",
+    "license": "CC BY 4.0",
+    "landing_url": "https://doi.org/10.5281/zenodo.20687421",
+    "raw_source_sha256": "312a7a199903520e1247043b6587c36b94172e73a4df0e677aeea86e13be5cf5",
+    "slice_pages": null,
+    "gt_method": "outlines_and_hf_stripped_digital_before_rasterization"
+  }
+}
