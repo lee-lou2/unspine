@@ -4,9 +4,10 @@
 Guarantees & Anti-Leak Safeguards:
   1. Verifies `corpus/v2/FROZEN_V2.sha256` (48 sealed test files) via `shasum -a 256 -c`
      before every evaluation; aborts immediately on any checksum drift or missing file.
-  2. Enforces a HARD MAXIMUM of 2 evaluations per `candidate_id` via atomic file-locked
-     `bench/research/sealed_v2_eval_log.jsonl`. A 3rd attempt for the same `candidate_id`
-     is unconditionally refused (exit code 2).
+  2. Enforces BOTH a global HARD MAXIMUM of 3 total sealed evaluations across all candidate IDs
+     (`sealed_v2_eval_log.jsonl` line count >= 3 -> refused) AND a HARD MAXIMUM of 2 evaluations
+     per `candidate_id` via atomic file-locked `bench/research/sealed_v2_eval_log.jsonl`.
+     Exceeding either cap is unconditionally refused (exit code 2).
   3. NEVER invokes `unspine convert` on `corpus/v2/test/*.pdf` — scores already-generated
      EPUB3 outputs deterministically against `corpus/v2/test/*.truth.json`.
   4. ALWAYS reports:
@@ -64,6 +65,7 @@ FROZEN_V2_PATH = CORPUS_V2_DIR / "FROZEN_V2.sha256"
 EVAL_LOG_PATH = Path(__file__).resolve().parent / "sealed_v2_eval_log.jsonl"
 EVAL_LOCK_PATH = Path(__file__).resolve().parent / ".sealed_v2_eval.lock"
 
+MAX_TOTAL_EVALS = 3
 MAX_EVALS_PER_CANDIDATE = 2
 TIE_BAND = 0.5
 BOOTSTRAP_RESAMPLES = 10_000
@@ -143,12 +145,20 @@ def reserve_candidate_slot(
     log_path: Path = EVAL_LOG_PATH,
     lock_path: Path = EVAL_LOCK_PATH,
 ) -> int:
-    """Atomically check & reserve 1 of max 2 sealed eval slots for `candidate_id`."""
+    """Atomically check & reserve 1 sealed eval slot (global cap=3, per-candidate cap=2)."""
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a+", encoding="utf-8") as lf:
         fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
         try:
-            existing = [r for r in read_eval_log(log_path) if r.get("candidate_id") == candidate_id]
+            all_rows = read_eval_log(log_path)
+            if len(all_rows) >= MAX_TOTAL_EVALS:
+                prior = [f"{r.get('candidate_id', '?')}@{r.get('ts_utc', '?')}" for r in all_rows]
+                raise PermissionError(
+                    f"HARD STOP: global sealed v2 evaluation budget exhausted "
+                    f"({len(all_rows)}/{MAX_TOTAL_EVALS} total runs across all candidate IDs: {prior}). "
+                    f"Further sealed evaluations are unconditionally forbidden."
+                )
+            existing = [r for r in all_rows if r.get("candidate_id") == candidate_id]
             if len(existing) >= MAX_EVALS_PER_CANDIDATE:
                 prior_ts = [str(r.get("ts_utc", "?")) for r in existing]
                 raise PermissionError(
@@ -1213,7 +1223,7 @@ def run_self_test() -> int:
         tmp_log = td / "test_eval_log.jsonl"
         tmp_lock = td / ".test_eval.lock"
 
-        # 1. Verify hard max of 2 evaluations per candidate_id
+        # 1. Verify hard max of 2 evaluations per candidate_id AND global max of 3 across all IDs
         a1 = reserve_candidate_slot("selftest-cand", frozen_sha, "tmp1", tmp_log, tmp_lock)
         a2 = reserve_candidate_slot("selftest-cand", frozen_sha, "tmp2", tmp_log, tmp_lock)
         assert (a1, a2) == (1, 2)
@@ -1222,7 +1232,15 @@ def run_self_test() -> int:
             reserve_candidate_slot("selftest-cand", frozen_sha, "tmp3", tmp_log, tmp_lock)
         except PermissionError:
             blocked = True
-        assert blocked, "3rd evaluation was NOT blocked!"
+        assert blocked, "3rd attempt for same candidate_id must be blocked"
+        a3 = reserve_candidate_slot("selftest-cand-2", frozen_sha, "tmp3b", tmp_log, tmp_lock)
+        assert a3 == 1
+        global_blocked = False
+        try:
+            reserve_candidate_slot("selftest-cand-3", frozen_sha, "tmp4", tmp_log, tmp_lock)
+        except PermissionError:
+            global_blocked = True
+        assert global_blocked, "4th global attempt with new candidate_id must be blocked (cap=3)"
 
         # 2. Build in-memory dummy EPUBs (never runs unspine on test/*.pdf!)
         cand_dir = td / "cand"
