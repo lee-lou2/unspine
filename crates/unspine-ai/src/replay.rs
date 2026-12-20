@@ -213,22 +213,22 @@ impl ReplayVlmProvider {
                 input_tokens,
                 estimated_usd,
             } => {
-                let billed_cost = if input_tokens > 0 || completion_tokens > 0 || estimated_usd > 0.0
-                {
-                    Some(Box::new(CostEntry {
-                        provider: "replay".into(),
-                        model: self.model.clone(),
-                        stage: "vlm_replay".into(),
-                        calls: 1,
-                        input_tokens,
-                        output_tokens: completion_tokens,
-                        reasoning_tokens: reasoning_tokens.unwrap_or(0),
-                        cached_tokens: 0,
-                        estimated_usd,
-                    }))
-                } else {
-                    None
-                };
+                let billed_cost =
+                    if input_tokens > 0 || completion_tokens > 0 || estimated_usd > 0.0 {
+                        Some(Box::new(CostEntry {
+                            provider: "replay".into(),
+                            model: self.model.clone(),
+                            stage: "vlm_replay".into(),
+                            calls: 1,
+                            input_tokens,
+                            output_tokens: completion_tokens,
+                            reasoning_tokens: reasoning_tokens.unwrap_or(0),
+                            cached_tokens: 0,
+                            estimated_usd,
+                        }))
+                    } else {
+                        None
+                    };
                 Err(AppError::TokenBudgetExhausted {
                     reasoning_tokens,
                     completion_tokens,
@@ -318,6 +318,7 @@ mod tests {
             writing_dir: WritingDirection::LtrHorizontal,
             prev_tail: None,
             open_thead_hint: None,
+            context_hint: None,
             max_tokens: 4096,
             reasoning_effort: Some("low".into()),
             temperature: 0.0,

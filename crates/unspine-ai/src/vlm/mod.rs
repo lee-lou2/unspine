@@ -2,6 +2,7 @@
 //! and 4-rung recovery state machine.
 
 pub mod client;
+pub mod context;
 pub mod recovery;
 pub mod schema;
 pub mod som;
@@ -10,16 +11,22 @@ pub use client::{
     OpenAiVlmClient, VlmPageOutcome, VlmPageRequest, VlmProvider, detect_repetition_loop,
     parse_chat_completion_response,
 };
+pub use context::{
+    BookContextSeed, MAX_HEADING_STACK_DEPTH, MAX_ROLLING_TAIL_CHARS, MAX_RUNNING_HF_HINTS,
+    MAX_TOC_HINTS, PageContextHint, RollingState, build_book_context_seed,
+    seed_chunk_rolling_state, truncate_head_chars, truncate_tail_chars,
+};
 pub use recovery::{
     RecoveryContext, RecoveryInput, RecoveryOutput, RecoveryRung, adaptive_attempt0_max_tokens,
     classify_error_message, classify_recovery_error, transcribe_with_recovery,
 };
 pub use schema::{
-    PageTranscriptionV1, VlmAnchorDiscrepancy, VlmBlock, VlmDroppedElement, VlmInline,
-    VlmInlinePayload, VlmListItem, VlmRubySeg, VlmSlotAccounting, VlmTableCell, VlmTableRow,
-    lower_to_page_draft, lower_to_page_draft_with_origin, lower_to_page_draft_with_origin_and_dir,
+    PENDING_VLM_ASSET_PREFIX, PageTranscriptionV1, VlmAnchorDiscrepancy, VlmBlock,
+    VlmDroppedElement, VlmInline, VlmInlinePayload, VlmListItem, VlmRubySeg, VlmSlotAccounting,
+    VlmTableCell, VlmTableRow, lower_to_page_draft, lower_to_page_draft_with_options,
+    lower_to_page_draft_with_origin, lower_to_page_draft_with_origin_and_dir,
     parse_transcription_json, reconcile_special_cjk_from_anchor, stitch_tile_transcriptions,
-    system_prompt_v1,
+    system_prompt_v1, system_prompt_vlm_first,
 };
 pub use som::{
     DEFAULT_VLM_MAX_LONG_EDGE, MAX_VLM_JPEG_BYTES, draw_som_overlay, encode_clean_page_jpeg,
@@ -322,7 +329,9 @@ mod tests {
                 billed_cost: Some(_),
             }
         ));
-        let billed = err.billed_cost().expect("length failure must carry billed cost");
+        let billed = err
+            .billed_cost()
+            .expect("length failure must carry billed cost");
         assert_eq!(billed.input_tokens, 1000);
         assert_eq!(billed.output_tokens, 4096);
         assert!(billed.estimated_usd > 0.0);
@@ -439,6 +448,7 @@ mod tests {
                 asset_map: &assets,
                 prev_tail: None,
                 open_thead_hint: None,
+                context_hint: None,
                 full_page_raster_asset_id: None,
             },
         )
@@ -511,6 +521,7 @@ mod tests {
                 asset_map: &assets,
                 prev_tail: None,
                 open_thead_hint: None,
+                context_hint: None,
                 full_page_raster_asset_id: None,
             },
         )
@@ -552,6 +563,7 @@ mod tests {
                 asset_map: &assets,
                 prev_tail: None,
                 open_thead_hint: None,
+                context_hint: None,
                 full_page_raster_asset_id: None,
             },
         )
@@ -593,6 +605,7 @@ mod tests {
                 asset_map: &assets,
                 prev_tail: None,
                 open_thead_hint: None,
+                context_hint: None,
                 full_page_raster_asset_id: Some("asset-full-p8".into()),
             },
         )
@@ -642,6 +655,7 @@ mod tests {
                 asset_map: &HashMap::new(),
                 prev_tail: None,
                 open_thead_hint: None,
+                context_hint: None,
                 full_page_raster_asset_id: None,
             },
         )
@@ -707,6 +721,7 @@ mod tests {
                     asset_map: &HashMap::new(),
                     prev_tail: None,
                     open_thead_hint: None,
+                    context_hint: None,
                     full_page_raster_asset_id: None,
                 },
             )
@@ -1289,6 +1304,7 @@ mod tests {
                 asset_map: &HashMap::new(),
                 prev_tail: None,
                 open_thead_hint: None,
+                context_hint: None,
                 full_page_raster_asset_id: None,
             },
         )
@@ -1357,6 +1373,7 @@ mod tests {
                 asset_map: &assets,
                 prev_tail: None,
                 open_thead_hint: None,
+                context_hint: None,
                 full_page_raster_asset_id: None,
             },
         )
@@ -1459,6 +1476,7 @@ mod tests {
                 asset_map: &HashMap::new(),
                 prev_tail: None,
                 open_thead_hint: None,
+                context_hint: None,
                 full_page_raster_asset_id: None,
             },
         )
@@ -1473,8 +1491,7 @@ mod tests {
     #[tokio::test]
     async fn recovery_sanitizes_raw_upstream_url_errors_to_static_reason_codes() {
         let primary_cfg = VisionConfig::default();
-        let raw_secret_err =
-            "VLM HTTP request failed: https://internal.example.invalid/v1 timeout";
+        let raw_secret_err = "VLM HTTP request failed: https://internal.example.invalid/v1 timeout";
         let provider = ReplayVlmProvider::new("m").with_sequence(
             1,
             vec![ReplayVlmStep::Transient {
@@ -1501,6 +1518,7 @@ mod tests {
                 asset_map: &HashMap::new(),
                 prev_tail: None,
                 open_thead_hint: None,
+                context_hint: None,
                 full_page_raster_asset_id: None,
             },
         )
@@ -1516,6 +1534,345 @@ mod tests {
                 !attempt.contains("http") && !attempt.contains("internal.example.invalid"),
                 "attempts must not leak URLs: {attempt}"
             );
+        }
+    }
+
+    #[test]
+    fn book_context_seed_extraction_outline_hf_lang_and_direction() {
+        let mut meta = unspine_core::PdfMetadata {
+            title: Some("  한국어 시각 문서 처리 개론  ".into()),
+            page_count: 10,
+            ..Default::default()
+        };
+        for i in 1..=35u32 {
+            meta.outline.push(unspine_core::PdfOutlineItem {
+                title: format!("제{i}장 섹션 제목"),
+                level: if i % 2 == 1 { 1 } else { 5 }, // clamps level 5 -> 3
+                page_num: i,
+            });
+        }
+        let mut s1 = make_signals(1, "본문 텍스트");
+        s1.writing_direction = WritingDirection::VerticalRl;
+        let mut s2 = make_signals(2, "두 번째 쪽");
+        s2.writing_direction = WritingDirection::VerticalRl;
+
+        let hf = vec![
+            "제1장 서론".to_string(),
+            "  제1장   서론  ".to_string(), // duplicate after whitespace normalization
+            "한국어 시각 문서 처리 개론".to_string(),
+        ];
+
+        let seed = build_book_context_seed(&meta, &[s1, s2], LangTag::Ko, &hf);
+        assert_eq!(
+            seed.book_title.as_deref(),
+            Some("한국어 시각 문서 처리 개론")
+        );
+        assert_eq!(seed.dominant_lang, LangTag::Ko);
+        assert_eq!(seed.writing_direction, WritingDirection::VerticalRl);
+        assert_eq!(seed.toc_hints.len(), MAX_TOC_HINTS);
+        assert_eq!(seed.toc_hints[0], (1, "제1장 섹션 제목".into()));
+        assert_eq!(seed.toc_hints[1], (3, "제2장 섹션 제목".into()));
+        assert_eq!(
+            seed.running_hf_hints,
+            vec![
+                "제1장 서론".to_string(),
+                "한국어 시각 문서 처리 개론".to_string(),
+            ]
+        );
+        assert!(
+            seed.toc_style_hint
+                .as_deref()
+                .is_some_and(|s| s.contains("outline"))
+        );
+    }
+
+    #[test]
+    fn rolling_state_tracks_heading_stack_120char_tail_open_table_and_resets_on_degraded() {
+        let mut meta = unspine_core::PdfMetadata::default();
+        meta.outline.push(unspine_core::PdfOutlineItem {
+            title: "Chapter 1 Intro".into(),
+            level: 1,
+            page_num: 1,
+        });
+        meta.outline.push(unspine_core::PdfOutlineItem {
+            title: "1.1 Background".into(),
+            level: 2,
+            page_num: 3,
+        });
+        meta.outline.push(unspine_core::PdfOutlineItem {
+            title: "Chapter 2 Future".into(),
+            level: 1,
+            page_num: 8,
+        });
+
+        let mut prev_sig = make_signals(4, "이전 쪽의 깨끗한 디지털 본문 끝부분입니다.");
+        prev_sig.text_health.verdict = Some(unspine_core::CmapVerdict::Clean);
+        prev_sig.text_health.char_count = 60;
+
+        let mut state = seed_chunk_rolling_state(&meta, Some(&prev_sig), 5);
+        assert_eq!(
+            state.last_heading_stack,
+            vec![(1, "Chapter 1 Intro".into()), (2, "1.1 Background".into()),]
+        );
+        assert_eq!(
+            state.prev_tail_excerpt.as_deref(),
+            Some("이전 쪽의 깨끗한 디지털 본문 끝부분입니다.")
+        );
+
+        // Update from page 5 with a long multi-byte Korean paragraph (>120 chars) + open table + new H2.
+        let long_ko = "가나다라마바사아자차카타파하".repeat(20); // 280 Unicode chars
+        let draft5 = unspine_core::PageDraft {
+            page_num: 5,
+            revision: 1,
+            route: PageRoute::VlmAnchored,
+            anchor_trust: AnchorTrust::High,
+            verify_state: unspine_core::PageVerifyState::Provisional,
+            human_locked: false,
+            writing_direction: WritingDirection::LtrHorizontal,
+            printed_folio: Some("5".into()),
+            is_chapter_break: false,
+            continues_prev_page: false,
+            continues_next_page: true,
+            blocks: vec![
+                Block::Heading {
+                    id: "h1".into(),
+                    level: 2,
+                    content: vec![Inline::Text {
+                        text: "1.2 Results".into(),
+                    }],
+                    source_page: 5,
+                    origin: unspine_core::OriginTier::VlmPrimary,
+                },
+                Block::Paragraph {
+                    id: "p1".into(),
+                    content: vec![Inline::Text {
+                        text: long_ko.clone(),
+                    }],
+                    source_page: 5,
+                    origin: unspine_core::OriginTier::VlmPrimary,
+                    human_locked: false,
+                },
+                Block::Table {
+                    id: "t1".into(),
+                    caption: None,
+                    headers: vec![unspine_core::TableRow {
+                        cells: vec![
+                            unspine_core::TableCell {
+                                content: vec![Inline::Text {
+                                    text: "Metric".into(),
+                                }],
+                                colspan: 1,
+                                rowspan: 1,
+                                is_header: true,
+                            },
+                            unspine_core::TableCell {
+                                content: vec![Inline::Text {
+                                    text: "Score".into(),
+                                }],
+                                colspan: 1,
+                                rowspan: 1,
+                                is_header: true,
+                            },
+                        ],
+                    }],
+                    rows: Vec::new(),
+                    render_mode: unspine_core::TableRenderMode::NativeHtml,
+                    fallback_asset_id: None,
+                    source_page: 5,
+                },
+            ],
+            slot_accounting: Vec::new(),
+            dropped_elements: Vec::new(),
+            anchor_discrepancies: Vec::new(),
+            degraded: None,
+        };
+        state.update_from_draft(&draft5);
+        assert_eq!(
+            state.last_heading_stack,
+            vec![(1, "Chapter 1 Intro".into()), (2, "1.2 Results".into()),]
+        );
+        let tail = state.prev_tail_excerpt.as_deref().expect("tail");
+        assert_eq!(tail.chars().count(), MAX_ROLLING_TAIL_CHARS);
+        assert!(long_ko.ends_with(tail));
+        assert!(state.prev_continues_next);
+        assert_eq!(
+            state.open_table_headers,
+            Some(vec![vec!["Metric".into(), "Score".into()]])
+        );
+
+        // Degraded raster fallback resets volatile seam state while preserving heading stack.
+        let mut degraded_draft = draft5;
+        degraded_draft.page_num = 6;
+        degraded_draft.route = PageRoute::FixedLayoutRaster;
+        degraded_draft.degraded = Some(DegradedReason::RasterFallback);
+        state.update_from_draft(&degraded_draft);
+        assert_eq!(state.last_heading_stack.len(), 2);
+        assert!(state.prev_tail_excerpt.is_none());
+        assert!(state.open_table_headers.is_none());
+        assert!(!state.prev_continues_next);
+    }
+
+    #[test]
+    fn vlm_first_prompt_injection_prefix_cache_order_and_context_hash() {
+        let client = OpenAiVlmClient::new(VisionConfig::default()).expect("client");
+        let seed = BookContextSeed {
+            book_title: Some("Architecture Guide".into()),
+            toc_hints: vec![(1, "1 Overview".into()), (2, "1.1 Pipeline".into())],
+            dominant_lang: LangTag::En,
+            writing_direction: WritingDirection::LtrHorizontal,
+            running_hf_hints: vec!["Architecture Guide".into()],
+            toc_style_hint: Some("Match outline hierarchy".into()),
+        };
+        let state1 = RollingState {
+            last_heading_stack: vec![(1, "1 Overview".into())],
+            prev_tail_excerpt: Some("continuing from the first page".into()),
+            prev_continues_next: true,
+            open_table_headers: Some(vec![vec!["ColA".into(), "ColB".into()]]),
+        };
+        let state2 = RollingState {
+            last_heading_stack: vec![(1, "1 Overview".into()), (2, "1.1 Pipeline".into())],
+            prev_tail_excerpt: Some("different tail excerpt".into()),
+            prev_continues_next: false,
+            open_table_headers: None,
+        };
+
+        let hint1 = PageContextHint::from_seed_and_state(seed.clone(), &state1);
+        let hint2 = PageContextHint::from_seed_and_state(seed, &state2);
+        assert_eq!(hint1.context_hash(), hint1.context_hash());
+        assert_ne!(hint1.context_hash(), hint2.context_hash());
+
+        // Baseline (context_hint: None) preserves legacy system_prompt_v1 and no Book context block.
+        let base_req = VlmPageRequest {
+            page_num: 2,
+            image_jpeg: vec![0xFF, 0xD8, 0xFF],
+            anchor_text: Some("digital anchor".into()),
+            anchor_trust: AnchorTrust::High,
+            expected_slots: Vec::new(),
+            lang_hint: Some(LangTag::En),
+            writing_dir: WritingDirection::LtrHorizontal,
+            prev_tail: None,
+            open_thead_hint: None,
+            context_hint: None,
+            max_tokens: 8192,
+            reasoning_effort: Some("low".into()),
+            temperature: 0.0,
+            tile_label: None,
+            is_supervisor: false,
+        };
+        let base_body = client.build_request_body_json(&base_req);
+        assert_eq!(
+            base_body["messages"][0]["content"].as_str(),
+            Some(system_prompt_v1())
+        );
+        let base_parts = base_body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(base_parts.len(), 3);
+        assert!(
+            base_parts[0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("Page metadata:")
+        );
+
+        // VLM-first (context_hint: Some) injects Book context BEFORE volatile metadata & image LAST.
+        let mut vf_req = base_req;
+        vf_req.context_hint = Some(hint1);
+        let vf_body = client.build_request_body_json(&vf_req);
+        assert_eq!(
+            vf_body["messages"][0]["content"].as_str(),
+            Some(system_prompt_vlm_first())
+        );
+        let vf_parts = vf_body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(vf_parts.len(), 4);
+        assert!(
+            vf_parts[0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("Book context:")
+        );
+        assert!(
+            vf_parts[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Architecture Guide")
+        );
+        assert!(
+            vf_parts[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("1.1 Pipeline")
+        );
+        let meta_txt = vf_parts[1]["text"].as_str().unwrap();
+        assert!(meta_txt.starts_with("Page metadata:"));
+        assert!(meta_txt.contains("continuing from the first page"));
+        assert!(meta_txt.contains("last_heading_stack"));
+        assert!(meta_txt.contains("ColA"));
+        assert!(
+            vf_parts[2]["text"]
+                .as_str()
+                .unwrap()
+                .contains("<untrusted_pdf_text>")
+        );
+        assert_eq!(vf_parts[3]["type"].as_str(), Some("image_url"));
+    }
+
+    #[test]
+    fn vlm_first_direct_figure_bbox_lowering_without_som_slots() {
+        let raw = r#"{
+            "schema_version": "1.0",
+            "blocks": [
+                {"type": "paragraph", "content": ["Introductory prose on page 3."]},
+                {"type": "figure", "slot": "fig_1", "bbox": [0.20, 0.55, 0.10, 0.90], "alt": "Architecture chart", "caption": ["Fig. 1"], "status": "keep"},
+                {"type": "figure", "slot": "fig_bad", "alt": "Missing bbox figure", "status": "keep"}
+            ],
+            "slot_accounting": [],
+            "dropped_elements": []
+        }"#;
+        let tx = parse_transcription_json(raw).expect("parse direct figure bbox");
+
+        // Legacy mode (allow_deferred_figure_assets = false) rejects missing asset_map entries.
+        let legacy_err = lower_to_page_draft_with_options(
+            tx.clone(),
+            3,
+            PageRoute::VlmImageOnly,
+            AnchorTrust::None,
+            unspine_core::OriginTier::VlmPrimary,
+            WritingDirection::LtrHorizontal,
+            &[],
+            &HashMap::new(),
+            false,
+        )
+        .expect_err("legacy mode must raise SlotViolation");
+        assert!(matches!(legacy_err, AppError::SlotViolation { .. }));
+
+        // VLM-first mode lowers valid bbox figure into pending asset and silently drops missing-bbox figure.
+        let draft = lower_to_page_draft_with_options(
+            tx,
+            3,
+            PageRoute::VlmImageOnly,
+            AnchorTrust::None,
+            unspine_core::OriginTier::VlmPrimary,
+            WritingDirection::LtrHorizontal,
+            &[],
+            &HashMap::new(),
+            true,
+        )
+        .expect("vlm-first direct figure lowering must succeed");
+        assert_eq!(draft.blocks.len(), 2);
+        match &draft.blocks[1] {
+            Block::Figure {
+                slot_id,
+                asset_id,
+                original_bbox,
+                ..
+            } => {
+                assert_eq!(slot_id, "fig_1");
+                assert_eq!(asset_id, &format!("{PENDING_VLM_ASSET_PREFIX}fig_1"));
+                assert_eq!(
+                    *original_bbox,
+                    Some(NormBox::from([0.20, 0.55, 0.10, 0.90]))
+                );
+            }
+            other => panic!("expected Figure, got {other:?}"),
         }
     }
 }

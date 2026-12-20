@@ -71,6 +71,9 @@ pub enum Commands {
         /// Run in offline replay mode (zero external API calls).
         #[arg(long)]
         replay: bool,
+        /// Use VLM-First chunk-parallel rolling-state pipeline (bypasses Decisions planning & Tier-1 verify).
+        #[arg(long)]
+        vlm_first: bool,
     },
 
     /// Start the local Axum visual Web Studio server.
@@ -221,6 +224,7 @@ pub async fn run() -> anyhow::Result<()> {
             horizontalize,
             report,
             replay,
+            vlm_first,
         } => {
             if let Some(p) = preset {
                 config.preset = p.into();
@@ -239,6 +243,9 @@ pub async fn run() -> anyhow::Result<()> {
             }
             if horizontalize {
                 config.epub.horizontalize_vertical = true;
+            }
+            if vlm_first {
+                config.vlm_first = true;
             }
             config.validate()?;
 
@@ -307,7 +314,10 @@ pub async fn run() -> anyhow::Result<()> {
             let _temp_pdf;
             let inspect_path = if input.is_file()
                 && std::fs::read(&input)
-                    .map(|b| b.get(..b.len().min(1024)).is_some_and(|h| h.windows(5).any(|w| w == b"%PDF-")))
+                    .map(|b| {
+                        b.get(..b.len().min(1024))
+                            .is_some_and(|h| h.windows(5).any(|w| w == b"%PDF-"))
+                    })
                     .unwrap_or(false)
             {
                 input.clone()
@@ -1140,5 +1150,34 @@ fn epub_valid_score(report: &unspine_epub::validate::ValidationReport) -> f64 {
         0.50
     } else {
         0.20
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_convert_vlm_first_is_opt_in_default_false() {
+        let default_cli = Cli::try_parse_from(["unspine", "convert", "in.pdf", "-o", "out.epub"])
+            .expect("parse default convert");
+        match default_cli.command {
+            Commands::Convert { vlm_first, .. } => assert!(!vlm_first),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let opt_in_cli = Cli::try_parse_from([
+            "unspine",
+            "convert",
+            "in.pdf",
+            "-o",
+            "out.epub",
+            "--vlm-first",
+        ])
+        .expect("parse --vlm-first convert");
+        match opt_in_cli.command {
+            Commands::Convert { vlm_first, .. } => assert!(vlm_first),
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

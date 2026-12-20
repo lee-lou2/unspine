@@ -322,6 +322,9 @@ fn default_pdftotext_timeout_secs() -> u64 {
 fn default_pdfinfo_timeout_secs() -> u64 {
     15
 }
+fn default_max_job_wall_secs() -> u64 {
+    1800
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -329,6 +332,13 @@ pub struct AppConfig {
     pub hitl_mode: HitlMode,
     pub max_cost_usd: f64,
     pub cache_dir: String,
+    /// Opt-in VLM-First chunk-parallel rolling-state pipeline (`E2-NODEC`).
+    /// Bypasses Decisions planning & Tier-1 verification when `true`.
+    #[serde(default)]
+    pub vlm_first: bool,
+    /// Hard wall-clock deadline (in seconds) for a running conversion job (`0` = disabled).
+    #[serde(default = "default_max_job_wall_secs")]
+    pub max_job_wall_secs: u64,
     #[serde(default = "default_render_timeout_secs")]
     pub render_timeout_secs: u64,
     #[serde(default = "default_pdftotext_timeout_secs")]
@@ -349,6 +359,8 @@ impl Default for AppConfig {
             hitl_mode: HitlMode::AskOnUncertain,
             max_cost_usd: default_max_cost_usd_cap(),
             cache_dir: default_cache_dir(),
+            vlm_first: false,
+            max_job_wall_secs: default_max_job_wall_secs(),
             render_timeout_secs: default_render_timeout_secs(),
             pdftotext_timeout_secs: default_pdftotext_timeout_secs(),
             pdfinfo_timeout_secs: default_pdfinfo_timeout_secs(),
@@ -591,6 +603,14 @@ impl AppConfig {
         {
             self.server.max_pause_secs = n.max(1);
         }
+        if let Ok(v) = std::env::var("UNSPINE_VLM_FIRST") {
+            self.vlm_first = parse_bool_env(&v);
+        }
+        if let Ok(v) = std::env::var("UNSPINE_MAX_JOB_WALL_SECS")
+            && let Ok(n) = v.parse::<u64>()
+        {
+            self.max_job_wall_secs = n;
+        }
         if let Ok(v) = std::env::var("UNSPINE_TRUST_PROXY_HEADERS") {
             self.server.trust_proxy_headers = parse_bool_env(&v);
         }
@@ -606,7 +626,7 @@ impl AppConfig {
     }
 
     pub fn validate(&self) -> Result<(), AppError> {
-        if self.decisions.provider == DecisionsProviderKind::Liquid {
+        if !self.vlm_first && self.decisions.provider == DecisionsProviderKind::Liquid {
             let m = self.decisions.model.trim();
             if matches!(m, "d1" | "d1.1" | "d1-ultra") {
                 return Err(AppError::Config(format!(
@@ -623,6 +643,7 @@ impl AppConfig {
             preset: self.preset,
             hitl_mode: self.hitl_mode,
             max_cost_usd: self.max_cost_usd,
+            vlm_first: self.vlm_first,
             vision: SafeVisionConfigView {
                 base_url: if public {
                     "OpenAI-compatible VLM".into()
@@ -762,6 +783,8 @@ pub struct SafeConfigView {
     pub preset: Preset,
     pub hitl_mode: HitlMode,
     pub max_cost_usd: f64,
+    #[serde(default)]
+    pub vlm_first: bool,
     pub vision: SafeVisionConfigView,
     pub decisions: SafeDecisionsConfigView,
     pub epub: EpubConfig,
@@ -799,6 +822,8 @@ mod tests {
             "UNSPINE_MAX_FREE_JOBS_PER_IP_PER_DAY",
             "UNSPINE_IP_MAX_FREE_JOBS_PER_DAY",
             "UNSPINE_MAX_PAUSE_SECS",
+            "UNSPINE_VLM_FIRST",
+            "UNSPINE_MAX_JOB_WALL_SECS",
         ];
         let saved: Vec<(&str, Option<String>)> =
             keys.iter().map(|&k| (k, std::env::var(k).ok())).collect();
@@ -815,14 +840,20 @@ mod tests {
             std::env::remove_var("UNSPINE_IP_MAX_FREE_JOBS_PER_DAY");
             std::env::set_var("UNSPINE_MAX_FREE_JOBS_PER_IP_PER_DAY", "35");
             std::env::set_var("UNSPINE_MAX_PAUSE_SECS", "45");
+            std::env::set_var("UNSPINE_VLM_FIRST", "true");
+            std::env::set_var("UNSPINE_MAX_JOB_WALL_SECS", "420");
         }
         let mut cfg = AppConfig::default();
+        assert!(!cfg.vlm_first);
+        assert_eq!(cfg.max_job_wall_secs, 1800);
         assert_eq!(cfg.render_timeout_secs, 60);
         assert_eq!(cfg.pdftotext_timeout_secs, 20);
         assert_eq!(cfg.pdfinfo_timeout_secs, 15);
         assert_eq!(cfg.server.max_pause_secs, 300);
         assert_eq!(cfg.server.ip_max_free_jobs_per_day, 20);
         cfg.apply_env();
+        assert!(cfg.vlm_first);
+        assert_eq!(cfg.max_job_wall_secs, 420);
         assert_eq!(cfg.vision.timeout_secs, 75);
         assert_eq!(cfg.decisions.timeout_secs, 20);
         assert_eq!(cfg.render_timeout_secs, 90);
@@ -847,5 +878,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn vlm_first_defaults_false_and_skips_liquid_validation() {
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.vlm_first);
+        assert!(!cfg.safe_view().vlm_first);
+
+        // Legacy serialized AppConfig JSON without `vlm_first` or `max_job_wall_secs` deserializes cleanly.
+        let mut val = serde_json::to_value(&cfg).unwrap();
+        let obj = val.as_object_mut().unwrap();
+        obj.remove("vlm_first");
+        obj.remove("max_job_wall_secs");
+        let back: AppConfig = serde_json::from_value(val).unwrap();
+        assert!(!back.vlm_first);
+        assert_eq!(back.max_job_wall_secs, 1800);
+
+        // Deprecated Liquid model fails validation in legacy mode, but passes under `vlm_first`.
+        cfg.decisions.provider = DecisionsProviderKind::Liquid;
+        cfg.decisions.model = "d1".into();
+        assert!(cfg.validate().is_err());
+        cfg.vlm_first = true;
+        assert!(cfg.validate().is_ok());
+        assert!(cfg.safe_view().vlm_first);
     }
 }
