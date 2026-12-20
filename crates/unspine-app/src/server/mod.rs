@@ -138,7 +138,7 @@ pub async fn serve(engine: Arc<dyn EngineHandle>, host: &str, port: u16) -> anyh
                     tracing::info!(
                         removed,
                         ttl_secs,
-                        "reaped expired job artifacts (PDF + EPUB + state)"
+                        "reaped expired job artifacts (PDF + EPUB + cache + state)"
                     );
                 }
             }
@@ -1343,6 +1343,105 @@ mod tests {
             }
         }
         assert_eq!(total_pages, 3, "expected 3 pages packed from 3 uploaded images");
+
+        handle.abort();
+    }
+
+    fn build_header_only_png(width: u32, height: u32) -> Vec<u8> {
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &b in bytes {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    if (crc & 1) != 0 {
+                        crc = (crc >> 1) ^ 0xEDB8_8320;
+                    } else {
+                        crc >>= 1;
+                    }
+                }
+            }
+            !crc
+        }
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+
+        // IHDR chunk (13 bytes payload): width, height, 8-bit RGB, deflate, standard filter, no interlace.
+        let mut ihdr = Vec::with_capacity(17);
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        out.extend_from_slice(&13u32.to_be_bytes());
+        out.extend_from_slice(&ihdr);
+        out.extend_from_slice(&crc32(&ihdr).to_be_bytes());
+
+        // IEND chunk.
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(b"IEND");
+        out.extend_from_slice(&crc32(b"IEND").to_be_bytes());
+        out
+    }
+
+    #[tokio::test]
+    async fn image_bomb_upload_returns_http_400_invalid_file_with_clean_filename() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = unspine_core::AppConfig::default();
+        cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
+        cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
+        cfg.decisions.provider = DecisionsProviderKind::None;
+        let engine = crate::pipeline::PipelineEngine::new(cfg).expect("engine");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let router = build_router(engine);
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        for (dims, label) in [((30_000, 30_000), "30000x30000"), ((9_000, 9_000), "9000x9000")] {
+            let bomb_png = build_header_only_png(dims.0, dims.1);
+            let boundary = "----unspineBombBoundary";
+            let mut body = Vec::new();
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"files[]\"; filename=\"bomb.png\"\r\nContent-Type: image/png\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(&bomb_png);
+            body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+            let mut req = format!(
+                "POST /api/jobs HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            req.extend_from_slice(&body);
+
+            let resp = raw_request_bytes(addr, &req).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 400 Bad Request"),
+                "bomb PNG ({label}) must return 400 Bad Request, got: {resp}"
+            );
+            let parsed = extract_json_body(&resp);
+            assert_eq!(
+                parsed["error"]["code"].as_str(),
+                Some("invalid_file"),
+                "bomb PNG ({label}) must return code 'invalid_file', got: {resp}"
+            );
+            let msg = parsed["error"]["message"].as_str().unwrap_or("");
+            assert!(
+                msg.contains("'bomb.png'"),
+                "bomb PNG ({label}) error message must preserve clean filename 'bomb.png': {msg}"
+            );
+            assert!(
+                !resp.contains("invalid_pdf"),
+                "bomb PNG ({label}) response must not report invalid_pdf: {resp}"
+            );
+            assert!(
+                !msg.contains("bomb.png.pdf"),
+                "bomb PNG ({label}) error message must not leak '.pdf' suffix: {msg}"
+            );
+        }
 
         handle.abort();
     }
