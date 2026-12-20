@@ -2,44 +2,58 @@
 # Precedence: CLI flags > Environment (.env) > unspine.toml > defaults
 
 preset = "balanced"             # fast | balanced | max_accuracy
-hitl_mode = "ask_on_uncertain"  # auto | ask_on_uncertain | always_review_complex
-max_cost_usd = 5.0
+hitl_mode = "review_later"      # review_later (default) | auto | ask_on_uncertain | always_review_complex
+max_cost_usd = 2.0
+vlm_first = true
+max_job_wall_secs = 1800
+render_timeout_secs = 60
+pdftotext_timeout_secs = 20
+pdfinfo_timeout_secs = 15
+poppler_max_mem_mb = 768
+max_poppler_procs = 2
 cache_dir = ".unspine-cache"
 
 [vision]
 base_url = "https://api.meta.ai/v1"
 model = "muse-ember-1.1"
-api_key_env = "UNSPINE_VISION_API_KEY"
+reasoning_effort = "low"        # set or omit for non-reasoning OpenAI-compatible VLMs
 max_tokens = 6144
 max_tokens_ceiling = 24576
 concurrency = 6
-reasoning_effort = "low"        # set or omit for non-reasoning OpenAI-compatible VLMs
+timeout_secs = 120
+input_usd_per_1m = 0.15
+output_usd_per_1m = 0.60
 
-[decisions]
-provider = "liquid"             # liquid | openai | openai_compat | none
-base_url = "https://api.liquid.ai/decisions/v1"
-model = "d1.3-ultra"
-api_key_env = "UNSPINE_DECISIONS_API_KEY"
-concurrency = 8
+[pipeline]
+vlm_first = true
+book_editor = "same"            # same (default) | off | spark | wonder | explicit model ID
+digital_fusion = true
+cascade_mode = "aged-scan-300"  # aged-scan-300 (default) | off | archival | auto | aged-scan-wonder
+escalation_budget_pct = 15
+titlepage_landmark = true
 
 [epub]
 reader_profile = "universal"    # universal | kindle_friendly | strict_epub3
-writing_mode = "preserve"       # preserve | horizontalize
+horizontalize_vertical = false
 photo_codec = "jpeg"            # jpeg (universal EPUB 3.2/3.3) | webp (opt-in EPUB 3.3)
 emit_page_list = true
 emit_ncx = true
+emit_ruby_rb = true
 
 [server]
 host = "127.0.0.1"
 port = 8787
+data_dir = ".unspine-jobs"
 max_cost_usd_cap = 2.0
 daily_budget_usd = 10.0
 max_concurrent_jobs = 2
 ip_max_jobs_per_day = 10
+ip_max_free_jobs_per_day = 20
 ip_max_concurrent_jobs = 1
 max_upload_mb = 25
 max_pages_per_pdf = 80
 max_files_per_upload = 3
 job_ttl_secs = 3600
+max_pause_secs = 300
 trust_proxy_headers = false
 public_mode = false
