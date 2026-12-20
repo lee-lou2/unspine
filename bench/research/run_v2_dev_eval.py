@@ -4,7 +4,7 @@
 Strictly restricted to `corpus/v2/dev/` and `corpus/v2/dev_split.json`.
 Never accesses `corpus/v2/test/`.
 
-Reuses frozen `eval-ruler-v2.0` scoring helpers from `bench/research/eval_sealed_v2.py`
+Reuses `eval-ruler-v2.1` scoring helpers from `bench/research/eval_sealed_v2.py`
 and atomic spend logging/budget guards from `bench/research/api_client.py`.
 """
 
@@ -185,20 +185,156 @@ def _build_subprocess_env(
     return env
 
 
+def _read_job_reviews(job_root: Path) -> dict[str, dict[str, int]]:
+    """Read actual ReviewRequired events from cli_*/events.jsonl when available."""
+    by_kind: dict[str, int] = {}
+    by_rule: dict[str, int] = {}
+    by_sev: dict[str, int] = {}
+    if not job_root.is_dir():
+        return {"by_kind": by_kind, "by_rule_key": by_rule, "by_severity": by_sev}
+    ev_files = sorted(job_root.glob("cli_*/events.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if not ev_files:
+        return {"by_kind": by_kind, "by_rule_key": by_rule, "by_severity": by_sev}
+    try:
+        for raw in ev_files[0].read_text(encoding="utf-8", errors="ignore").splitlines():
+            s = raw.strip()
+            if not s:
+                continue
+            obj = json.loads(s)
+            if obj.get("type") != "review_required":
+                continue
+            item = (obj.get("payload") or {}).get("item") or {}
+            kind = str(item.get("kind") or "unknown")
+            rule = str(item.get("auto_rule_key") or "unknown")
+            sev = str(item.get("severity") or "unknown")
+            by_kind[kind] = by_kind.get(kind, 0) + 1
+            by_rule[rule] = by_rule.get(rule, 0) + 1
+            by_sev[sev] = by_sev.get(sev, 0) + 1
+    except Exception:
+        pass
+    return {"by_kind": by_kind, "by_rule_key": by_rule, "by_severity": by_sev}
+
+
+def _extract_failed_checks(report_data: dict[str, Any]) -> dict[str, int]:
+    """Count failed page checks in report.json (proxy when events.jsonl is unavailable)."""
+    counts: dict[str, int] = {}
+    for pg in report_data.get("pages") or []:
+        for chk in pg.get("checks") or []:
+            if not chk.get("passed", True):
+                name = str(chk.get("name") or "unknown")
+                # Collapse per-figure crop ID suffixes (e.g. crop_clips_content:p0003_fig_01)
+                base_name = name.split(":", 1)[0]
+                counts[base_name] = counts.get(base_name, 0) + 1
+    return counts
+
+
+def _completed_slice_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate dev-eval metrics over COMPLETED books ONLY — never folding timeouts/failures as 0.0."""
+    n_total = len(rows)
+    completed = [r for r in rows if r.get("exit_code") == 0]
+    timeouts = sum(1 for r in rows if r.get("exit_code") == 124)
+    failures = sum(1 for r in rows if r.get("exit_code") not in (0, 124))
+    n_ok = len(completed)
+    comp_mean = (
+        round(sum(float(r["book_composite_100"]) for r in completed) / n_ok, 3)
+        if n_ok > 0
+        else None
+    )
+    return {
+        "books": n_total,
+        "ok_books": n_ok,
+        "timeouts": timeouts,
+        "failures": failures,
+        "gate_zero_timeouts": timeouts == 0,
+        "pages": sum(int(r.get("pages", 0)) for r in rows),
+        "completed_pages": sum(int(r.get("pages", 0)) for r in completed),
+        "completed_mean": comp_mean,
+        "book_composite_100": comp_mean,
+        "toc_chapter_f1": ev._mean_opt(completed, "toc_chapter_f1"),
+        "toc_h1_f1": ev._mean_opt(completed, "toc_h1_f1"),
+        "toc_full_f1": ev._mean_opt(completed, "toc_full_f1"),
+        "cross_page_stitch_rate": ev._mean_opt(completed, "cross_page_stitch_rate"),
+        "pos_stitch_rate": ev._mean_opt(completed, "cross_page_stitch_rate"),
+        "neg_stitch_preserve_rate": ev._mean_opt(completed, "neg_non_stitch_acc")
+        if any(r.get("neg_non_stitch_acc") is not None for r in completed)
+        else ev._mean_opt(completed, "neg_stitch_preserve_rate"),
+        "neg_non_stitch_acc": ev._mean_opt(completed, "neg_non_stitch_acc"),
+        "stitch_score": ev._mean_opt(completed, "stitch_score"),
+        "hf_leak_rate": ev._mean_opt(completed, "hf_leak_rate"),
+        "sampled_text_nes": ev._mean_opt(completed, "sampled_text_nes"),
+        "media_score": round(sum(float(r["media_score"]) for r in completed) / n_ok, 4) if n_ok else None,
+        "footnote_bijection_rate": round(sum(float(r["footnote_bijection_rate"]) for r in completed) / n_ok, 4)
+        if n_ok
+        else None,
+        "critical_numeric_recall": round(sum(float(r["critical_numeric_recall"]) for r in completed) / n_ok, 4)
+        if n_ok
+        else None,
+        "epubcheck_pass_count": sum(1 for r in completed if r.get("epubcheck_passed")),
+    }
+
+
+def _compute_dev_gap(synth: dict[str, Any], real: dict[str, Any]) -> dict[str, float | None] | None:
+    if synth.get("completed_mean") is None or real.get("completed_mean") is None:
+        return None
+    media_gap = (
+        round(synth["media_score"] - real["media_score"], 4)
+        if synth.get("media_score") is not None and real.get("media_score") is not None
+        else None
+    )
+    return {
+        "book_composite_100": round(synth["completed_mean"] - real["completed_mean"], 3),
+        "toc_chapter_f1": ev._diff_opt(synth.get("toc_chapter_f1"), real.get("toc_chapter_f1")),
+        "toc_h1_f1": ev._diff_opt(synth.get("toc_h1_f1"), real.get("toc_h1_f1")),
+        "toc_full_f1": ev._diff_opt(synth.get("toc_full_f1"), real.get("toc_full_f1")),
+        "cross_page_stitch_rate": ev._diff_opt(synth.get("cross_page_stitch_rate"), real.get("cross_page_stitch_rate")),
+        "neg_non_stitch_acc": ev._diff_opt(synth.get("neg_non_stitch_acc"), real.get("neg_non_stitch_acc")),
+        "stitch_score": ev._diff_opt(synth.get("stitch_score"), real.get("stitch_score")),
+        "hf_leak_rate": ev._diff_opt(synth.get("hf_leak_rate"), real.get("hf_leak_rate")),
+        "sampled_text_nes": ev._diff_opt(synth.get("sampled_text_nes"), real.get("sampled_text_nes")),
+        "media_score": media_gap,
+    }
+
+
+def _merge_counts(rows: list[dict[str, Any]], field: str) -> dict[str, int]:
+    merged: dict[str, int] = {}
+    for r in rows:
+        d = r.get(field) or {}
+        for k, v in d.items():
+            merged[str(k)] = merged.get(str(k), 0) + int(v)
+    return dict(sorted(merged.items(), key=lambda kv: (-kv[1], kv[0])))
+
+
 def _summarize_telemetry(rows: list[dict[str, Any]]) -> dict[str, Any]:
     n = len(rows)
     if n == 0:
         return {}
+    completed_rows = [r for r in rows if r.get("exit_code") == 0]
+    timeout_ids = [r["book_id"] for r in rows if r.get("exit_code") == 124]
+    failed_ids = [r["book_id"] for r in rows if r.get("exit_code") not in (0, 124)]
     total_pages = sum(int(r.get("pages", 0)) for r in rows)
+    completed_pages = sum(int(r.get("pages", 0)) for r in completed_rows)
+    dig_completed = [r for r in completed_rows if not r.get("is_scanned")]
+    scan_completed = [r for r in completed_rows if r.get("is_scanned")]
+    dig_pages = sum(int(r.get("pages", 0)) for r in dig_completed)
+    scan_pages = sum(int(r.get("pages", 0)) for r in scan_completed)
+    dig_rev = sum(int(r.get("pending_reviews", 0)) for r in dig_completed)
+    scan_rev = sum(int(r.get("pending_reviews", 0)) for r in scan_completed)
+    total_rev = sum(int(r.get("pending_reviews", 0)) for r in completed_rows)
+
     total_cost = sum(float(r.get("cost_usd", 0.0)) for r in rows)
     total_ms = sum(int(r.get("elapsed_ms", 0)) for r in rows)
-    elapsed_vals = sorted(int(r.get("elapsed_ms", 0)) for r in rows if r.get("exit_code") == 0)
+    elapsed_vals = sorted(int(r.get("elapsed_ms", 0)) for r in completed_rows)
     p50_ms = elapsed_vals[len(elapsed_vals) // 2] if elapsed_vals else 0
     return {
         "books": n,
-        "ok_books": sum(1 for r in rows if r.get("exit_code") == 0),
-        "failed_books": sum(1 for r in rows if r.get("exit_code") != 0),
+        "ok_books": len(completed_rows),
+        "timeouts": len(timeout_ids),
+        "failures": len(failed_ids),
+        "timeout_book_ids": timeout_ids,
+        "failed_book_ids": failed_ids,
+        "gate_zero_timeouts": len(timeout_ids) == 0,
         "total_pages": total_pages,
+        "completed_pages": completed_pages,
         "total_cost_usd": round(total_cost, 6),
         "cost_per_page_usd": round(total_cost / total_pages, 6) if total_pages else 0.0,
         "tokens_in": sum(int(r.get("tokens_in", 0)) for r in rows),
@@ -210,7 +346,18 @@ def _summarize_telemetry(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "fixed_raster_pages": sum(int(r.get("fixed_raster_pages", 0)) for r in rows),
         "skipped_pages": sum(int(r.get("skipped_pages", 0)) for r in rows),
         "degraded_pages": sum(int(r.get("degraded_pages", 0)) for r in rows),
-        "pending_reviews": sum(int(r.get("pending_reviews", 0)) for r in rows),
+        "pending_reviews": total_rev,
+        "reviews_per_100p": round((total_rev / completed_pages) * 100.0, 2) if completed_pages else None,
+        "digital_completed_pages": dig_pages,
+        "digital_pending_reviews": dig_rev,
+        "reviews_per_100p_digital": round((dig_rev / dig_pages) * 100.0, 2) if dig_pages else None,
+        "scan_completed_pages": scan_pages,
+        "scan_pending_reviews": scan_rev,
+        "reviews_per_100p_scan": round((scan_rev / scan_pages) * 100.0, 2) if scan_pages else None,
+        "reviews_by_kind": _merge_counts(completed_rows, "reviews_by_kind"),
+        "reviews_by_rule_key": _merge_counts(completed_rows, "reviews_by_rule_key"),
+        "reviews_by_severity": _merge_counts(completed_rows, "reviews_by_severity"),
+        "failed_checks_by_name": _merge_counts(completed_rows, "failed_checks_by_name"),
         "total_elapsed_ms": total_ms,
         "ms_per_page": round(total_ms / total_pages, 1) if total_pages else 0.0,
         "book_p50_elapsed_ms": p50_ms,
@@ -231,27 +378,37 @@ def _aggregate_all(rows: list[dict[str, Any]]) -> dict[str, Any]:
     digital = [r for r in rows if not r.get("is_scanned")]
     scan = [r for r in rows if r.get("is_scanned")]
 
-    synth_m = ev.mean_metrics(synth)
-    real_m = ev.mean_metrics(real)
-    gap = ev.compute_sim_to_real_gap(synth_m, real_m) if synth and real else None
+    synth_m = _completed_slice_metrics(synth)
+    real_m = _completed_slice_metrics(real)
+    gap = _compute_dev_gap(synth_m, real_m) if synth and real else None
 
     return {
-        "all_dev": ev.mean_metrics(rows),
-        "dev_A": ev.mean_metrics(dev_a),
-        "dev_B": ev.mean_metrics(dev_b),
+        "all_dev": _completed_slice_metrics(rows),
+        "dev_A": _completed_slice_metrics(dev_a),
+        "dev_B": _completed_slice_metrics(dev_b),
         "synthetic_exact": synth_m,
         "real_public": real_m,
         "sim_to_real_gap": gap,
-        "ko": ev.mean_metrics(ko),
-        "non_ko": ev.mean_metrics(non_ko),
-        "digital": ev.mean_metrics(digital),
-        "scan": ev.mean_metrics(scan),
+        "ko": _completed_slice_metrics(ko),
+        "non_ko": _completed_slice_metrics(non_ko),
+        "digital": _completed_slice_metrics(digital),
+        "scan": _completed_slice_metrics(scan),
         "by_lang": {
-            lg: ev.mean_metrics([r for r in rows if r.get("lang") == lg])
+            lg: _completed_slice_metrics([r for r in rows if r.get("lang") == lg])
             for lg in ("ko", "en", "ja", "zh_hans", "zh_hant")
         },
         "telemetry": _summarize_telemetry(rows),
     }
+
+
+def _paired_completed(rows: list[dict[str, Any]], baseline_rows: list[dict[str, Any]], seed: int) -> dict[str, Any]:
+    c_ok = [r for r in rows if r.get("exit_code") == 0]
+    b_ok = [r for r in baseline_rows if r.get("exit_code") == 0]
+    res = ev.paired_bootstrap_ci_wtl(c_ok, b_ok, seed=seed)
+    c_ids = {r["book_id"] for r in rows}
+    b_ids = {r["book_id"] for r in baseline_rows}
+    res["excluded_incomplete"] = len((c_ids & b_ids) - ({r["book_id"] for r in c_ok} & {r["book_id"] for r in b_ok}))
+    return res
 
 
 def _compute_paired(
@@ -259,29 +416,29 @@ def _compute_paired(
 ) -> dict[str, Any]:
     return {
         "baseline_id": baseline_id,
-        "all_dev": ev.paired_bootstrap_ci_wtl(rows, baseline_rows, seed=20261220),
-        "dev_A": ev.paired_bootstrap_ci_wtl(
+        "all_dev": _paired_completed(rows, baseline_rows, seed=20261220),
+        "dev_A": _paired_completed(
             [r for r in rows if r.get("dev_split") == "dev-A"], baseline_rows, seed=20261224
         ),
-        "dev_B": ev.paired_bootstrap_ci_wtl(
+        "dev_B": _paired_completed(
             [r for r in rows if r.get("dev_split") == "dev-B"], baseline_rows, seed=20261225
         ),
-        "synthetic_exact": ev.paired_bootstrap_ci_wtl(
+        "synthetic_exact": _paired_completed(
             [r for r in rows if r.get("track") == "synthetic_exact"], baseline_rows, seed=20261221
         ),
-        "real_public": ev.paired_bootstrap_ci_wtl(
+        "real_public": _paired_completed(
             [r for r in rows if r.get("track") == "real_public"], baseline_rows, seed=20261222
         ),
-        "ko": ev.paired_bootstrap_ci_wtl(
+        "ko": _paired_completed(
             [r for r in rows if r.get("lang") == "ko"], baseline_rows, seed=20261223
         ),
-        "non_ko": ev.paired_bootstrap_ci_wtl(
+        "non_ko": _paired_completed(
             [r for r in rows if r.get("lang") != "ko"], baseline_rows, seed=20261226
         ),
-        "digital": ev.paired_bootstrap_ci_wtl(
+        "digital": _paired_completed(
             [r for r in rows if not r.get("is_scanned")], baseline_rows, seed=20261227
         ),
-        "scan": ev.paired_bootstrap_ci_wtl(
+        "scan": _paired_completed(
             [r for r in rows if r.get("is_scanned")], baseline_rows, seed=20261228
         ),
     }
@@ -299,22 +456,30 @@ def _fmt_opt_pct(v: float | None, signed: bool = False) -> str:
     return f"{v * 100:+.1f}%p" if signed else f"{v * 100:.1f}%"
 
 
+def _fmt_opt_f2(v: float | None) -> str:
+    return "N/A" if v is None else f"{v:.2f}"
+
+
 def _metric_row(label: str, s: dict[str, Any]) -> str:
+    media_str = "N/A" if s.get("media_score") is None else f"{s['media_score'] * 100:.1f}%"
+    crit_str = "N/A" if s.get("critical_numeric_recall") is None else f"{s['critical_numeric_recall'] * 100:.1f}%"
+    cm = s.get("completed_mean")
+    cm_str = f"**{cm:.2f}**" if cm is not None else "N/A"
     return (
-        f"| {label} | {s['ok_books']}/{s['books']} | {s['pages']} | "
-        f"**{s['book_composite_100']:.2f}** | {_fmt_opt3(s['toc_chapter_f1'])} | "
-        f"{_fmt_opt_pct(s['cross_page_stitch_rate'])} | "
-        f"{_fmt_opt_pct(s['neg_stitch_preserve_rate'])} | "
-        f"{_fmt_opt_pct(s['hf_leak_rate'])} | {_fmt_opt3(s['sampled_text_nes'])} | "
-        f"{s['media_score'] * 100:.1f}% | {s['critical_numeric_recall'] * 100:.1f}% | "
-        f"{s['epubcheck_pass_count']}/{s['books']} |"
+        f"| {label} | {s['ok_books']}/{s['books']} | {s.get('timeouts', 0)}/{s.get('failures', 0)} | {s['pages']} | "
+        f"{cm_str} | {_fmt_opt3(s['toc_chapter_f1'])} | {_fmt_opt3(s.get('toc_h1_f1'))} | "
+        f"{_fmt_opt3(s.get('toc_full_f1'))} | {_fmt_opt_pct(s['cross_page_stitch_rate'])} | "
+        f"{_fmt_opt_pct(s.get('neg_non_stitch_acc', s.get('neg_stitch_preserve_rate')))} | "
+        f"{_fmt_opt_pct(s.get('stitch_score'))} | {_fmt_opt_pct(s['hf_leak_rate'])} | "
+        f"{_fmt_opt3(s['sampled_text_nes'])} | {media_str} | {crit_str} | "
+        f"{s['epubcheck_pass_count']}/{s['ok_books']} |"
     )
 
 
 def _table_header() -> list[str]:
     return [
-        "| Slice | OK/Tot | Pages | **Book/100** | TOC F1 | Stitch% | Neg% | HF Leak% | Text NES | Media% | CritNum% | EPUBCheck |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Slice | OK/Tot | TO/Fail | Pages | **Completed Mean** | TOC F1 | H1 | Full | Pos% | Neg% | Stitch% | HF Leak% | Text NES | Media% | CritNum% | EC(ok) |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
 
 
@@ -328,7 +493,16 @@ def render_markdown(payload: dict[str, Any]) -> str:
     lines.append(f"- **Binary Git SHA:** `{payload['binary_git_sha']}` (`{Path(payload['binary']).name}`)")
     lines.append(f"- **Model / Decisions:** `{payload['model']}` / `{payload['decisions_provider']}` (`{payload['decisions_model']}`)")
     lines.append(f"- **Concurrency / Timeout / Mode:** `UNSPINE_VISION_CONCURRENCY={payload['concurrency']}` / `{payload['timeout_s']}s` / `{'replay' if payload['replay'] else 'live'}`")
-    lines.append(f"- **Ruler:** `{payload['ruler_version']}` (SHA-256: `{payload['ruler_sha256']}`)")
+    lines.append(
+        f"- **Ruler:** `{payload['ruler_version']}` "
+        f"(Python SHA-256: `{payload.get('python_ruler_sha256', payload['ruler_sha256'])}`, "
+        f"Rust SHA-256: `{payload.get('rust_ruler_sha256') or 'unavailable'}`)"
+    )
+    lines.append(
+        f"- **Timeout Gate (`timeouts == 0`):** `{'PASS' if tel.get('gate_zero_timeouts') else 'FAIL'}` "
+        f"(timeouts=`{tel.get('timeouts', 0)}`, failures=`{tel.get('failures', 0)}`; "
+        f"means exclude incomplete runs — NEVER folded as `0.0`)"
+    )
     lines.append(f"- **Dev Split SHA-256:** `{payload['dev_split_sha256']}` (`corpus/v2/dev_split.json`)")
     lines.append(
         f"- **EPUBCheck:** `{'enabled' if payload['epubcheck_jar_found'] else 'skipped_not_installed'}` "
@@ -369,12 +543,16 @@ def render_markdown(payload: dict[str, Any]) -> str:
     lines.append(_metric_row("Track B: `real_public`", agg["real_public"]))
     g = agg.get("sim_to_real_gap")
     if g:
+        media_g = "N/A" if g.get("media_score") is None else f"{g['media_score'] * 100:+.1f}%p"
         lines.append(
-            f"| **Sim-to-Real Gap (`Synth - Real`)** | — | — | "
+            f"| **Sim-to-Real Gap (`Synth - Real`)** | — | — | — | "
             f"**{g['book_composite_100']:+.2f}** | {_fmt_opt3(g['toc_chapter_f1'], signed=True)} | "
-            f"{_fmt_opt_pct(g['cross_page_stitch_rate'], signed=True)} | — | "
+            f"{_fmt_opt3(g.get('toc_h1_f1'), signed=True)} | {_fmt_opt3(g.get('toc_full_f1'), signed=True)} | "
+            f"{_fmt_opt_pct(g['cross_page_stitch_rate'], signed=True)} | "
+            f"{_fmt_opt_pct(g.get('neg_non_stitch_acc'), signed=True)} | "
+            f"{_fmt_opt_pct(g.get('stitch_score'), signed=True)} | "
             f"{_fmt_opt_pct(g['hf_leak_rate'], signed=True)} | {_fmt_opt3(g['sampled_text_nes'], signed=True)} | "
-            f"{g['media_score'] * 100:+.1f}%p | — | — |"
+            f"{media_g} | — | — |"
         )
     lines.append("")
 
@@ -402,7 +580,23 @@ def render_markdown(payload: dict[str, Any]) -> str:
     lines.append(f"| FixedRaster pages | {tel.get('fixed_raster_pages', 0)} |")
     lines.append(f"| Skipped blank pages | {tel.get('skipped_pages', 0)} |")
     lines.append(f"| Degraded pages | {tel.get('degraded_pages', 0)} |")
-    lines.append(f"| Pending HITL reviews | {tel.get('pending_reviews', 0)} |")
+    lines.append(f"| Timeouts / Failures (excluded from means) | `{tel.get('timeouts', 0)}` / `{tel.get('failures', 0)}` (gate `timeouts==0`: `{'PASS' if tel.get('gate_zero_timeouts') else 'FAIL'}`) |")
+    if tel.get("timeout_book_ids"):
+        lines.append(f"| Timeout book IDs | {', '.join(f'`{b}`' for b in tel['timeout_book_ids'])} |")
+    if tel.get("failed_book_ids"):
+        lines.append(f"| Failed book IDs | {', '.join(f'`{b}`' for b in tel['failed_book_ids'])} |")
+    lines.append(
+        f"| Pending HITL reviews (All / completed pages) | {tel.get('pending_reviews', 0)} / {tel.get('completed_pages', 0)}p "
+        f"(**{_fmt_opt_f2(tel.get('reviews_per_100p'))}** / 100p) |"
+    )
+    lines.append(
+        f"| `reviews_per_100p` — Digital | {tel.get('digital_pending_reviews', 0)} / {tel.get('digital_completed_pages', 0)}p "
+        f"(**{_fmt_opt_f2(tel.get('reviews_per_100p_digital'))}** / 100p) |"
+    )
+    lines.append(
+        f"| `reviews_per_100p` — Scan | {tel.get('scan_pending_reviews', 0)} / {tel.get('scan_completed_pages', 0)}p "
+        f"(**{_fmt_opt_f2(tel.get('reviews_per_100p_scan'))}** / 100p) |"
+    )
     lines.append(f"| Tier-A valid EPUBs | {tel.get('tier_a_valid_count', 0)}/{tel.get('books', 0)} |")
     lines.append(f"| EPUBCheck passed / failed | {tel.get('epubcheck_pass_count', 0)} / {tel.get('epubcheck_fail_count', 0)} |")
     lines.append(f"| `slot_ledger_ok` | {tel.get('slot_ledger_ok_count', 0)}/{tel.get('books', 0)} |")
@@ -410,6 +604,25 @@ def render_markdown(payload: dict[str, Any]) -> str:
     lines.append(f"| Tokens in / out / reasoning / cached | `{tel.get('tokens_in', 0):,}` / `{tel.get('tokens_out', 0):,}` / `{tel.get('reasoning_tokens', 0):,}` / `{tel.get('cached_tokens', 0):,}` |")
     lines.append(f"| Total / per-page / p50 book time | `{tel.get('total_elapsed_ms', 0) / 1000:.1f}s` / `{tel.get('ms_per_page', 0.0):.0f} ms/p` / `{tel.get('book_p50_elapsed_ms', 0) / 1000:.1f}s` |")
     lines.append("")
+
+    rbk = tel.get("reviews_by_kind") or {}
+    if rbk:
+        lines.append("### Review Kind Breakdown (`events.jsonl`)")
+        lines.append("")
+        lines.append("| `review_kind` | Count |")
+        lines.append("|---|---:|")
+        for k, v in rbk.items():
+            lines.append(f"| `{k}` | {v} |")
+        lines.append("")
+    fck = tel.get("failed_checks_by_name") or {}
+    if fck:
+        lines.append("### Failed Page Check Breakdown (`report.json` proxy)")
+        lines.append("")
+        lines.append("| Check Name | Count |")
+        lines.append("|---|---:|")
+        for k, v in fck.items():
+            lines.append(f"| `{k}` | {v} |")
+        lines.append("")
 
     # 6. Paired bootstrap (optional)
     if payload.get("paired_vs_baseline"):
@@ -443,23 +656,29 @@ def render_markdown(payload: dict[str, Any]) -> str:
     lines.append("## 7. Per-Book Scores & Telemetry")
     lines.append("")
     lines.append(
-        "| Book ID | Split | Track | Lang | Mode | P | **Book/100** | TOC | Stitch | Neg% | HF% | NES | Media | CritNum | NF/VLM/FR | Deg | Rev | Cost | Sec | EC |"
+        "| Book ID | Split | Track | Lang | Mode | P | Status | **Book/100** | TOC | H1 | Full | Pos% | Neg% | Stitch | HF% | NES | Media | CritNum | NF/VLM/FR | Deg | Rev | Cost | Sec | EC |"
     )
     lines.append(
-        "|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---|"
+        "|---|---|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---|"
     )
     for r in payload["books"]:
         mode = "2up-scan" if r.get("is_two_up_spread") else ("scan" if r.get("is_scanned") else "digital")
         route = f"{r.get('native_fast_pages', 0)}/{r.get('vlm_pages', 0)}/{r.get('fixed_raster_pages', 0)}"
+        ec_code = int(r.get("exit_code", 0))
+        status = "OK" if ec_code == 0 else ("TIMEOUT" if ec_code == 124 else f"FAIL({ec_code})")
+        bscore = f"**{r['book_composite_100']:.2f}**" if ec_code == 0 else "EXCL"
         lines.append(
             f"| `{r['book_id']}` | `{r.get('dev_split', '?')}` | "
             f"{'synth' if r['track'] == 'synthetic_exact' else 'real'} | `{r['lang']}` | {mode} | "
-            f"{r['pages']} | **{r['book_composite_100']:.2f}** | {_fmt_opt3(r['toc_chapter_f1'])} | "
-            f"{_fmt_opt_pct(r['cross_page_stitch_rate'])} | {_fmt_opt_pct(r['neg_stitch_preserve_rate'])} | "
-            f"{_fmt_opt_pct(r['hf_leak_rate'])} | {_fmt_opt3(r['sampled_text_nes'])} | "
-            f"{r['media_score'] * 100:.1f}% | {r['critical_numeric_recall'] * 100:.1f}% | "
-            f"{route} | {r.get('degraded_pages', 0)} | {r.get('pending_reviews', 0)} | "
-            f"${r.get('cost_usd', 0.0):.4f} | {r.get('elapsed_ms', 0) / 1000:.1f} | `{r['epubcheck_status']}` |"
+            f"{r['pages']} | {status} | {bscore} | {_fmt_opt3(r['toc_chapter_f1'])} | "
+            f"{_fmt_opt3(r.get('toc_h1_f1'))} | {_fmt_opt3(r.get('toc_full_f1'))} | "
+            f"{_fmt_opt_pct(r['cross_page_stitch_rate'])} | "
+            f"{_fmt_opt_pct(r.get('neg_non_stitch_acc', r.get('neg_stitch_preserve_rate')))} | "
+            f"{_fmt_opt_pct(r.get('stitch_score'))} | {_fmt_opt_pct(r['hf_leak_rate'])} | "
+            f"{_fmt_opt3(r['sampled_text_nes'])} | {r['media_score'] * 100:.1f}% | "
+            f"{r['critical_numeric_recall'] * 100:.1f}% | {route} | {r.get('degraded_pages', 0)} | "
+            f"{r.get('pending_reviews', 0)} | ${r.get('cost_usd', 0.0):.4f} | {r.get('elapsed_ms', 0) / 1000:.1f} | "
+            f"`{r['epubcheck_status']}` |"
         )
     lines.append("")
     return "\n".join(lines)
@@ -506,6 +725,7 @@ def _convert_and_score_book(
     run_name: str,
     model_label: str,
     score_only: bool,
+    prev_row: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     bid = entry["book_id"]
     pdf_path = DEV_DIR / f"{bid}.pdf"
@@ -603,17 +823,25 @@ def _convert_and_score_book(
             report_data = {}
     tel = report_data.get("telemetry") or {}
     snap = _read_job_snapshot(job_data_dir)
+    job_reviews = _read_job_reviews(job_data_dir)
+    failed_checks = _extract_failed_checks(report_data)
 
     cost_tel = float(tel.get("total_cost_usd") or 0.0)
     cost_rep = float((report_data.get("cost_by_tier_usd") or {}).get("total_usd") or 0.0)
     cost_snap = float(snap.get("cost_usd") or 0.0)
     cost_usd = max(cost_tel, cost_rep, cost_snap)
-    tokens_in = int(tel.get("tokens_in") or 0)
-    tokens_out = int(tel.get("tokens_out") or 0)
-    reasoning_tokens = int(tel.get("reasoning_tokens") or 0)
-    cached_tokens = int(tel.get("cached_tokens") or 0)
-    elapsed_ms = int(tel.get("elapsed_ms") or wall_ms)
-    pending_reviews = int(snap.get("pending_reviews") or 0)
+    if score_only and prev_row is not None and not report_data:
+        cost_usd = float(prev_row.get("cost_usd") or 0.0)
+    tokens_in = int(tel.get("tokens_in") or (prev_row.get("tokens_in") if (score_only and prev_row) else 0) or 0)
+    tokens_out = int(tel.get("tokens_out") or (prev_row.get("tokens_out") if (score_only and prev_row) else 0) or 0)
+    reasoning_tokens = int(tel.get("reasoning_tokens") or (prev_row.get("reasoning_tokens") if (score_only and prev_row) else 0) or 0)
+    cached_tokens = int(tel.get("cached_tokens") or (prev_row.get("cached_tokens") if (score_only and prev_row) else 0) or 0)
+    elapsed_ms = int(tel.get("elapsed_ms") or wall_ms or (prev_row.get("elapsed_ms") if (score_only and prev_row) else 0) or 0)
+    pending_reviews = int(
+        snap.get("pending_reviews")
+        if snap.get("pending_reviews") is not None
+        else ((prev_row.get("pending_reviews") if (score_only and prev_row) else 0) or 0)
+    )
     degraded_pages = len(report_data.get("degraded_pages") or [])
     slot_ledger_ok = report_data.get("slot_ledger_ok")
     if not score_only and not replay:
@@ -628,7 +856,7 @@ def _convert_and_score_book(
             note=note,
         )
 
-    # Score EPUB using frozen eval-ruler-v2.0
+    # Score EPUB using eval-ruler-v2.1 (preserving original exit_code on score_only misses)
     if exit_code == 0 and out_epub.is_file():
         score = ev.score_book_epub_v2(truth, out_epub, epubcheck_jar)
         epub_stats = extract_epub_stats(out_epub)
@@ -636,7 +864,12 @@ def _convert_and_score_book(
         score = ev.score_book_epub_v2(truth, out_epub, epubcheck_jar)
         epub_stats = extract_epub_stats(out_epub)
     else:
-        score = ev.zero_score_for_missing(truth, exit_code=exit_code or 1)
+        miss_ec = (
+            int(prev_row.get("exit_code", 1))
+            if (score_only and prev_row is not None and int(prev_row.get("exit_code", 0)) != 0)
+            else (exit_code or 1)
+        )
+        score = ev.zero_score_for_missing(truth, exit_code=miss_ec)
         epub_stats = {}
 
     score.update(
@@ -655,12 +888,16 @@ def _convert_and_score_book(
             "skipped_pages": int(tel.get("skipped_pages") or 0),
             "degraded_pages": degraded_pages,
             "pending_reviews": pending_reviews,
+            "reviews_by_kind": job_reviews["by_kind"],
+            "reviews_by_rule_key": job_reviews["by_rule_key"],
+            "reviews_by_severity": job_reviews["by_severity"],
+            "failed_checks_by_name": failed_checks,
             "slot_ledger_ok": slot_ledger_ok,
             "elapsed_ms": elapsed_ms,
             "wall_ms": wall_ms,
-            "job_status": snap.get("status"),
+            "job_status": snap.get("status") or (prev_row.get("job_status") if (score_only and prev_row) else None),
             "report_epubcheck_status": report_data.get("epubcheck_status"),
-            "error": err_note or None,
+            "error": err_note or (prev_row.get("error") if (score_only and prev_row) else None),
             "epub_path": str(out_epub) if out_epub.is_file() else None,
             "epub_stats": epub_stats,
         }
@@ -796,14 +1033,17 @@ def main() -> int:
             run_name=args.run_name,
             model_label=model_label,
             score_only=args.score_only,
+            prev_row=existing_by_id.get(bid),
         )
         results_by_id[bid] = row
         if not args.score_only and not args.replay:
             run_spend += float(row.get("cost_usd", 0.0))
 
         print(
-            f"    -> Book/100={row['book_composite_100']:.2f} TOC={_fmt_opt3(row['toc_chapter_f1'])} "
-            f"Stitch={_fmt_opt_pct(row['cross_page_stitch_rate'])} NES={_fmt_opt3(row['sampled_text_nes'])} "
+            f"    -> ec={row['exit_code']} Book/100={row['book_composite_100']:.2f} "
+            f"TOC={_fmt_opt3(row['toc_chapter_f1'])}(H1={_fmt_opt3(row.get('toc_h1_f1'))},Full={_fmt_opt3(row.get('toc_full_f1'))}) "
+            f"Stitch={_fmt_opt_pct(row.get('stitch_score'))}(+{_fmt_opt_pct(row['cross_page_stitch_rate'])},-{_fmt_opt_pct(row.get('neg_non_stitch_acc'))}) "
+            f"NES={_fmt_opt3(row['sampled_text_nes'])} "
             f"HF={_fmt_opt_pct(row['hf_leak_rate'])} NF/VLM/FR={row['native_fast_pages']}/{row['vlm_pages']}/{row['fixed_raster_pages']} "
             f"deg={row['degraded_pages']} rev={row['pending_reviews']} EC={row['epubcheck_status']} "
             f"${row['cost_usd']:.4f} {row['elapsed_ms']/1000:.1f}s (run_sum=${run_spend:.4f})",
@@ -825,7 +1065,9 @@ def main() -> int:
             "replay": args.replay,
             "extra_args": extra_args,
             "ruler_version": ev.RULER_VERSION,
-            "ruler_sha256": ev.ruler_sha256(),
+            "ruler_sha256": ev.python_ruler_sha256(),
+            "python_ruler_sha256": ev.python_ruler_sha256(),
+            "rust_ruler_sha256": ev.rust_ruler_sha256(),
             "dev_split_sha256": split_sha,
             "split_filter": args.split,
             "epubcheck_jar_found": epubcheck_jar is not None,
@@ -854,7 +1096,9 @@ def main() -> int:
         "replay": args.replay,
         "extra_args": extra_args,
         "ruler_version": ev.RULER_VERSION,
-        "ruler_sha256": ev.ruler_sha256(),
+        "ruler_sha256": ev.python_ruler_sha256(),
+        "python_ruler_sha256": ev.python_ruler_sha256(),
+        "rust_ruler_sha256": ev.rust_ruler_sha256(),
         "dev_split_sha256": split_sha,
         "split_filter": args.split,
         "epubcheck_jar_found": epubcheck_jar is not None,
