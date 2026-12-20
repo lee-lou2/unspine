@@ -3,7 +3,7 @@
 
 Enforces:
 - Cumulative budget cap: $25.00 USD hard stop
-- Daily (UTC) budget cap: $8.00 USD hard stop
+- Daily (UTC) budget cap: $12.00 USD hard stop (supervisor approved advice-33; cumulative $25.00 unchanged)
 - Strict model prefix pinning (matches configured UNSPINE_VISION_MODEL prefix from env)
 - Atomic file-locked spend logging to bench/spend.jsonl
 - Never logs or prints API keys or internal endpoint URLs
@@ -28,7 +28,7 @@ SPEND_LOG = REPO_ROOT / "bench" / "spend.jsonl"
 SPEND_LOCK = REPO_ROOT / "bench" / ".spend.lock"
 
 TOTAL_HARD_CAP_USD = 25.00
-DAILY_HARD_CAP_USD = 8.00
+DAILY_HARD_CAP_USD = 12.00
 
 # Conservative USD per 1M tokens (input, output) when provider doesn't return explicit cost
 MODEL_RATES_PER_1M: dict[str, tuple[float, float]] = {

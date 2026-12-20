@@ -31,9 +31,16 @@ GATE-2: PENDING
 ## Spend Ledger & Hard Caps
 
 - **Spend Log:** `bench/spend.jsonl` (enforced via `bench/research/api_client.py` with `fcntl.flock`)
-- **Hard Caps:** **$25.00 USD** cumulative / **$8.00 USD** per UTC day
-- **Cumulative Spend:** `$4.8456 / $25.00` (`440` rows incl. Wave B `$0.7640`, `0` errors; remaining `$20.1544`)
-- **Today (UTC) Spend:** `$4.8456 / $8.00` (remaining `$3.1544`; Phase 1 approved cap `$6.50`)
+- **Hard Caps:** **$25.00 USD** cumulative (unchanged) / **$12.00 USD** per UTC day *(감독 승인 `advice-33`, 총액 불변)*
+- **Cumulative Spend (pre-Wave C):** `$5.0859 / $25.00` (remaining `$19.9141`)
+- **Today (UTC) Spend (pre-Wave C):** `$5.0859 / $12.00` (remaining `$6.9141`)
+- **GATE-1 Package Pre-Execution Budget Estimate (`<= $6.00` ceiling):** **`~$3.54`** *(cumulative est. `~$8.63 / $25.00`, UTC day est. `~$8.63 / $12.00`)*:
+  - Candidate Cold Run 1 (`29b`, `300p`): `~$0.54` + Row B `--titlepage-landmark` (`$0.00` cache hit)
+  - Candidate Cold Run 2 (`29b`, `300p`): `~$0.54` + `travel_scan` p1–3 (`$0.006`)
+  - `BASE-v2.1` (`da0e54c`) Cold Run 2 (`29b`, `300p`): `~$0.62`
+  - `v1/test-book` (8 books / `147p` vs `pdf-craft 64.31`): `~$0.28`
+  - Long-Doc Stratified Subset (`advice-33` #2: 5 diverse books `~600p` live — 60–100p KO digital, authentic real scan, 150p+, 300p+, 2-col academic + `advice-30` `pub_en_arxiv_0009` p7–9; remaining 16/21 offline preflight/inspect/render/replay `$0`): `~$1.25`
+  - 2-Family Blind A/B Judge (`A6`, all 10 `dev-B` holdout books, position-swapped `20` `muse-wonder-full-1.0` + `20` Gemini Helium visual inspections): `~$0.30`
 - **Available Runtime Vision Ladder:** `muse-ember-1.1`, `muse-spark-1.3`, `muse-wonder-1.0`, `muse-wonder-full-1.0`, plus `d1.3-ultra` (prefix configured exclusively via `UNSPINE_VISION_MODEL` env)
 - **Strict Policy:** Helium / Neon XHigh are used strictly as researchers, visual auditors, GT labelers, and dev-only oracle upper-bound / judge — **never** as per-page runtime inference backends.
 
