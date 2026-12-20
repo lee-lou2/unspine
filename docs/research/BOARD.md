@@ -1,14 +1,14 @@
 # Mission 2 Research & Architecture Redesign Board
 
-> **Last Updated:** 2026-12-20 20:08 KST  
-> **Current Phase:** `Phase 1 COMPLETE -> GATE-1: READY (Frozen Candidate m2/final 54f01c9; All advice-34 Items Fulfilled)`  
+> **Last Updated:** 2026-12-20 20:24 KST  
+> **Current Phase:** `Phase 2 IN PROGRESS (GATE-1 APPROVED_CONDITIONAL -> RC Polish, ~6,000 LOC Pruning w/ Behavior-Preservation Proof, Docs Overhaul, run_sealed_v2_2.py)`  
 > **운영 SHA:** `b129f01` *(P1-4b deployed & verified 14:52 KST; rollback `9a0d8d9`)*  
 > **GATE-1 Frozen Candidate SHA:** `54f01c9` (`m2/final`, `314/314` tests PASS, `0` clippy warnings, `eval-ruler-v2.1` untouched) | **Dossier:** `docs/research/p1_gate1_dossier.md`
 
 ## Gate Status
 
 GATE-0: APPROVED_CONDITIONAL
-GATE-1: READY
+GATE-1: APPROVED_CONDITIONAL
 GATE-2: PENDING
 운영 SHA: b129f01
 - **GATE-1 검증 요약 (`54f01c9`, 상세 `docs/research/p1_gate1_dossier.md`)**:
@@ -42,6 +42,10 @@ GATE-2: PENDING
 - **Cumulative Spend (at GATE-1: READY):** **`$10.1826 / $25.00`** (`675` logged rows, `0` cap breaches; remaining **`$14.8174`**)
 - **Today (UTC) Spend:** **`$10.1826 / $12.00`** (remaining `$1.8174`)
 - **GATE-1 Package Actual Spend:** `$5.0967` across Wave C cold 2× (`$1.7477`), `v1/test-book`+arXiv (`$0.5643`), 2-Family Blind Judge (`$0.3282`), Long-Doc 5 live (`$1.2879`), and final frozen `54f01c9` cold 2× (`$1.1686`) — cleanly under the `$6.00` ceiling!
+- **Phase 3 Pre-Execution Budget Estimate (`advice-35`, scheduled after 09:00 KST UTC reset):** **`~$3.70`** *(cumulative est. `~$13.90 / $25.00`, well under `$25.00` total cap)*:
+  - Supervisor-executed Sealed `test v2.2` (`27b / 519p`): RC cold 2× (`~$2.05`) + `BASE-v2.1` 1× (`~$1.15`) = **`~$3.20`** (counts as `1/3` sealed access)
+  - 2-Family Blind A/B Judge (`RC` vs `pdf-craft 2.7.1`, no truth access): **`~$0.50`**
+  - Competitor batch (`pdf-craft`, `MinerU`, `Docling`, `Marker`, `Calibre` on `pdfs` only — local CPU/GPU, `$0.00` API; optional 2–3 LLM baselines if budget allows `~$1.50`)
 - **Available Runtime Vision Ladder:** `muse-ember-1.1`, `muse-spark-1.3`, `muse-wonder-1.0`, `muse-wonder-full-1.0`, plus `d1.3-ultra` (prefix configured exclusively via `UNSPINE_VISION_MODEL` env)
 - **Strict Policy:** Helium / Neon XHigh are used strictly as researchers, visual auditors, GT labelers, and dev-only oracle upper-bound / judge — **never** as per-page runtime inference backends.
 
