@@ -189,5 +189,11 @@ pub struct VerifyReport {
     #[serde(default)]
     pub text_layer_fallback_pages: Vec<u32>,
     pub cost_by_tier_usd: TierCostBreakdown,
+    #[serde(default)]
+    pub fusion_pages_applied: u32,
+    #[serde(default)]
+    pub fusion_pages_rejected_untrusted: u32,
+    #[serde(default)]
+    pub fusion_char_edits: u32,
     pub caveats: Vec<String>,
 }

@@ -1012,6 +1012,7 @@ end end";
             fill_lum: 0.0,
             angle_deg: 0.0,
             z_index: 1,
+            is_clipped: false,
             text_hint: hint.to_lowercase(),
         };
         let entries = vec![

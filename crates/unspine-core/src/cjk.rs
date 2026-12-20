@@ -14,6 +14,7 @@
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
+use crate::cjk_tables::{LATIN_BIGRAM_SCORE, LATIN_TOP256_BIGRAM_BITS, TOP_COMMON_HAN};
 use crate::types::{CmapVerdict, LangTag};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -879,15 +880,201 @@ pub fn is_arabic_dominant(text: &str) -> bool {
     is_arabic_dominant_counts(ko, ja_kana, han, latin, arabic)
 }
 
-/// Page-level broken-CMap plausibility check designed for concatenated page text (`>= 12` chars).
-/// Returns `(is_broken, ks_x_1001_ratio, reasons)`.
-pub fn detect_broken_cmap_page(text: &str) -> (bool, Option<f32>, Vec<String>) {
-    let mut reasons = Vec::new();
-    let total_chars = text.chars().filter(|c| !c.is_whitespace()).count();
+/// Per-font / script-isolated CMap integrity audit result (Fix 2 & Fix 4).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FontCmapAudit {
+    pub is_broken: bool,
+    pub is_shifted: bool,
+    pub ks_x_1001_ratio: Option<f32>,
+    pub top_han_ratio: Option<f32>,
+    pub latin_bigram_ratio: Option<f32>,
+    pub reasons: Vec<String>,
+}
+
+/// Returns `true` if ASCII lowercase pair `(a, b)` is in the Top-256 English/Latin bigram bitset.
+pub fn is_common_latin_bigram(a: u8, b: u8) -> bool {
+    let la = a.to_ascii_lowercase();
+    let lb = b.to_ascii_lowercase();
+    if !la.is_ascii_lowercase() || !lb.is_ascii_lowercase() {
+        return false;
+    }
+    let idx = ((la - b'a') as usize) * 26 + ((lb - b'a') as usize);
+    let word = idx / 64;
+    let bit = idx % 64;
+    word < LATIN_TOP256_BIGRAM_BITS.len() && (LATIN_TOP256_BIGRAM_BITS[word] & (1u64 << bit)) != 0
+}
+
+/// Quantized `0..=255` English/Latin bigram log-weight for lowercase ASCII pair `(a, b)`.
+pub fn latin_bigram_score(a: u8, b: u8) -> u8 {
+    let la = a.to_ascii_lowercase();
+    let lb = b.to_ascii_lowercase();
+    if !la.is_ascii_lowercase() || !lb.is_ascii_lowercase() {
+        return 0;
+    }
+    let idx = ((la - b'a') as usize) * 26 + ((lb - b'a') as usize);
+    LATIN_BIGRAM_SCORE[idx]
+}
+
+/// Returns `true` if `ch` is in the static high-frequency CJK Unified Ideograph table
+/// (~1,447 common ZH-Hans, ZH-Hant, Japanese Joyo Kanji, and Korean Hanja codepoints).
+pub fn is_top_common_han(ch: char) -> bool {
+    TOP_COMMON_HAN.binary_search(&(ch as u32)).is_ok()
+}
+
+/// Returns `true` if `ch` is a Kangxi Radical (`U+2F00..=U+2FDF`).
+pub fn is_kangxi_radical_char(ch: char) -> bool {
+    (0x2F00..=0x2FDF).contains(&(ch as u32))
+}
+
+/// Returns `true` if `ch` is a Unicode Private Use Area codepoint (`U+E000..=U+F8FF` or supplementary PUA).
+pub fn is_pua_char(ch: char) -> bool {
+    is_pua(ch)
+}
+
+/// Returns `true` if `ch` is a JIS-protected CJK Compatibility Ideograph (`U+FA0E..=U+FA2D`, `U+FA6B..=U+FA6D`).
+pub fn is_protected_jis_compat(ch: char) -> bool {
+    is_protected_compat_ideograph(ch as u32)
+}
+
+/// Compute Top-256 Latin bigram hit ratio and mean quantized log-likelihood over eligible alpha words.
+/// Returns `Some((top256_ratio, mean_score, bigram_count))` when at least one eligible bigram exists.
+pub fn latin_bigram_metrics(text: &str) -> Option<(f32, f32, usize)> {
+    let words = collect_eligible_latin_words(text);
+    score_latin_words_with_shift(&words, 0)
+}
+
+/// Fix 4: Detect `+1`/`-1` or general Caesar/codepoint-offset shifted CMaps across
+/// Latin/ASCII, Hangul (`U+AC00..=U+D7A3`), and Han (`U+4E00..=U+9FFF`) independently.
+pub fn detect_caesar_shifted_cmap(text: &str) -> Option<String> {
+    // 1. Raw ASCII codepoint ±1 shift (e.g., space 0x20 -> '!' 0x21, '.' -> '/', 'z' -> '{').
+    if let Some(reason) = detect_raw_ascii_offset_shift(text) {
+        return Some(reason);
+    }
+
+    // 2. Latin alphabetic Caesar shift (e.g., `Ifmmp Xpsme`, `UpVojdpef`, ROT13).
+    let latin_words = collect_eligible_latin_words(text);
+    if let Some((base_top256, base_score, bg_count)) = score_latin_words_with_shift(&latin_words, 0)
+        && bg_count >= 6
+    {
+        let mut best_k = 0u8;
+        let mut best_score = base_score;
+        let mut best_top256 = base_top256;
+        for k in 1u8..26 {
+            if let Some((top256, score, _)) = score_latin_words_with_shift(&latin_words, k)
+                && score > best_score
+            {
+                best_score = score;
+                best_top256 = top256;
+                best_k = k;
+            }
+        }
+        let delta = best_score - base_score;
+        let is_off_by_one = best_k == 25 || best_k == 1;
+        if is_off_by_one
+            && bg_count >= 6
+            && base_score <= 115.0
+            && best_score >= 120.0
+            && delta >= 38.0
+            && best_top256 >= 0.72
+        {
+            let shift_dir = if best_k == 25 { "+1" } else { "-1" };
+            return Some(format!(
+                "caesar_shifted_latin({shift_dir} score={base_score:.1}->{best_score:.1} n={bg_count})"
+            ));
+        }
+        if !is_off_by_one
+            && best_k != 0
+            && bg_count >= 12
+            && base_score <= 110.0
+            && best_score >= 125.0
+            && delta >= 45.0
+            && best_top256 >= 0.75
+        {
+            let encoded_shift = (26 - best_k) % 26;
+            return Some(format!(
+                "caesar_shifted_latin(+{encoded_shift} score={base_score:.1}->{best_score:.1} n={bg_count})"
+            ));
+        }
+    }
+
+    // 3. Hangul syllable codepoint offset shift (skip when genuine Old Hangul is present).
+    let mut hangul_cps: Vec<u32> = Vec::new();
+    let mut has_old_hangul = false;
+    let mut han_cps: Vec<u32> = Vec::new();
+    for ch in text.chars() {
+        let cp = ch as u32;
+        if (0xAC00..=0xD7A3).contains(&cp) {
+            hangul_cps.push(cp);
+        } else if is_archaic_hangul_jamo(cp) {
+            has_old_hangul = true;
+        } else if (0x4E00..=0x9FFF).contains(&cp) {
+            han_cps.push(cp);
+        }
+    }
+
+    if !has_old_hangul && hangul_cps.len() >= 6 {
+        let (base_plaus, base_ksx, base_t0) = hangul_shift_plausibility(&hangul_cps, 0);
+        for &delta in &[-1i32, 1, -2, 2, -28, 28] {
+            let (cand_plaus, cand_ksx, cand_t0) = hangul_shift_plausibility(&hangul_cps, delta);
+            let jump = cand_plaus - base_plaus;
+            let suspicious_base = base_ksx < 0.78
+                || base_plaus < 0.72
+                || (delta.abs() == 1 && base_t0 < 0.12 && cand_t0 >= 0.30);
+            if suspicious_base && cand_plaus >= 0.85 && cand_ksx >= 0.85 && jump >= 0.22 {
+                let encoded = -delta;
+                return Some(format!(
+                    "caesar_shifted_hangul({encoded:+} plaus={base_plaus:.2}->{cand_plaus:.2} ksx={base_ksx:.2}->{cand_ksx:.2})"
+                ));
+            }
+        }
+    }
+
+    // 4. Han ideograph codepoint offset shift (`+1`/`-1`/`±2`).
+    if han_cps.len() >= 8 {
+        let base_top = top_han_ratio_shifted(&han_cps, 0);
+        if base_top < 0.30 {
+            for &delta in &[-1i32, 1, -2, 2] {
+                let cand_top = top_han_ratio_shifted(&han_cps, delta);
+                if cand_top >= 0.55 && (cand_top - base_top) >= 0.30 {
+                    let encoded = -delta;
+                    return Some(format!(
+                        "caesar_shifted_han({encoded:+} top_han={base_top:.2}->{cand_top:.2})"
+                    ));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Fix 2 + Fix 4: Script-isolated per-font CMap integrity check.
+/// Evaluates Hangul, Han, and Latin spans independently so clean Latin text can NEVER dilute
+/// a broken CJK font (and vice versa).
+pub fn detect_broken_cmap_font(text: &str) -> FontCmapAudit {
+    let mut audit = FontCmapAudit::default();
+    let non_ws = text.chars().filter(|c| !c.is_whitespace()).count();
+    if non_ws == 0 {
+        return audit;
+    }
+
+    let fffd_cnt = text.chars().filter(|&c| c == '\u{FFFD}').count();
+    let pua_cnt = count_suspicious_pua(text) as usize;
+    if fffd_cnt > 0 && (fffd_cnt as f32 / non_ws as f32) > 0.01 {
+        audit.reasons.push(format!("font_fffd={fffd_cnt}/{non_ws}"));
+    }
+    if pua_cnt > 0 && (pua_cnt as f32 / non_ws as f32) > 0.02 {
+        audit.reasons.push(format!("font_pua={pua_cnt}/{non_ws}"));
+    }
+    if text.contains("(cid:") {
+        audit.reasons.push("font_cid_literal".into());
+    }
+
     let mut hangul_syl = 0usize;
     let mut ksx_ok = 0usize;
     let mut has_old_hangul = false;
     let mut han = 0usize;
+    let mut top_han_ok = 0usize;
     let mut in_6200_band = 0usize;
     let mut band_counts = [0usize; 216]; // (0x3400..=0x9FFF) in 128-cp buckets
 
@@ -902,6 +1089,9 @@ pub fn detect_broken_cmap_page(text: &str) -> (bool, Option<f32>, Vec<String>) {
             has_old_hangul = true;
         } else if (0x3400..=0x9FFF).contains(&cp) {
             han += 1;
+            if is_top_common_han(ch) {
+                top_han_ok += 1;
+            }
             if (0x6200..=0x629F).contains(&cp) {
                 in_6200_band += 1;
             }
@@ -912,33 +1102,25 @@ pub fn detect_broken_cmap_page(text: &str) -> (bool, Option<f32>, Vec<String>) {
         }
     }
 
-    let ks_x_1001_ratio = if hangul_syl > 0 {
-        Some(ksx_ok as f32 / hangul_syl as f32)
-    } else {
-        None
-    };
-
-    if total_chars < 12 {
-        return (false, ks_x_1001_ratio, reasons);
-    }
-
-    // 1. Shifted Korean Hangul CMap (KS X 1001 plausibility; skipped when Old Hangul is present).
-    if !has_old_hangul
-        && hangul_syl >= 12
-        && let Some(ratio) = ks_x_1001_ratio
-        && ratio < 0.72
-    {
-        reasons.push(format!("low_ksx1001_ratio={ratio:.3}"));
-    }
-
-    // 2. Shifted Latin->Han CMap concentrated in a narrow 128-codepoint rare-Han band (e.g. U+6200..=U+629F).
-    if han >= 15 {
-        let ratio_6200 = in_6200_band as f32 / han as f32;
-        if in_6200_band >= 10 && ratio_6200 >= 0.25 {
-            reasons.push(format!(
-                "rare_han_band_6200={in_6200_band}/{han}({ratio_6200:.2})"
+    if hangul_syl > 0 {
+        let ratio = ksx_ok as f32 / hangul_syl as f32;
+        audit.ks_x_1001_ratio = Some(ratio);
+        if !has_old_hangul && hangul_syl >= 8 && ratio < 0.72 {
+            audit.reasons.push(format!(
+                "font_low_ksx1001={ratio:.3}({ksx_ok}/{hangul_syl})"
             ));
-        } else {
+        }
+    }
+
+    if han > 0 {
+        let top_ratio = top_han_ok as f32 / han as f32;
+        audit.top_han_ratio = Some(top_ratio);
+        let ratio_6200 = in_6200_band as f32 / han as f32;
+        if in_6200_band >= 6 && ratio_6200 >= 0.25 {
+            audit.reasons.push(format!(
+                "font_rare_han_6200={in_6200_band}/{han}({ratio_6200:.2})"
+            ));
+        } else if han >= 12 {
             let (max_idx, &max_cnt) = band_counts
                 .iter()
                 .enumerate()
@@ -946,28 +1128,192 @@ pub fn detect_broken_cmap_page(text: &str) -> (bool, Option<f32>, Vec<String>) {
                 .unwrap_or((0, &0));
             let band_start = 0x3400 + (max_idx as u32) * 128;
             let band_ratio = max_cnt as f32 / han as f32;
-            let spaced_han_tokens = text
-                .split_whitespace()
-                .filter(|tok| {
-                    let h = tok
-                        .chars()
-                        .filter(|&c| (0x3400..=0x9FFF).contains(&(c as u32)))
-                        .count();
-                    (2..=16).contains(&h)
-                })
-                .count();
-            if band_start != 0x4E00
-                && max_cnt >= 15
-                && (band_ratio >= 0.30 || (band_ratio >= 0.25 && spaced_han_tokens >= 3))
-            {
-                reasons.push(format!(
-                    "han_band_cluster=0x{band_start:04X}:{max_cnt}/{han}({band_ratio:.2})"
+            if band_start != 0x4E00 && max_cnt >= 10 && band_ratio >= 0.30 {
+                audit.reasons.push(format!(
+                    "font_han_band_cluster=0x{band_start:04X}:{max_cnt}/{han}({band_ratio:.2})"
                 ));
             }
         }
+        if han >= 15 && top_ratio < 0.22 {
+            audit.reasons.push(format!(
+                "font_low_top_han={top_ratio:.3}({top_han_ok}/{han})"
+            ));
+        }
     }
 
-    // 3. Shifted Latin-to-Latin gibberish tokens (expand ligatures first so e.g. xpslﬂpx -> xpslflpx).
+    if let Some((top256_ratio, _score, bg_count)) = latin_bigram_metrics(text) {
+        audit.latin_bigram_ratio = Some(top256_ratio);
+        if bg_count >= 24 && top256_ratio < 0.45 {
+            audit.reasons.push(format!(
+                "font_low_latin_bigrams={top256_ratio:.3}(n={bg_count})"
+            ));
+        }
+    }
+
+    // Latin gibberish / consonant-run check (isolated to Latin words only).
+    let (lat_reasons, _) = check_latin_gibberish_tokens(text);
+    audit.reasons.extend(lat_reasons);
+
+    if let Some(shift_reason) = detect_caesar_shifted_cmap(text) {
+        audit.is_shifted = true;
+        audit.reasons.push(shift_reason);
+    }
+
+    audit.is_broken = !audit.reasons.is_empty();
+    audit
+}
+
+fn collect_eligible_latin_words(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    for raw_tok in text.split_whitespace() {
+        let trimmed =
+            raw_tok.trim_matches(|c: char| !c.is_alphanumeric() && expand_ligature(c).is_none());
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.chars().any(|c| {
+            c.is_ascii_digit() || matches!(c, '/' | '\\' | '_' | '@' | '=' | ':' | '.' | '#' | '-')
+        }) {
+            continue;
+        }
+        let mut expanded = String::with_capacity(trimmed.len());
+        let mut all_ascii_alpha = true;
+        for ch in trimmed.chars() {
+            if let Some(lig) = expand_ligature(ch) {
+                expanded.push_str(lig);
+            } else if ch.is_ascii_alphabetic() {
+                expanded.push(ch);
+            } else {
+                all_ascii_alpha = false;
+                break;
+            }
+        }
+        if !all_ascii_alpha || expanded.len() < 3 {
+            continue;
+        }
+        // Exempt ALL-CAPS acronyms (HTTPS, POSIX, JSON, PDF, etc.).
+        if expanded.bytes().all(|b| b.is_ascii_uppercase()) {
+            continue;
+        }
+        words.push(expanded);
+    }
+    words
+}
+
+fn score_latin_words_with_shift(words: &[String], shift: u8) -> Option<(f32, f32, usize)> {
+    let mut total_score = 0u64;
+    let mut top256_hits = 0usize;
+    let mut bg_count = 0usize;
+    for w in words {
+        let bytes = w.as_bytes();
+        if bytes.len() < 2 {
+            continue;
+        }
+        for pair in bytes.windows(2) {
+            let a = ((pair[0].to_ascii_lowercase() - b'a') + shift) % 26 + b'a';
+            let b = ((pair[1].to_ascii_lowercase() - b'a') + shift) % 26 + b'a';
+            total_score += latin_bigram_score(a, b) as u64;
+            if is_common_latin_bigram(a, b) {
+                top256_hits += 1;
+            }
+            bg_count += 1;
+        }
+    }
+    if bg_count == 0 {
+        return None;
+    }
+    Some((
+        top256_hits as f32 / bg_count as f32,
+        total_score as f32 / bg_count as f32,
+        bg_count,
+    ))
+}
+
+fn detect_raw_ascii_offset_shift(text: &str) -> Option<String> {
+    // Raw ASCII +1 shift maps space (0x20) -> '!' (0x21), '.' (0x2E) -> '/' (0x2F), 'z' -> '{'.
+    let bang_count = text.bytes().filter(|&b| b == b'!').count();
+    let printable_ascii = text.bytes().filter(|b| (0x21..=0x7E).contains(b)).count();
+    if printable_ascii < 10 || bang_count < 2 {
+        return None;
+    }
+    let decoded_minus1: String = text
+        .chars()
+        .map(|c| {
+            let cp = c as u32;
+            if (0x21..=0x7E).contains(&cp) {
+                char::from_u32(cp - 1).unwrap_or(c)
+            } else {
+                c
+            }
+        })
+        .collect();
+    let base_words = collect_eligible_latin_words(text);
+    let cand_words = collect_eligible_latin_words(&decoded_minus1);
+    let base_score = score_latin_words_with_shift(&base_words, 0)
+        .map(|(_, s, _)| s)
+        .unwrap_or(0.0);
+    if let Some((cand_top256, cand_score, cand_n)) = score_latin_words_with_shift(&cand_words, 0)
+        && cand_n >= 6
+        && cand_score >= 120.0
+        && cand_top256 >= 0.72
+        && (cand_score - base_score) >= 40.0
+    {
+        return Some(format!(
+            "caesar_shifted_ascii(+1 score={base_score:.1}->{cand_score:.1} n={cand_n})"
+        ));
+    }
+    None
+}
+
+fn hangul_shift_plausibility(syllables: &[u32], delta: i32) -> (f32, f32, f32) {
+    let mut score_sum = 0.0f32;
+    let mut ksx_ok = 0usize;
+    let mut t0_cnt = 0usize;
+    for &cp in syllables {
+        let shifted = cp as i32 + delta;
+        if !(0xAC00..=0xD7A3).contains(&shifted) {
+            continue;
+        }
+        let scp = shifted as u32;
+        if let Some(ch) = char::from_u32(scp) {
+            if is_ksx1001_syllable(ch) {
+                ksx_ok += 1;
+                score_sum += 0.65;
+            }
+            let t = (scp - 0xAC00) % 28;
+            if t == 0 {
+                t0_cnt += 1;
+            }
+            score_sum += match t {
+                0 => 0.35,
+                1 | 4 | 8 | 16 | 17 | 19 | 21 => 0.30,
+                20 => 0.20,
+                7 | 22 | 23 | 24 | 25 | 26 | 27 => 0.08,
+                _ => 0.0,
+            };
+        }
+    }
+    let n = syllables.len().max(1) as f32;
+    (score_sum / n, ksx_ok as f32 / n, t0_cnt as f32 / n)
+}
+
+fn top_han_ratio_shifted(han_cps: &[u32], delta: i32) -> f32 {
+    if han_cps.is_empty() {
+        return 0.0;
+    }
+    let hits = han_cps
+        .iter()
+        .filter(|&&cp| {
+            let shifted = cp as i32 + delta;
+            (0x3400..=0x9FFF).contains(&shifted)
+                && TOP_COMMON_HAN.binary_search(&(shifted as u32)).is_ok()
+        })
+        .count();
+    hits as f32 / han_cps.len() as f32
+}
+
+fn check_latin_gibberish_tokens(text: &str) -> (Vec<String>, usize) {
+    let mut reasons = Vec::new();
     let mut eligible_words = 0usize;
     let mut total_alpha = 0usize;
     let mut total_vowels = 0usize;
@@ -980,7 +1326,6 @@ pub fn detect_broken_cmap_page(text: &str) -> (bool, Option<f32>, Vec<String>) {
         if trimmed.is_empty() {
             continue;
         }
-        // Skip URLs, paths, emails, code identifiers, and numeric tokens.
         if trimmed.chars().any(|c| {
             c.is_ascii_digit() || matches!(c, '/' | '\\' | '_' | '@' | '=' | ':' | '.' | '#' | '-')
         }) {
@@ -1001,7 +1346,6 @@ pub fn detect_broken_cmap_page(text: &str) -> (bool, Option<f32>, Vec<String>) {
         if !all_ascii_alpha || expanded.len() < 4 {
             continue;
         }
-        // Exempt ALL-CAPS acronyms (HTTPS, POSIX, JSON, etc.).
         if expanded.bytes().all(|b| b.is_ascii_uppercase()) {
             continue;
         }
@@ -1047,6 +1391,124 @@ pub fn detect_broken_cmap_page(text: &str) -> (bool, Option<f32>, Vec<String>) {
         ));
     } else if long_consonant_hit {
         reasons.push("latin_consonant_run>=7".into());
+    }
+
+    (reasons, eligible_words)
+}
+
+/// Page-level broken-CMap plausibility check designed for concatenated page text (`>= 12` chars).
+/// Returns `(is_broken, ks_x_1001_ratio, reasons)`.
+pub fn detect_broken_cmap_page(text: &str) -> (bool, Option<f32>, Vec<String>) {
+    let mut reasons = Vec::new();
+    let total_chars = text.chars().filter(|c| !c.is_whitespace()).count();
+    let mut hangul_syl = 0usize;
+    let mut ksx_ok = 0usize;
+    let mut has_old_hangul = false;
+    let mut han = 0usize;
+    let mut top_han_ok = 0usize;
+    let mut in_6200_band = 0usize;
+    let mut band_counts = [0usize; 216]; // (0x3400..=0x9FFF) in 128-cp buckets
+
+    for ch in text.chars() {
+        let cp = ch as u32;
+        if (0xAC00..=0xD7A3).contains(&cp) {
+            hangul_syl += 1;
+            if is_ksx1001_syllable(ch) {
+                ksx_ok += 1;
+            }
+        } else if is_archaic_hangul_jamo(cp) {
+            has_old_hangul = true;
+        } else if (0x3400..=0x9FFF).contains(&cp) {
+            han += 1;
+            if is_top_common_han(ch) {
+                top_han_ok += 1;
+            }
+            if (0x6200..=0x629F).contains(&cp) {
+                in_6200_band += 1;
+            }
+            let b = ((cp - 0x3400) / 128) as usize;
+            if b < band_counts.len() {
+                band_counts[b] += 1;
+            }
+        }
+    }
+
+    let ks_x_1001_ratio = if hangul_syl > 0 {
+        Some(ksx_ok as f32 / hangul_syl as f32)
+    } else {
+        None
+    };
+
+    if total_chars < 8 {
+        return (false, ks_x_1001_ratio, reasons);
+    }
+
+    // 1. Shifted Korean Hangul CMap (KS X 1001 plausibility; skipped when Old Hangul is present).
+    if !has_old_hangul
+        && hangul_syl >= 8
+        && let Some(ratio) = ks_x_1001_ratio
+        && ratio < 0.72
+    {
+        reasons.push(format!("low_ksx1001_ratio={ratio:.3}"));
+    }
+
+    // 2. Shifted Latin->Han CMap concentrated in a narrow 128-codepoint rare-Han band or missing Top Han.
+    if han >= 12 {
+        let ratio_6200 = in_6200_band as f32 / han as f32;
+        if in_6200_band >= 6 && ratio_6200 >= 0.25 {
+            reasons.push(format!(
+                "rare_han_band_6200={in_6200_band}/{han}({ratio_6200:.2})"
+            ));
+        } else {
+            let (max_idx, &max_cnt) = band_counts
+                .iter()
+                .enumerate()
+                .max_by_key(|&(_, c)| c)
+                .unwrap_or((0, &0));
+            let band_start = 0x3400 + (max_idx as u32) * 128;
+            let band_ratio = max_cnt as f32 / han as f32;
+            let spaced_han_tokens = text
+                .split_whitespace()
+                .filter(|tok| {
+                    let h = tok
+                        .chars()
+                        .filter(|&c| (0x3400..=0x9FFF).contains(&(c as u32)))
+                        .count();
+                    (2..=16).contains(&h)
+                })
+                .count();
+            if band_start != 0x4E00
+                && max_cnt >= 12
+                && (band_ratio >= 0.30 || (band_ratio >= 0.25 && spaced_han_tokens >= 3))
+            {
+                reasons.push(format!(
+                    "han_band_cluster=0x{band_start:04X}:{max_cnt}/{han}({band_ratio:.2})"
+                ));
+            }
+        }
+        let top_han_ratio = top_han_ok as f32 / han as f32;
+        if han >= 15 && top_han_ratio < 0.22 {
+            reasons.push(format!(
+                "low_top_han_ratio={top_han_ratio:.3}({top_han_ok}/{han})"
+            ));
+        }
+    }
+
+    // 3. Shifted Latin-to-Latin gibberish tokens + Top-256 Latin bigram plausibility.
+    let (lat_reasons, _) = check_latin_gibberish_tokens(text);
+    reasons.extend(lat_reasons);
+    if let Some((top256_ratio, _score, bg_count)) = latin_bigram_metrics(text)
+        && bg_count >= 24
+        && top256_ratio < 0.45
+    {
+        reasons.push(format!(
+            "latin_low_top256_bigrams={top256_ratio:.3}(n={bg_count})"
+        ));
+    }
+
+    // 4. +1 / Caesar-shifted CMap detector (Latin, Hangul, Han).
+    if let Some(shift_reason) = detect_caesar_shifted_cmap(text) {
+        reasons.push(shift_reason);
     }
 
     (!reasons.is_empty(), ks_x_1001_ratio, reasons)
@@ -2132,5 +2594,93 @@ mod tests {
         let clean_en = "HTTPS JSON API uses OAuth2 JWT tokens with Rust Tokio Axum PostgreSQL synchronization. Check src/main.rs, my_snake_case_fn, HttpRequestBuilder, and getElementById.";
         let (b_en, _, rs_en) = detect_broken_cmap_page(clean_en);
         assert!(!b_en, "clean EN/tech false positive: {rs_en:?}");
+    }
+
+    #[test]
+    fn cjk_tables_invariants_and_caesar_shift_detection() {
+        // Verify TOP_COMMON_HAN is strictly sorted without duplicates.
+        assert!(TOP_COMMON_HAN.windows(2).all(|w| w[0] < w[1]));
+        let top256_popcount: u32 = LATIN_TOP256_BIGRAM_BITS
+            .iter()
+            .map(|w| w.count_ones())
+            .sum();
+        assert_eq!(top256_popcount, 256);
+
+        // +1 Latin short & medium Caesar shift.
+        assert!(
+            detect_caesar_shifted_cmap("Ifmmp Xpsme").is_some(),
+            "short +1 Latin must be detected"
+        );
+        assert!(
+            detect_caesar_shifted_cmap(
+                "Uif rvjdl cspxo gpy kvnqt pwfs uif mbaz eph jo rvbsufsmz sfqpsu"
+            )
+            .is_some(),
+            "medium +1 Latin must be detected"
+        );
+        // Raw ASCII +1 shift where space -> '!' and '.' -> '/'.
+        assert!(
+            detect_caesar_shifted_cmap("Ifmmp!Xpsme!Uijt!jt!b!uftu/").is_some(),
+            "raw ASCII +1 shift must be detected"
+        );
+
+        // +1 Hangul shift (`안녕하세요 대한민국 경제 보고서` shifted by +1).
+        let shifted_hangul: String = "안녕하세요 대한민국 경제 보고서입니다"
+            .chars()
+            .map(|c| {
+                let cp = c as u32;
+                if (0xAC00..=0xD7A3).contains(&cp) {
+                    char::from_u32(cp + 1).unwrap()
+                } else {
+                    c
+                }
+            })
+            .collect();
+        assert!(
+            detect_caesar_shifted_cmap(&shifted_hangul).is_some(),
+            "+1 Hangul shift must be detected: {shifted_hangul}"
+        );
+
+        // +1 Han shift.
+        let shifted_han: String = "這是一個關於國家經濟發展的學術研究報告"
+            .chars()
+            .map(|c| char::from_u32(c as u32 + 1).unwrap())
+            .collect();
+        assert!(
+            detect_caesar_shifted_cmap(&shifted_han).is_some(),
+            "+1 Han shift must be detected: {shifted_han}"
+        );
+
+        // Per-font/script dilution immunity: 400 chars of clean English + 12 broken Hangul syllables
+        // MUST still trigger `detect_broken_cmap_font`.
+        let diluted = format!(
+            "{} 괚괚봙괅셁콹딁먉핶솵샦잙",
+            "This clean English paragraph describes distributed systems architecture and reliable software engineering practices. "
+                .repeat(4)
+        );
+        let audit = detect_broken_cmap_font(&diluted);
+        assert!(
+            audit.is_broken,
+            "clean English must NOT dilute broken Hangul: {audit:?}"
+        );
+
+        // Clean multilingual text has zero false positives.
+        for clean in [
+            "Hello World from Unspine PDF conversion engine.",
+            "PostgreSQL Kubernetes Tokio Axum OAuth JWT HTTPS",
+            "안녕하세요 대한민국 경제 성장률 보고서입니다.",
+            "這是一個關於國家經濟發展的學術研究報告。",
+            "東京の研究室では日本語の文書を電子化している。",
+        ] {
+            assert!(
+                detect_caesar_shifted_cmap(clean).is_none(),
+                "false positive Caesar shift on clean text: {clean}"
+            );
+            let font_audit = detect_broken_cmap_font(clean);
+            assert!(
+                !font_audit.is_broken,
+                "false positive font audit on clean text: {clean} -> {font_audit:?}"
+            );
+        }
     }
 }

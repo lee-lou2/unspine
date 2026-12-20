@@ -615,6 +615,9 @@ mod tests {
                 blank_skipped_pages: vec![],
                 text_layer_fallback_pages: vec![],
                 cost_by_tier_usd: TierCostBreakdown::default(),
+                fusion_pages_applied: 0,
+                fusion_pages_rejected_untrusted: 0,
+                fusion_char_edits: 0,
                 caveats: vec![],
             })
         }

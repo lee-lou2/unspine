@@ -66,6 +66,9 @@ pub enum Commands {
         /// Convert vertical-rl CJK text to horizontal LTR layout.
         #[arg(long)]
         horizontalize: bool,
+        /// Opt-in surgical alignment fusing trusted born-digital PDF text spans onto VLM output.
+        #[arg(long, default_value_t = false)]
+        digital_fusion: bool,
         /// Write the JSON verification report to this path.
         #[arg(long)]
         report: Option<PathBuf>,
@@ -226,6 +229,7 @@ pub async fn run() -> anyhow::Result<()> {
             base_url,
             profile,
             horizontalize,
+            digital_fusion,
             report,
             replay,
             vlm_first,
@@ -251,6 +255,9 @@ pub async fn run() -> anyhow::Result<()> {
             }
             if vlm_first {
                 config.vlm_first = true;
+            }
+            if digital_fusion {
+                config.pipeline.digital_fusion = true;
             }
             config.validate()?;
 
@@ -313,6 +320,17 @@ pub async fn run() -> anyhow::Result<()> {
                     be.input_tokens,
                     be.output_tokens,
                     be.estimated_usd,
+                );
+            }
+            if config.pipeline.digital_fusion
+                || telemetry.fusion_pages_applied > 0
+                || telemetry.fusion_pages_rejected_untrusted > 0
+            {
+                println!(
+                    "DigitalFusion: applied={} | rejected_untrusted={} | char_edits={}",
+                    telemetry.fusion_pages_applied,
+                    telemetry.fusion_pages_rejected_untrusted,
+                    telemetry.fusion_char_edits,
                 );
             }
             for caveat in &verify_report.caveats {

@@ -2857,6 +2857,7 @@ dependencies = [
  "futures",
  "hex",
  "image",
+ "lopdf",
  "mime_guess",
  "rust-embed",
  "serde",

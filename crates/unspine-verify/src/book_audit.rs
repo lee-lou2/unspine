@@ -252,6 +252,9 @@ pub fn run_tier3_book_audit(
         blank_skipped_pages: Vec::new(),
         text_layer_fallback_pages: Vec::new(),
         cost_by_tier_usd: costs,
+        fusion_pages_applied: 0,
+        fusion_pages_rejected_untrusted: 0,
+        fusion_char_edits: 0,
         caveats,
     }
 }

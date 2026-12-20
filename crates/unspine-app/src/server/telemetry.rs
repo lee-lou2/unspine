@@ -184,6 +184,12 @@ pub struct JobTelemetryEventV1 {
     pub error_code: Option<TelemetryErrorCode>,
     pub review_requests: u32,
     pub auto_resolved_reviews: u32,
+    #[serde(default)]
+    pub fusion_pages_applied: u32,
+    #[serde(default)]
+    pub fusion_pages_rejected_untrusted: u32,
+    #[serde(default)]
+    pub fusion_char_edits: u32,
 }
 
 /// Strip provider/account namespace prefixes (e.g. `org/sub/model-v1` -> `model-v1`)
@@ -304,6 +310,9 @@ pub fn build_job_telemetry(
         error_code,
         review_requests,
         auto_resolved_reviews,
+        fusion_pages_applied: 0,
+        fusion_pages_rejected_untrusted: 0,
+        fusion_char_edits: 0,
     }
 }
 

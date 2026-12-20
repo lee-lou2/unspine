@@ -61,6 +61,7 @@ use unspine_pdf::render::{
     encode_jpeg_under_limit, encode_png, is_image_visually_blank, quantize_dimensions,
 };
 use unspine_verify::book_audit::run_tier3_book_audit;
+use unspine_verify::fusion::fuse_vlm_draft_with_digital_spans;
 #[cfg(test)]
 use unspine_verify::hitl::build_review_items;
 use unspine_verify::hitl::{
@@ -127,6 +128,12 @@ pub struct ConvertTelemetry {
     pub vlm_pages: u32,
     pub fixed_raster_pages: u32,
     pub skipped_pages: u32,
+    #[serde(default)]
+    pub fusion_pages_applied: u32,
+    #[serde(default)]
+    pub fusion_pages_rejected_untrusted: u32,
+    #[serde(default)]
+    pub fusion_char_edits: u32,
     pub tokens_in: u64,
     pub tokens_out: u64,
     pub reasoning_tokens: u64,
@@ -402,6 +409,9 @@ struct JobState {
     esc_native_fallbacks: AtomicU32,
     esc_raster_fallbacks: AtomicU32,
     suppressed_auto_reviews: AtomicU32,
+    fusion_pages_applied: AtomicU32,
+    fusion_pages_rejected_untrusted: AtomicU32,
+    fusion_char_edits: AtomicU32,
     tx: broadcast::Sender<JobEvent>,
     guard: Arc<AdmissionGuard>,
     inner: Mutex<JobMutable>,
@@ -556,6 +566,9 @@ impl PipelineEngine {
             esc_native_fallbacks: AtomicU32::new(0),
             esc_raster_fallbacks: AtomicU32::new(0),
             suppressed_auto_reviews: AtomicU32::new(0),
+            fusion_pages_applied: AtomicU32::new(0),
+            fusion_pages_rejected_untrusted: AtomicU32::new(0),
+            fusion_char_edits: AtomicU32::new(0),
             tx,
             guard: Arc::clone(&self.guard),
             inner: Mutex::new(JobMutable {
@@ -629,7 +642,7 @@ impl PipelineEngine {
             total_ms: job.started_at.elapsed().as_millis() as u64,
         };
         let suppressed_auto_reviews = job.suppressed_auto_reviews.load(Ordering::Relaxed);
-        let event = build_job_telemetry(
+        let mut event = build_job_telemetry(
             &job.job_id,
             status,
             total_pages,
@@ -641,6 +654,10 @@ impl PipelineEngine {
             &reviews,
             suppressed_auto_reviews,
         );
+        event.fusion_pages_applied = job.fusion_pages_applied.load(Ordering::Relaxed);
+        event.fusion_pages_rejected_untrusted =
+            job.fusion_pages_rejected_untrusted.load(Ordering::Relaxed);
+        event.fusion_char_edits = job.fusion_char_edits.load(Ordering::Relaxed);
         let _ = emit_job_telemetry(&event);
     }
 
@@ -1423,12 +1440,22 @@ impl PipelineEngine {
         let final_disclosures = collect_page_disclosures(&ordered_drafts);
         apply_report_disclosures(&mut report, &final_disclosures);
         report.caveats.extend(book_editor_caveats);
+        let fusion_pages_applied = job.fusion_pages_applied.load(Ordering::Relaxed);
+        let fusion_pages_rejected_untrusted =
+            job.fusion_pages_rejected_untrusted.load(Ordering::Relaxed);
+        let fusion_char_edits = job.fusion_char_edits.load(Ordering::Relaxed);
+        report.fusion_pages_applied = fusion_pages_applied;
+        report.fusion_pages_rejected_untrusted = fusion_pages_rejected_untrusted;
+        report.fusion_char_edits = fusion_char_edits;
         let mut telemetry = build_convert_telemetry(
             &ordered_drafts,
             &ledger_snap,
             job_start.elapsed().as_millis() as u64,
         );
         telemetry.book_editor = book_editor_telemetry;
+        telemetry.fusion_pages_applied = fusion_pages_applied;
+        telemetry.fusion_pages_rejected_untrusted = fusion_pages_rejected_untrusted;
+        telemetry.fusion_char_edits = fusion_char_edits;
         if let Ok(mut report_val) = serde_json::to_value(&report)
             && let Some(obj) = report_val.as_object_mut()
             && let Ok(tel_val) = serde_json::to_value(&telemetry)
@@ -4311,6 +4338,29 @@ async fn process_physical_page(
             lp_plan.has_figures = !lp_plan.regions.is_empty();
         }
         dedup_page_figures(&mut draft);
+
+        // Opt-in E4 digital PDF text-layer surgical alignment (runs ONLY when `--digital-fusion`
+        // is enabled, page went through VLM transcription, is digital, and passes all 4 Trust-Gate checks).
+        if ctx.cfg.pipeline.digital_fusion
+            && !is_spread_half
+            && draft.degraded.is_none()
+            && matches!(
+                draft.route,
+                PageRoute::VlmAnchored | PageRoute::VlmImageOnly | PageRoute::NativePlusVlmRegion
+            )
+        {
+            let fusion_out = fuse_vlm_draft_with_digital_spans(&mut draft, &lp_sig);
+            if fusion_out.applied {
+                ctx.job.fusion_pages_applied.fetch_add(1, Ordering::Relaxed);
+                ctx.job
+                    .fusion_char_edits
+                    .fetch_add(fusion_out.char_edits, Ordering::Relaxed);
+            } else if fusion_out.rejected_untrusted {
+                ctx.job
+                    .fusion_pages_rejected_untrusted
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
 
         // Update spread-local rolling context for the second half of a 2-up spread.
         if let Some(ref mut cur_hint) = active_context_hint {
@@ -13924,5 +13974,313 @@ mod tests {
         );
         assert!(paras[0].contains("period. continuing lowercase"));
         assert_eq!(paras[1], "should stay separate from page two.");
+    }
+
+    #[tokio::test]
+    async fn e4_digital_fusion_opt_in_telemetry_and_trust_gate_end_to_end() {
+        use axum::{Router, routing::post};
+        use lopdf::content::{Content, Operation};
+        use lopdf::{Document, Object, Stream, dictionary};
+
+        if !unspine_pdf::render::check_poppler_available().available {
+            return;
+        }
+
+        // Mock OpenAI-compatible VLM server returning localized OCR typos on a clean digital page.
+        let vlm_json = json!({
+            "schema_version": "1.0",
+            "writing_direction": "ltr_horizontal",
+            "is_chapter_break": false,
+            "continues_prev_page": false,
+            "continues_next_page": false,
+            "blocks": [
+                {
+                    "type": "paragraph",
+                    "content": [
+                        "Operating revenue in 2O26 reached $1,24O.5O million across PostgrsSQL clusters."
+                    ]
+                }
+            ],
+            "slot_accounting": [],
+            "dropped_elements": [],
+            "anchor_discrepancies": [],
+            "uncertainty_flags": []
+        })
+        .to_string();
+
+        let vlm_payload = Arc::new(vlm_json);
+        let payload_clone = Arc::clone(&vlm_payload);
+        let mock_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let body = Arc::clone(&payload_clone);
+                async move {
+                    axum::Json(json!({
+                        "model": "mock-fusion-vlm",
+                        "choices": [{
+                            "finish_reason": "stop",
+                            "message": { "content": body.as_str() }
+                        }],
+                        "usage": {
+                            "prompt_tokens": 500,
+                            "completion_tokens": 120
+                        }
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock vlm");
+        let addr = listener.local_addr().expect("local_addr");
+        let mock_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        // Helper: clean born-digital PDF matching the VLM text with accurate digits & spelling.
+        let build_clean_pdf = || -> Vec<u8> {
+            let mut doc = Document::with_version("1.5");
+            let pages_id = doc.new_object_id();
+            let f1 = doc.add_object(dictionary! {
+                "Type" => "Font",
+                "Subtype" => "Type1",
+                "BaseFont" => "Helvetica",
+            });
+            let res_id = doc.add_object(dictionary! {
+                "Font" => dictionary! { "F1" => f1 },
+            });
+            let ops = vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec!["F1".into(), 11.into()]),
+                Operation::new("Td", vec![72.into(), 700.into()]),
+                Operation::new(
+                    "Tj",
+                    vec![Object::string_literal(
+                        "Operating revenue in 2026 reached $1,240.50 million across PostgreSQL clusters.",
+                    )],
+                ),
+                Operation::new("ET", vec![]),
+            ];
+            let content_id = doc.add_object(Stream::new(
+                dictionary! {},
+                Content { operations: ops }.encode().unwrap(),
+            ));
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Resources" => res_id,
+                "Contents" => content_id,
+            });
+            doc.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Kids" => vec![page_id.into()],
+                    "Count" => 1i64,
+                }),
+            );
+            let catalog_id = doc.add_object(dictionary! {
+                "Type" => "Catalog",
+                "Pages" => pages_id,
+            });
+            doc.trailer.set("Root", catalog_id);
+            let mut bytes = Vec::new();
+            doc.save_to(&mut bytes).unwrap();
+            bytes
+        };
+
+        // Helper: poisoned `/Subtype /Type3` PDF.
+        let build_type3_pdf = || -> Vec<u8> {
+            let mut doc = Document::with_version("1.5");
+            let pages_id = doc.new_object_id();
+            let char_proc = doc.add_object(Stream::new(dictionary! {}, b"500 0 d0".to_vec()));
+            let mut char_procs = lopdf::Dictionary::new();
+            let mut widths = Vec::new();
+            for b in 32u8..=126 {
+                char_procs.set(format!("g{b}").as_bytes(), char_proc);
+                widths.push(Object::Integer(500));
+            }
+            let f3 = doc.add_object(dictionary! {
+                "Type" => "Font",
+                "Subtype" => "Type3",
+                "FontBBox" => vec![0.into(), 0.into(), 1000.into(), 1000.into()],
+                "FontMatrix" => vec![0.001f32.into(), 0.into(), 0.into(), 0.001f32.into(), 0.into(), 0.into()],
+                "CharProcs" => char_procs,
+                "Encoding" => "WinAnsiEncoding",
+                "FirstChar" => 32i64,
+                "LastChar" => 126i64,
+                "Widths" => widths,
+            });
+            let res_id = doc.add_object(dictionary! {
+                "Font" => dictionary! { "F3" => f3 },
+            });
+            let ops = vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec!["F3".into(), 11.into()]),
+                Operation::new("Td", vec![72.into(), 700.into()]),
+                Operation::new(
+                    "Tj",
+                    vec![Object::string_literal(
+                        "Operating revenue in 9999 reached $9,999.99 million across POISON_T3 clusters.",
+                    )],
+                ),
+                Operation::new("ET", vec![]),
+            ];
+            let content_id = doc.add_object(Stream::new(
+                dictionary! {},
+                Content { operations: ops }.encode().unwrap(),
+            ));
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Resources" => res_id,
+                "Contents" => content_id,
+            });
+            doc.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Kids" => vec![page_id.into()],
+                    "Count" => 1i64,
+                }),
+            );
+            let catalog_id = doc.add_object(dictionary! {
+                "Type" => "Catalog",
+                "Pages" => pages_id,
+            });
+            doc.trailer.set("Root", catalog_id);
+            let mut bytes = Vec::new();
+            doc.save_to(&mut bytes).unwrap();
+            bytes
+        };
+
+        let make_cfg = |tmp: &tempfile::TempDir, digital_fusion: bool| -> AppConfig {
+            let mut cfg = AppConfig {
+                preset: Preset::MaxAccuracy,
+                hitl_mode: HitlMode::Auto,
+                ..Default::default()
+            };
+            cfg.pipeline.digital_fusion = digital_fusion;
+            cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
+            cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
+            cfg.decisions.provider = DecisionsProviderKind::None;
+            cfg.vision.base_url = format!("http://{addr}/v1");
+            cfg.vision.model = "mock-fusion-vlm".into();
+            cfg.vision.api_key = Some("test-local-token".into());
+            cfg
+        };
+
+        // 1. Opt-in OFF (`digital_fusion = false`): existing VLM output stays untouched, 0 fusion counters.
+        let tmp_off = tempfile::tempdir().unwrap();
+        let cfg_off = make_cfg(&tmp_off, false);
+        let engine_off = PipelineEngine::new(cfg_off.clone()).unwrap();
+        let job_off = engine_off
+            .create_job_with_config(
+                "job_fusion_off".into(),
+                None,
+                "clean.pdf".into(),
+                build_clean_pdf(),
+                false,
+                "live".into(),
+                cfg_off,
+                None,
+            )
+            .unwrap();
+        engine_off
+            .jobs
+            .write()
+            .await
+            .insert("job_fusion_off".into(), Arc::clone(&job_off));
+        engine_off.run_job(Arc::clone(&job_off)).await.unwrap();
+        let rep_off = engine_off
+            .get_verify_report("job_fusion_off")
+            .await
+            .unwrap();
+        let tel_off = engine_off.get_telemetry("job_fusion_off").await.unwrap();
+        let txt_off = job_off.inner.lock().await.drafts[&1].blocks[0].plain_text();
+        assert!(
+            txt_off.contains("2O26"),
+            "fusion=false must not edit VLM output: {txt_off}"
+        );
+        assert_eq!(tel_off.fusion_pages_applied, 0);
+        assert_eq!(tel_off.fusion_pages_rejected_untrusted, 0);
+        assert_eq!(tel_off.fusion_char_edits, 0);
+        assert_eq!(rep_off.fusion_pages_applied, 0);
+
+        // 2. Opt-in ON (`digital_fusion = true`) on clean born-digital PDF -> surgically repaired!
+        let tmp_on = tempfile::tempdir().unwrap();
+        let cfg_on = make_cfg(&tmp_on, true);
+        let engine_on = PipelineEngine::new(cfg_on.clone()).unwrap();
+        let job_on = engine_on
+            .create_job_with_config(
+                "job_fusion_on".into(),
+                None,
+                "clean.pdf".into(),
+                build_clean_pdf(),
+                false,
+                "live".into(),
+                cfg_on,
+                None,
+            )
+            .unwrap();
+        engine_on
+            .jobs
+            .write()
+            .await
+            .insert("job_fusion_on".into(), Arc::clone(&job_on));
+        engine_on.run_job(Arc::clone(&job_on)).await.unwrap();
+        let rep_on = engine_on.get_verify_report("job_fusion_on").await.unwrap();
+        let tel_on = engine_on.get_telemetry("job_fusion_on").await.unwrap();
+        let txt_on = job_on.inner.lock().await.drafts[&1].blocks[0].plain_text();
+        assert_eq!(
+            txt_on,
+            "Operating revenue in 2026 reached $1,240.50 million across PostgreSQL clusters."
+        );
+        assert_eq!(tel_on.fusion_pages_applied, 1);
+        assert_eq!(tel_on.fusion_pages_rejected_untrusted, 0);
+        assert_eq!(tel_on.fusion_char_edits, 4);
+        assert_eq!(rep_on.fusion_pages_applied, 1);
+        assert_eq!(rep_on.fusion_char_edits, 4);
+
+        // 3. Opt-in ON (`digital_fusion = true`) on poisoned `/Subtype /Type3` PDF -> rejected cleanly!
+        let tmp_bad = tempfile::tempdir().unwrap();
+        let cfg_bad = make_cfg(&tmp_bad, true);
+        let engine_bad = PipelineEngine::new(cfg_bad.clone()).unwrap();
+        let job_bad = engine_bad
+            .create_job_with_config(
+                "job_fusion_poison".into(),
+                None,
+                "type3.pdf".into(),
+                build_type3_pdf(),
+                false,
+                "live".into(),
+                cfg_bad,
+                None,
+            )
+            .unwrap();
+        engine_bad
+            .jobs
+            .write()
+            .await
+            .insert("job_fusion_poison".into(), Arc::clone(&job_bad));
+        engine_bad.run_job(Arc::clone(&job_bad)).await.unwrap();
+        let rep_bad = engine_bad
+            .get_verify_report("job_fusion_poison")
+            .await
+            .unwrap();
+        let tel_bad = engine_bad.get_telemetry("job_fusion_poison").await.unwrap();
+        let txt_bad = job_bad.inner.lock().await.drafts[&1].blocks[0].plain_text();
+        assert!(
+            !txt_bad.contains("POISON_T3") && !txt_bad.contains("9999"),
+            "Type3 poison leaked into pipeline output: {txt_bad}"
+        );
+        assert_eq!(tel_bad.fusion_pages_applied, 0);
+        assert_eq!(tel_bad.fusion_pages_rejected_untrusted, 1);
+        assert_eq!(tel_bad.fusion_char_edits, 0);
+        assert_eq!(rep_bad.fusion_pages_rejected_untrusted, 1);
+
+        mock_handle.abort();
     }
 }
