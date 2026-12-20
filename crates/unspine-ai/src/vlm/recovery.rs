@@ -638,6 +638,10 @@ pub async fn transcribe_with_recovery(
 
     let degraded_reason = if budget_hit {
         DegradedReason::BudgetCapFallback
+    } else if failure_codes.contains(&"repetition_loop")
+        && !failure_codes.contains(&"token_budget_exhausted")
+    {
+        DegradedReason::VlmRepetitionLoop
     } else {
         DegradedReason::VlmLengthExhausted
     };

@@ -255,22 +255,31 @@ impl RollingState {
             _ => None,
         };
 
-        let last_prose = draft.blocks.iter().rev().find(|b| {
-            matches!(
-                b,
-                Block::Paragraph { .. }
-                    | Block::List { .. }
-                    | Block::Blockquote { .. }
-                    | Block::Heading { .. }
-                    | Block::Callout { .. }
-            )
-        });
+        // Skip floating tables/figures/callouts/captions/table-notes when extracting the
+        // trailing prose tail; if this page contains only floats, carry forward an incomplete
+        // prose tail from the preceding page so cross-float stitching stays intact.
+        let last_prose = unspine_core::cjk::find_last_seam_prose_idx(&draft.blocks)
+            .map(|idx| &draft.blocks[idx])
+            .filter(|b| {
+                matches!(
+                    b,
+                    Block::Paragraph { .. }
+                        | Block::List { .. }
+                        | Block::Blockquote { .. }
+                        | Block::Heading { .. }
+                )
+            });
 
-        self.prev_tail_excerpt = last_prose
-            .map(|b| normalize_ws(&b.plain_text()))
-            .map(|s| truncate_tail_chars(&s, MAX_ROLLING_TAIL_CHARS))
-            .filter(|s| !s.is_empty());
-        self.prev_continues_next = draft.continues_next_page;
+        if let Some(prose_blk) = last_prose {
+            let tail = truncate_tail_chars(&normalize_ws(&prose_blk.plain_text()), MAX_ROLLING_TAIL_CHARS);
+            self.prev_tail_excerpt = (!tail.is_empty()).then_some(tail);
+            self.prev_continues_next = draft.continues_next_page
+                || (matches!(prose_blk, Block::Paragraph { .. })
+                    && !unspine_core::cjk::block_ends_with_terminal_punct(prose_blk));
+        } else if !self.prev_continues_next {
+            self.prev_tail_excerpt = None;
+            self.prev_continues_next = draft.continues_next_page;
+        }
     }
 }
 

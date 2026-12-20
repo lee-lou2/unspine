@@ -417,7 +417,12 @@ pub fn normalize_cascade_mode(raw: &str) -> Option<String> {
     {
         None
     } else {
-        Some(trimmed.to_ascii_lowercase())
+        let lower = trimmed.to_ascii_lowercase();
+        match lower.as_str() {
+            "aged_scan_300" => Some("aged-scan-300".into()),
+            "aged_scan_wonder" => Some("aged-scan-wonder".into()),
+            _ => Some(lower),
+        }
     }
 }
 
@@ -434,12 +439,17 @@ pub struct PipelineOptions {
     /// Opt-in E4 digital PDF text-layer surgical alignment fusion onto VLM structural output (`--digital-fusion`).
     #[serde(default)]
     pub digital_fusion: bool,
-    /// Opt-in E5 aged-scan 300 DPI retry & targeted model cascade (`None` / `"off"`, `"auto"`, `"archival"`).
+    /// Opt-in E5 aged-scan 300 DPI retry & targeted model cascade (`None` / `"off"`, `"auto"`, `"archival"`, `"aged-scan-300"`, `"aged-scan-wonder"`).
     #[serde(default)]
     pub cascade_mode: Option<String>,
     /// Maximum percentage of book pages allowed for Tier-2 model escalation (default: `15`).
     #[serde(default = "default_escalation_budget_pct")]
     pub escalation_budget_pct: u8,
+    /// Opt-in EPUB 3.3 `titlepage` landmark separation: emit standalone page-1 cover/titlepage
+    /// as the first spine item linked from `<nav epub:type="landmarks">` while omitting it from
+    /// `<nav epub:type="toc">` (`--titlepage-landmark`, default `false`).
+    #[serde(default)]
+    pub titlepage_landmark: bool,
 }
 
 impl Default for PipelineOptions {
@@ -450,6 +460,7 @@ impl Default for PipelineOptions {
             digital_fusion: false,
             cascade_mode: None,
             escalation_budget_pct: DEFAULT_ESCALATION_BUDGET_PCT,
+            titlepage_landmark: false,
         }
     }
 }
@@ -462,6 +473,7 @@ impl From<&AppConfig> for PipelineOptions {
             digital_fusion: cfg.pipeline.digital_fusion,
             cascade_mode: cfg.pipeline.cascade_mode.clone(),
             escalation_budget_pct: cfg.pipeline.escalation_budget_pct.min(100),
+            titlepage_landmark: cfg.pipeline.titlepage_landmark,
         }
     }
 }
@@ -487,6 +499,7 @@ impl PipelineOptions {
                 .clone()
                 .or_else(|| cfg.pipeline.cascade_mode.clone()),
             escalation_budget_pct,
+            titlepage_landmark: self.titlepage_landmark || cfg.pipeline.titlepage_landmark,
         }
     }
 }
@@ -837,6 +850,9 @@ impl AppConfig {
         {
             self.pipeline.escalation_budget_pct = n.min(100);
         }
+        if let Ok(v) = std::env::var("UNSPINE_TITLEPAGE_LANDMARK") {
+            self.pipeline.titlepage_landmark = parse_bool_env(&v);
+        }
         // Enforce server-configured per-job cost cap regardless of lower-precedence settings.
         if self.server.max_cost_usd_cap > 0.0
             && (self.max_cost_usd <= 0.0 || self.max_cost_usd > self.server.max_cost_usd_cap)
@@ -857,10 +873,13 @@ impl AppConfig {
         }
         if let Some(raw_cascade) = self.pipeline.cascade_mode.as_deref()
             && let Some(norm) = normalize_cascade_mode(raw_cascade)
-            && !matches!(norm.as_str(), "auto" | "archival")
+            && !matches!(
+                norm.as_str(),
+                "auto" | "archival" | "aged-scan-300" | "aged-scan-wonder"
+            )
         {
             return Err(AppError::Config(format!(
-                "invalid cascade_mode '{raw_cascade}'; expected 'off', 'auto', or 'archival'"
+                "invalid cascade_mode '{raw_cascade}'; expected 'off', 'auto', 'archival', 'aged-scan-300', or 'aged-scan-wonder'"
             )));
         }
         Ok(())
@@ -1194,8 +1213,38 @@ mod tests {
         assert!(cfg.validate().is_ok());
         cfg.pipeline.cascade_mode = Some("archival".into());
         assert!(cfg.validate().is_ok());
+        cfg.pipeline.cascade_mode = Some("aged-scan-300".into());
+        assert!(cfg.validate().is_ok());
+        cfg.pipeline.cascade_mode = Some("aged-scan-wonder".into());
+        assert!(cfg.validate().is_ok());
+        assert_eq!(
+            normalize_cascade_mode("aged_scan_300").as_deref(),
+            Some("aged-scan-300")
+        );
+        assert_eq!(
+            normalize_cascade_mode("aged_scan_wonder").as_deref(),
+            Some("aged-scan-wonder")
+        );
         cfg.pipeline.cascade_mode = Some("bogus".into());
         assert!(cfg.validate().is_err());
+
+        // `titlepage_landmark` defaults false and parses `UNSPINE_TITLEPAGE_LANDMARK`.
+        assert!(!cfg.pipeline.titlepage_landmark);
+        assert!(!legacy.titlepage_landmark);
+        let prev_tp = std::env::var("UNSPINE_TITLEPAGE_LANDMARK").ok();
+        // SAFETY: test restores env var before returning.
+        unsafe {
+            std::env::set_var("UNSPINE_TITLEPAGE_LANDMARK", "true");
+        }
+        let mut cfg_env = AppConfig::default();
+        cfg_env.apply_env();
+        assert!(cfg_env.pipeline.titlepage_landmark);
+        unsafe {
+            match prev_tp {
+                Some(v) => std::env::set_var("UNSPINE_TITLEPAGE_LANDMARK", v),
+                None => std::env::remove_var("UNSPINE_TITLEPAGE_LANDMARK"),
+            }
+        }
 
         let h1: HitlMode = serde_json::from_str("\"review_later\"").unwrap();
         let h2: HitlMode = serde_json::from_str("\"review-later\"").unwrap();

@@ -2004,4 +2004,154 @@ mod tests {
             "於一八七五年至一八九〇年間相繼建成，至二〇〇九年仍有紀錄。"
         );
     }
+
+    #[test]
+    fn rolling_state_skips_floating_table_notes_and_carries_tail_across_float_only_page() {
+        use unspine_core::{OriginTier, PageDraft, PageVerifyState, TableRenderMode};
+        let mut state = RollingState::default();
+        let p1 = PageDraft {
+            page_num: 1,
+            revision: 1,
+            route: PageRoute::VlmAnchored,
+            anchor_trust: AnchorTrust::High,
+            verify_state: PageVerifyState::Verified,
+            human_locked: false,
+            writing_direction: WritingDirection::LtrHorizontal,
+            printed_folio: Some("1".into()),
+            is_chapter_break: false,
+            continues_prev_page: false,
+            continues_next_page: true,
+            blocks: vec![
+                Block::Paragraph {
+                    id: "p1_prose".into(),
+                    content: vec![Inline::Text {
+                        text: "간호직, 기타 인력, 행정직 등의 순이었".into(),
+                    }],
+                    source_page: 1,
+                    origin: OriginTier::VlmPrimary,
+                    human_locked: false,
+                },
+                Block::Table {
+                    id: "p1_tbl".into(),
+                    caption: None,
+                    headers: vec![],
+                    rows: vec![],
+                    render_mode: TableRenderMode::NativeHtml,
+                    fallback_asset_id: None,
+                    source_page: 1,
+                },
+                Block::Paragraph {
+                    id: "p1_note".into(),
+                    content: vec![Inline::Text {
+                        text: "▲=증가, ▽=감소.".into(),
+                    }],
+                    source_page: 1,
+                    origin: OriginTier::VlmPrimary,
+                    human_locked: false,
+                },
+            ],
+            slot_accounting: vec![],
+            dropped_elements: vec![],
+            anchor_discrepancies: vec![],
+            uncertainty_flags: vec![],
+            degraded: None,
+        };
+        state.update_from_draft(&p1);
+        assert_eq!(
+            state.prev_tail_excerpt.as_deref(),
+            Some("간호직, 기타 인력, 행정직 등의 순이었")
+        );
+        assert!(state.prev_continues_next);
+
+        // Page 2 has ONLY a floating table + table-note -> incomplete prose tail must carry forward!
+        let p2_float_only = PageDraft {
+            page_num: 2,
+            continues_prev_page: false,
+            continues_next_page: false,
+            blocks: vec![
+                Block::Table {
+                    id: "p2_tbl".into(),
+                    caption: None,
+                    headers: vec![],
+                    rows: vec![],
+                    render_mode: TableRenderMode::NativeHtml,
+                    fallback_asset_id: None,
+                    source_page: 2,
+                },
+                Block::Paragraph {
+                    id: "p2_note".into(),
+                    content: vec![Inline::Text {
+                        text: "최대 인력 수임.".into(),
+                    }],
+                    source_page: 2,
+                    origin: OriginTier::VlmPrimary,
+                    human_locked: false,
+                },
+            ],
+            ..p1.clone()
+        };
+        state.update_from_draft(&p2_float_only);
+        assert_eq!(
+            state.prev_tail_excerpt.as_deref(),
+            Some("간호직, 기타 인력, 행정직 등의 순이었"),
+            "float-only page must carry forward incomplete prose tail"
+        );
+    }
+
+    #[tokio::test]
+    async fn repetition_loop_fallback_emits_distinct_degraded_reason() {
+        struct RepLoopProvider;
+        #[async_trait::async_trait]
+        impl VlmProvider for RepLoopProvider {
+            async fn transcribe_page(
+                &self,
+                _req: VlmPageRequest,
+            ) -> Result<VlmPageOutcome, AppError> {
+                Err(AppError::VlmInvalidOutput {
+                    kind: "repetition_loop".into(),
+                    message: "detected degenerate repetition loop".into(),
+                    billed_cost: None,
+                })
+            }
+
+            async fn probe(&self) -> Result<String, AppError> {
+                Ok("mock_rep_loop".into())
+            }
+        }
+
+        let img = DynamicImage::ImageRgb8(RgbImage::from_pixel(400, 600, Rgb([255, 255, 255])));
+        let plan = make_plan(12, AnchorTrust::High, ColumnLayout::Single, vec![]);
+        let sig = make_signals(12, "Dense table native fallback text.");
+        let out = transcribe_with_recovery(
+            RecoveryContext {
+                primary: &RepLoopProvider,
+                supervisor: None,
+                primary_cfg: &VisionConfig::default(),
+                supervisor_cfg: None,
+                max_cost_usd: 1.0,
+                spent_usd: 0.0,
+            },
+            RecoveryInput {
+                page_num: 12,
+                page_img: &img,
+                plan: &plan,
+                signals: &sig,
+                asset_map: &HashMap::new(),
+                prev_tail: None,
+                open_thead_hint: None,
+                context_hint: None,
+                full_page_raster_asset_id: None,
+                max_long_edge_override: None,
+            },
+        )
+        .await
+        .expect("fallback completes");
+        assert_eq!(out.rung_used, RecoveryRung::Rung3NativeFallback);
+        assert_eq!(
+            out.draft.degraded,
+            Some(DegradedReason::VlmRepetitionLoop),
+            "repetition_loop must NOT be mislabeled as VlmLengthExhausted"
+        );
+        assert!(out.failure_codes.contains(&"repetition_loop"));
+    }
 }

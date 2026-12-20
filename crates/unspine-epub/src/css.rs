@@ -513,6 +513,7 @@ mod tests {
                 end_page: 1,
                 blocks: vec![],
                 footnotes: vec![],
+                is_titlepage: false,
             }],
             assets: vec![],
         }

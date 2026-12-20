@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::cjk_tables::{LATIN_BIGRAM_SCORE, LATIN_TOP256_BIGRAM_BITS, TOP_COMMON_HAN};
+use crate::ir::{Block, Inline};
 use crate::types::{CmapVerdict, LangTag};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -2067,6 +2068,41 @@ fn starts_with_ko_bound_suffix(s: &str) -> bool {
     false
 }
 
+/// Returns `true` when `prev_last` is a Hangul syllable and `next_trim` begins with a Korean
+/// bound particle or verbal sentence-final ending (e.g. `순이었` + `다.`, `이름` + `을 `)
+/// that MUST attach directly without inserting a space during cross-page stitching.
+pub fn is_ko_attached_continuation(prev_last: char, next_trim: &str) -> bool {
+    if !is_hangul_syllable_or_jamo(prev_last) {
+        return false;
+    }
+    if starts_with_ko_bound_suffix(next_trim) {
+        return true;
+    }
+    // Single-syllable sentence-final `다` immediately followed by punctuation (`다.`, `다,`, `다)`, `다”`)
+    // never starts an independent word (unlike `다 먹었다`).
+    if let Some(rest) = next_trim.strip_prefix('다')
+        && rest
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_punctuation() || is_cjk_close_punct(c) || matches!(c, '”' | '’'))
+    {
+        return true;
+    }
+    for ending in [
+        "었다", "았다", "였다", "했다", "한다", "된다", "지만", "는데", "으며", "으면",
+    ] {
+        if let Some(rest) = next_trim.strip_prefix(ending)
+            && (rest.is_empty()
+                || rest.chars().next().is_some_and(|c| {
+                    c.is_whitespace() || c.is_ascii_punctuation() || is_cjk_close_punct(c)
+                }))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn looks_like_mid_word_ko_split(prev_no_sp: &str, next_no_sp: &str) -> bool {
     let next_first_tok = next_no_sp.split_whitespace().next().unwrap_or("");
     let next_syllables = next_first_tok
@@ -2132,15 +2168,19 @@ pub fn normalize_cjk_numeral_zeros(s: &str) -> String {
     out
 }
 
+const TERMINAL_PUNCT_CHARS: [char; 8] = [
+    '.', '!', '?', '。', '！', '？', '\u{FF0E}', '\u{FF61}',
+];
+
 fn ends_with_terminal_punct_core(s: &str) -> bool {
-    if s.ends_with(['.', '!', '?', '。', '！', '？']) {
+    if s.ends_with(TERMINAL_PUNCT_CHARS) {
         return true;
     }
-    // Closing quote preceded immediately by terminal punctuation (e.g. `했다."` or `終わる。」`).
+    // Closing quote preceded immediately by terminal punctuation (e.g. `했다."`, `終わる。」`, `転用できる．」`).
     let mut it = s.chars().rev();
     if let (Some(last), Some(prev)) = (it.next(), it.next())
         && matches!(last, '"' | '\'' | '”' | '’' | '」' | '』' | ')' | '）')
-        && matches!(prev, '.' | '!' | '?' | '。' | '！' | '？')
+        && TERMINAL_PUNCT_CHARS.contains(&prev)
     {
         return true;
     }
@@ -2205,6 +2245,328 @@ pub fn ends_with_terminal_punct(s: &str) -> bool {
         return false;
     }
     ends_with_terminal_punct_core(strip_trailing_footnote_marker(trimmed))
+}
+
+/// Checks whether a rich inline sequence ends with sentence-terminal punctuation,
+/// ignoring trailing `Inline::NoteRef` / `Inline::PageBreak` / whitespace-only nodes
+/// before applying `ends_with_terminal_punct` (including `U+FF0E` `．` and `U+FF61` `｡`).
+pub fn inlines_end_with_terminal_punct(inlines: &[Inline]) -> bool {
+    let mut end = inlines.len();
+    while end > 0 {
+        match &inlines[end - 1] {
+            Inline::NoteRef { .. } | Inline::PageBreak { .. } => {
+                end -= 1;
+            }
+            Inline::Text { text } if text.trim().is_empty() => {
+                end -= 1;
+            }
+            _ => break,
+        }
+    }
+    let text: String = inlines[..end].iter().map(Inline::plain_text).collect();
+    ends_with_terminal_punct(text.trim_end())
+}
+
+/// Checks whether a `Block` ends with sentence-terminal punctuation (using AST-aware
+/// `Inline::NoteRef` stripping for paragraphs).
+pub fn block_ends_with_terminal_punct(blk: &Block) -> bool {
+    match blk {
+        Block::Paragraph { content, .. } => inlines_end_with_terminal_punct(content),
+        _ => ends_with_terminal_punct(&blk.plain_text()),
+    }
+}
+
+fn starts_with_numbered_cjk_label(t: &str, prefix: &str) -> bool {
+    t.strip_prefix(prefix).is_some_and(|rest| {
+        rest.chars().next().is_some_and(|c| {
+            c.is_whitespace()
+                || c.is_ascii_digit()
+                || ('０'..='９').contains(&c)
+                || matches!(c, '.' | ':' | '：' | '-' | '–')
+        })
+    })
+}
+
+/// Returns true if a short paragraph looks like a table/figure caption label (`Table 1.`, `표 1.`, `그림 1.`, `Figure 1.`, `表 1`, `図 1`, `图 1`).
+pub fn is_caption_label_text(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() || t.chars().count() > 240 {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    lower.starts_with("fig.")
+        || lower.starts_with("fig ")
+        || lower.starts_with("figure ")
+        || lower.starts_with("table ")
+        || lower.starts_with("tab.")
+        || lower.starts_with("tab ")
+        || lower.starts_with("chart ")
+        || lower.starts_with("diagram ")
+        || t.starts_with("<표")
+        || t.starts_with("[표")
+        || t.starts_with("<그림")
+        || t.starts_with("[그림")
+        || starts_with_numbered_cjk_label(t, "표")
+        || starts_with_numbered_cjk_label(t, "그림")
+        || starts_with_numbered_cjk_label(t, "表")
+        || starts_with_numbered_cjk_label(t, "図")
+        || starts_with_numbered_cjk_label(t, "图")
+}
+
+/// Returns true if a short paragraph is an explicit table/figure note, legend, source, or
+/// correspondence/copyright footer rather than main body prose.
+pub fn is_explicit_float_note_text(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() || t.chars().count() > 280 {
+        return false;
+    }
+    if t.starts_with(['※', '▲', '▽', '△', '▼', '†', '‡'])
+        || t.starts_with("* ")
+        || t.starts_with("*Corresponding")
+        || t.starts_with("*corresponding")
+        || t.starts_with("*교신")
+    {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("note:")
+        || lower.starts_with("notes:")
+        || lower.starts_with("source:")
+        || lower.starts_with("sources:")
+        || lower.starts_with("data source:")
+        || lower.starts_with("legend:")
+        || lower.starts_with("abbreviations:")
+        || lower.starts_with("unit:")
+        || lower.starts_with("units:")
+        || lower.starts_with("adapted from")
+        || lower.starts_with("reprinted from")
+        || lower.starts_with("corresponding author")
+        || lower.starts_with("correspondence:")
+        || lower.starts_with("e-mail:")
+        || lower.starts_with("email:")
+        || lower.starts_with("tel:")
+        || lower.starts_with("fax:")
+        || lower.starts_with("doi:")
+        || lower.starts_with("https://doi.org/")
+        || lower.starts_with("copyright ©")
+        || lower.starts_with("© 19")
+        || lower.starts_with("© 20")
+    {
+        return true;
+    }
+    t.starts_with("출처:")
+        || t.starts_with("출처 :")
+        || t.starts_with("자료:")
+        || t.starts_with("자료 :")
+        || t.starts_with("주:")
+        || t.starts_with("주)")
+        || t.starts_with("주 :")
+        || t.starts_with("단위:")
+        || t.starts_with("단위 :")
+        || t.starts_with("범례:")
+        || t.starts_with("약어:")
+        || t.starts_with("교신저자")
+        || t.starts_with("註")
+        || t.starts_with("注:")
+        || t.starts_with("注：")
+        || t.starts_with("注)")
+        || t.starts_with("注）")
+        || t.starts_with("資料來源")
+        || t.starts_with("资料来源")
+        || t.starts_with("來源:")
+        || t.starts_with("來源：")
+        || t.starts_with("来源:")
+        || t.starts_with("来源：")
+        || t.starts_with("出典")
+        || t.starts_with("単位:")
+        || t.starts_with("単位：")
+        || t.starts_with("单位:")
+        || t.starts_with("单位：")
+        || t.starts_with("備考")
+        || t.starts_with("备注")
+}
+
+/// Returns true if a short paragraph directly adjacent to a `Block::Table` or `Block::Figure`
+/// looks like a table/figure legend or footnote (e.g. `최대 인력 수임.`, `Values are presented as...`, `▲=증가`).
+fn is_attached_table_note_text(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if is_caption_label_text(t) || is_explicit_float_note_text(t) {
+        return true;
+    }
+    let char_len = t.chars().count();
+    if char_len > 120 {
+        return false;
+    }
+    if t.contains('=') || t.contains('±') {
+        return true;
+    }
+    if (t.starts_with('(') && t.ends_with(')')) || (t.starts_with('（') && t.ends_with('）')) {
+        return true;
+    }
+    // Korean nominal table-note endings (`~임.`, `~음.`, `~함.`, `~됨.`).
+    if char_len <= 80
+        && ["임.", "음.", "함.", "됨.", "임", "음"]
+            .iter()
+            .any(|sfx| t.ends_with(sfx))
+    {
+        return true;
+    }
+    // Short English table-note leads right after a table/figure.
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("values ")
+        || lower.starts_with("data ")
+        || lower.starts_with("numbers ")
+        || lower.starts_with("percentages ")
+        || lower.starts_with("totals ")
+        || lower.starts_with("statistically ")
+        || lower.starts_with("significant ")
+        || lower.starts_with("maximum ")
+        || lower.starts_with("minimum ")
+        || lower.starts_with("all values ")
+        || lower.starts_with("p-value")
+        || lower.starts_with("p <")
+        || lower.starts_with("p<")
+    {
+        return true;
+    }
+    // Footnote-keyed legend lines like `a) ...` / `b) ...`.
+    let bytes = t.as_bytes();
+    if char_len <= 100
+        && bytes.len() >= 3
+        && bytes[0].is_ascii_lowercase()
+        && matches!(bytes[1], b')' | b'.')
+        && bytes[2] == b' '
+    {
+        return true;
+    }
+    false
+}
+
+/// Classify every block in `blocks` as floating/non-prose (`true`) vs main body content (`false`)
+/// for cross-page prose seam selection, `BookEditor` skeletons, and `RollingState` tails.
+///
+/// Unconditionally floating: `Table`, `Figure`, `FootnoteDef`, `PageBreak`, `Callout`, and
+/// paragraphs matching explicit caption / source / legend / correspondence patterns.
+/// Contextually floating: short table-note paragraphs immediately preceding a `Table`/`Figure`
+/// (captions) or chained immediately after a `Table`/`Figure`.
+pub fn classify_floating_seam_blocks(blocks: &[Block]) -> Vec<bool> {
+    let n = blocks.len();
+    let mut is_float = vec![false; n];
+    let mut is_float_anchor = vec![false; n];
+
+    for (i, blk) in blocks.iter().enumerate() {
+        match blk {
+            Block::Table { .. } | Block::Figure { .. } => {
+                is_float[i] = true;
+                is_float_anchor[i] = true;
+            }
+            Block::FootnoteDef { .. } | Block::PageBreak { .. } | Block::Callout { .. } => {
+                is_float[i] = true;
+            }
+            Block::Paragraph { .. } => {
+                let txt = blk.plain_text();
+                if is_caption_label_text(&txt) || is_explicit_float_note_text(&txt) {
+                    is_float[i] = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Forward propagation: short table-note paragraphs chained immediately after a Table/Figure.
+    let mut after_float_anchor = false;
+    for i in 0..n {
+        if is_float_anchor[i] {
+            after_float_anchor = true;
+        } else if matches!(blocks[i], Block::PageBreak { .. } | Block::FootnoteDef { .. }) {
+            // Transparent structural marker; keep anchor state.
+        } else if after_float_anchor && let Block::Paragraph { .. } = &blocks[i] {
+            if is_float[i] || is_attached_table_note_text(&blocks[i].plain_text()) {
+                is_float[i] = true;
+            } else {
+                after_float_anchor = false;
+            }
+        } else {
+            after_float_anchor = false;
+        }
+    }
+
+    // Backward propagation: caption/legend paragraph immediately before a Table/Figure.
+    let mut before_float_anchor = false;
+    for i in (0..n).rev() {
+        if is_float_anchor[i] {
+            before_float_anchor = true;
+        } else if matches!(blocks[i], Block::PageBreak { .. } | Block::FootnoteDef { .. }) {
+            // Transparent structural marker; keep anchor state.
+        } else if before_float_anchor && let Block::Paragraph { .. } = &blocks[i] {
+            if is_float[i] || is_caption_label_text(&blocks[i].plain_text()) {
+                is_float[i] = true;
+            } else {
+                before_float_anchor = false;
+            }
+        } else {
+            before_float_anchor = false;
+        }
+    }
+
+    is_float
+}
+
+/// Index of the first non-floating prose/structural body block in `blocks`.
+pub fn find_first_seam_prose_idx(blocks: &[Block]) -> Option<usize> {
+    let floats = classify_floating_seam_blocks(blocks);
+    floats.iter().position(|&f| !f)
+}
+
+/// Index of the last non-floating prose/structural body block in `blocks`.
+pub fn find_last_seam_prose_idx(blocks: &[Block]) -> Option<usize> {
+    let floats = classify_floating_seam_blocks(blocks);
+    floats.iter().rposition(|&f| !f)
+}
+
+/// Zero-cost diagnostic detector for mixed Traditional/Simplified Han characters on a page:
+/// returns `true` when `>= 10%` of non-whitespace characters are Han AND both `SIMP_ONLY_HAN`
+/// and `TRAD_ONLY_HAN` appear (`>= 2` of each), excluding Japanese pages (`>= 5%` Kana with
+/// `>= 8` Kana chars) where standard Shinjitai naturally mixes forms from both lists.
+pub fn has_tc_sc_mixed_warning(text: &str) -> bool {
+    let mut non_ws = 0usize;
+    let mut han = 0usize;
+    let mut kana = 0usize;
+    let mut trad_hits = 0usize;
+    let mut simp_hits = 0usize;
+
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        non_ws += 1;
+        let cp = ch as u32;
+        if matches!(cp, 0x3040..=0x30FF | 0x31F0..=0x31FF) {
+            kana += 1;
+        } else if matches!(
+            cp,
+            0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x2F00..=0x2FD5 | 0xF900..=0xFAFF
+        ) {
+            han += 1;
+            if TRAD_ONLY_HAN.contains(&ch) {
+                trad_hits += 1;
+            } else if SIMP_ONLY_HAN.contains(&ch) {
+                simp_hits += 1;
+            }
+        }
+    }
+
+    if non_ws == 0 || han * 10 < non_ws {
+        return false;
+    }
+    // Exclude Japanese pages where Shinjitai naturally shares characters with both lists.
+    if kana >= 8 && kana * 20 >= non_ws {
+        return false;
+    }
+    trad_hits >= 2 && simp_hits >= 2
 }
 
 fn ends_with_ko_connective(s: &str) -> bool {
@@ -2861,5 +3223,101 @@ mod tests {
             normalize_cjk_numeral_zeros("○ 첫 번째 항목과 ○○ 기관"),
             "○ 첫 번째 항목과 ○○ 기관"
         );
+    }
+
+    #[test]
+    fn terminal_punct_u_ff0e_u_ff61_and_noteref_inlines() {
+        assert!(ends_with_terminal_punct("本データセットが転用できる．"));
+        assert!(ends_with_terminal_punct("本データセットが転用できる．1"));
+        assert!(ends_with_terminal_punct("終わり｡"));
+        assert!(ends_with_terminal_punct("終わり｡[2]"));
+        assert!(ends_with_terminal_punct("「完了した．」"));
+        assert!(!ends_with_terminal_punct("本データセットが転用できる"));
+
+        // AST-level Inline::NoteRef stripping handles even non-numeric footnote labels.
+        let with_ref = vec![
+            Inline::Text {
+                text: "将舱内环境温度控制在摄氏四十度以下。".into(),
+            },
+            Inline::NoteRef {
+                note_id: "fn1".into(),
+                label: "※1".into(),
+                target_href: None,
+            },
+        ];
+        assert!(inlines_end_with_terminal_punct(&with_ref));
+
+        let mid_with_ref = vec![
+            Inline::Text {
+                text: "본 연구에서는 감염병 대응 인력의".into(),
+            },
+            Inline::NoteRef {
+                note_id: "fn2".into(),
+                label: "1".into(),
+                target_href: None,
+            },
+        ];
+        assert!(!inlines_end_with_terminal_punct(&mid_with_ref));
+    }
+
+    #[test]
+    fn tc_sc_mixed_warning_flags_mixed_han_and_excludes_japanese_and_modern_korean() {
+        // Mixed 1956 Traditional + Simplified Han (>= 10% Han, >= 2 of each) -> true.
+        assert!(has_tc_sc_mixed_warning(
+            "漢字簡化第一表：这个表里有简化汉字，原來體系與現代發展並存。"
+        ));
+        // Pure Traditional -> false.
+        assert!(!has_tc_sc_mixed_warning(
+            "這是一個關於國家經濟發展與學術研究的歷史報告。"
+        ));
+        // Pure Simplified -> false.
+        assert!(!has_tc_sc_mixed_warning(
+            "这是一个关于国家经济发展与学术研究的历史报告。"
+        ));
+        // Standard Japanese Shinjitai with Hiragana/Katakana -> false!
+        assert!(!has_tc_sc_mixed_warning(
+            "本研究では視覚的質問応答のデータセットを用いて学術的な問題と時間の関連性を議論する。"
+        ));
+        // Modern Korean (< 10% Han) -> false.
+        assert!(!has_tc_sc_mixed_warning(
+            "대한민국의 감염병 대응 인력 현황에 대한 연구 결과입니다."
+        ));
+    }
+
+    #[test]
+    fn classify_floating_seam_blocks_skips_tables_notes_captions_callouts_and_correspondence() {
+        use crate::ir::{CalloutKind, OriginTier, TableRenderMode};
+        let mk_p = |id: &str, text: &str| Block::Paragraph {
+            id: id.into(),
+            content: vec![Inline::Text { text: text.into() }],
+            source_page: 1,
+            origin: OriginTier::VlmPrimary,
+            human_locked: false,
+        };
+        let blocks = vec![
+            mk_p("cap", "표 1. 감염병 대응 인력 현황"),
+            Block::Table {
+                id: "t1".into(),
+                caption: None,
+                headers: vec![],
+                rows: vec![],
+                render_mode: TableRenderMode::NativeHtml,
+                fallback_asset_id: None,
+                source_page: 1,
+            },
+            mk_p("n1", "▲=증가, ▽=감소."),
+            mk_p("n2", "최대 인력 수임."),
+            Block::Callout {
+                id: "c1".into(),
+                callout_kind: CalloutKind::Sidebar,
+                title: Some("Key messages".into()),
+                blocks: vec![],
+                source_page: 1,
+            },
+            mk_p("prose", "알 수 있었다. 지자체의 법정 감염병 대응 인력은"),
+            mk_p("corr", "* Corresponding author: research@example.org"),
+        ];
+        assert_eq!(find_first_seam_prose_idx(&blocks), Some(5));
+        assert_eq!(find_last_seam_prose_idx(&blocks), Some(5));
     }
 }

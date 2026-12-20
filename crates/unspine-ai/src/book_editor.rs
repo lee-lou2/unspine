@@ -428,44 +428,54 @@ fn assemble_skeleton_with_caps(
 
     let mut pages = Vec::with_capacity(drafts.len());
     for draft in drafts {
-        let non_struct: Vec<&Block> = draft
+        let float_mask = unspine_core::cjk::classify_floating_seam_blocks(&draft.blocks);
+        let non_struct: Vec<(usize, &Block)> = draft
             .blocks
             .iter()
-            .filter(|b| !is_structural_break(b))
+            .enumerate()
+            .filter(|(_, b)| !is_structural_break(b))
             .collect();
         let non_float_indices: Vec<usize> = non_struct
             .iter()
             .enumerate()
-            .filter(|(_, b)| !is_float_like(b))
+            .filter(|(_, (orig_idx, _))| !float_mask[*orig_idx])
             .map(|(i, _)| i)
             .collect();
 
-        let first = non_struct.first().map(|b| {
-            let txt = collapse_ws(&b.plain_text());
-            let geom = block_geoms.get(b.id());
-            SkeletonBoundaryBlock {
-                id: alias_of(real_to_alias, b.id()),
-                k: block_kind_short(b).to_string(),
-                t: truncate_head(&txt, seam_cap),
-                tp: ends_with_terminal_punct(&txt),
-                bb: geom.and_then(|g| g.bbox).map(round_bbox),
-            }
-        });
-        let last = non_struct.last().map(|b| {
-            let txt = collapse_ws(&b.plain_text());
-            let geom = block_geoms.get(b.id());
-            SkeletonBoundaryBlock {
-                id: alias_of(real_to_alias, b.id()),
-                k: block_kind_short(b).to_string(),
-                t: truncate_tail(&txt, seam_cap),
-                tp: ends_with_terminal_punct(&txt),
-                bb: geom.and_then(|g| g.bbox).map(round_bbox),
-            }
-        });
+        let first = non_float_indices
+            .first()
+            .map(|&i| non_struct[i].1)
+            .or_else(|| non_struct.first().map(|(_, b)| *b))
+            .map(|b| {
+                let txt = collapse_ws(&b.plain_text());
+                let geom = block_geoms.get(b.id());
+                SkeletonBoundaryBlock {
+                    id: alias_of(real_to_alias, b.id()),
+                    k: block_kind_short(b).to_string(),
+                    t: truncate_head(&txt, seam_cap),
+                    tp: unspine_core::cjk::block_ends_with_terminal_punct(b),
+                    bb: geom.and_then(|g| g.bbox).map(round_bbox),
+                }
+            });
+        let last = non_float_indices
+            .last()
+            .map(|&i| non_struct[i].1)
+            .or_else(|| non_struct.last().map(|(_, b)| *b))
+            .map(|b| {
+                let txt = collapse_ws(&b.plain_text());
+                let geom = block_geoms.get(b.id());
+                SkeletonBoundaryBlock {
+                    id: alias_of(real_to_alias, b.id()),
+                    k: block_kind_short(b).to_string(),
+                    t: truncate_tail(&txt, seam_cap),
+                    tp: unspine_core::cjk::block_ends_with_terminal_punct(b),
+                    bb: geom.and_then(|g| g.bbox).map(round_bbox),
+                }
+            });
 
         let mut headings = Vec::new();
         let mut tables = Vec::new();
-        for (idx, blk) in non_struct.iter().enumerate() {
+        for (idx, (_, blk)) in non_struct.iter().enumerate() {
             match blk {
                 Block::Heading {
                     id, level, content, ..
@@ -498,7 +508,7 @@ fn assemble_skeleton_with_caps(
         let mut edge = Vec::new();
         let mut seen_edge: HashSet<String> = HashSet::new();
         let last_idx = non_struct.len().saturating_sub(1);
-        for (idx, blk) in non_struct.iter().enumerate() {
+        for (idx, (_, blk)) in non_struct.iter().enumerate() {
             if !matches!(blk, Block::Paragraph { .. } | Block::Heading { .. }) {
                 continue;
             }
@@ -584,7 +594,7 @@ SCHEMA:
 RULES:
 1. `set_heading`: `level` MUST be 1, 2, or 3. Fix chapter/section hierarchy for clean EPUB TOC.
 2. `demote_heading_to_paragraph`: demote false headings (captions, journal mastheads, running headers, table labels).
-3. `set_seam`: `action` is `"merge"` or `"keep_separate"` for adjacent pages (`to_page == from_page + 1`). NEVER emit `"merge"` when `from_page`'s last non-floating block has `tp: true` (ends with terminal punctuation `. ! ? 。 ！ ？`), is a heading/list/scene break, or when `to_page`'s first non-floating block is a heading/list/scene break or starts an indented new paragraph.
+3. `set_seam`: `action` is `"merge"` or `"keep_separate"` for adjacent pages (`to_page == from_page + 1`). NEVER emit `"merge"` when `from_page`'s last non-floating block has `tp: true` (ends with terminal punctuation `. ! ? 。 ！ ？ ． ｡`), is a heading/list/scene break, or when `to_page`'s first non-floating block is a heading/list/scene break or starts an indented new paragraph.
 4. `remove_running_hf`: ONLY include short (`<= 120` chars) running headers, footers, printed page numbers, or journal mastheads (in top/bottom 12% edge band, repeating across >=2 pages, or folio/masthead). NEVER delete body paragraphs, figures, tables, or numeric/financial data.
 5. `merge_tables`: ONLY merge a continuation table (`first` at end of page p, `second` at start of page p+1) with matching column count.
 6. Use the exact `id` strings from the skeleton. If no edits are needed, return `{"schema_version": 1, "ops": []}`. Output valid JSON only with no markdown fences or commentary."#
@@ -1823,13 +1833,6 @@ fn is_structural_break(blk: &Block) -> bool {
     matches!(blk, Block::PageBreak { .. } | Block::ThematicBreak { .. })
 }
 
-fn is_float_like(blk: &Block) -> bool {
-    matches!(
-        blk,
-        Block::Figure { .. } | Block::Table { .. } | Block::FootnoteDef { .. }
-    )
-}
-
 fn block_kind_short(blk: &Block) -> &'static str {
     match blk {
         Block::Heading { .. } => "h",
@@ -1847,28 +1850,14 @@ fn block_kind_short(blk: &Block) -> &'static str {
     }
 }
 
-fn is_seam_floating_block(blk: &Block) -> bool {
-    matches!(
-        blk,
-        Block::PageBreak { .. }
-            | Block::Figure { .. }
-            | Block::Table { .. }
-            | Block::FootnoteDef { .. }
-    )
-}
-
 fn validate_seam_merge_admissible(
     from_draft: &PageDraft,
     to_draft: &PageDraft,
 ) -> Result<(), &'static str> {
-    let Some(from_blk) = from_draft
-        .blocks
-        .iter()
-        .rev()
-        .find(|b| !is_seam_floating_block(b))
-    else {
+    let Some(from_idx) = unspine_core::cjk::find_last_seam_prose_idx(&from_draft.blocks) else {
         return Err("from_page_no_non_floating_block");
     };
+    let from_blk = &from_draft.blocks[from_idx];
     if matches!(
         from_blk,
         Block::Heading { .. } | Block::List { .. } | Block::ThematicBreak { .. }
@@ -1880,16 +1869,17 @@ fn validate_seam_merge_admissible(
     if from_trim.trim().is_empty() {
         return Err("from_block_empty");
     }
-    if unspine_core::cjk::ends_with_terminal_punct(from_trim) {
+    if unspine_core::cjk::block_ends_with_terminal_punct(from_blk) {
         return Err("from_block_terminal_punct");
     }
     if unspine_core::cjk::is_scene_break(from_trim.trim()) {
         return Err("from_block_scene_break");
     }
 
-    let Some(to_blk) = to_draft.blocks.iter().find(|b| !is_seam_floating_block(b)) else {
+    let Some(to_idx) = unspine_core::cjk::find_first_seam_prose_idx(&to_draft.blocks) else {
         return Err("to_page_no_non_floating_block");
     };
+    let to_blk = &to_draft.blocks[to_idx];
     if matches!(
         to_blk,
         Block::Heading { .. } | Block::List { .. } | Block::ThematicBreak { .. }
@@ -1907,10 +1897,6 @@ fn validate_seam_merge_admissible(
         return Err("to_block_indented_paragraph");
     }
     Ok(())
-}
-
-fn ends_with_terminal_punct(text: &str) -> bool {
-    unspine_core::cjk::ends_with_terminal_punct(text)
 }
 
 fn collapse_ws(s: &str) -> String {
@@ -2780,5 +2766,92 @@ mod tests {
             assert!(!d.continues_prev_page);
             assert!(!d.continues_next_page);
         }
+    }
+
+    #[test]
+    fn skeleton_and_seam_validator_skip_floating_table_and_attached_table_note() {
+        let mut d1 = draft(
+            1,
+            vec![
+                para("p1_prose", 1, "2019년에 비하여 2023년에 증가함을"),
+                para("p1_corr", 1, "* Corresponding author: demo@example.org"),
+            ],
+        );
+        d1.continues_next_page = true;
+
+        let d2 = draft(
+            2,
+            vec![
+                para("p2_cap", 2, "표 3. 감염병 대응 인력 변화"),
+                Block::Table {
+                    id: "p2_tbl".into(),
+                    caption: None,
+                    headers: vec![],
+                    rows: vec![],
+                    render_mode: unspine_core::TableRenderMode::NativeHtml,
+                    fallback_asset_id: None,
+                    source_page: 2,
+                },
+                para("p2_note", 2, "최대 인력 수임."),
+                para("p2_prose", 2, "알 수 있었다. 지자체 대응 역량이 강화되었다."),
+            ],
+        );
+
+        let d3 = draft(
+            3,
+            vec![para("p3_end", 3, "本データセットが転用できる．")],
+        );
+        let d4 = draft(4, vec![para("p4_next", 4, "図 1 に示すように")]);
+
+        let built = build_book_skeleton(
+            "Float Seam Test",
+            LangTag::Ko,
+            &[],
+            &[d1.clone(), d2.clone(), d3.clone(), d4.clone()],
+            &[],
+        );
+        // Skeleton `last` of p1 and `first` of p2 must surface the prose blocks, not the table/note/correspondence!
+        assert!(
+            built.skeleton.pages[0]
+                .last
+                .as_ref()
+                .is_some_and(|b| b.t.contains("증가함을")),
+            "p1 last={:?}",
+            built.skeleton.pages[0].last
+        );
+        assert!(
+            built.skeleton.pages[1]
+                .first
+                .as_ref()
+                .is_some_and(|b| b.t.starts_with("알 수 있었다")),
+            "p2 first={:?}",
+            built.skeleton.pages[1].first
+        );
+        // p3 ending with fullwidth U+FF0E `．` must report tp=true and reject SetSeam::Merge!
+        assert!(built.skeleton.pages[2].last.as_ref().is_some_and(|b| b.tp));
+
+        let mut drafts = vec![d1, d2, d3, d4];
+        let plan = BookEditPlan {
+            schema_version: 1,
+            ops: vec![
+                BookEditOp::SetSeam {
+                    from_page: 1,
+                    to_page: 2,
+                    action: SeamAction::Merge,
+                },
+                BookEditOp::SetSeam {
+                    from_page: 3,
+                    to_page: 4,
+                    action: SeamAction::Merge,
+                },
+            ],
+        };
+        let out = apply_book_edit_plan(&mut drafts, &plan, &HashMap::new(), &HashMap::new());
+        assert!(out.committed && !out.rolled_back);
+        assert_eq!(out.seam_overrides.get(&(1, 2)), Some(&SeamAction::Merge));
+        assert!(
+            !out.seam_overrides.contains_key(&(3, 4)),
+            "U+FF0E fullwidth period must block SetSeam::Merge"
+        );
     }
 }

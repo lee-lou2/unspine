@@ -622,6 +622,10 @@ mod tests {
                 cascade_spark_escalations: 0,
                 cascade_wonder_escalations: 0,
                 cascade_accepted: 0,
+                aged_scan_low_contrast_pages: vec![],
+                tc_sc_mixed_warning_pages: vec![],
+                repetition_loop_fallback_pages: vec![],
+                low_text_coverage_pages: vec![],
                 caveats: vec![],
             })
         }

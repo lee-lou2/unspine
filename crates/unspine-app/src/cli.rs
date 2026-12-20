@@ -95,6 +95,9 @@ pub enum Commands {
         /// Non-blocking review mode: complete & build EPUB immediately while keeping review cards inspectable.
         #[arg(long, default_value_t = false)]
         review_later: bool,
+        /// Opt-in EPUB 3.3 `titlepage` landmark separation (omit standalone page-1 cover/titlepage from chapter TOC).
+        #[arg(long, default_value_t = false)]
+        titlepage_landmark: bool,
     },
 
     /// Start the local Axum visual Web Studio server.
@@ -229,6 +232,10 @@ pub enum CascadeArg {
     Off,
     Auto,
     Archival,
+    #[value(name = "aged-scan-300", alias = "aged_scan_300")]
+    AgedScan300,
+    #[value(name = "aged-scan-wonder", alias = "aged_scan_wonder")]
+    AgedScanWonder,
 }
 
 impl CascadeArg {
@@ -237,6 +244,8 @@ impl CascadeArg {
             Self::Off => None,
             Self::Auto => Some("auto".into()),
             Self::Archival => Some("archival".into()),
+            Self::AgedScan300 => Some("aged-scan-300".into()),
+            Self::AgedScanWonder => Some("aged-scan-wonder".into()),
         }
     }
 }
@@ -291,6 +300,7 @@ pub async fn run() -> anyhow::Result<()> {
             escalation_budget_pct,
             hitl,
             review_later,
+            titlepage_landmark,
         } => {
             if let Some(p) = preset {
                 config.preset = p.into();
@@ -321,6 +331,7 @@ pub async fn run() -> anyhow::Result<()> {
                 escalation_budget_pct,
                 hitl,
                 review_later,
+                titlepage_landmark,
             );
             config.validate()?;
             let (verify_report, telemetry) =
@@ -1279,6 +1290,7 @@ fn build_convert_pipeline_options(
     escalation_budget_pct: Option<u8>,
     hitl: Option<HitlArg>,
     review_later: bool,
+    titlepage_landmark: bool,
 ) -> PipelineOptions {
     if vlm_first {
         config.vlm_first = true;
@@ -1301,6 +1313,9 @@ fn build_convert_pipeline_options(
     }
     if review_later {
         config.hitl_mode = HitlMode::ReviewLater;
+    }
+    if titlepage_landmark {
+        config.pipeline.titlepage_landmark = true;
     }
     PipelineOptions::from(&*config)
 }
@@ -1346,6 +1361,7 @@ mod tests {
             escalation_budget_pct,
             hitl,
             review_later,
+            titlepage_landmark,
             ..
         } = default_cli.command
         else {
@@ -1361,6 +1377,7 @@ mod tests {
             escalation_budget_pct,
             hitl,
             review_later,
+            titlepage_landmark,
         );
         assert_eq!(opts_default, PipelineOptions::default());
         assert!(!cfg_default.vlm_first);
@@ -1368,9 +1385,10 @@ mod tests {
         assert!(!cfg_default.pipeline.digital_fusion);
         assert!(cfg_default.pipeline.cascade_mode.is_none());
         assert_eq!(cfg_default.pipeline.escalation_budget_pct, 15);
+        assert!(!cfg_default.pipeline.titlepage_landmark);
         assert_eq!(cfg_default.hitl_mode, HitlMode::AskOnUncertain);
 
-        // 2. All flags combined: `--vlm-first --book-editor spark --digital-fusion --cascade archival --escalation-budget-pct 20 --hitl review-later`.
+        // 2. All flags combined: `--vlm-first --book-editor spark --digital-fusion --cascade archival --escalation-budget-pct 20 --hitl review-later --titlepage-landmark`.
         let combined_cli = Cli::try_parse_from([
             "unspine",
             "convert",
@@ -1387,6 +1405,7 @@ mod tests {
             "20",
             "--hitl",
             "review-later",
+            "--titlepage-landmark",
         ])
         .expect("parse combined flags");
         let Commands::Convert {
@@ -1397,6 +1416,7 @@ mod tests {
             escalation_budget_pct,
             hitl,
             review_later,
+            titlepage_landmark,
             ..
         } = combined_cli.command
         else {
@@ -1412,17 +1432,19 @@ mod tests {
             escalation_budget_pct,
             hitl,
             review_later,
+            titlepage_landmark,
         );
         assert!(opts_combined.vlm_first);
         assert_eq!(opts_combined.book_editor.as_deref(), Some("spark"));
         assert!(opts_combined.digital_fusion);
         assert_eq!(opts_combined.cascade_mode.as_deref(), Some("archival"));
         assert_eq!(opts_combined.escalation_budget_pct, 20);
+        assert!(opts_combined.titlepage_landmark);
         assert_eq!(cfg_combined.hitl_mode, HitlMode::ReviewLater);
         assert!(cfg_combined.vlm_first);
         assert_eq!(cfg_combined.pipeline, opts_combined);
 
-        // 3. `--review-later` convenience flag sets HitlMode::ReviewLater.
+        // 3. `--review-later` convenience flag + lightweight `--cascade aged-scan-300` / `aged-scan-wonder`.
         let rl_cli = Cli::try_parse_from([
             "unspine",
             "convert",
@@ -1431,9 +1453,9 @@ mod tests {
             "out.epub",
             "--review-later",
             "--cascade",
-            "auto",
+            "aged-scan-300",
         ])
-        .expect("parse --review-later");
+        .expect("parse --review-later --cascade aged-scan-300");
         let Commands::Convert {
             vlm_first,
             book_editor,
@@ -1442,6 +1464,7 @@ mod tests {
             escalation_budget_pct,
             hitl,
             review_later,
+            titlepage_landmark,
             ..
         } = rl_cli.command
         else {
@@ -1457,8 +1480,29 @@ mod tests {
             escalation_budget_pct,
             hitl,
             review_later,
+            titlepage_landmark,
         );
         assert_eq!(cfg_rl.hitl_mode, HitlMode::ReviewLater);
-        assert_eq!(opts_rl.cascade_mode.as_deref(), Some("auto"));
+        assert_eq!(opts_rl.cascade_mode.as_deref(), Some("aged-scan-300"));
+        assert!(!opts_rl.titlepage_landmark);
+
+        let w_cli = Cli::try_parse_from([
+            "unspine",
+            "convert",
+            "in.pdf",
+            "-o",
+            "out.epub",
+            "--cascade",
+            "aged-scan-wonder",
+        ])
+        .expect("parse --cascade aged-scan-wonder");
+        if let Commands::Convert { cascade, .. } = w_cli.command {
+            assert_eq!(
+                cascade.and_then(CascadeArg::as_option_string).as_deref(),
+                Some("aged-scan-wonder")
+            );
+        } else {
+            panic!("expected Convert");
+        }
     }
 }

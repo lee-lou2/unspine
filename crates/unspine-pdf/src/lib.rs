@@ -24,10 +24,11 @@ pub use preflight::{
     preflight_pdf_safety_mem,
 };
 pub use render::{
-    DEFAULT_MAX_API_IMAGE_BYTES, DEFAULT_MAX_POPPLER_PROCS, DEFAULT_POPPLER_MAX_MEM_MB,
-    PdfRenderer, PopplerRenderer, PopplerStatus, RenderPurpose, check_poppler_available,
-    encode_jpeg_under_limit, encode_png, is_image_visually_blank, poppler_max_mem_bytes,
-    poppler_max_procs, quantize_dimensions, run_poppler_command,
+    AgedScanMetrics, DEFAULT_MAX_API_IMAGE_BYTES, DEFAULT_MAX_POPPLER_PROCS,
+    DEFAULT_POPPLER_MAX_MEM_MB, PdfRenderer, PopplerRenderer, PopplerStatus, RenderPurpose,
+    check_poppler_available, detect_aged_scan_low_contrast, encode_jpeg_under_limit, encode_png,
+    is_image_visually_blank, poppler_max_mem_bytes, poppler_max_procs, quantize_dimensions,
+    run_poppler_command,
 };
 
 #[cfg(test)]
@@ -1375,6 +1376,93 @@ end end";
         assert!(
             is_subprocess_resource_limit_error(&err_oom_big),
             "expected pdf_resource_limit on tail bad_alloc, got: {err_oom_big}"
+        );
+    }
+
+    #[test]
+    fn aged_scan_detector_distinguishes_aged_yellowed_speckled_from_crisp_scans() {
+        // 1. Crisp modern anti-aliased scan (>16 unique neutral luminance levels, white paper) -> FALSE.
+        let mut crisp = RgbImage::from_pixel(400, 600, Rgb([252, 252, 252]));
+        for row in 0..15 {
+            let y0 = 60 + row * 30;
+            for dy in 0..12u32 {
+                for x in 50..350 {
+                    // Simulate smooth anti-aliased neutral gray stroke edges (>24 distinct luma values).
+                    let v = if dy == 0 || dy == 11 {
+                        (180 + ((x + row * 7) % 60)) as u8
+                    } else if dy == 1 || dy == 10 {
+                        (90 + ((x + row * 5) % 80)) as u8
+                    } else {
+                        (15 + ((x + dy) % 30)) as u8
+                    };
+                    if (x / 12) % 2 == 0 {
+                        crisp.put_pixel(x, y0 + dy, Rgb([v, v, v]));
+                    }
+                }
+            }
+        }
+        let m_crisp = detect_aged_scan_low_contrast(&DynamicImage::ImageRgb8(crisp.clone()));
+        assert!(
+            !m_crisp.is_aged_scan_low_contrast && m_crisp.n_unique_lum > 16,
+            "crisp multi-tone white scan must be false: {m_crisp:?}"
+        );
+
+        // 2. Darkened sepia/woodblock aged paper (p90 < 235) -> TRUE.
+        let mut dark_paper = RgbImage::from_pixel(400, 600, Rgb([218, 212, 195]));
+        for y in 100..112 {
+            for x in 80..320 {
+                dark_paper.put_pixel(x, y, Rgb([60, 55, 50]));
+            }
+        }
+        let m_dark = detect_aged_scan_low_contrast(&DynamicImage::ImageRgb8(dark_paper));
+        assert!(
+            m_dark.is_aged_scan_low_contrast && m_dark.p90 < 235,
+            "dark aged paper must be true: {m_dark:?}"
+        );
+
+        // 3. Yellowed background paper (bg_rb_spread >= 4.0) -> TRUE.
+        let mut yellowed_bg = crisp.clone();
+        for p in yellowed_bg.pixels_mut() {
+            if p[0] >= 240 {
+                *p = Rgb([252, 248, 240]); // |R - B| = 12 >= 4.0
+            }
+        }
+        let m_yel_bg = detect_aged_scan_low_contrast(&DynamicImage::ImageRgb8(yellowed_bg));
+        assert!(
+            m_yel_bg.is_aged_scan_low_contrast && m_yel_bg.bg_rb_spread >= 4.0,
+            "yellowed background paper must be true: {m_yel_bg:?}"
+        );
+
+        // 4. White interior + yellowed off-white bleed/margin band (offwhite_rb_spread >= 3.0) -> TRUE.
+        let mut yellowed_offw = crisp.clone();
+        for y in 30..90 {
+            for x in 30..370 {
+                yellowed_offw.put_pixel(x, y, Rgb([235, 228, 218])); // lum ~229 in 160..=248, |R-B| = 17
+            }
+        }
+        let m_yel_ow = detect_aged_scan_low_contrast(&DynamicImage::ImageRgb8(yellowed_offw));
+        assert!(
+            m_yel_ow.is_aged_scan_low_contrast && m_yel_ow.offwhite_rb_spread >= 3.0,
+            "yellowed off-white scan must be true: {m_yel_ow:?}"
+        );
+
+        // 5. Quantized 1-bit CCITT/JBIG2 archival scan (p50=p90=255, |R-B|=0, n_unique_lum <= 16) -> TRUE.
+        let mut bitonal = RgbImage::from_pixel(400, 600, Rgb([255, 255, 255]));
+        for row in 0..15 {
+            let y0 = 60 + row * 30;
+            for y in y0..(y0 + 8) {
+                for x in 50..350 {
+                    if (x / 10) % 2 == 0 {
+                        let v = [0u8, 63, 127, 191][((x + y) % 4) as usize];
+                        bitonal.put_pixel(x, y, Rgb([v, v, v]));
+                    }
+                }
+            }
+        }
+        let m_bitonal = detect_aged_scan_low_contrast(&DynamicImage::ImageRgb8(bitonal));
+        assert!(
+            m_bitonal.is_aged_scan_low_contrast && m_bitonal.n_unique_lum <= 16,
+            "1-bit quantized archival scan must trigger R4b: {m_bitonal:?}"
         );
     }
 }

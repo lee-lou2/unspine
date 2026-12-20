@@ -453,6 +453,7 @@ pub struct SlotLedgerEntry {
 #[serde(rename_all = "snake_case")]
 pub enum DegradedReason {
     VlmLengthExhausted,
+    VlmRepetitionLoop,
     RasterFallback,
     BoxFallbackMissing,
     ProviderUnavailable,

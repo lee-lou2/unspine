@@ -234,6 +234,27 @@ pub fn run_tier3_book_audit(
         costs.total_usd = sub_sum;
     }
 
+    let aged_scan_low_contrast_pages: Vec<u32> = page_summaries
+        .iter()
+        .filter(|p| p.aged_scan_low_contrast)
+        .map(|p| p.page_num)
+        .collect();
+    let tc_sc_mixed_warning_pages: Vec<u32> = page_summaries
+        .iter()
+        .filter(|p| p.tc_sc_mixed_warning)
+        .map(|p| p.page_num)
+        .collect();
+    let repetition_loop_fallback_pages: Vec<u32> = page_summaries
+        .iter()
+        .filter(|p| p.repetition_loop_fallback)
+        .map(|p| p.page_num)
+        .collect();
+    let low_text_coverage_pages: Vec<u32> = page_summaries
+        .iter()
+        .filter(|p| p.low_text_coverage)
+        .map(|p| p.page_num)
+        .collect();
+
     VerifyReport {
         schema_version: 1,
         job_id: job_id.to_string(),
@@ -259,6 +280,10 @@ pub fn run_tier3_book_audit(
         cascade_spark_escalations: 0,
         cascade_wonder_escalations: 0,
         cascade_accepted: 0,
+        aged_scan_low_contrast_pages,
+        tc_sc_mixed_warning_pages,
+        repetition_loop_fallback_pages,
+        low_text_coverage_pages,
         caveats,
     }
 }

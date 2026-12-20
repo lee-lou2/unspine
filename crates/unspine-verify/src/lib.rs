@@ -753,6 +753,7 @@ mod tests {
                     },
                 ],
                 footnotes: vec![],
+                is_titlepage: false,
             }],
             assets: vec![
                 AssetEntry {
@@ -791,6 +792,10 @@ mod tests {
             char_check_basis: "scan_unverified".into(),
             attempts: 1,
             checks: vec![],
+            aged_scan_low_contrast: false,
+            tc_sc_mixed_warning: false,
+            repetition_loop_fallback: false,
+            low_text_coverage: false,
         }];
         let report = run_tier3_book_audit(
             "job_audit",
@@ -999,6 +1004,7 @@ mod tests {
                     source_page: 1,
                 }],
                 footnotes: vec![],
+                is_titlepage: false,
             }],
             assets: vec![mk_asset("a_tbl_1")],
         };

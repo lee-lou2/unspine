@@ -36,6 +36,10 @@ pub enum CascadeMode {
     Off,
     Auto,
     Archival,
+    /// Triggers ONLY `ember-1.1 @ 300 DPI` (up to `3200px`) on aged/illegible scans; zero `spark`/`wonder` escalations.
+    AgedScan300,
+    /// Triggers `wonder-1.0 @ 200 DPI` (up to `2400px`) directly on aged/illegible scans; zero `spark` escalations.
+    AgedScanWonder,
 }
 
 impl CascadeMode {
@@ -43,6 +47,8 @@ impl CascadeMode {
         match raw.and_then(normalize_cascade_mode).as_deref() {
             Some("auto") => Self::Auto,
             Some("archival") => Self::Archival,
+            Some("aged-scan-300") => Self::AgedScan300,
+            Some("aged-scan-wonder") => Self::AgedScanWonder,
             _ => Self::Off,
         }
     }
@@ -137,8 +143,12 @@ pub fn should_trigger_dpi300_retry(
     mode: CascadeMode,
     sig: &PageSignals,
     draft: &PageDraft,
+    aged_scan_low_contrast: bool,
 ) -> bool {
-    if !mode.is_enabled() {
+    if !matches!(
+        mode,
+        CascadeMode::Auto | CascadeMode::Archival | CascadeMode::AgedScan300
+    ) {
         return false;
     }
     if matches!(
@@ -147,7 +157,8 @@ pub fn should_trigger_dpi300_retry(
     ) {
         return false;
     }
-    is_scan_or_low_char_page(sig, draft.route) && has_aged_scan_flag(&draft.uncertainty_flags)
+    is_scan_or_low_char_page(sig, draft.route)
+        && (aged_scan_low_contrast || has_aged_scan_flag(&draft.uncertainty_flags))
 }
 
 /// Target model for Tier-2 targeted escalation.
@@ -156,17 +167,19 @@ pub enum Tier2EscalationTarget {
     None,
     /// `muse-spark-1.3` at standard 150 DPI (`<= 1600px`) for structural/table/recovery/degraded pages.
     Spark150,
-    /// `muse-wonder-1.0` at 200 DPI (`<= 2400px`) for still-illegible aged scans in `archival` mode.
+    /// `muse-wonder-1.0` at 200 DPI (`<= 2400px`) for still-illegible aged scans in `archival` or `aged-scan-wonder` mode.
     Wonder200,
 }
 
 pub struct Tier2TriggerInput<'a> {
     pub mode: CascadeMode,
+    pub sig: &'a PageSignals,
     pub rung_used: Option<RecoveryRung>,
     pub draft: &'a PageDraft,
     pub tier0_checks: &'a [VerifyCheck],
     pub dpi300_attempted: bool,
     pub dpi300_still_illegible: bool,
+    pub aged_scan_low_contrast: bool,
     pub visually_blank: bool,
 }
 
@@ -224,7 +237,7 @@ pub fn has_critical_tier0_mismatch(
 
 /// Determine whether a page should undergo Tier-2 targeted model escalation (`spark-1.3` or `wonder-1.0`).
 pub fn select_tier2_escalation(input: &Tier2TriggerInput<'_>) -> Tier2EscalationTarget {
-    if !input.mode.is_enabled() {
+    if !input.mode.is_enabled() || input.mode == CascadeMode::AgedScan300 {
         return Tier2EscalationTarget::None;
     }
     // Never burn escalation calls when budget was already hit or upstream is down.
@@ -233,6 +246,17 @@ pub fn select_tier2_escalation(input: &Tier2TriggerInput<'_>) -> Tier2Escalation
         Some(DegradedReason::BudgetCapFallback | DegradedReason::ProviderUnavailable)
     ) {
         return Tier2EscalationTarget::None;
+    }
+    // Lightweight `aged-scan-wonder` mode: ONLY escalate aged/illegible 0-char scans directly to
+    // `wonder-1.0 @ 200 DPI` (ZERO `spark-1.3` escalations).
+    if input.mode == CascadeMode::AgedScanWonder {
+        return if is_scan_or_low_char_page(input.sig, input.draft.route)
+            && (input.aged_scan_low_contrast || has_aged_scan_flag(&input.draft.uncertainty_flags))
+        {
+            Tier2EscalationTarget::Wonder200
+        } else {
+            Tier2EscalationTarget::None
+        };
     }
     // Archival mode: still-illegible aged scans jump directly to `wonder-1.0 @ 200 DPI` (skipping `spark-1.3`).
     if input.mode == CascadeMode::Archival
@@ -256,6 +280,7 @@ pub fn select_tier2_escalation(input: &Tier2TriggerInput<'_>) -> Tier2Escalation
         input.draft.degraded,
         Some(
             DegradedReason::VlmLengthExhausted
+                | DegradedReason::VlmRepetitionLoop
                 | DegradedReason::RasterFallback
                 | DegradedReason::BoxFallbackMissing
         )
@@ -510,28 +535,110 @@ mod tests {
         assert!(!should_trigger_dpi300_retry(
             CascadeMode::Off,
             &scan_sig,
-            &aged_draft
+            &aged_draft,
+            false
         ));
         assert!(should_trigger_dpi300_retry(
             CascadeMode::Auto,
             &scan_sig,
-            &aged_draft
+            &aged_draft,
+            false
         ));
         assert!(should_trigger_dpi300_retry(
             CascadeMode::Archival,
             &scan_sig,
-            &aged_draft
+            &aged_draft,
+            false
         ));
+        assert!(should_trigger_dpi300_retry(
+            CascadeMode::AgedScan300,
+            &scan_sig,
+            &aged_draft,
+            false
+        ));
+        assert!(!should_trigger_dpi300_retry(
+            CascadeMode::AgedScanWonder,
+            &scan_sig,
+            &aged_draft,
+            true
+        ));
+
+        // Deterministic pixel aged_scan_low_contrast triggers 300 DPI retry even without VLM uncertainty_flags!
+        let silent_aged = sample_draft(
+            PageRoute::VlmImageOnly,
+            "제2권 제1호 한국 나비 연구 본문 텍스트입니다.",
+            &[],
+            None,
+        );
+        assert!(should_trigger_dpi300_retry(
+            CascadeMode::Auto,
+            &scan_sig,
+            &silent_aged,
+            true
+        ));
+        assert!(should_trigger_dpi300_retry(
+            CascadeMode::AgedScan300,
+            &scan_sig,
+            &silent_aged,
+            true
+        ));
+        assert_eq!(
+            select_tier2_escalation(&Tier2TriggerInput {
+                mode: CascadeMode::AgedScan300,
+                sig: &scan_sig,
+                rung_used: Some(RecoveryRung::Rung2SplitStitch),
+                draft: &silent_aged,
+                tier0_checks: &[],
+                dpi300_attempted: true,
+                dpi300_still_illegible: true,
+                aged_scan_low_contrast: true,
+                visually_blank: false,
+            }),
+            Tier2EscalationTarget::None
+        );
+        assert_eq!(
+            select_tier2_escalation(&Tier2TriggerInput {
+                mode: CascadeMode::AgedScanWonder,
+                sig: &scan_sig,
+                rung_used: Some(RecoveryRung::Attempt0Primary),
+                draft: &silent_aged,
+                tier0_checks: &[],
+                dpi300_attempted: false,
+                dpi300_still_illegible: false,
+                aged_scan_low_contrast: true,
+                visually_blank: false,
+            }),
+            Tier2EscalationTarget::Wonder200
+        );
+        // Clean non-aged scan in AgedScanWonder gets zero escalations (even on structural flags).
+        let digital_sig = sample_signals(500, 0.05);
+        let dense_dig = sample_draft(PageRoute::VlmAnchored, "Table.", &["dense_table"], None);
+        assert_eq!(
+            select_tier2_escalation(&Tier2TriggerInput {
+                mode: CascadeMode::AgedScanWonder,
+                sig: &digital_sig,
+                rung_used: Some(RecoveryRung::Rung2SplitStitch),
+                draft: &dense_dig,
+                tier0_checks: &[],
+                dpi300_attempted: false,
+                dpi300_still_illegible: false,
+                aged_scan_low_contrast: false,
+                visually_blank: false,
+            }),
+            Tier2EscalationTarget::None
+        );
 
         // Clean illegible_scan in Auto mode MUST NOT escalate to spark-1.3!
         assert_eq!(
             select_tier2_escalation(&Tier2TriggerInput {
                 mode: CascadeMode::Auto,
+                sig: &scan_sig,
                 rung_used: Some(RecoveryRung::Attempt0Primary),
                 draft: &aged_draft,
                 tier0_checks: &[],
                 dpi300_attempted: true,
                 dpi300_still_illegible: true,
+                aged_scan_low_contrast: true,
                 visually_blank: false,
             }),
             Tier2EscalationTarget::None
@@ -541,11 +648,13 @@ mod tests {
         assert_eq!(
             select_tier2_escalation(&Tier2TriggerInput {
                 mode: CascadeMode::Archival,
+                sig: &scan_sig,
                 rung_used: Some(RecoveryRung::Attempt0Primary),
                 draft: &aged_draft,
                 tier0_checks: &[],
                 dpi300_attempted: true,
                 dpi300_still_illegible: true,
+                aged_scan_low_contrast: true,
                 visually_blank: false,
             }),
             Tier2EscalationTarget::Wonder200
@@ -554,6 +663,7 @@ mod tests {
 
     #[test]
     fn structural_flags_recovery_and_tier0_mismatch_escalate_to_spark() {
+        let dig_sig = sample_signals(400, 0.1);
         let dense_table = sample_draft(
             PageRoute::VlmAnchored,
             "Summary table prose.",
@@ -563,11 +673,13 @@ mod tests {
         assert_eq!(
             select_tier2_escalation(&Tier2TriggerInput {
                 mode: CascadeMode::Auto,
+                sig: &dig_sig,
                 rung_used: Some(RecoveryRung::Attempt0Primary),
                 draft: &dense_table,
                 tier0_checks: &[],
                 dpi300_attempted: false,
                 dpi300_still_illegible: false,
+                aged_scan_low_contrast: false,
                 visually_blank: false,
             }),
             Tier2EscalationTarget::Spark150
@@ -577,11 +689,13 @@ mod tests {
         assert_eq!(
             select_tier2_escalation(&Tier2TriggerInput {
                 mode: CascadeMode::Auto,
+                sig: &dig_sig,
                 rung_used: Some(RecoveryRung::Rung2SplitStitch),
                 draft: &clean,
                 tier0_checks: &[],
                 dpi300_attempted: false,
                 dpi300_still_illegible: false,
+                aged_scan_low_contrast: false,
                 visually_blank: false,
             }),
             Tier2EscalationTarget::Spark150
@@ -598,11 +712,13 @@ mod tests {
         assert_eq!(
             select_tier2_escalation(&Tier2TriggerInput {
                 mode: CascadeMode::Auto,
+                sig: &dig_sig,
                 rung_used: Some(RecoveryRung::Attempt0Primary),
                 draft: &clean,
                 tier0_checks: &crit_fail,
                 dpi300_attempted: false,
                 dpi300_still_illegible: false,
+                aged_scan_low_contrast: false,
                 visually_blank: false,
             }),
             Tier2EscalationTarget::Spark150

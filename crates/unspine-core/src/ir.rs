@@ -425,6 +425,11 @@ pub struct Chapter {
     pub end_page: u32,
     pub blocks: Vec<Block>,
     pub footnotes: Vec<Block>,
+    /// When `true` (opt-in `--titlepage-landmark`), this chapter is emitted as an EPUB 3.3
+    /// frontmatter titlepage spine item linked from `<nav epub:type="landmarks">` and omitted
+    /// from `<nav epub:type="toc">`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_titlepage: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

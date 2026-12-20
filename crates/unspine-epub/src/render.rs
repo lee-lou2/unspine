@@ -274,6 +274,11 @@ pub(crate) fn render_chapter_internal(
         ""
     };
     let title_clean = normalize_text_for_epub(&chapter.title);
+    let section_epub_type = if chapter.is_titlepage {
+        "frontmatter titlepage"
+    } else {
+        "bodymatter chapter"
+    };
 
     let xhtml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -284,7 +289,7 @@ pub(crate) fn render_chapter_internal(
            <title>{title_esc}</title>{stylesheet_link}\n\
          </head>\n\
          <body{body_class}>\n\
-           <section epub:type=\"bodymatter chapter\">\n\
+           <section epub:type=\"{section_epub_type}\">\n\
          {body}\
            </section>\n\
          </body>\n\

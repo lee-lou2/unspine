@@ -133,6 +133,32 @@ pub fn build_review_items_for_spread(
             },
             extra_evidence: Vec::new(),
         });
+    } else if matches!(draft.degraded, Some(DegradedReason::VlmRepetitionLoop)) {
+        push_item(ReviewSpec {
+            region_id: None,
+            kind: ReviewKind::RepetitionLoop,
+            severity: ReviewSeverity::Critical,
+            auto_rule_key: "repetition_loop_fallback:page".into(),
+            confidence: None,
+            reason_short: "VLM hit repetition loop before finishing this page".into(),
+            bbox: None,
+            proposed_text: None,
+            recommended_action: ReviewActionKind::KeepAsImage,
+            allowed_actions: vec![
+                ReviewActionKind::KeepAsImage,
+                ReviewActionKind::EditText,
+                ReviewActionKind::SkipRegion,
+            ],
+            evidence: VerifyCheck {
+                name: "repetition_loop_fallback".into(),
+                tier: 2,
+                passed: false,
+                score: Some(0.0),
+                threshold: Some(1.0),
+                detail: "repetition_loop triggered recovery fallback".into(),
+            },
+            extra_evidence: Vec::new(),
+        });
     }
 
     let mut tier1_candidates: Vec<ReviewSpec> = Vec::new();
@@ -1083,6 +1109,7 @@ fn kind_slug(kind: ReviewKind) -> &'static str {
         ReviewKind::Tier0Mismatch => "t0",
         ReviewKind::DamagedScan => "scan",
         ReviewKind::LengthExhausted => "len",
+        ReviewKind::RepetitionLoop => "rep",
         ReviewKind::CrossPageCoherence => "book",
     }
 }

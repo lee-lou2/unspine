@@ -41,6 +41,7 @@ struct PreparedChapter {
     manifest_id: String,
     href: String, // relative to OEBPS/, e.g. "text/ch-001.xhtml"
     title: String,
+    is_titlepage: bool,
     rendered: RenderedChapter,
 }
 
@@ -118,6 +119,7 @@ pub fn pack_epub_bytes(
             manifest_id,
             href,
             title: normalize_text_for_epub(&chapter.title),
+            is_titlepage: chapter.is_titlepage,
             rendered,
         });
     }
@@ -828,6 +830,18 @@ fn has_leading_numbering(s: &str) -> bool {
         || t.to_ascii_lowercase().starts_with("ch")
 }
 
+fn is_cjk_hangul_or_kana(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3040..=0x30FF
+            | 0x31F0..=0x31FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+    )
+}
+
 fn is_valid_toc_subheading(raw: &str) -> bool {
     let s = raw.trim();
     if s.is_empty() {
@@ -845,14 +859,16 @@ fn is_valid_toc_subheading(raw: &str) -> bool {
         return false;
     }
     // Reject sentence-like lines ending in terminal punctuation.
-    if s.ends_with(['.', '。', '?', '!', '？', '！']) {
+    if s.ends_with(['.', '。', '?', '!', '？', '！', '\u{FF0E}', '\u{FF61}']) {
         return false;
     }
-    // Reject table-header-like fragments (`<= 3` chars without chapter numbering, or pipe/tab rows).
+    // Reject table-header-like fragments (`<= 3` chars without chapter numbering, or pipe/tab rows),
+    // while allowing genuine 2–3 char CJK/Korean section headings (`초 록`, `서 론`, `引言`, `結論`).
     if s.contains(" | ") || s.chars().filter(|&c| c == '|' || c == '\t').count() >= 2 {
         return false;
     }
-    if char_len <= 3 && !has_leading_numbering(s) {
+    let cjk_letters = s.chars().filter(|&c| is_cjk_hangul_or_kana(c)).count();
+    if char_len <= 3 && !has_leading_numbering(s) && cjk_letters < 2 {
         return false;
     }
     true
@@ -891,23 +907,13 @@ fn build_nav_xhtml(
         _ => "Table of Contents",
     };
 
-    // Only include H3 sub-entries in nav.xhtml when top-level chapters + H2s are sparse (< 8),
-    // preventing bold inline sub-labels from bloating long books' TOC.
-    let h12_count: usize = chapters.len()
-        + chapters
-            .iter()
-            .map(|c| {
-                c.rendered
-                    .headings
-                    .iter()
-                    .filter(|h| h.level == 2 && !h.title.is_empty())
-                    .count()
-            })
-            .sum::<usize>();
-    let max_sub_level: u8 = if h12_count >= 8 { 2 } else { 3 };
+    let has_non_titlepage = chapters.iter().any(|c| !c.is_titlepage);
 
     let mut toc_items = String::with_capacity(1024);
     for ch in chapters {
+        if has_non_titlepage && ch.is_titlepage {
+            continue;
+        }
         let label = if ch.title.trim().is_empty() {
             ch.manifest_id.as_str()
         } else {
@@ -926,7 +932,10 @@ fn build_nav_xhtml(
             .headings
             .iter()
             .filter(|h| {
-                if h.level < 2 || h.level > max_sub_level || !is_valid_toc_subheading(&h.title) {
+                if !(2..=3).contains(&h.level) || !is_valid_toc_subheading(&h.title) {
+                    return false;
+                }
+                if h.level == 3 && h.title.trim().ends_with([':', '：']) {
                     return false;
                 }
                 let nh = norm_toc_title(&h.title);
@@ -943,15 +952,45 @@ fn build_nav_xhtml(
                 inserted
             })
             .collect();
-        if !sub_headings.is_empty() {
+
+        // Emit proper W3C EPUB 3.3 3-level nested `<ol>` (`H1 -> ol -> H2 -> ol -> H3`).
+        let mut l2_groups: Vec<(&TocHeading, Vec<&TocHeading>)> = Vec::new();
+        for sh in sub_headings {
+            if sh.level == 3 {
+                if let Some((_, children)) = l2_groups.last_mut() {
+                    children.push(sh);
+                } else {
+                    // Orphan H3 before any H2 stays at L2 so `<ol>` nesting remains valid.
+                    l2_groups.push((sh, Vec::new()));
+                }
+            } else {
+                l2_groups.push((sh, Vec::new()));
+            }
+        }
+
+        if !l2_groups.is_empty() {
             toc_items.push_str("\n          <ol>\n");
-            for sh in sub_headings {
+            for (h2, h3s) in l2_groups {
                 toc_items.push_str(&format!(
-                    "            <li><a href=\"{}#{}\">{}</a></li>\n",
+                    "            <li><a href=\"{}#{}\">{}</a>",
                     escape_xml_attr(&ch.href),
-                    escape_xml_attr(&sh.id),
-                    escape_xml_text(&sh.title),
+                    escape_xml_attr(&h2.id),
+                    escape_xml_text(&h2.title),
                 ));
+                if !h3s.is_empty() {
+                    toc_items.push_str("\n              <ol>\n");
+                    for h3 in h3s {
+                        toc_items.push_str(&format!(
+                            "                <li><a href=\"{}#{}\">{}</a></li>\n",
+                            escape_xml_attr(&ch.href),
+                            escape_xml_attr(&h3.id),
+                            escape_xml_text(&h3.title),
+                        ));
+                    }
+                    toc_items.push_str("              </ol>\n            </li>\n");
+                } else {
+                    toc_items.push_str("</li>\n");
+                }
             }
             toc_items.push_str("          </ol>\n        </li>\n");
         } else {
@@ -966,10 +1005,20 @@ fn build_nav_xhtml(
             "        <li><a epub:type=\"cover\" href=\"text/cover.xhtml\">Cover</a></li>\n",
         );
     }
-    if let Some(first) = chapters.first() {
+    if let Some(tp) = chapters.iter().find(|c| c.is_titlepage) {
+        landmarks.push_str(&format!(
+            "        <li><a epub:type=\"titlepage\" href=\"{}\">Title Page</a></li>\n",
+            escape_xml_attr(&tp.href)
+        ));
+    }
+    if let Some(first_body) = chapters
+        .iter()
+        .find(|c| !c.is_titlepage)
+        .or_else(|| chapters.first())
+    {
         landmarks.push_str(&format!(
             "        <li><a epub:type=\"bodymatter\" href=\"{}\">Start</a></li>\n",
-            escape_xml_attr(&first.href)
+            escape_xml_attr(&first_body.href)
         ));
     }
 
@@ -1028,7 +1077,11 @@ fn build_toc_ncx(pub_id: &str, ir: &BookIr, chapters: &[PreparedChapter]) -> Str
     let mut nav_points = String::with_capacity(1024);
     let mut order = 0usize;
 
+    let has_non_titlepage = chapters.iter().any(|c| !c.is_titlepage);
     for ch in chapters {
+        if has_non_titlepage && ch.is_titlepage {
+            continue;
+        }
         order += 1;
         let label = if ch.title.trim().is_empty() {
             ch.manifest_id.as_str()
