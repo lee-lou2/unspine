@@ -10,7 +10,7 @@
 
 | Competitor | Local Status | Exact Version | Key Sub-Packages / Models | License | Local Device / Mode | EPUB Packaging |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`calibre`** (`ebook-convert`) | **MISSING** *(pre-flight flag)* | — *(cask `9.20.0`, upstream `9.21.0`)* | Not found in `PATH`, `/Applications/calibre.app`, or Homebrew casks | GPL-3.0 | CPU | Native EPUB |
+| **`calibre`** (`ebook-convert`) | **READY** (`/Applications/calibre.app`) | `9.21.0` | Native `ebook-convert` CLI (installed via `brew install --cask calibre`) | GPL-3.0 | CPU | Native EPUB |
 | **`docling`** | **READY** (`bench/.venv-docling`) | `2.159.1` | `docling-core==2.110.0`, `docling-parse==7.29.1`, `ocrmac==1.0.1`, `torch==2.16.0`, `transformers==5.27.1`, `pypdfium2==5.15.2` | MIT | `auto` + Apple Vision `ocrmac` (`ko-KR,ja-JP,zh-Hans,zh-Hant,en-US`) | Pandoc `3.10` EPUB 3.3 |
 | **`mineru`** (`mineru-kit`) | **READY** (`bench/.venv-mineru`) | `4.4.6` | `docvortex==0.8.13`, `mineru-llama-cpp==0.2.3`, `mineru-vl-utils==2.1.0`, `torch==2.16.0`, `transformers==5.27.1`, `pypdfium2==5.15.2`; `~/.mineru/models/MinerU2.5-Pro-2605-1.2B-GGUF` + `MinerU-4_models_torch` present | `LicenseRef-MinerU-Open-Source-License` | `--tier standard` (`mps_torch+metal_llamacpp`) | Pandoc `3.10` EPUB 3.3 |
 | **`marker`** (`marker_single`) | **READY** (`bench/.venv-marker`) | `2.2.1` | `indra-ocr==1.3.1`, `surya-ocr==0.24.1`, `pypdfium2==5.10.1` | Apache-2.0 (code; verify weight cards separately) | `--mode auto` (picks `fast` / Indra ONNX on CPU/MPS) | Pandoc `3.10` EPUB 3.3 |
@@ -35,7 +35,7 @@ Staged via symlinks into a temporary handoff layout (`/tmp/p3_comp_rehearsal/pdf
 | **`docling`** *(fixed multilingual `ocrmac`)* | 2/2 | **6.94** | **11.62** | **18.56** | **1.160** | 1,376.5 | **2 / 0** (`file*.png`) | **`en` / `ko`** | **2/2 PASS (`0/0/0`)** | **~10.0 min** |
 | **`mineru`** (`--tier standard`) | 2/2 | **9.41** | **27.89** | **37.30** | **2.331** | 3,217.5 | **2 / 0** (`file*.webp`) | **`en` / `ko`** | **2/2 PASS (`0/0/0`)** | **~20.2 min** *(~26.8m if scan-heavy)* |
 | **`marker`** (`--mode auto` -> Indra ONNX) | 2/2 | **3.59** | **3.79** | **7.38** | **0.461** | 2,145.0 | 0 / 0 *(missed figs)* | **`en` / `ko`** | **2/2 PASS (`0/0/0`)** | **~4.0 min** |
-| **`calibre`** | `blocked` | — | — | — | — | — | — | — | — | Install cask first |
+| **`calibre`** (`ebook-convert 9.21.0`) | **2/2** | **0.65** | **0.55** | **1.20** | **0.075** | 171.4 | 1 / 10 *(raw scan imgs)* | `auto` / `auto` | **2/2 PASS (`0/0/0`)** | **~0.6 min** |
 | **`pdf_craft`** | `blocked` (local) | — | — | — | **44.89** *(prior Colab L4)* | ~30–32 GiB host RAM *(L4)* | — | — | — | **~388 min (~6.5h)** single L4; **~100–110 min** w/ 4 L4 shards |
 
 ### 2.2 End-to-End `--score-only` Verification (Ruler `a806ee9cc09c`)
@@ -45,6 +45,7 @@ Staged via symlinks into a temporary handoff layout (`/tmp/p3_comp_rehearsal/pdf
 | **`mineru`** (`--tier standard`) | **73.38** | 74.13 | `0.927` / `90.0%` / `passed` | **72.62** | `0.787` / `78.3%` / `passed` |
 | **`docling`** *(fixed multilingual `ocrmac`)* | **70.36** | **77.01** | `0.930` / `100.0%` / `passed` | 63.72 | `0.858` / `35.0%` / `passed` |
 | **`marker`** (`--mode auto`) | **62.17** | 59.20 | `0.889` / `45.0%` / `passed` | 65.14 | **`0.919`** / `35.0%` / `passed` |
+| **`calibre`** (`9.21.0`, CPU, no OCR) | **32.30** | *(2-book mean)* | `NES 0.348` / `Media 55.0%` / `passed` | *(scan: 10 raw imgs)* | `TOC 0.000` / `Stitch 35.0%` / `passed` |
 | *`docling` (default `ocr-lang`, before fix)* | *56.34* | *77.01* | *`0.930` / `100.0%` / `passed`* | ***35.66*** | ***`0.040` / `35.0%` / `passed`*** |
 
 ### 2.3 Key Rehearsal Findings (Saved Tomorrow's Run)
@@ -60,14 +61,11 @@ Staged via symlinks into a temporary handoff layout (`/tmp/p3_comp_rehearsal/pdf
 
 ## 3. Tomorrow's Execution Plan (27 Books / 519 Pages)
 
-### 3.1 Pre-Flight Action Required Before 09:10 KST
+### 3.1 Pre-Flight Checklist (ALL READY)
 
-- **Install `calibre` (only missing local tool):**
-  ```bash
-  brew install --cask calibre
-  ```
-  Once installed, `run_competitors_v2_2.py` automatically detects `/Applications/calibre.app/Contents/MacOS/ebook-convert` (or `PATH`). Estimated runtime on 519p CPU: ~5–15 min.
-- **No upgrades needed** for `docling`, `mineru`, `marker`, `pdf-craft`, `pandoc`, or `EPUBCheck` (all already current and rehearsed).
+- **All 4 local competitors installed & rehearsed (`2/2` EPUBCheck `v5.4.0` PASS):** `calibre 9.21.0`, `docling 2.159.1` (fixed multilingual `ocrmac`), `mineru 4.4.6`, `marker 2.2.1`.
+- **Cloud GPU competitor ready:** `pdf-craft 2.7.1` via Google Colab CLI `v0.8.0` (`4,435.85 CU`, `--gpu L4`, `--emit-colab-script` verified).
+- **No upgrades needed** for `calibre`, `docling`, `mineru`, `marker`, `pdf-craft`, `pandoc`, or `EPUBCheck`.
 
 ### 3.2 Local Run (4 Competitors: `calibre`, `docling`, `mineru`, `marker` — ~40–55 min total)
 

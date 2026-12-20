@@ -1,7 +1,7 @@
 # Mission 2 Research & Architecture Redesign Board
 
-> **Last Updated:** 2026-12-20 22:09 KST  
-> **Current Phase:** `GATE-2: APPROVED & RC 0f73f03 LIVE IN PROD (21:57 KST) -> Tonight: 322p Chunked Editor Verify + Competitor 5-Tool Rehearsal -> Tomorrow 09:00 KST: Phase 3 Supervisor Sealed v2.2 Eval`  
+> **Last Updated:** 2026-12-20 22:47 KST  
+> **Current Phase:** `GATE-2: APPROVED & RC 0f73f03 LIVE IN PROD (21:57 KST) -> Tonight's Prep DONE (322p Chunked Editor PASS + 5/5 Competitors Ready) -> Tomorrow 09:00 KST: Phase 3 Supervisor Sealed v2.2 Eval`  
 > **운영 SHA:** `0f73f03` *(M2 RC deployed & verified 21:57 KST; rollback: k3s-ops `f3927b5` revert → `b129f01`; prod config `UNSPINE_VISION_CONCURRENCY=2`, RC default `review_later`, zero `UNSPINE_DECISIONS_*`, full smoke PASS, zero PII logs, global cache 0)*  
 > **Frozen Release Candidate (RC) SHA:** **`0f73f03`** *(frozen — zero `crates/` edits until Phase 3 sealed v2.2 eval completes; `run_sealed_v2_2.py`/`api_client.py`/`eval_sealed_v2.py` frozen at `3954222`)*
 
@@ -16,8 +16,9 @@ GATE-2: APPROVED
   1. `compute_vlm_first_chunk_size`를 `concurrency`에서 분리해 쪽수만으로 결정 + 청크 크기 4/6/8 `dev` 절제 실험
   2. 한글 단음절 띄어쓰기 목록 보강(`본/후/데/간/할/될/된/몇/첫/볼/뿐/바/갈/긴` 등 253/24,343 경계) + 단위 테스트
   3. `app.js:597` 기본 HITL 모드 `"ask_on_uncertain"` → `"review_later"`
-  4. `322p` 실문서 분할 BookEditor 캐시 검증(오늘 밤 실행, 코드 무변경) & 내일 RC 기준 `dev` 29권 cold 2회·`v1/test-book` 최종 표 교체
+  4. `322p` 실문서 분할 BookEditor 라이브 검증 **완료 (`p2_322p_chunked_editor_verify.md`, `0f73f03`)**: `51,332` tok → `3` 윈도우(`<=25,882` tok), `282` ops 적용, `invariance=1.0`, `rolled_back=false`, `$0.0217`, `pending_vlm_asset` 0건, W3C EPUBCheck `0/0/0/0`, 본체 Peak RSS **`202.88 MiB`**(`-34.6%`); 내일 RC 기준 `dev` 29권 cold 2회·`v1/test-book` 최종 표 교체 예정
   5. Phase 3 BASE 실행 후 로컬 `.env` `UNSPINE_HITL_MODE` 정리 및 24시간 운영 모니터링 루프 2회+
+  6. `unspine validate` L7 `CJK-003` Kangxi 부수(`U+2F00..=2FDF`) 잔여 2건(322p `gov_ja_digital_0002` `U+2F8F` `⾏`) XHTML 방출 전/후 정규화 보강
 - **Phase 2 RC 검증 (`0f73f03`, 상세 `docs/research/p2_pruning_behavior_proof.md`)**:
   - **빌드·테스트·위생**: `cargo test --workspace` **292/292 PASS**, `cargo clippy --workspace --all-targets -- -D warnings` **0 warnings**, `node --check crates/unspine-app/web/app.js` **0 errors**, `eval-ruler-v2.1` 3파일 무변경(`a806ee9c...`), `LIQUID_API_KEY`/Decisions/Tier-1/SoM 편집 가능 파일 참조 **0건**, OSS 위생 **0건**.
   - **대청소 동작 보존 증명 (`-7,015` net LOC, `$0.00`)**: `m2_final_r1` 동일 캐시 29권 재생(`--no-titlepage-landmark` 외 플래그 0개 — 기본값 동작 검증)에서 삭제 전(`7cc9aa1`) 대 삭제 후(`cb7141b`) **`+0.0000` 점수 차(`92.16 == 92.16`)**, **`0/29` 본문·목차·제목 차이**, `29/29` W3C EPUBCheck 5.4.0 PASS, `29/29` Tier-A PASS. 결정적 보강 효과: `54f01c9 → cb7141b` 정확 히트 23권 평균 **`93.22 → 93.85` (`+0.63`, 회귀 0)**, `phwr_walk_scan +14.40`, `phwr_workforce` R2 `+9.38`로 SD **`6.31 → 0.33`** 해소.
@@ -66,13 +67,17 @@ GATE-2: APPROVED
 
 - **Spend Log:** `bench/spend.jsonl` (enforced via `bench/research/api_client.py` with `fcntl.flock`)
 - **Hard Caps:** **$25.00 USD** cumulative (unchanged) / **$12.00 USD** per UTC day *(감독 승인 `advice-33`, 총액 불변)*
-- **Cumulative Spend (at GATE-1: READY):** **`$10.1826 / $25.00`** (`675` logged rows, `0` cap breaches; remaining **`$14.8174`**)
-- **Today (UTC) Spend:** **`$10.1826 / $12.00`** (remaining `$1.8174`)
+- **Cumulative Spend (after tonight's 322p verify):** **`$11.0833 / $25.00`** (`0` cap breaches; remaining **`$13.9167`**)
+- **Today (UTC 2026-12-20) Spend:** **`$11.0833 / $12.00`** (remaining `$0.9167` before 09:00 KST UTC reset)
+- **Tonight's Prep Complete (`$0.6857` spend, zero `crates/` or frozen-script edits):**
+  - `P2-322P-CHUNKED-EDITOR-VERIFY` (`docs/research/p2_322p_chunked_editor_verify.md`, `$0.6857`): `gov_ja_digital_0002` 322p PASS (`3` windows, `282` ops, `inv=1.0`, `rolled_back=false`, `pending_vlm_asset=0`, EPUBCheck `0/0/0/0`, self RSS `202.88 MiB`).
+  - `P3-COMPETITOR-REHEARSAL` (`docs/research/p3_competitor_rehearsal.md`, `$0.00`): All **5/5 competitors READY** (`calibre 9.21.0`, `docling 2.159.1` fixed multilingual `ocrmac`, `mineru 4.4.6`, `marker 2.2.1` locally rehearsed 2/2 EPUBCheck PASS + `--score-only` verified; `pdf-craft 2.7.1` Colab L4 script verified, `4,435.85 CU`).
 - **GATE-1 Package Actual Spend:** `$5.0967` across Wave C cold 2× (`$1.7477`), `v1/test-book`+arXiv (`$0.5643`), 2-Family Blind Judge (`$0.3282`), Long-Doc 5 live (`$1.2879`), and final frozen `54f01c9` cold 2× (`$1.1686`) — cleanly under the `$6.00` ceiling!
-- **Phase 3 Pre-Execution Budget Estimate (`advice-35`, scheduled after 09:00 KST UTC reset):** **`~$3.70`** *(cumulative est. `~$13.90 / $25.00`, well under `$25.00` total cap)*:
+- **Phase 3 Pre-Execution Budget Estimate (`advice-35`/`advice-36`, scheduled after 09:00 KST UTC reset):** **`~$5.40`** *(cumulative est. `~$16.48 / $25.00`, `$8.52` headroom under `$25.00` total cap)*:
   - Supervisor-executed Sealed `test v2.2` (`27b / 519p`): RC cold 2× (`~$2.05`) + `BASE-v2.1` 1× (`~$1.15`) = **`~$3.20`** (counts as `1/3` sealed access)
   - 2-Family Blind A/B Judge (`RC` vs `pdf-craft 2.7.1`, no truth access): **`~$0.50`**
-  - Competitor batch (`pdf-craft`, `MinerU`, `Docling`, `Marker`, `Calibre` on `pdfs` only — local CPU/GPU, `$0.00` API; optional 2–3 LLM baselines if budget allows `~$1.50`)
+  - RC `0f73f03` `dev` 29-book cold 2× + `v1/test-book` refresh (`advice-36` #4): **`~$1.70`**
+  - Competitor 5-tool batch (`calibre`, `docling`, `mineru`, `marker`, `pdf-craft` L4 on `pdfs` only): **`$0.00` API**
 - **Available Runtime Vision Ladder:** `muse-ember-1.1`, `muse-spark-1.3`, `muse-wonder-1.0`, `muse-wonder-full-1.0`, plus `d1.3-ultra` (prefix configured exclusively via `UNSPINE_VISION_MODEL` env)
 - **Strict Policy:** Helium / Neon XHigh are used strictly as researchers, visual auditors, GT labelers, and dev-only oracle upper-bound / judge — **never** as per-page runtime inference backends.
 

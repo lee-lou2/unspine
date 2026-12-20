@@ -13,7 +13,7 @@
 ## Architecture Highlights (M2 Release Candidate)
 
 - **VLM-First + Chunk-Parallel Rolling State**: Zero external planner or OCR engine dependency. A single `BookContextSeed` + sliding `RollingState` coordinates parallel page chunks while post-VLM figure snapping anchors crops directly beside their captions—cutting ~7,000 net LOC (`-7,015` in `cb7141b`) versus the legacy multi-pass architecture while raising quality and lowering cost.
-- **Book-Level Editor DSL**: A structural book pass (single-call; *experimental* overlapping chunked windows under 26K tokens when a full book skeleton exceeds 26K estimated tokens on `300p+` books, pending live 322p verification) reconciles TOC hierarchy, cross-page prose seams, running headers/footers, and split tables. Every rewrite is gated by `O(N)` **`NES >= 0.995`** deterministic text-invariance verification with **atomic rollback** on failure.
+- **Book-Level Editor DSL**: A structural book pass (single-call, automatically switching to overlapping `<26K`-token chunked windows when a full book skeleton exceeds 26K estimated tokens—verified live on a 322-page Japanese book with 3 windows, 282 applied ops, `invariance_score = 1.0`, `rolled_back = false`, `$0.0217` editor cost) reconciles TOC hierarchy, cross-page prose seams, running headers/footers, and split tables. Every rewrite is gated by `O(N)` **`NES >= 0.995`** deterministic text-invariance verification with **atomic rollback** on failure.
 - **Digital PDF Text-Layer Surgical Fusion**: Born-digital PDF spans are aligned onto VLM output with bounded **Myers `O(ND)`** diff only after passing **4 fail-closed Trust-Gate checks**:
   1. Rejects `/Subtype /Type3` fonts.
   2. Audits per-font and script-isolated CMap integrity.
@@ -82,10 +82,10 @@ Position-swapped blind comparison of Wave C (`017d24d`) vs `BASE-v2.1`:
 ### Honest Limitations & Trade-Offs
 
 - **Authentic historical scans**: On the 5 authentic 0-char `dev` scans, improvement is `+2.00` (statistically tied). Severe bleed-through and mixed-script archival scans (e.g., 1938/1986 printings) still exhibit **`~9–10%` CER** under the default `aged-scan-300` pass—use `--cascade archival` when archival precision outweighs cost.
-- **Mega-books (`>= 300p`)**: VLM cost scales linearly (`~$0.64` for `322p`, exceeding the `$0.50` / `60p` public demo budget), and self Peak RSS reaches `~310 MiB` at `322p`.
+- **Mega-books (`>= 300p`)**: VLM cost scales linearly (`~$0.66` cold for `322p`, exceeding the `$0.50` / `60p` public demo budget), though chunked BookEditor now completes cleanly (`$0.0217` editor cost, `rolled_back = false`) and self Peak RSS dropped to **`202.88 MiB`** at `322p` (tree RSS `~804 MiB` including Poppler workers).
 - **Run-to-run VLM variance**: Complex scanned journals show `mean SD 1.09` with occasional `3–5 pt` swings driven by single-character OCR or heading-level differences.
 - **`titlepage` landmark convention (`+1.11` pts)**: Separating page-1 cover/titlepage from `nav[epub:type="toc"]` into `landmarks` is a W3C EPUB 3.3 convention choice and is always reported separately (`Row B`) from raw accuracy (`Row A`).
-- **Pending verification**: The `v2/dev` cold 2× numbers (`54f01c9`) and `v1/test-book` numbers (`017d24d`) predate the pruned RC (`0f73f03`); full RC cold 2× re-benchmarks and supervisor-executed sealed `test v2.2` evaluation are scheduled in Phase 3. Chunked BookEditor (`>26K` tokens / `300p+`) is currently marked experimental pending live 322p verification.
+- **Pending verification**: The `v2/dev` cold 2× numbers (`54f01c9`) and `v1/test-book` numbers (`017d24d`) predate the pruned RC (`0f73f03`); full RC cold 2× re-benchmarks and supervisor-executed sealed `test v2.2` evaluation are scheduled in Phase 3.
 
 ---
 
