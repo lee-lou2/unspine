@@ -557,27 +557,6 @@
               </div>
             </fieldset>
 
-            <fieldset class="field-group">
-              <legend>
-                <span data-i18n="decisionsLabel">Decisions Engine</span>
-                <span id="cfgBoxesBadge" class="badge badge-neutral mono"></span>
-              </legend>
-              <label class="field"><span data-i18n="provider">Provider</span>
-                <select id="cfgDecProvider" class="input">
-                  <option value="liquid">Liquid System One (d1.3-ultra)</option>
-                  <option value="openai">OpenAI Decisions (gpt-6-luna)</option>
-                  <option value="openai_compat">OpenAI-Compatible JSON</option>
-                  <option value="none">None (Offline Heuristics)</option>
-                </select>
-              </label>
-              <label class="field"><span data-i18n="baseUrl">Base URL</span><input id="cfgDecBase" class="input mono" type="url" /></label>
-              <label class="field"><span data-i18n="model">Model</span><input id="cfgDecModel" class="input mono" type="text" /></label>
-              <label class="field">
-                <span>API Key <em id="cfgDecKeyHint" class="key-pill mono"></em></span>
-                <input id="cfgDecKey" class="input mono" type="password" autocomplete="off" placeholder="Write-only (leave blank to keep)" />
-              </label>
-            </fieldset>
-
             <div id="testResultBox" class="test-result" hidden></div>
             <p class="security-note" data-i18n="securityNote">Keys are write-only and never returned by the API or stored in browser storage.</p>
           </div>

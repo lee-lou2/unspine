@@ -433,7 +433,7 @@ mod tests {
     use tracing::Subscriber;
     use tracing::instrument::WithSubscriber;
     use tracing_subscriber::fmt::MakeWriter;
-    use unspine_core::{AppConfig, CostEntry, DecisionsProviderKind, HitlMode};
+    use unspine_core::{AppConfig, CostEntry, HitlMode};
 
     use crate::engine_api::{EngineHandle, JobUploadOptions, UploadedPdf};
     use crate::pipeline::{PipelineEngine, build_minimal_fallback_pdf};
@@ -563,7 +563,6 @@ mod tests {
         cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
         // Allow the corrupt-PDF test case to reach `run_job` (inspect_pdf error path).
         cfg.server.max_pages_per_pdf = 0;
-        cfg.decisions.provider = DecisionsProviderKind::None;
         cfg.hitl_mode = HitlMode::Auto;
 
         let writer = SharedBufWriter::default();

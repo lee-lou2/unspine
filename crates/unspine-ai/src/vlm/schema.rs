@@ -11,7 +11,7 @@ use unspine_core::{
     WritingDirection,
 };
 
-use super::som::requires_slot_accounting;
+use super::image_encode::requires_slot_accounting;
 
 fn default_schema_version() -> String {
     "1.0".into()

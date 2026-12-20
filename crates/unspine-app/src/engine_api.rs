@@ -4,8 +4,8 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use unspine_core::{
-    AppConfig, AppError, BatchSnapshot, DecisionsProviderKind, HitlMode, JobEvent, JobSnapshot,
-    NormBox, Preset, ReaderProfile, ReviewAction, ReviewItem, SafeConfigView, VerifyReport,
+    AppConfig, AppError, BatchSnapshot, HitlMode, JobEvent, JobSnapshot, NormBox, Preset,
+    ReaderProfile, ReviewAction, ReviewItem, SafeConfigView, VerifyReport,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -34,10 +34,6 @@ pub struct ConfigPatch {
     pub vision_reasoning_effort: Option<String>,
     pub vision_max_tokens: Option<u32>,
     pub vision_concurrency: Option<usize>,
-    pub decisions_provider: Option<DecisionsProviderKind>,
-    pub decisions_base_url: Option<String>,
-    pub decisions_model: Option<String>,
-    pub decisions_api_key: Option<String>,
     pub reader_profile: Option<ReaderProfile>,
     pub horizontalize_vertical: Option<bool>,
 }
@@ -47,10 +43,6 @@ pub struct ConnectionTestResult {
     pub vision_ok: bool,
     pub vision_detail: String,
     pub vision_ms: u64,
-    pub decisions_ok: bool,
-    pub decisions_detail: String,
-    pub decisions_ms: u64,
-    pub decisions_supports_boxes: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

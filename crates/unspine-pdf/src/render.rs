@@ -458,7 +458,7 @@ pub struct PopplerStatus {
 /// Target rendering purpose controlling DPI, pixel bounds, and 32px quantization.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RenderPurpose {
-    /// Fast layout planning image (1024–1440 px long edge, multiples of 32 px for Liquid patches).
+    /// Fast layout planning image (1024–1440 px long edge, optional 32 px alignment).
     Planning,
     /// Interactive UI preview (~150 DPI, capped at 1800 px long edge).
     Preview,
@@ -861,7 +861,7 @@ fn probe_poppler_version(bin: &Path) -> Option<String> {
 }
 
 /// Compute target pixel dimensions respecting DPI, min/max long-edge clamp,
-/// 100 MP bomb guard, and optional rounding to multiples of 32 px (Liquid patch alignment).
+/// 100 MP bomb guard, and optional rounding to multiples of 32 px.
 pub fn quantize_dimensions(
     width_pt: f32,
     height_pt: f32,

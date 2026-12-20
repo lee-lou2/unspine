@@ -1,10 +1,9 @@
-//! Multi-tier verification engine (Tier 0 deterministic, Tier 1 Decisions, Tier 2 repair/HITL, Tier 3 book audit, E4 digital fusion).
+//! Multi-tier verification engine (Tier 0 deterministic, Tier 2 repair/HITL, Tier 3 book audit, E4 digital fusion).
 
 pub mod book_audit;
 pub mod fusion;
 pub mod hitl;
 pub mod tier0;
-pub mod tier1;
 
 pub use book_audit::run_tier3_book_audit;
 pub use fusion::{
@@ -19,14 +18,10 @@ pub use tier0::{
     collect_all_draft_text, compute_proxy_score, detect_mid_word_splice_warning, draft_plain_text,
     extract_critical_tokens, find_dangling_placeholders, has_composable_nfd, run_tier0_checks,
 };
-pub use tier1::{
-    CropHaloJudgment, Tier1Judge, Tier1Judgment, is_tier1_routing_only_check, run_tier1_verify,
-};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use async_trait::async_trait;
     use unspine_core::{
         AnchorTrust, AppError, AssetEntry, BboxPrecision, Block, BookIr, BookMetadata, Chapter,
         DarkModeHint, DegradedPage, DegradedReason, DroppedElement, EpubCheckStatus,
@@ -109,7 +104,7 @@ mod tests {
             precision: BboxPrecision::Snapped,
             reading_order: 1,
             confidence: 0.9,
-            source: unspine_core::BoxSource::LiquidBox,
+            source: unspine_core::BoxSource::VlmFallback,
             anomalies: vec![],
         }
     }
@@ -405,78 +400,6 @@ mod tests {
         );
     }
 
-    struct MockJudge {
-        page: Tier1Judgment,
-        crop: CropHaloJudgment,
-    }
-
-    #[async_trait]
-    impl Tier1Judge for MockJudge {
-        async fn judge_page(
-            &self,
-            _page_img_jpeg: &[u8],
-            _summary_json: serde_json::Value,
-        ) -> Result<Tier1Judgment, AppError> {
-            Ok(self.page.clone())
-        }
-
-        async fn judge_crop_halo(
-            &self,
-            _halo_png: &[u8],
-            _slot_id: &str,
-        ) -> Result<CropHaloJudgment, AppError> {
-            Ok(self.crop.clone())
-        }
-    }
-
-    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
-        let waker = std::task::Waker::noop();
-        let mut cx = std::task::Context::from_waker(waker);
-        let mut fut = std::pin::pin!(fut);
-        loop {
-            match fut.as_mut().poll(&mut cx) {
-                std::task::Poll::Ready(out) => return out,
-                std::task::Poll::Pending => std::thread::yield_now(),
-            }
-        }
-    }
-
-    #[test]
-    fn tier1_mock_judge_and_crop_halo() {
-        let judge = MockJudge {
-            page: Tier1Judgment {
-                transcription_complete: 0.96,
-                reading_order_correct: 0.91,
-                header_footer_leaked: 0.05,
-                any_unboxed_visual: 0.65, // fails inverted correlation check!
-                overall_fidelity: 3.1,    // fails >= 3.2 threshold
-                needs_human_review: 0.20,
-                review_reason: Some("figure_crop_ambiguous".into()),
-            },
-            crop: CropHaloJudgment {
-                crop_clips_content: 0.72, // fails <= 0.25
-                crop_is_decorative: 0.10, // passes <= 0.70
-                crop_includes_body_or_caption: 0.40,
-            },
-        };
-        let draft = base_draft("Clean prose.");
-        let signals = base_signals("Clean prose.", LangTag::En);
-        let halos = vec![("fig_1".to_string(), vec![1u8, 2, 3])];
-        let checks = block_on(run_tier1_verify(
-            &judge, &draft, &signals, &[0u8; 4], &halos,
-        ))
-        .expect("mock judge should succeed");
-
-        assert!(find_check(&checks, "transcription_complete").passed);
-        assert!(find_check(&checks, "reading_order_correct").passed);
-        assert!(find_check(&checks, "header_footer_leaked").passed);
-        assert!(!find_check(&checks, "any_unboxed_visual").passed);
-        assert!(!find_check(&checks, "overall_fidelity").passed);
-        assert!(!find_check(&checks, "crop_clips_content:fig_1").passed);
-        assert!(find_check(&checks, "crop_is_decorative:fig_1").passed);
-        assert!(!find_check(&checks, "crop_includes_body_or_caption:fig_1").passed);
-    }
-
     #[test]
     fn hitl_critical_blocks_auto_approve_and_enforces_cas_and_human_lock() {
         let signals = base_signals("Rate is 12.5%", LangTag::En);
@@ -557,7 +480,7 @@ mod tests {
         });
         let check = unspine_core::VerifyCheck {
             name: "crop_clips_content:fig_1".into(),
-            tier: 1,
+            tier: 0,
             passed: false,
             score: Some(0.4),
             threshold: Some(0.75),
@@ -654,7 +577,7 @@ mod tests {
         let mut unlocked_draft = base_draft("Unreviewed text");
         let warn_check = unspine_core::VerifyCheck {
             name: "crop_clips_content:fig_1".into(),
-            tier: 1,
+            tier: 0,
             passed: false,
             score: Some(0.55),
             threshold: Some(0.75),
@@ -1253,166 +1176,8 @@ mod tests {
     }
 
     #[test]
-    fn tier1_consolidates_to_single_highest_severity_card_without_low_conf_cjk_mislabel() {
-        use unspine_core::ReviewKind;
-
-        let judge_multi_fail = MockJudge {
-            page: Tier1Judgment {
-                transcription_complete: 0.359, // Critical (< 0.50)
-                reading_order_correct: 0.463,  // Warn (< 0.85)
-                header_footer_leaked: 0.05,    // pass
-                any_unboxed_visual: 0.05,      // pass
-                overall_fidelity: 2.66,        // routing-only fail (< 3.2)
-                needs_human_review: 0.512,     // routing-only fail (> 0.45)
-                review_reason: Some("reading_order_ambiguous".into()),
-            },
-            crop: CropHaloJudgment {
-                crop_clips_content: 0.05,
-                crop_is_decorative: 0.05,
-                crop_includes_body_or_caption: 0.05,
-            },
-        };
-        let mut draft = base_draft("정확한 본문입니다.");
-        draft.anchor_trust = AnchorTrust::None;
-        let mut signals = base_signals("", LangTag::Ko);
-        signals.spans.clear();
-
-        let t1_checks = block_on(run_tier1_verify(
-            &judge_multi_fail,
-            &draft,
-            &signals,
-            &[0u8; 4],
-            &[],
-        ))
-        .expect("tier1 verify");
-
-        // All 4 failing Tier-1 checks MUST consolidate into exactly 1 highest-severity card.
-        let reviews =
-            build_review_items("job_t1", &draft, &t1_checks, &[], HitlMode::AskOnUncertain);
-        assert_eq!(
-            reviews.len(),
-            1,
-            "Tier-1 failures on one page must consolidate to <= 1 card, got: {reviews:?}"
-        );
-        let card = &reviews[0];
-        assert_eq!(card.severity, ReviewSeverity::Critical);
-        assert_ne!(card.kind, ReviewKind::LowConfCjk);
-        assert_eq!(card.auto_rule_key, "tier1:incomplete_transcription");
-        assert!(
-            card.reason_short.contains("reading_order_correct=0.46"),
-            "consolidated card should cite secondary failing sub-score: {}",
-            card.reason_short
-        );
-        assert_eq!(
-            card.tier_evidence.len(),
-            4,
-            "consolidated card should retain all failing Tier-1 checks as evidence"
-        );
-
-        // When ONLY routing-only checks (`overall_fidelity` + `needs_human_review`) fail,
-        // emit 0 standalone cards in AskOnUncertain/Auto, and <= 1 non-LowConfCjk advisory in AlwaysReviewComplex.
-        let judge_routing_only = MockJudge {
-            page: Tier1Judgment {
-                transcription_complete: 0.92,
-                reading_order_correct: 0.90,
-                header_footer_leaked: 0.05,
-                any_unboxed_visual: 0.05,
-                overall_fidelity: 3.04,    // fails >= 3.2
-                needs_human_review: 0.512, // fails <= 0.45
-                review_reason: None,
-            },
-            crop: CropHaloJudgment {
-                crop_clips_content: 0.05,
-                crop_is_decorative: 0.05,
-                crop_includes_body_or_caption: 0.05,
-            },
-        };
-        let routing_checks = block_on(run_tier1_verify(
-            &judge_routing_only,
-            &draft,
-            &signals,
-            &[0u8; 4],
-            &[],
-        ))
-        .expect("tier1 routing-only verify");
-        assert!(!find_check(&routing_checks, "overall_fidelity").passed);
-        assert!(!find_check(&routing_checks, "needs_human_review").passed);
-
-        assert!(
-            build_review_items(
-                "job_t1",
-                &draft,
-                &routing_checks,
-                &[],
-                HitlMode::AskOnUncertain
-            )
-            .is_empty(),
-            "overall_fidelity + needs_human_review alone must not emit standalone cards in AskOnUncertain"
-        );
-        assert!(
-            build_review_items("job_t1", &draft, &routing_checks, &[], HitlMode::Auto).is_empty(),
-            "overall_fidelity + needs_human_review alone must not emit standalone cards in Auto"
-        );
-        let complex_reviews = build_review_items(
-            "job_t1",
-            &draft,
-            &routing_checks,
-            &[],
-            HitlMode::AlwaysReviewComplex,
-        );
-        assert_eq!(complex_reviews.len(), 1);
-        assert_eq!(complex_reviews[0].severity, ReviewSeverity::Info);
-        assert_ne!(
-            complex_reviews[0].kind,
-            ReviewKind::LowConfCjk,
-            "overall_fidelity must never be mislabeled ReviewKind::LowConfCjk"
-        );
-    }
-
-    #[test]
-    fn callout_title_flows_into_draft_plain_text_and_tier1_excerpt() {
-        use std::sync::{Arc, Mutex};
+    fn callout_title_flows_into_draft_plain_text() {
         use unspine_core::CalloutKind;
-
-        struct CapturingJudge {
-            captured_excerpt: Arc<Mutex<String>>,
-        }
-
-        #[async_trait]
-        impl Tier1Judge for CapturingJudge {
-            async fn judge_page(
-                &self,
-                _page_img_jpeg: &[u8],
-                summary_json: serde_json::Value,
-            ) -> Result<Tier1Judgment, AppError> {
-                let excerpt = summary_json["text_excerpt"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string();
-                *self.captured_excerpt.lock().unwrap() = excerpt;
-                Ok(Tier1Judgment {
-                    transcription_complete: 0.98,
-                    reading_order_correct: 0.98,
-                    header_footer_leaked: 0.01,
-                    any_unboxed_visual: 0.01,
-                    overall_fidelity: 3.9,
-                    needs_human_review: 0.02,
-                    review_reason: None,
-                })
-            }
-
-            async fn judge_crop_halo(
-                &self,
-                _halo_png: &[u8],
-                _slot_id: &str,
-            ) -> Result<CropHaloJudgment, AppError> {
-                Ok(CropHaloJudgment {
-                    crop_clips_content: 0.0,
-                    crop_is_decorative: 0.0,
-                    crop_includes_body_or_caption: 0.0,
-                })
-            }
-        }
 
         let mut draft = base_draft("");
         draft.blocks = vec![Block::Callout {
@@ -1430,21 +1195,9 @@ mod tests {
             }],
             source_page: 2,
         }];
-        assert!(draft_plain_text(&draft).contains("핵심요약"));
-
-        let captured = Arc::new(Mutex::new(String::new()));
-        let judge = CapturingJudge {
-            captured_excerpt: Arc::clone(&captured),
-        };
-        let signals = base_signals("핵심요약 ① 해외 유입 감염병 대응 전략", LangTag::Ko);
-        let _ = block_on(run_tier1_verify(&judge, &draft, &signals, &[0u8; 4], &[]))
-            .expect("capturing judge");
-        let excerpt = captured.lock().unwrap().clone();
-        assert!(
-            excerpt.contains("핵심요약"),
-            "Tier-1 text_excerpt must contain Callout.title: {excerpt}"
-        );
-        assert!(excerpt.contains("① 해외 유입 감염병 대응 전략"));
+        let plain = draft_plain_text(&draft);
+        assert!(plain.contains("핵심요약"));
+        assert!(plain.contains("① 해외 유입 감염병 대응 전략"));
     }
 
     #[test]
@@ -1458,12 +1211,12 @@ mod tests {
         assert_eq!(right_draft.page_num, 1);
 
         let failed_checks = vec![VerifyCheck {
-            name: "transcription_complete".into(),
-            tier: 1,
+            name: "crit_tok_f1".into(),
+            tier: 0,
             passed: false,
-            score: Some(0.35),
-            threshold: Some(0.80),
-            detail: "incomplete scan".into(),
+            score: Some(0.72),
+            threshold: Some(0.95),
+            detail: "digit mismatch".into(),
         }];
 
         let left_reviews = build_review_items_for_spread(

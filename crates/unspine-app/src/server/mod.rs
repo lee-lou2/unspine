@@ -280,10 +280,10 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::{RwLock, broadcast};
     use unspine_core::{
-        AppConfig, AppError, BatchSnapshot, DecisionsProviderKind, EpubCheckStatus, HitlMode,
-        JobEvent, JobEventKind, JobSnapshot, JobStatus, NormBox, PageRoute, Preset, ReaderProfile,
-        ReviewAction, ReviewActionKind, ReviewItem, ReviewKind, ReviewPhase, ReviewSeverity,
-        ReviewStatus, SafeConfigView, TierCostBreakdown, VerifyReport,
+        AppConfig, AppError, BatchSnapshot, EpubCheckStatus, HitlMode, JobEvent, JobEventKind,
+        JobSnapshot, JobStatus, NormBox, PageRoute, Preset, ReaderProfile, ReviewAction,
+        ReviewActionKind, ReviewItem, ReviewKind, ReviewPhase, ReviewSeverity, ReviewStatus,
+        SafeConfigView, TierCostBreakdown, VerifyReport,
     };
 
     use crate::engine_api::{
@@ -305,10 +305,9 @@ mod tests {
     }
 
     impl MockEngine {
-        fn new(secret_vision: &str, secret_decisions: &str) -> Self {
+        fn new(secret_vision: &str) -> Self {
             let mut cfg = AppConfig::default();
             cfg.vision.api_key = Some(secret_vision.to_string());
-            cfg.decisions.api_key = Some(secret_decisions.to_string());
             let (job_tx, _) = broadcast::channel(32);
             Self {
                 cfg: RwLock::new(cfg),
@@ -514,9 +513,6 @@ mod tests {
             {
                 cfg.vision.api_key = Some(k);
             }
-            if let Some(d) = patch.decisions_provider {
-                cfg.decisions.provider = d;
-            }
             if let Some(r) = patch.reader_profile {
                 cfg.epub.reader_profile = r;
             }
@@ -528,10 +524,6 @@ mod tests {
                 vision_ok: true,
                 vision_detail: "ok".into(),
                 vision_ms: 42,
-                decisions_ok: true,
-                decisions_detail: "ok".into(),
-                decisions_ms: 19,
-                decisions_supports_boxes: true,
             }
         }
 
@@ -663,8 +655,7 @@ mod tests {
     #[tokio::test]
     async fn health_config_and_static_assets_work_without_leaking_keys() {
         let vision_secret = "SUPER_SECRET_VISION_TOKEN_9911";
-        let decisions_secret = "SUPER_SECRET_DECISIONS_TOKEN_8822";
-        let engine = Arc::new(MockEngine::new(vision_secret, decisions_secret));
+        let engine = Arc::new(MockEngine::new(vision_secret));
         let (addr, handle) = spawn_test_server(engine).await;
 
         let health = raw_request(
@@ -683,9 +674,7 @@ mod tests {
         assert!(cfg.starts_with("HTTP/1.1 200 OK"), "{cfg}");
         assert!(cfg.contains("\"key_configured\":true"));
         assert!(cfg.contains("…9911"));
-        assert!(cfg.contains("…8822"));
         assert!(!cfg.contains(vision_secret));
-        assert!(!cfg.contains(decisions_secret));
 
         let index = raw_request(
             addr,
@@ -705,7 +694,7 @@ mod tests {
 
     #[tokio::test]
     async fn upload_validates_pdf_magic_and_review_conflicts_return_409() {
-        let engine = Arc::new(MockEngine::new("vkey-1234", "dkey-5678"));
+        let engine = Arc::new(MockEngine::new("vkey-1234"));
         let (addr, handle) = spawn_test_server(Arc::clone(&engine)).await;
 
         let boundary = "----unspineBoundary";
@@ -822,10 +811,6 @@ mod tests {
             vision_reasoning_effort: None,
             vision_max_tokens: None,
             vision_concurrency: None,
-            decisions_provider: Some(DecisionsProviderKind::OpenAi),
-            decisions_base_url: None,
-            decisions_model: None,
-            decisions_api_key: None,
             reader_profile: Some(ReaderProfile::KindleFriendly),
             horizontalize_vertical: None,
         })
@@ -845,7 +830,7 @@ mod tests {
 
     #[tokio::test]
     async fn sse_replays_history_and_streams_events() {
-        let engine = Arc::new(MockEngine::new("vkey-1234", "dkey-5678"));
+        let engine = Arc::new(MockEngine::new("vkey-1234"));
         let tx = engine.job_tx.clone();
         let (addr, handle) = spawn_test_server(engine).await;
 
@@ -903,13 +888,12 @@ mod tests {
 
     #[tokio::test]
     async fn public_mode_redacts_config_and_blocks_config_mutation_and_test() {
-        let engine = Arc::new(MockEngine::new("vkey-secret-1111", "dkey-secret-2222"));
+        let engine = Arc::new(MockEngine::new("vkey-secret-1111"));
         {
             let mut cfg = engine.cfg.write().await;
             cfg.server.public_mode = true;
             cfg.vision.base_url = "https://private-proxy.example.internal/v1".into();
             cfg.vision.model = "acct1/muse-ember-1.1".into();
-            cfg.decisions.base_url = "https://private-decisions.example.internal/v1".into();
         }
         let (addr, handle) = spawn_test_server(engine).await;
 
@@ -922,10 +906,8 @@ mod tests {
         assert!(cfg.contains("\"public_mode\":true"), "{cfg}");
         assert!(cfg.contains("\"model\":\"muse-ember-1.1\""), "{cfg}");
         assert!(!cfg.contains("private-proxy.example.internal"), "{cfg}");
-        assert!(!cfg.contains("private-decisions.example.internal"), "{cfg}");
         assert!(!cfg.contains("acct1/"), "{cfg}");
         assert!(!cfg.contains("1111"), "{cfg}");
-        assert!(!cfg.contains("2222"), "{cfg}");
 
         let test_resp = raw_request(
             addr,
@@ -1149,7 +1131,7 @@ mod tests {
 
     #[tokio::test]
     async fn cors_rejects_evil_origin_and_allows_loopback() {
-        let engine = Arc::new(MockEngine::new("vkey-1234", "dkey-5678"));
+        let engine = Arc::new(MockEngine::new("vkey-1234"));
         let (addr, handle) = spawn_test_server(engine).await;
 
         let evil = raw_request(
@@ -1196,7 +1178,6 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
         cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
-        cfg.decisions.provider = DecisionsProviderKind::None;
         let engine = crate::pipeline::PipelineEngine::new(cfg).expect("engine");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local_addr");
@@ -1287,7 +1268,6 @@ mod tests {
         cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
         cfg.server.max_files_per_upload = 1;
         cfg.server.max_pages_per_pdf = 10;
-        cfg.decisions.provider = DecisionsProviderKind::None;
         let engine = crate::pipeline::PipelineEngine::new(cfg).expect("engine");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local_addr");
@@ -1444,7 +1424,6 @@ mod tests {
         let mut cfg = unspine_core::AppConfig::default();
         cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
         cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
-        cfg.decisions.provider = DecisionsProviderKind::None;
         let engine = crate::pipeline::PipelineEngine::new(cfg).expect("engine");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local_addr");
@@ -1539,7 +1518,7 @@ mod tests {
         let dispatch = tracing::Dispatch::new(sub);
         let _guard = tracing::dispatcher::set_default(&dispatch);
 
-        let engine = Arc::new(MockEngine::new("vkey-1234", "dkey-5678"));
+        let engine = Arc::new(MockEngine::new("vkey-1234"));
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local_addr");
         let router = build_router(engine);
@@ -1569,7 +1548,7 @@ mod tests {
 
     #[tokio::test]
     async fn b1_public_mode_disables_pause_endpoint_and_ui_discloses_raster_fallback() {
-        let engine = Arc::new(MockEngine::new("vkey-1234", "dkey-5678"));
+        let engine = Arc::new(MockEngine::new("vkey-1234"));
         engine.cfg.write().await.server.public_mode = true;
         let (addr, handle) = spawn_test_server(engine).await;
 
@@ -1628,7 +1607,6 @@ mod tests {
         cfg.server.ip_max_concurrent_jobs = 1;
         cfg.server.max_concurrent_jobs = 2;
         cfg.server.daily_budget_usd = 0.001;
-        cfg.decisions.provider = DecisionsProviderKind::None;
 
         let engine = crate::pipeline::PipelineEngine::new(cfg).expect("engine");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -1795,7 +1773,6 @@ mod tests {
         cfg.server.ip_max_concurrent_jobs = 1;
         cfg.server.max_concurrent_jobs = 2;
         cfg.server.max_pages_per_pdf = 1;
-        cfg.decisions.provider = DecisionsProviderKind::None;
 
         let engine = crate::pipeline::PipelineEngine::new(cfg).expect("engine");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");

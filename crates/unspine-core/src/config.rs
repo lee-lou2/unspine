@@ -31,18 +31,6 @@ pub enum HitlMode {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
-pub enum DecisionsProviderKind {
-    #[default]
-    Liquid,
-    #[serde(alias = "openai")]
-    OpenAi,
-    #[serde(alias = "openai_compat")]
-    OpenAiCompat,
-    None,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
 pub enum ReaderProfile {
     #[default]
     Universal,
@@ -153,32 +141,6 @@ impl VisionConfig {
         let (in_rate, out_rate) = self.effective_rates();
         (input_tokens as f64 / 1_000_000.0) * in_rate.max(0.0)
             + (output_tokens as f64 / 1_000_000.0) * out_rate.max(0.0)
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DecisionsConfig {
-    pub provider: DecisionsProviderKind,
-    pub base_url: String,
-    pub model: String,
-    #[serde(skip_serializing)]
-    pub api_key: Option<String>,
-    pub concurrency: usize,
-    pub timeout_secs: u64,
-    pub input_usd_per_1m: f64,
-}
-
-impl Default for DecisionsConfig {
-    fn default() -> Self {
-        Self {
-            provider: DecisionsProviderKind::Liquid,
-            base_url: "https://api.liquid.ai/decisions/v1".into(),
-            model: "d1.3-ultra".into(),
-            api_key: None,
-            concurrency: 8,
-            timeout_secs: 45,
-            input_usd_per_1m: 0.042,
-        }
     }
 }
 
@@ -552,7 +514,6 @@ pub struct AppConfig {
     #[serde(default = "default_max_poppler_procs")]
     pub max_poppler_procs: usize,
     pub vision: VisionConfig,
-    pub decisions: DecisionsConfig,
     pub supervisor: Option<VisionConfig>,
     pub epub: EpubConfig,
     pub server: ServerConfig,
@@ -575,7 +536,6 @@ impl Default for AppConfig {
             poppler_max_mem_mb: default_poppler_max_mem_mb(),
             max_poppler_procs: default_max_poppler_procs(),
             vision: VisionConfig::default(),
-            decisions: DecisionsConfig::default(),
             supervisor: None,
             epub: EpubConfig::default(),
             server: ServerConfig::default(),
@@ -660,55 +620,6 @@ impl AppConfig {
             self.vision.timeout_secs = n.max(1);
         }
 
-        if let Ok(v) = std::env::var("UNSPINE_DECISIONS_PROVIDER") {
-            match v.trim().to_ascii_lowercase().as_str() {
-                "liquid" => self.decisions.provider = DecisionsProviderKind::Liquid,
-                "openai" => self.decisions.provider = DecisionsProviderKind::OpenAi,
-                "openai_compat" | "compat" => {
-                    self.decisions.provider = DecisionsProviderKind::OpenAiCompat
-                }
-                "none" | "off" => self.decisions.provider = DecisionsProviderKind::None,
-                _ => {}
-            }
-        }
-        if let Ok(v) = std::env::var("UNSPINE_DECISIONS_API_BASE")
-            && !v.trim().is_empty()
-        {
-            self.decisions.base_url = v;
-        }
-        if let Ok(v) = std::env::var("UNSPINE_DECISIONS_API_KEY")
-            && !v.trim().is_empty()
-        {
-            self.decisions.api_key = Some(v);
-        } else if self.decisions.api_key.is_none() {
-            match self.decisions.provider {
-                DecisionsProviderKind::Liquid => {
-                    if let Ok(v) = std::env::var("LIQUID_API_KEY")
-                        && !v.trim().is_empty()
-                    {
-                        self.decisions.api_key = Some(v);
-                    }
-                }
-                DecisionsProviderKind::OpenAi => {
-                    if let Ok(v) = std::env::var("OPENAI_API_KEY")
-                        && !v.trim().is_empty()
-                    {
-                        self.decisions.api_key = Some(v);
-                    }
-                }
-                _ => {}
-            }
-        }
-        if let Ok(v) = std::env::var("UNSPINE_DECISIONS_MODEL")
-            && !v.trim().is_empty()
-        {
-            self.decisions.model = v;
-        }
-        if let Ok(v) = std::env::var("UNSPINE_DECISIONS_TIMEOUT_SECS")
-            && let Ok(n) = v.parse::<u64>()
-        {
-            self.decisions.timeout_secs = n.max(1);
-        }
         if let Ok(v) = std::env::var("UNSPINE_PRESET") {
             match v.trim().to_ascii_lowercase().as_str() {
                 "fast" => self.preset = Preset::Fast,
@@ -886,15 +797,6 @@ impl AppConfig {
     }
 
     pub fn validate(&self) -> Result<(), AppError> {
-        let vlm_first = self.vlm_first || self.pipeline.vlm_first;
-        if !vlm_first && self.decisions.provider == DecisionsProviderKind::Liquid {
-            let m = self.decisions.model.trim();
-            if matches!(m, "d1" | "d1.1" | "d1-ultra") {
-                return Err(AppError::Config(format!(
-                    "deprecated Liquid model '{m}'; use 'd1.3-ultra' (or 'd1.2-ultra' / 'd1.2')"
-                )));
-            }
-        }
         if let Some(raw_cascade) = self.pipeline.cascade_mode.as_deref()
             && let Some(norm) = normalize_cascade_mode(raw_cascade)
             && !matches!(
@@ -915,7 +817,7 @@ impl AppConfig {
             preset: self.preset,
             hitl_mode: self.hitl_mode,
             max_cost_usd: self.max_cost_usd,
-            vlm_first: self.vlm_first || self.pipeline.vlm_first,
+            vlm_first: true,
             vision: SafeVisionConfigView {
                 base_url: if public {
                     "OpenAI-compatible VLM".into()
@@ -940,30 +842,6 @@ impl AppConfig {
                 reasoning_effort: self.vision.reasoning_effort.clone(),
                 max_tokens: self.vision.max_tokens,
                 concurrency: self.vision.concurrency,
-            },
-            decisions: SafeDecisionsConfigView {
-                provider: self.decisions.provider,
-                base_url: if public {
-                    "managed".into()
-                } else {
-                    self.decisions.base_url.clone()
-                },
-                model: if public {
-                    strip_account_prefix(&self.decisions.model)
-                } else {
-                    self.decisions.model.clone()
-                },
-                key_configured: self
-                    .decisions
-                    .api_key
-                    .as_deref()
-                    .is_some_and(|k| !k.trim().is_empty()),
-                key_hint: if public {
-                    None
-                } else {
-                    mask_key(self.decisions.api_key.as_deref())
-                },
-                supports_boxes: self.decisions.provider == DecisionsProviderKind::Liquid,
             },
             epub: self.epub.clone(),
             limits: SafeLimitsView {
@@ -1033,16 +911,6 @@ pub struct SafeVisionConfigView {
     pub concurrency: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SafeDecisionsConfigView {
-    pub provider: DecisionsProviderKind,
-    pub base_url: String,
-    pub model: String,
-    pub key_configured: bool,
-    pub key_hint: Option<String>,
-    pub supports_boxes: bool,
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SafeLimitsView {
     pub max_cost_usd_cap: f64,
@@ -1070,7 +938,6 @@ pub struct SafeConfigView {
     #[serde(default)]
     pub vlm_first: bool,
     pub vision: SafeVisionConfigView,
-    pub decisions: SafeDecisionsConfigView,
     pub epub: EpubConfig,
     #[serde(default)]
     pub limits: SafeLimitsView,
@@ -1081,23 +948,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decisions_provider_kind_accepts_canonical_and_alias_names() {
-        let a: DecisionsProviderKind = serde_json::from_str("\"openai\"").unwrap();
-        let b: DecisionsProviderKind = serde_json::from_str("\"open_ai\"").unwrap();
-        let c: DecisionsProviderKind = serde_json::from_str("\"openai_compat\"").unwrap();
-        let d: DecisionsProviderKind = serde_json::from_str("\"open_ai_compat\"").unwrap();
-        assert_eq!(a, DecisionsProviderKind::OpenAi);
-        assert_eq!(b, DecisionsProviderKind::OpenAi);
-        assert_eq!(c, DecisionsProviderKind::OpenAiCompat);
-        assert_eq!(d, DecisionsProviderKind::OpenAiCompat);
-    }
-
-    #[test]
     fn apply_env_parses_timeouts_and_ip_quota_alias() {
         // Use unique single-threaded test mutation and restore previous values cleanly.
         let keys = [
             "UNSPINE_VISION_TIMEOUT_SECS",
-            "UNSPINE_DECISIONS_TIMEOUT_SECS",
             "UNSPINE_RENDER_TIMEOUT_SECS",
             "UNSPINE_PDFTOTEXT_TIMEOUT_SECS",
             "UNSPINE_PDFINFO_TIMEOUT_SECS",
@@ -1122,7 +976,6 @@ mod tests {
         // SAFETY: unit test restores all mutated env vars; no concurrent test reads these keys.
         unsafe {
             std::env::set_var("UNSPINE_VISION_TIMEOUT_SECS", "75");
-            std::env::set_var("UNSPINE_DECISIONS_TIMEOUT_SECS", "20");
             std::env::set_var("UNSPINE_RENDER_TIMEOUT_SECS", "90");
             std::env::set_var("UNSPINE_PDFTOTEXT_TIMEOUT_SECS", "35");
             std::env::set_var("UNSPINE_PDFINFO_TIMEOUT_SECS", "25");
@@ -1171,7 +1024,6 @@ mod tests {
         assert_eq!(cfg.hitl_mode, HitlMode::ReviewLater);
         assert_eq!(cfg.max_job_wall_secs, 420);
         assert_eq!(cfg.vision.timeout_secs, 75);
-        assert_eq!(cfg.decisions.timeout_secs, 20);
         assert_eq!(cfg.render_timeout_secs, 90);
         assert_eq!(cfg.pdftotext_timeout_secs, 35);
         assert_eq!(cfg.pdfinfo_timeout_secs, 25);
@@ -1199,8 +1051,8 @@ mod tests {
     }
 
     #[test]
-    fn vlm_first_defaults_true_and_skips_liquid_validation() {
-        let mut cfg = AppConfig::default();
+    fn vlm_first_defaults_true_and_legacy_json_deserializes() {
+        let cfg = AppConfig::default();
         assert!(cfg.vlm_first);
         assert!(cfg.safe_view().vlm_first);
 
@@ -1212,18 +1064,8 @@ mod tests {
         let back: AppConfig = serde_json::from_value(val).unwrap();
         assert!(back.vlm_first);
         assert_eq!(back.max_job_wall_secs, 1800);
-
-        // Deprecated Liquid model fails validation in legacy mode, but passes under default `vlm_first`.
-        cfg.decisions.provider = DecisionsProviderKind::Liquid;
-        cfg.decisions.model = "d1".into();
-        assert!(cfg.validate().is_ok());
-        cfg.vlm_first = false;
-        cfg.pipeline.vlm_first = false;
-        assert!(cfg.validate().is_err());
-        cfg.vlm_first = true;
-        cfg.pipeline.vlm_first = true;
-        assert!(cfg.validate().is_ok());
-        assert!(cfg.safe_view().vlm_first);
+        assert!(back.validate().is_ok());
+        assert!(back.safe_view().vlm_first);
     }
 
     #[test]

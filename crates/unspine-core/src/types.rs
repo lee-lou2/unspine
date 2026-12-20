@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::AppError;
 
 /// Canonical normalized bounding box in upright post-`/Rotate`, post-`/CropBox` page image space.
-/// Origin is top-left `[0.0, 1.0]`. Field order matches Decisions APIs verbatim.
+/// Origin is top-left `[0.0, 1.0]`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct NormBox {
     pub top: f32,
@@ -113,7 +113,6 @@ pub enum RegionKind {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum BoxSource {
-    LiquidBox,
     NativeObject,
     NativeVector,
     VlmFallback,

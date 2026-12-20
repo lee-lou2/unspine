@@ -70,7 +70,6 @@ const I18N = {
     readerProfileLabel: "Reader Profile",
     horizontalizeLabel: "Convert vertical CJK to horizontal",
     visionLabel: "Vision LLM (OpenAI Schema)",
-    decisionsLabel: "Decisions Engine",
     baseUrl: "Base URL",
     model: "Model",
     provider: "Provider",
@@ -140,7 +139,6 @@ const I18N = {
       figure_crop: "Figure Crop",
       table_crop: "Table Crop",
       tier0_mismatch: "Number / Text Check",
-      tier1_uncertain: "Quality Check",
       reading_order: "Reading Order",
       length_exhausted: "Long Page Check",
       chapter_break: "Chapter Break",
@@ -219,7 +217,6 @@ const I18N = {
     readerProfileLabel: "리더 프로필",
     horizontalizeLabel: "세로쓰기 문서를 가로쓰기로 변환",
     visionLabel: "비전 LLM (OpenAI 스키마)",
-    decisionsLabel: "Decisions 엔진",
     baseUrl: "Base URL",
     model: "모델",
     provider: "제공자",
@@ -289,7 +286,6 @@ const I18N = {
       figure_crop: "그림 자르기 확인",
       table_crop: "표 자르기 확인",
       tier0_mismatch: "숫자·글자 누락 확인",
-      tier1_uncertain: "변환 품질 확인",
       reading_order: "읽는 순서 확인",
       length_exhausted: "긴 페이지 누락 확인",
       chapter_break: "장 구분 확인",
@@ -584,7 +580,7 @@ function applyServerLimits(cfg) {
 function updateProviderDot(cfg) {
   const dot = $("providerStatusDot");
   if (!cfg) return;
-  const ok = cfg.vision?.key_configured || cfg.decisions?.provider === "none" || cfg.limits?.public_mode;
+  const ok = cfg.vision?.key_configured || cfg.limits?.public_mode;
   dot.className = `status-dot ${ok ? "dot-ok" : "dot-warn"}`;
   dot.title = ok
     ? (state.lang === "ko" ? "AI 엔진 연결됨" : "AI engine ready")
@@ -609,17 +605,6 @@ function populateConfigForm(cfg) {
   $("cfgVisionEffort").value = cfg.vision?.reasoning_effort || "";
   $("cfgVisionMaxTokens").value = cfg.vision?.max_tokens || 6144;
   $("cfgVisionConc").value = cfg.vision?.concurrency || 6;
-
-  $("cfgDecProvider").value = cfg.decisions?.provider || "liquid";
-  $("cfgDecBase").value = cfg.decisions?.base_url || "";
-  $("cfgDecModel").value = cfg.decisions?.model || "";
-  $("cfgDecKey").value = "";
-  $("cfgDecKeyHint").textContent = cfg.decisions?.key_configured
-    ? `saved ${cfg.decisions.key_hint || ""}`
-    : "not set";
-  const boxes = !!cfg.decisions?.supports_boxes;
-  $("cfgBoxesBadge").textContent = boxes ? "boxes ✓" : "fallback boxes";
-  $("cfgBoxesBadge").className = `badge mono ${boxes ? "badge-emerald" : "badge-neutral"}`;
 
   $("cfgReaderProfile").value = state.localJobOpts?.reader_profile || cfg.epub?.reader_profile || "universal";
   $("cfgHorizontalize").checked =
@@ -659,14 +644,9 @@ async function saveConfig(ev) {
     vision_reasoning_effort: $("cfgVisionEffort").value || null,
     vision_max_tokens: Number($("cfgVisionMaxTokens").value) || null,
     vision_concurrency: Number($("cfgVisionConc").value) || null,
-    decisions_provider: $("cfgDecProvider").value,
-    decisions_base_url: $("cfgDecBase").value.trim() || null,
-    decisions_model: $("cfgDecModel").value.trim() || null,
   };
   const vKey = $("cfgVisionKey").value.trim();
-  const dKey = $("cfgDecKey").value.trim();
   if (vKey) patch.vision_api_key = vKey;
-  if (dKey) patch.decisions_api_key = dKey;
 
   try {
     const saved = await apiFetch("/api/config", {
@@ -693,7 +673,6 @@ async function testConnection() {
     const res = await apiFetch("/api/config/test", { method: "POST" });
     box.innerHTML = `
       <div><strong>Vision:</strong> ${res.vision_ok ? "OK" : "FAIL"} (${res.vision_ms}ms) — ${escapeHtml(res.vision_detail)}</div>
-      <div><strong>Decisions:</strong> ${res.decisions_ok ? "OK" : "FAIL"} (${res.decisions_ms}ms) — ${escapeHtml(res.decisions_detail)}</div>
     `;
   } catch (err) {
     box.textContent = `Test failed: ${err.message}`;

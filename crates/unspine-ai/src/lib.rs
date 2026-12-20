@@ -1,9 +1,9 @@
-//! AI provider clients: Decisions (`liquid` d1.3-ultra, `openai` gpt-6-luna, `openai_compat`),
-//! OpenAI-schema Vision LLM (`vlm`), AIMD rate limiter + flat-file cache, and offline `replay`.
+//! AI provider clients: OpenAI-schema Vision LLM (`vlm`), book-level editor (`book_editor`),
+//! deterministic page-layout helpers (`layout`), AIMD rate limiter + flat-file cache, and offline `replay`.
 
 pub mod book_editor;
 pub mod cache;
-pub mod decisions;
+pub mod layout;
 pub mod ratelimit;
 pub mod replay;
 pub mod vlm;

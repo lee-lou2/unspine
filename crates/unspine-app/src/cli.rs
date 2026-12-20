@@ -6,11 +6,8 @@ use std::process::Command;
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use unspine_ai::book_editor::normalize_book_editor_mode;
-use unspine_ai::decisions::build_decisions_provider;
 use unspine_ai::vlm::{OpenAiVlmClient, VlmProvider};
-use unspine_core::{
-    AppConfig, DecisionsProviderKind, EpubCheckStatus, HitlMode, Preset, ReaderProfile,
-};
+use unspine_core::{AppConfig, EpubCheckStatus, HitlMode, Preset, ReaderProfile};
 use unspine_epub::validate::{IssueSeverity, run_epubcheck_cli, validate_epub_bytes};
 use unspine_eval::{
     BookRunLedger, RunLedger, generate_book_markdown_report, generate_markdown_report,
@@ -53,9 +50,6 @@ pub enum Commands {
         /// Quality/cost preset.
         #[arg(long, value_enum)]
         preset: Option<PresetArg>,
-        /// Decisions routing provider.
-        #[arg(long, value_enum)]
-        decisions: Option<DecisionsArg>,
         /// Vision LLM model ID (OpenAI-compatible schema).
         #[arg(long)]
         model: Option<String>,
@@ -198,26 +192,6 @@ impl From<PresetArg> for Preset {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum DecisionsArg {
-    Liquid,
-    Openai,
-    #[value(name = "openai_compat")]
-    OpenAiCompat,
-    None,
-}
-
-impl From<DecisionsArg> for DecisionsProviderKind {
-    fn from(v: DecisionsArg) -> Self {
-        match v {
-            DecisionsArg::Liquid => Self::Liquid,
-            DecisionsArg::Openai => Self::OpenAi,
-            DecisionsArg::OpenAiCompat => Self::OpenAiCompat,
-            DecisionsArg::None => Self::None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum ProfileArg {
     Universal,
     #[value(name = "kindle_friendly")]
@@ -295,7 +269,6 @@ pub async fn run() -> anyhow::Result<()> {
             input,
             output,
             preset,
-            decisions,
             model,
             base_url,
             profile,
@@ -316,9 +289,6 @@ pub async fn run() -> anyhow::Result<()> {
         } => {
             if let Some(p) = preset {
                 config.preset = p.into();
-            }
-            if let Some(d) = decisions {
-                config.decisions.provider = d.into();
             }
             if let Some(m) = model {
                 let prev_model = config.vision.model.clone();
@@ -666,23 +636,6 @@ async fn run_doctor(config: &AppConfig) -> anyhow::Result<()> {
             },
             Err(e) => println!("  Vision probe     : FAIL ({e})"),
         }
-    }
-
-    println!(
-        "  Decisions config : provider={:?} model={} boxes={} key={}",
-        safe.decisions.provider,
-        safe.decisions.model,
-        safe.decisions.supports_boxes,
-        if safe.decisions.key_configured {
-            safe.decisions.key_hint.as_deref().unwrap_or("set")
-        } else {
-            "missing"
-        }
-    );
-    let dp = build_decisions_provider(&config.decisions, None);
-    match dp.probe().await {
-        Ok(msg) => println!("  Decisions probe  : OK ({msg})"),
-        Err(e) => println!("  Decisions probe  : FAIL ({e})"),
     }
     Ok(())
 }

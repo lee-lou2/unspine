@@ -8,7 +8,6 @@ use unspine_core::{
 };
 
 use crate::tier0::{draft_plain_text, truncate_chars};
-use crate::tier1::is_tier1_routing_only_check;
 
 /// Build a severity-sorted (`Critical` > `Warn` > `Info`) list of HITL review items from checks.
 pub fn build_review_items(
@@ -161,97 +160,10 @@ pub fn build_review_items_for_spread(
         });
     }
 
-    let mut tier1_candidates: Vec<ReviewSpec> = Vec::new();
-    let mut tier1_routing_failures: Vec<VerifyCheck> = Vec::new();
-    let mut complex_advisory_check: Option<VerifyCheck> = None;
-
     for check in checks {
-        if check.tier == 1 {
-            if is_tier1_routing_only_check(&check.name) {
-                if !check.passed {
-                    tier1_routing_failures.push(check.clone());
-                }
-                if hitl_mode == HitlMode::AlwaysReviewComplex
-                    && check.name == "overall_fidelity"
-                    && check.score.is_some_and(|s| s < 0.875)
-                {
-                    complex_advisory_check = Some(check.clone());
-                }
-                continue;
-            }
-            if !check.passed {
-                let spec = check_to_review_spec(check);
-                if passes_hitl_mode(spec.severity, hitl_mode) {
-                    tier1_candidates.push(spec);
-                }
-            }
-            continue;
-        }
-
         if !check.passed {
             push_item(check_to_review_spec(check));
         }
-    }
-
-    // Consolidate all Tier 1 failures on this page into at most 1 highest-severity card
-    // (preserving all failing Tier 1 checks + routing signals in `tier_evidence`).
-    if !tier1_candidates.is_empty() {
-        tier1_candidates.sort_by(|a, b| {
-            b.severity
-                .cmp(&a.severity)
-                .then_with(|| {
-                    a.confidence
-                        .unwrap_or(0.0)
-                        .total_cmp(&b.confidence.unwrap_or(0.0))
-                })
-                .then_with(|| {
-                    tier1_check_priority(&a.evidence.name)
-                        .cmp(&tier1_check_priority(&b.evidence.name))
-                })
-                .then_with(|| a.evidence.name.cmp(&b.evidence.name))
-        });
-
-        let mut primary = tier1_candidates.remove(0);
-        if !tier1_candidates.is_empty() {
-            let sub_notes: Vec<String> = tier1_candidates
-                .iter()
-                .map(|s| format_subcheck_tag(&s.evidence))
-                .collect();
-            primary.reason_short = format!(
-                "{} (also flagged: {})",
-                primary.reason_short,
-                sub_notes.join(", ")
-            );
-            for other in tier1_candidates {
-                primary.extra_evidence.push(other.evidence);
-            }
-        }
-        primary.extra_evidence.extend(tier1_routing_failures);
-        push_item(primary);
-    } else if let Some(adv_check) = complex_advisory_check {
-        let extra: Vec<VerifyCheck> = tier1_routing_failures
-            .into_iter()
-            .filter(|c| c.name != adv_check.name)
-            .collect();
-        push_item(ReviewSpec {
-            region_id: None,
-            kind: classify_reason_kind(&adv_check.detail),
-            severity: ReviewSeverity::Info,
-            auto_rule_key: "complex_page:advisory".into(),
-            confidence: adv_check.score,
-            reason_short: format!("Complex page flagged for glance ({})", adv_check.detail),
-            bbox: None,
-            proposed_text: None,
-            recommended_action: ReviewActionKind::Approve,
-            allowed_actions: vec![
-                ReviewActionKind::Approve,
-                ReviewActionKind::EditText,
-                ReviewActionKind::KeepAsImage,
-                ReviewActionKind::AutoApproveRest,
-            ],
-            evidence: adv_check,
-            extra_evidence: extra,
-        });
     }
 
     // Sort highest severity first (Critical > Warn > Info), then deterministic page/id order.
@@ -269,33 +181,6 @@ fn passes_hitl_mode(severity: ReviewSeverity, hitl_mode: HitlMode) -> bool {
         HitlMode::Auto => severity == ReviewSeverity::Critical,
         HitlMode::AskOnUncertain | HitlMode::ReviewLater => severity != ReviewSeverity::Info,
         HitlMode::AlwaysReviewComplex => true,
-    }
-}
-
-fn tier1_check_priority(name: &str) -> u8 {
-    if name == "transcription_complete" {
-        0
-    } else if name == "reading_order_correct" {
-        1
-    } else if name == "any_unboxed_visual" {
-        2
-    } else if name.starts_with("crop_clips_content:") {
-        3
-    } else if name.starts_with("crop_includes_body_or_caption:") {
-        4
-    } else if name == "header_footer_leaked" {
-        5
-    } else if name.starts_with("crop_is_decorative:") {
-        6
-    } else {
-        7
-    }
-}
-
-fn format_subcheck_tag(check: &VerifyCheck) -> String {
-    match check.score {
-        Some(s) => format!("{}={s:.2}", check.name),
-        None => check.name.clone(),
     }
 }
 
@@ -923,120 +808,6 @@ fn check_to_review_spec(check: &VerifyCheck) -> ReviewSpec {
             evidence: check.clone(),
             extra_evidence: Vec::new(),
         },
-        "transcription_complete" => ReviewSpec {
-            region_id: None,
-            kind: ReviewKind::DamagedScan,
-            severity: if score.is_some_and(|s| s < 0.50) {
-                ReviewSeverity::Critical
-            } else {
-                ReviewSeverity::Warn
-            },
-            auto_rule_key: "tier1:incomplete_transcription".into(),
-            confidence: score,
-            reason_short: "Visible body text may be missing or truncated".into(),
-            bbox: None,
-            proposed_text: None,
-            recommended_action: ReviewActionKind::EditText,
-            allowed_actions: vec![
-                ReviewActionKind::EditText,
-                ReviewActionKind::KeepAsImage,
-                ReviewActionKind::Approve,
-                ReviewActionKind::AutoApproveRest,
-            ],
-            evidence: check.clone(),
-            extra_evidence: Vec::new(),
-        },
-        "reading_order_correct" => ReviewSpec {
-            region_id: None,
-            kind: ReviewKind::ReadingOrder,
-            severity: if score.is_some_and(|s| s < 0.45) {
-                ReviewSeverity::Critical
-            } else {
-                ReviewSeverity::Warn
-            },
-            auto_rule_key: "tier1:reading_order".into(),
-            confidence: score,
-            reason_short: "Block reading order may differ from visual flow".into(),
-            bbox: None,
-            proposed_text: None,
-            recommended_action: ReviewActionKind::EditText,
-            allowed_actions: vec![
-                ReviewActionKind::EditText,
-                ReviewActionKind::Approve,
-                ReviewActionKind::KeepAsImage,
-                ReviewActionKind::AutoApproveRest,
-            ],
-            evidence: check.clone(),
-            extra_evidence: Vec::new(),
-        },
-        "header_footer_leaked" => ReviewSpec {
-            region_id: None,
-            kind: ReviewKind::ReadingOrder,
-            severity: if score.is_some_and(|s| s < 0.50) {
-                ReviewSeverity::Warn
-            } else {
-                ReviewSeverity::Info
-            },
-            auto_rule_key: "header_footer:leak_warn".into(),
-            confidence: score,
-            reason_short: "Running header, footer, or page number may have leaked".into(),
-            bbox: None,
-            proposed_text: None,
-            recommended_action: ReviewActionKind::EditText,
-            allowed_actions: vec![
-                ReviewActionKind::EditText,
-                ReviewActionKind::Approve,
-                ReviewActionKind::AutoApproveRest,
-            ],
-            evidence: check.clone(),
-            extra_evidence: Vec::new(),
-        },
-        "any_unboxed_visual" => ReviewSpec {
-            region_id: None,
-            kind: ReviewKind::FigureCrop,
-            severity: ReviewSeverity::Warn,
-            auto_rule_key: "tier1:unboxed_visual".into(),
-            confidence: score,
-            reason_short: "Planner may have missed a figure, chart, or table on this page".into(),
-            bbox: None,
-            proposed_text: None,
-            recommended_action: ReviewActionKind::CropOverride,
-            allowed_actions: vec![
-                ReviewActionKind::CropOverride,
-                ReviewActionKind::KeepAsImage,
-                ReviewActionKind::Approve,
-                ReviewActionKind::SkipRegion,
-                ReviewActionKind::AutoApproveRest,
-            ],
-            evidence: check.clone(),
-            extra_evidence: Vec::new(),
-        },
-        "overall_fidelity" => ReviewSpec {
-            region_id: None,
-            kind: ReviewKind::ReadingOrder,
-            severity: if score.is_some_and(|s| s < 0.45) {
-                ReviewSeverity::Critical
-            } else {
-                ReviewSeverity::Warn
-            },
-            auto_rule_key: "tier1:overall_fidelity".into(),
-            confidence: score,
-            reason_short: format!(
-                "Overall page quality check flagged ({})",
-                truncate_chars(&check.detail, 70)
-            ),
-            bbox: None,
-            proposed_text: None,
-            recommended_action: ReviewActionKind::Approve,
-            allowed_actions: vec![
-                ReviewActionKind::Approve,
-                ReviewActionKind::EditText,
-                ReviewActionKind::KeepAsImage,
-                ReviewActionKind::AutoApproveRest,
-            ],
-            evidence: check.clone(),
-            extra_evidence: Vec::new(),
-        },
         _ => ReviewSpec {
             region_id: None,
             kind: classify_reason_kind(&check.detail),
@@ -1045,7 +816,7 @@ fn check_to_review_spec(check: &VerifyCheck) -> ReviewSpec {
             } else {
                 ReviewSeverity::Warn
             },
-            auto_rule_key: format!("tier1:{name}"),
+            auto_rule_key: format!("check:{name}"),
             confidence: score,
             reason_short: format!(
                 "Review recommended ({name}: {})",

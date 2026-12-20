@@ -1,4 +1,4 @@
-//! Deterministic offline `ReplayVlmProvider` and `ReplayDecisionsFixture` for `$0` CI tests.
+//! Deterministic offline `ReplayVlmProvider` for `$0` CI tests.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
@@ -6,45 +6,9 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use unspine_core::{AppError, CostEntry, PagePlan};
+use unspine_core::{AppError, CostEntry};
 
 use crate::vlm::{VlmPageOutcome, VlmPageRequest, VlmProvider, parse_transcription_json};
-
-/// Serialized offline Decisions fixture indexed by page number and arbitrary answer key.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct ReplayDecisionsFixture {
-    #[serde(default)]
-    pub plans: BTreeMap<u32, PagePlan>,
-    #[serde(default)]
-    pub raw_answers: BTreeMap<String, Value>,
-}
-
-impl ReplayDecisionsFixture {
-    pub fn from_json_file(path: &Path) -> Result<Self, AppError> {
-        let raw = std::fs::read_to_string(path)?;
-        serde_json::from_str(&raw)
-            .map_err(|e| AppError::Other(format!("failed to parse replay decisions fixture: {e}")))
-    }
-
-    pub fn with_plan(mut self, plan: PagePlan) -> Self {
-        self.plans.insert(plan.page_num, plan);
-        self
-    }
-
-    pub fn with_raw_answer(mut self, key: impl Into<String>, val: Value) -> Self {
-        self.raw_answers.insert(key.into(), val);
-        self
-    }
-
-    pub fn plan_for_page(&self, page_num: u32) -> Option<&PagePlan> {
-        self.plans.get(&page_num)
-    }
-
-    pub fn answer_for(&self, key: &str) -> Option<&Value> {
-        self.raw_answers.get(key)
-    }
-}
 
 /// Scripted entry inside a `ReplayVlmProvider` fixture.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -296,10 +260,7 @@ impl VlmProvider for ReplayVlmProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use unspine_core::{
-        AnchorTrust, BboxPrecision, BoxSource, ColumnLayout, LangTag, NormBox, PageRoute,
-        RegionBox, RegionKind, SeamHint, WritingDirection,
-    };
+    use unspine_core::{AnchorTrust, LangTag, WritingDirection};
 
     #[tokio::test]
     async fn replay_vlm_returns_deterministic_outcome() {
@@ -332,49 +293,5 @@ mod tests {
         assert_eq!(out.cost.estimated_usd, 0.0);
         assert_eq!(out.transcription.blocks.len(), 1);
         assert_eq!(provider.recorded_requests().len(), 1);
-    }
-
-    #[test]
-    fn replay_decisions_fixture_roundtrip() {
-        let plan = PagePlan {
-            page_num: 3,
-            route: PageRoute::VlmAnchored,
-            anchor_trust: AnchorTrust::High,
-            writing_direction: WritingDirection::LtrHorizontal,
-            column_layout: ColumnLayout::Single,
-            is_chapter_break: true,
-            chapter_title_hint: Some("제1장".into()),
-            printed_folio: Some("3".into()),
-            has_figures: true,
-            has_tables: false,
-            has_math: false,
-            has_footnotes: false,
-            needs_human_review: false,
-            review_reason: None,
-            confidence: 0.96,
-            regions: vec![RegionBox {
-                id: "fig_1".into(),
-                kind: RegionKind::Figure,
-                raw_bbox: None,
-                snapped_bbox: NormBox::from([0.2, 0.5, 0.1, 0.9]),
-                caption_bbox: None,
-                precision: BboxPrecision::Exact,
-                reading_order: 1,
-                confidence: 0.95,
-                source: BoxSource::LiquidBox,
-                anomalies: Vec::new(),
-            }],
-            seam_hint: SeamHint::default(),
-        };
-        let fx = ReplayDecisionsFixture::default()
-            .with_plan(plan)
-            .with_raw_answer("p3_is_blank", serde_json::json!(0.01));
-        let serialized = serde_json::to_string(&fx).expect("serialize");
-        let back: ReplayDecisionsFixture = serde_json::from_str(&serialized).expect("deserialize");
-        assert_eq!(back.plan_for_page(3).map(|p| p.regions.len()), Some(1));
-        assert_eq!(
-            back.answer_for("p3_is_blank"),
-            Some(&serde_json::json!(0.01))
-        );
     }
 }

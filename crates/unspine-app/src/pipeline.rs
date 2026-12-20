@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use chrono::Utc;
 use futures::stream::{self, StreamExt};
-use image::imageops::FilterType;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{Mutex, RwLock, Semaphore, broadcast};
@@ -20,39 +19,35 @@ use unspine_ai::book_editor::{
     BookEditorTelemetry, SeamAction, resolve_book_editor_config, run_book_editor,
 };
 use unspine_ai::cache::DiskCache;
-use unspine_ai::decisions::planner::{
-    PagePlanner, is_full_page_scan_box, is_scanned_or_image_page,
-};
-use unspine_ai::decisions::{
-    Answer, DecisionImage, DecisionRequest, DecisionsProvider, Question, build_decisions_provider,
-};
+use unspine_ai::layout::{is_full_page_scan_box, is_scanned_or_image_page};
 use unspine_ai::ratelimit::{AimdLimiter, RetryPolicy, with_retry};
 use unspine_ai::replay::ReplayVlmProvider;
+#[cfg(test)]
+use unspine_ai::vlm::BookContextSeed;
 use unspine_ai::vlm::{
-    BookContextSeed, CASCADE_DPI200_MAX_LONG_EDGE, CASCADE_DPI300_MAX_LONG_EDGE, CascadeMode,
+    CASCADE_DPI200_MAX_LONG_EDGE, CASCADE_DPI300_MAX_LONG_EDGE, CascadeMode,
     DEFAULT_VLM_MAX_LONG_EDGE, MAX_VLM_JPEG_BYTES, OpenAiVlmClient, PENDING_VLM_ASSET_PREFIX,
     PageContextHint, PageTranscriptionV1, RecoveryContext, RecoveryInput, RecoveryRung,
     RollingState, Tier2EscalationTarget, Tier2TriggerInput, VlmPageOutcome, VlmPageRequest,
-    VlmProvider, adaptive_attempt0_max_tokens, build_book_context_seed,
-    draw_som_overlay_with_max_edge, draft_non_ws_chars, encode_clean_page_jpeg, has_aged_scan_flag,
-    lower_to_page_draft_with_options, max_tier2_escalations, reconcile_special_cjk_from_anchor,
-    release_tier2_escalation_slot, resolve_spark_escalation_config,
-    resolve_wonder_escalation_config, seed_chunk_rolling_state, select_tier2_escalation,
-    should_accept_dpi300_retry, should_accept_tier2_escalation, should_trigger_dpi300_retry,
-    transcribe_with_recovery, try_reserve_tier2_escalation_slot,
+    VlmProvider, adaptive_attempt0_max_tokens, build_book_context_seed, draft_non_ws_chars,
+    encode_clean_page_jpeg, has_aged_scan_flag, lower_to_page_draft_with_options,
+    max_tier2_escalations, reconcile_special_cjk_from_anchor, release_tier2_escalation_slot,
+    resolve_spark_escalation_config, resolve_wonder_escalation_config, seed_chunk_rolling_state,
+    select_tier2_escalation, should_accept_dpi300_retry, should_accept_tier2_escalation,
+    should_trigger_dpi300_retry, transcribe_with_recovery, try_reserve_tier2_escalation_slot,
 };
 use unspine_core::cjk::{
     JoinDecision, LineBoundary, StitchScore, detect_dominant_lang, join_lines, score_cross_page,
 };
 use unspine_core::{
     AnchorTrust, AppConfig, AppError, AssetEntry, BatchSnapshot, Block, BookIr, BookMetadata,
-    Chapter, CostEntry, CostLedger, DarkModeHint, DecisionsProviderKind, DegradedPage,
-    DegradedReason, DroppedElement, EpubCheckStatus, FigurePlacement, HitlMode, Inline, JobEvent,
-    JobEventKind, JobSnapshot, JobStatus, LangTag, NormBox, OriginTier, PageDraft, PagePlan,
-    PageRoute, PageSignals, PageTextHealth, PageVerifyState, PageVerifySummary, Preset, RegionBox,
-    RegionKind, ReviewAction, ReviewActionKind, ReviewItem, ReviewKind, ReviewPhase,
-    ReviewSeverity, ReviewStatus, SafeConfigView, SlotDisposition, SlotLedgerEntry, SpanTrust,
-    SpreadHalf, TableRenderMode, TierCostBreakdown, VerifyCheck, VerifyReport, WritingDirection,
+    Chapter, CostEntry, CostLedger, DarkModeHint, DegradedPage, DegradedReason, DroppedElement,
+    EpubCheckStatus, FigurePlacement, HitlMode, Inline, JobEvent, JobEventKind, JobSnapshot,
+    JobStatus, LangTag, NormBox, OriginTier, PageDraft, PagePlan, PageRoute, PageSignals,
+    PageTextHealth, PageVerifyState, PageVerifySummary, Preset, RegionBox, RegionKind,
+    ReviewAction, ReviewActionKind, ReviewItem, ReviewKind, ReviewPhase, ReviewSeverity,
+    ReviewStatus, SafeConfigView, SlotDisposition, SlotLedgerEntry, SpanTrust, SpreadHalf,
+    TableRenderMode, TierCostBreakdown, VerifyCheck, VerifyReport, WritingDirection,
 };
 use unspine_epub::css::build_css_bundle;
 use unspine_epub::pack::{PackOptions, pack_epub_bytes};
@@ -64,21 +59,17 @@ use unspine_pdf::image_pack::{
 };
 use unspine_pdf::inspect::{detect_two_up_spread, inspect_pdf};
 use unspine_pdf::render::{
-    DEFAULT_MAX_API_IMAGE_BYTES, PdfRenderer, PopplerRenderer, RenderPurpose,
-    detect_aged_scan_low_contrast, encode_jpeg_under_limit, encode_png, is_image_visually_blank,
-    quantize_dimensions,
+    PdfRenderer, PopplerRenderer, RenderPurpose, detect_aged_scan_low_contrast, encode_png,
+    is_image_visually_blank, quantize_dimensions,
 };
 use unspine_verify::book_audit::run_tier3_book_audit;
 use unspine_verify::fusion::fuse_vlm_draft_with_digital_spans;
 #[cfg(test)]
 use unspine_verify::hitl::build_review_items;
-use unspine_verify::hitl::{
-    apply_review_action_to_draft, build_review_items_for_spread, validate_resolution,
-};
+use unspine_verify::hitl::{apply_review_action_to_draft, validate_resolution};
 use unspine_verify::tier0::{
     compute_proxy_score, detect_mid_word_splice_warning, draft_plain_text, run_tier0_checks,
 };
-use unspine_verify::tier1::{CropHaloJudgment, Tier1Judge, Tier1Judgment, run_tier1_verify};
 use uuid::Uuid;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
@@ -101,7 +92,6 @@ const MAX_CROP_CACHE_ENTRIES: usize = 64;
 const DEFAULT_JOB_CHANNEL_CAP: usize = 2048;
 const DEFAULT_ALL_CHANNEL_CAP: usize = 2048;
 const DEFAULT_RENDER_CONCURRENCY: usize = 2;
-const COST_PLANNING_FALLBACK_RATE_PER_PAGE: f64 = 0.0002;
 const COST_VLM_FALLBACK_RATE_PER_PAGE: f64 = 0.0020;
 
 fn render_concurrency_permits() -> usize {
@@ -402,7 +392,6 @@ struct JobState {
     paused: AtomicBool,
     paused_since_ms: AtomicI64,
     cancelled: AtomicBool,
-    decisions_auth_failed: AtomicBool,
     telemetry_emitted: AtomicBool,
     stage_inspect_ms: AtomicU64,
     stage_render_ms: AtomicU64,
@@ -466,7 +455,7 @@ impl PipelineEngine {
     }
 
     /// Selects the disk cache for a job:
-    /// - When `public_mode == true`, isolates all VLM and Decisions caches inside
+    /// - When `public_mode == true`, isolates all VLM caches inside
     ///   `<job_dir>/cache` so the global `cache_dir` is never read or written and
     ///   `cleanup_expired_jobs` wipes 100% of visitor data atomically with `job_dir`.
     /// - When `public_mode == false` (local CLI/dev mode), reuses the shared `self.cache`.
@@ -569,7 +558,6 @@ impl PipelineEngine {
             paused: AtomicBool::new(false),
             paused_since_ms: AtomicI64::new(0),
             cancelled: AtomicBool::new(false),
-            decisions_auth_failed: AtomicBool::new(false),
             telemetry_emitted: AtomicBool::new(false),
             stage_inspect_ms: AtomicU64::new(0),
             stage_render_ms: AtomicU64::new(0),
@@ -826,7 +814,6 @@ impl PipelineEngine {
         let cfg = job.config.clone();
         let is_replay = job.mode == "replay";
         let pipeline_opts = job.options.merged_with_config(&cfg);
-        let vlm_first = pipeline_opts.vlm_first;
 
         {
             let mut inner = job.inner.lock().await;
@@ -853,34 +840,23 @@ impl PipelineEngine {
 
         let dominant_lang = detect_book_language(&signals_list);
         let repeated_hf = collect_repeated_margin_lines(&signals_list);
-        let book_seed: Option<BookContextSeed> = if vlm_first {
-            let repeated_hf_texts = collect_repeated_margin_texts(&signals_list);
-            Some(build_book_context_seed(
-                &metadata,
-                &signals_list,
-                dominant_lang,
-                &repeated_hf_texts,
-            ))
-        } else {
-            None
-        };
-        let (est_native, est_vlm) = if vlm_first {
-            if cfg.preset == Preset::Fast {
-                estimate_preflight_split(&signals_list)
-            } else {
-                let non_blank = signals_list.iter().filter(|s| !s.is_blank).count() as u32;
-                (0, non_blank)
-            }
-        } else {
+        let repeated_hf_texts = collect_repeated_margin_texts(&signals_list);
+        let book_seed = build_book_context_seed(
+            &metadata,
+            &signals_list,
+            dominant_lang,
+            &repeated_hf_texts,
+        );
+        let (est_native, est_vlm) = if cfg.preset == Preset::Fast {
             estimate_preflight_split(&signals_list)
+        } else {
+            let non_blank = signals_list.iter().filter(|s| !s.is_blank).count() as u32;
+            (0, non_blank)
         };
         let est_cost_usd = if is_replay {
             0.0
-        } else if vlm_first {
-            (est_vlm as f64) * COST_VLM_FALLBACK_RATE_PER_PAGE
         } else {
-            (total_pages as f64) * COST_PLANNING_FALLBACK_RATE_PER_PAGE
-                + (est_vlm as f64) * COST_VLM_FALLBACK_RATE_PER_PAGE
+            (est_vlm as f64) * COST_VLM_FALLBACK_RATE_PER_PAGE
         };
 
         {
@@ -929,24 +905,8 @@ impl PipelineEngine {
             return Ok(());
         }
 
-        // Build providers & AIMD limiters.
-        // In `--vlm-first` mode, force Decisions provider to local no-op so zero Decisions HTTP
-        // calls or Liquid spend can ever occur.
+        // Build VLM provider & AIMD limiter.
         let job_cache = self.cache_for_job(&job);
-        let decisions_provider: Arc<dyn DecisionsProvider> = if is_replay || vlm_first {
-            let mut offline_cfg = cfg.decisions.clone();
-            offline_cfg.provider = DecisionsProviderKind::None;
-            build_decisions_provider(&offline_cfg, None)
-        } else {
-            build_decisions_provider(&cfg.decisions, Some(job_cache.root().to_path_buf()))
-        };
-        let decisions_limiter = AimdLimiter::new(
-            decisions_provider.id(),
-            cfg.decisions.concurrency.max(1),
-            1,
-            cfg.decisions.concurrency.max(1),
-            8,
-        );
         let vlm_limiter = AimdLimiter::new(
             "vlm",
             cfg.vision.concurrency.max(1),
@@ -960,7 +920,6 @@ impl PipelineEngine {
         let _backoff_guard = AbortOnDrop(spawn_backoff_forwarders(
             Arc::clone(self),
             Arc::clone(&job),
-            decisions_limiter.subscribe_backoff(),
             vlm_limiter.subscribe_backoff(),
         ));
 
@@ -996,7 +955,6 @@ impl PipelineEngine {
         };
 
         let tier_cost_acc = Arc::new(Mutex::new(TierCostBreakdown::default()));
-        let planner = PagePlanner::new();
         let page_concurrency = if is_replay {
             cfg.vision.concurrency.clamp(1, 4)
         } else {
@@ -1005,14 +963,12 @@ impl PipelineEngine {
 
         struct PageWorkItem {
             sig: PageSignals,
-            spotless_idx: Option<usize>,
             prev_tail_hint: Option<String>,
             prev_continuation_risk: bool,
         }
 
-        // Pre-compute deterministic spotless-prose indices, continuation risks, and lightweight
-        // previous-page tails so pages (or chunks in `--vlm-first`) execute concurrently.
-        let mut spotless_counter = 0usize;
+        // Pre-compute deterministic continuation risks and lightweight previous-page tails
+        // so VLM-first chunks execute concurrently.
         let work_items: Vec<PageWorkItem> = signals_list
             .iter()
             .enumerate()
@@ -1021,13 +977,6 @@ impl PipelineEngine {
                     && (page_likely_ends_with_table(&signals_list[i - 1])
                         || has_unresolved_footnote_hint(&signals_list[i - 1].sanitized_text)
                         || starts_with_endnotes_heading(&sig.sanitized_text));
-                let spotless_idx = if !prev_continuation_risk && is_spotless_digital_prose(sig) {
-                    let idx = spotless_counter;
-                    spotless_counter += 1;
-                    Some(idx)
-                } else {
-                    None
-                };
                 let prev_tail_hint = if i > 0 {
                     let t = signals_list[i - 1].sanitized_text.trim();
                     if t.is_empty() {
@@ -1042,7 +991,6 @@ impl PipelineEngine {
                 };
                 PageWorkItem {
                     sig: sig.clone(),
-                    spotless_idx,
                     prev_tail_hint,
                     prev_continuation_risk,
                 }
@@ -1068,8 +1016,6 @@ impl PipelineEngine {
             repeated_hf: Arc::new(repeated_hf),
             metadata_title: metadata.title.clone(),
             metadata_author: metadata.author.clone(),
-            decisions_provider: Arc::clone(&decisions_provider),
-            decisions_limiter: Arc::new(decisions_limiter),
             vlm_provider,
             vlm_limiter: Arc::new(vlm_limiter),
             supervisor_provider,
@@ -1080,89 +1026,61 @@ impl PipelineEngine {
             cascade_tier2_cap,
         });
 
-        // 2. Process physical pages concurrently:
-        //    - `--vlm-first`: chunk-parallel windows (chunk_size 1..=8), sequential RollingState
-        //      updates within each chunk, parallel across chunks bounded by `page_concurrency`.
-        //    - default legacy mode: exact per-page concurrent fan-out unchanged.
+        // 2. Process physical pages in chunk-parallel windows (chunk_size 1..=8) with
+        //    sequential RollingState updates within each chunk, parallel across chunks
+        //    bounded by `page_concurrency`.
         let mut processed_pages: Vec<ProcessedPhysicalPage> = Vec::with_capacity(work_items.len());
-        if let Some(seed) = book_seed {
-            let chunk_size = compute_vlm_first_chunk_size(work_items.len(), page_concurrency);
-            let mut chunk_batches: Vec<(RollingState, Vec<PageWorkItem>)> = Vec::new();
-            let mut offset = 0usize;
-            let mut remaining = work_items.into_iter();
-            while offset < signals_list.len() {
-                let batch: Vec<PageWorkItem> = remaining.by_ref().take(chunk_size).collect();
-                if batch.is_empty() {
-                    break;
-                }
-                let first_page_num = batch[0].sig.page_num;
-                let prev_sig = offset.checked_sub(1).and_then(|idx| signals_list.get(idx));
-                let init_state = seed_chunk_rolling_state(&metadata, prev_sig, first_page_num);
-                chunk_batches.push((init_state, batch));
-                offset += chunk_size;
+        let chunk_size = compute_vlm_first_chunk_size(work_items.len(), page_concurrency);
+        let mut chunk_batches: Vec<(RollingState, Vec<PageWorkItem>)> = Vec::new();
+        let mut offset = 0usize;
+        let mut remaining = work_items.into_iter();
+        while offset < signals_list.len() {
+            let batch: Vec<PageWorkItem> = remaining.by_ref().take(chunk_size).collect();
+            if batch.is_empty() {
+                break;
             }
+            let first_page_num = batch[0].sig.page_num;
+            let prev_sig = offset.checked_sub(1).and_then(|idx| signals_list.get(idx));
+            let init_state = seed_chunk_rolling_state(&metadata, prev_sig, first_page_num);
+            chunk_batches.push((init_state, batch));
+            offset += chunk_size;
+        }
 
-            let seed_arc = Arc::new(seed);
-            let chunk_results: Vec<Result<Vec<ProcessedPhysicalPage>, AppError>> =
-                stream::iter(chunk_batches)
-                    .map(|(mut rolling_state, batch)| {
-                        let ctx = Arc::clone(&page_ctx);
-                        let seed = Arc::clone(&seed_arc);
-                        async move {
-                            let mut chunk_out = Vec::with_capacity(batch.len());
-                            for item in batch {
-                                let hint = PageContextHint::from_seed_and_state(
-                                    (*seed).clone(),
-                                    &rolling_state,
-                                );
-                                let page_res = process_physical_page(
-                                    Arc::clone(&ctx),
-                                    item.sig,
-                                    item.spotless_idx,
-                                    item.prev_tail_hint,
-                                    item.prev_continuation_risk,
-                                    Some(hint),
-                                )
-                                .await?;
-                                for lp in &page_res.logical_pages {
-                                    rolling_state.update_from_draft(&lp.draft);
-                                }
-                                chunk_out.push(page_res);
-                            }
-                            Ok(chunk_out)
-                        }
-                    })
-                    .buffer_unordered(page_concurrency)
-                    .collect()
-                    .await;
-
-            for chunk_res in chunk_results {
-                processed_pages.extend(chunk_res?);
-            }
-        } else {
-            let raw_results: Vec<Result<ProcessedPhysicalPage, AppError>> =
-                stream::iter(work_items)
-                    .map(|item| {
-                        let ctx = Arc::clone(&page_ctx);
-                        async move {
-                            process_physical_page(
-                                ctx,
+        let seed_arc = Arc::new(book_seed);
+        let chunk_results: Vec<Result<Vec<ProcessedPhysicalPage>, AppError>> =
+            stream::iter(chunk_batches)
+                .map(|(mut rolling_state, batch)| {
+                    let ctx = Arc::clone(&page_ctx);
+                    let seed = Arc::clone(&seed_arc);
+                    async move {
+                        let mut chunk_out = Vec::with_capacity(batch.len());
+                        for item in batch {
+                            let hint = PageContextHint::from_seed_and_state(
+                                (*seed).clone(),
+                                &rolling_state,
+                            );
+                            let page_res = process_physical_page(
+                                Arc::clone(&ctx),
                                 item.sig,
-                                item.spotless_idx,
                                 item.prev_tail_hint,
                                 item.prev_continuation_risk,
-                                None,
+                                Some(hint),
                             )
-                            .await
+                            .await?;
+                            for lp in &page_res.logical_pages {
+                                rolling_state.update_from_draft(&lp.draft);
+                            }
+                            chunk_out.push(page_res);
                         }
-                    })
-                    .buffer_unordered(page_concurrency)
-                    .collect()
-                    .await;
+                        Ok(chunk_out)
+                    }
+                })
+                .buffer_unordered(page_concurrency)
+                .collect()
+                .await;
 
-            for res in raw_results {
-                processed_pages.push(res?);
-            }
+        for chunk_res in chunk_results {
+            processed_pages.extend(chunk_res?);
         }
         drop(_backoff_guard);
         processed_pages.sort_by_key(|p| p.source_pdf_page);
@@ -1242,30 +1160,6 @@ impl PipelineEngine {
             let vlm_continues =
                 ordered_drafts[i].continues_prev_page || ordered_drafts[i - 1].continues_next_page;
             let score = score_cross_page(&tail_b, &head_b);
-            let decisions_probe = if !vlm_first
-                && matches!(score, StitchScore::Uncertain(_))
-                && !(is_vlm_route && vlm_continues)
-                && !is_replay
-                && cfg.preset != Preset::Fast
-                && decisions_provider.id() != "heuristic"
-                && !job.decisions_auth_failed.load(Ordering::SeqCst)
-            {
-                match planner
-                    .probe_cross_page_seam_with_cost(decisions_provider.as_ref(), &tail_b, &head_b)
-                    .await
-                {
-                    Ok((seam, seam_cost)) => {
-                        if seam_cost.calls > 0 || seam_cost.estimated_usd > 0.0 {
-                            record_cost(&job, &tier_cost_acc, CostBucket::Planning, seam_cost)
-                                .await;
-                        }
-                        Some(seam.continues_prev)
-                    }
-                    Err(_) => None,
-                }
-            } else {
-                None
-            };
             ordered_drafts[i].continues_prev_page = resolve_cross_page_continuation(
                 &tail_b,
                 &head_b,
@@ -1273,7 +1167,6 @@ impl PipelineEngine {
                 has_full_geom,
                 is_vlm_route,
                 vlm_continues,
-                decisions_probe,
             );
         }
 
@@ -2626,27 +2519,6 @@ impl EngineHandle for PipelineEngine {
         if let Some(c) = patch.vision_concurrency {
             cfg.vision.concurrency = c.clamp(1, 32);
         }
-        if let Some(dp) = patch.decisions_provider {
-            cfg.decisions.provider = dp;
-        }
-        if let Some(du) = patch.decisions_base_url
-            && !du.trim().is_empty()
-        {
-            cfg.decisions.base_url = du.trim().to_string();
-        }
-        if let Some(dm) = patch.decisions_model
-            && !dm.trim().is_empty()
-        {
-            cfg.decisions.model = dm.trim().to_string();
-        }
-        if let Some(dk) = patch.decisions_api_key {
-            let trimmed = dk.trim();
-            if trimmed.is_empty() {
-                cfg.decisions.api_key = None;
-            } else {
-                cfg.decisions.api_key = Some(trimmed.to_string());
-            }
-        }
         if let Some(rp) = patch.reader_profile {
             cfg.epub.reader_profile = rp;
         }
@@ -2686,23 +2558,10 @@ impl EngineHandle for PipelineEngine {
         };
         let vision_ms = v_start.elapsed().as_millis() as u64;
 
-        let d_start = Instant::now();
-        let decisions = build_decisions_provider(&cfg.decisions, None);
-        let decisions_supports_boxes = decisions.capabilities().boxes;
-        let (decisions_ok, decisions_detail) = match decisions.probe().await {
-            Ok(msg) => (true, msg),
-            Err(e) => (false, e.to_string()),
-        };
-        let decisions_ms = d_start.elapsed().as_millis() as u64;
-
         ConnectionTestResult {
             vision_ok,
             vision_detail,
             vision_ms,
-            decisions_ok,
-            decisions_detail,
-            decisions_ms,
-            decisions_supports_boxes,
         }
     }
 
@@ -2932,7 +2791,6 @@ impl PipelineEngine {
 enum CostBucket {
     Planning,
     Transcription,
-    Verification,
     Escalation,
 }
 
@@ -2947,8 +2805,6 @@ struct RunPageCtx {
     repeated_hf: Arc<HashSet<String>>,
     metadata_title: Option<String>,
     metadata_author: Option<String>,
-    decisions_provider: Arc<dyn DecisionsProvider>,
-    decisions_limiter: Arc<AimdLimiter>,
     vlm_provider: Option<Arc<dyn VlmProvider>>,
     vlm_limiter: Arc<AimdLimiter>,
     supervisor_provider: Option<Arc<dyn VlmProvider>>,
@@ -3162,68 +3018,6 @@ fn has_bottom_footnote_hint(sig: &PageSignals) -> bool {
     })
 }
 
-fn should_use_local_fast_path(
-    sig: &PageSignals,
-    preset: Preset,
-    is_replay: bool,
-    clean_prose_idx: usize,
-) -> bool {
-    if is_replay || !matches!(preset, Preset::Fast | Preset::Balanced) {
-        return false;
-    }
-    if !is_spotless_digital_prose(sig) {
-        return false;
-    }
-    // In Balanced mode, send every 5th clean prose page to Decisions for chapter-break spot-checks.
-    if preset == Preset::Balanced && (clean_prose_idx + 1).is_multiple_of(5) {
-        return false;
-    }
-    true
-}
-
-fn clamp_unit_fail_closed(value: f32, fallback_on_nan: f32) -> f32 {
-    if value.is_finite() {
-        value.clamp(0.0, 1.0)
-    } else {
-        fallback_on_nan
-    }
-}
-
-fn crop_halo_to_checks(slot_id: &str, crop_j: &CropHaloJudgment) -> Vec<VerifyCheck> {
-    let clips = clamp_unit_fail_closed(crop_j.crop_clips_content, 1.0);
-    let deco = clamp_unit_fail_closed(crop_j.crop_is_decorative, 1.0);
-    let leak = clamp_unit_fail_closed(crop_j.crop_includes_body_or_caption, 1.0);
-    let mut out = vec![
-        VerifyCheck {
-            name: format!("crop_clips_content:{slot_id}"),
-            tier: 1,
-            passed: clips <= 0.25,
-            score: Some(1.0 - clips),
-            threshold: Some(0.75),
-            detail: format!("slot={slot_id}; p_clips={clips:.3}"),
-        },
-        VerifyCheck {
-            name: format!("crop_is_decorative:{slot_id}"),
-            tier: 1,
-            passed: deco <= 0.70,
-            score: Some(1.0 - deco),
-            threshold: Some(0.30),
-            detail: format!("slot={slot_id}; p_decorative={deco:.3}"),
-        },
-    ];
-    if leak > 0.30 {
-        out.push(VerifyCheck {
-            name: format!("crop_includes_body_or_caption:{slot_id}"),
-            tier: 1,
-            passed: false,
-            score: Some(1.0 - leak),
-            threshold: Some(0.70),
-            detail: format!("slot={slot_id}; p_body_or_caption={leak:.3}"),
-        });
-    }
-    out
-}
-
 fn build_convert_telemetry(
     drafts: &[PageDraft],
     ledger: &CostLedger,
@@ -3284,7 +3078,6 @@ fn remap_block_source_page(blk: &mut Block, new_page: u32) {
 async fn process_physical_page(
     ctx: Arc<RunPageCtx>,
     sig: PageSignals,
-    spotless_idx: Option<usize>,
     prev_tail_hint: Option<String>,
     prev_continuation_risk: bool,
     initial_context_hint: Option<PageContextHint>,
@@ -3292,9 +3085,6 @@ async fn process_physical_page(
     wait_while_paused_or_cancelled(&ctx.job).await?;
     let page_start = Instant::now();
     let page_num = sig.page_num;
-    let vlm_first = ctx.cfg.vlm_first;
-    let planner = PagePlanner::new();
-    let retry_policy = RetryPolicy::default();
 
     {
         let mut inner = ctx.job.inner.lock().await;
@@ -3305,27 +3095,17 @@ async fn process_physical_page(
     }
 
     // 2a. Single-render preview (150 DPI) via cached `sig.transform` under bounded `render_sem`
-    // (0 per-page `pdfinfo` forks, 0 Rust PNG re-encodes). Derive `planning_jpeg` in memory via
-    // fast `Triangle` downscale ONLY in legacy Decisions mode; drop `DynamicImage` buffers BEFORE `.await`.
+    // (0 per-page `pdfinfo` forks, 0 Rust PNG re-encodes); drop `DynamicImage` buffers BEFORE `.await`.
     let preview_path = ctx
         .job
         .job_dir
         .join("pages")
         .join(format!("p{page_num:04}_preview.png"));
-    let use_local_fast_path = !vlm_first
-        && spotless_idx.is_some_and(|idx| {
-            should_use_local_fast_path(&sig, ctx.cfg.preset, ctx.is_replay, idx)
-        });
     let suspect_blank = sig.is_blank && sig.text_health.char_count == 0 && sig.images.is_empty();
-    let vlm_first_blank_candidate = vlm_first
-        && sig.text_health.char_count == 0
+    let vlm_first_blank_candidate = sig.text_health.char_count == 0
         && sig.sanitized_text.trim().is_empty()
         && sig.vectors.is_empty()
         && (sig.images.is_empty() || sig.images.iter().all(|im| is_full_page_scan_box(im.bbox)));
-    let base_skip_planning_img = vlm_first
-        || use_local_fast_path
-        || ctx.is_replay
-        || ctx.decisions_provider.id() == "heuristic";
     let landscape_scan_candidate = should_probe_two_up_spread(
         sig.transform.width_pt.round().max(1.0) as u32,
         sig.transform.height_pt.round().max(1.0) as u32,
@@ -3341,7 +3121,6 @@ async fn process_physical_page(
     let (
         preview_w,
         preview_h,
-        planning_jpeg,
         preview_spread_split,
         preview_visually_blank,
         preview_aged_scan_metrics,
@@ -3357,8 +3136,7 @@ async fn process_physical_page(
         let pdf_for_render = ctx.job.input_pdf_path.clone();
         let preview_out = preview_path.clone();
         let transform = sig.transform.clone();
-        let need_decode = !base_skip_planning_img
-            || suspect_blank
+        let need_decode = suspect_blank
             || vlm_first_blank_candidate
             || landscape_scan_candidate
             || scan_page_candidate;
@@ -3372,7 +3150,7 @@ async fn process_physical_page(
                 renderer.as_ref(),
             )?;
             if !need_decode {
-                return Ok((w, h, Vec::new(), None, None, None));
+                return Ok((w, h, None, None, None));
             }
             let img = image::open(&preview_out)
                 .map_err(|e| AppError::InvalidPdf(format!("decode preview PNG failed: {e}")))?;
@@ -3382,12 +3160,6 @@ async fn process_physical_page(
             } else {
                 None
             };
-            let skip_planning_img = base_skip_planning_img || (visually_blank && suspect_blank);
-            let plan_jpeg = if skip_planning_img {
-                Vec::new()
-            } else {
-                derive_planning_jpeg_from_image(&img, transform.width_pt, transform.height_pt)?
-            };
             let spread = if landscape_scan_candidate
                 && should_probe_two_up_spread(img.width(), img.height(), 0)
             {
@@ -3396,7 +3168,7 @@ async fn process_physical_page(
                 None
             };
             // `img` (`DynamicImage`) drops here before returning across `.await`!
-            Ok((w, h, plan_jpeg, spread, Some(visually_blank), aged_metrics))
+            Ok((w, h, spread, Some(visually_blank), aged_metrics))
         })
         .await
         .map_err(|e| AppError::Other(format!("preview render task failed: {e}")))??;
@@ -3427,153 +3199,26 @@ async fn process_physical_page(
             JobEventKind::PageScanProgress {
                 page_num,
                 progress_pct: 20,
-                stage: if vlm_first {
-                    "vlm_first_triage".into()
-                } else if use_local_fast_path {
-                    "local_fast_triage".into()
-                } else {
-                    "planning".into()
-                },
+                stage: "vlm_first_triage".into(),
             },
         )
         .await;
 
-    // 2b. VLM-First deterministic routing (0 Decisions calls) OR legacy local/Decisions planning.
+    // 2b. Deterministic VLM-First routing (zero external planning calls).
     wait_while_paused_or_cancelled(&ctx.job).await?;
-    let (mut plan, plan_cost) = if vlm_first {
-        let visually_blank = preview_visually_blank.unwrap_or(false);
-        (
-            route_page_vlm_first(
-                &sig,
-                ctx.cfg.preset,
-                visually_blank,
-                prev_continuation_risk,
-                ctx.vlm_provider.is_some(),
-            ),
-            CostEntry::default(),
-        )
-    } else if use_local_fast_path {
-        (
-            PagePlan {
-                page_num,
-                route: PageRoute::NativeFastPath,
-                anchor_trust: AnchorTrust::High,
-                writing_direction: sig.writing_direction,
-                column_layout: unspine_core::ColumnLayout::Single,
-                is_chapter_break: false,
-                chapter_title_hint: None,
-                printed_folio: None,
-                has_figures: false,
-                has_tables: false,
-                has_math: false,
-                has_footnotes: false,
-                needs_human_review: false,
-                review_reason: Some("local_fast_triage:spotless_prose".into()),
-                confidence: 0.99,
-                regions: Vec::new(),
-                seam_hint: unspine_core::SeamHint::default(),
-            },
-            CostEntry::default(),
-        )
-    } else if ctx.is_replay {
-        planner
-            .plan_page(
-                ctx.decisions_provider.as_ref(),
-                &sig,
-                &[],
-                ctx.cfg.preset,
-                prev_tail_hint.as_deref(),
-            )
-            .await?
-    } else {
-        let dp = Arc::clone(&ctx.decisions_provider);
-        let sig_c = sig.clone();
-        let img_c = planning_jpeg.clone();
-        let prev_c = prev_tail_hint.clone();
-        let preset = ctx.cfg.preset;
-        match with_retry(&ctx.decisions_limiter, &retry_policy, |_| {
-            let dp = Arc::clone(&dp);
-            let sig_c = sig_c.clone();
-            let img_c = img_c.clone();
-            let prev_c = prev_c.clone();
-            async move {
-                let p = PagePlanner::new();
-                p.plan_page(dp.as_ref(), &sig_c, &img_c, preset, prev_c.as_deref())
-                    .await
-            }
-        })
-        .await
-        {
-            Ok(res) => res,
-            Err(err) => {
-                if matches!(
-                    err,
-                    AppError::NonRetryable {
-                        status: 401 | 403,
-                        ..
-                    }
-                ) {
-                    ctx.job.decisions_auth_failed.store(true, Ordering::SeqCst);
-                }
-                tracing::warn!(
-                    page_num,
-                    error_code = classify_app_error(&err).as_str(),
-                    "decisions provider failed; falling back to heuristic planner"
-                );
-                let mut hcfg = ctx.cfg.decisions.clone();
-                hcfg.provider = DecisionsProviderKind::None;
-                let heuristic = build_decisions_provider(&hcfg, None);
-                planner
-                    .plan_page(
-                        heuristic.as_ref(),
-                        &sig,
-                        &[],
-                        ctx.cfg.preset,
-                        prev_tail_hint.as_deref(),
-                    )
-                    .await?
-            }
-        }
-    };
+    let visually_blank = preview_visually_blank.unwrap_or(false);
+    let mut plan = route_page_vlm_first(
+        &sig,
+        ctx.cfg.preset,
+        visually_blank,
+        prev_continuation_risk,
+        ctx.vlm_provider.is_some(),
+    );
+    let plan_cost = CostEntry::default();
 
     // Guard against silent `FixedLayoutRaster` routing on legible scans / digital tables
     // before attempting VLM transcription (M0-AUDIT C25/C26).
     guard_silent_fixed_layout_raster(&mut plan, &sig, ctx.vlm_provider.is_some());
-
-    // In legacy replay mode without boxes, surface any detected native embedded image objects as
-    // visual regions (skipping full-page scan rasters). In `--vlm-first`, figures are snapped
-    // post-VLM directly from VLM-emitted bboxes.
-    if !vlm_first && ctx.is_replay && plan.regions.is_empty() && !sig.images.is_empty() {
-        let suppress_full_page =
-            is_scanned_or_image_page(&sig) || plan.route == PageRoute::VlmImageOnly;
-        let mut fig_idx = 0usize;
-        for img_hint in &sig.images {
-            if fig_idx >= 4 {
-                break;
-            }
-            let area = img_hint.bbox.area();
-            if area < 0.0005
-                || (area >= 0.88 && sig.text_health.char_count >= 30)
-                || (suppress_full_page && is_full_page_scan_box(img_hint.bbox))
-            {
-                continue;
-            }
-            fig_idx += 1;
-            plan.regions.push(RegionBox {
-                id: format!("p{page_num:04}_fig_{fig_idx:02}"),
-                kind: RegionKind::Figure,
-                raw_bbox: Some(img_hint.bbox),
-                snapped_bbox: img_hint.bbox,
-                caption_bbox: None,
-                precision: unspine_core::BboxPrecision::Snapped,
-                reading_order: fig_idx as u16,
-                confidence: 0.91,
-                source: unspine_core::BoxSource::NativeObject,
-                anomalies: Vec::new(),
-            });
-        }
-        plan.has_figures = !plan.regions.is_empty();
-    }
     prune_full_page_scan_figures(&mut plan, &sig);
     if plan.route == PageRoute::SkipBlank {
         let visually_blank = match preview_visually_blank {
@@ -3616,8 +3261,7 @@ async fn process_physical_page(
             RegionKind::Figure | RegionKind::Chart | RegionKind::Diagram | RegionKind::Table
         )
     });
-    let needs_lazy_hd =
-        !ctx.is_replay && !use_local_fast_path && has_visual_crops && spread_split.is_none();
+    let needs_lazy_hd = !ctx.is_replay && has_visual_crops && spread_split.is_none();
 
     let (crop_source_path, page_w_for_unit, page_h_for_unit) = if needs_lazy_hd {
         let hd_path = ctx
@@ -3814,7 +3458,6 @@ async fn process_physical_page(
                     image_path: half_path,
                     width_px: hw,
                     height_px: hh,
-                    halo_crops: Vec::new(),
                     asset_map: HashMap::new(),
                     is_spread_half: true,
                 },
@@ -3826,7 +3469,6 @@ async fn process_physical_page(
         // 2c. Crop detected Figure/Chart/Diagram/Table regions lazily (only decode if crops exist),
         // register to disk, and drop the source `DynamicImage` BEFORE any `.await`!
         let mut asset_map: HashMap<String, String> = HashMap::new();
-        let mut halo_crops: Vec<(String, Vec<u8>)> = Vec::new();
         let suppress_full_page_fig =
             is_scanned_or_image_page(&sig) || plan.route == PageRoute::VlmImageOnly;
         let mut dropped_full_page_ids: HashSet<String> = HashSet::new();
@@ -3891,18 +3533,10 @@ async fn process_physical_page(
                                         area = cropped.snapped_bbox.area(),
                                         "suppressing full-page scan raster snapped figure slot"
                                     );
-                                    out.push(Ok((idx, rid, None, None)));
+                                    out.push(Ok((idx, rid, None)));
                                     continue;
                                 }
-                                let halo = if matches!(
-                                    kind,
-                                    RegionKind::Figure | RegionKind::Chart | RegionKind::Diagram
-                                ) {
-                                    render_halo_crop(&src_img, cropped.snapped_bbox, 24).ok()
-                                } else {
-                                    None
-                                };
-                                out.push(Ok((idx, rid, Some(cropped), halo)));
+                                out.push(Ok((idx, rid, Some(cropped))));
                             }
                             Err(err) => out.push(Err((rid, classify_app_error(&err)))),
                         }
@@ -3920,10 +3554,10 @@ async fn process_physical_page(
 
             for item in cropped_batch {
                 match item {
-                    Ok((_, rid, None, _)) => {
+                    Ok((_, rid, None)) => {
                         dropped_full_page_ids.insert(rid);
                     }
-                    Ok((idx, rid, Some(cropped), halo_opt)) => {
+                    Ok((idx, rid, Some(cropped))) => {
                         plan.regions[idx].snapped_bbox = cropped.snapped_bbox;
                         plan.regions[idx].anomalies = cropped.anomalies.clone();
                         plan.regions[idx].precision = unspine_core::BboxPrecision::Snapped;
@@ -3941,10 +3575,7 @@ async fn process_physical_page(
                             Some(cropped.snapped_bbox),
                         )
                         .await?;
-                        asset_map.insert(rid.clone(), asset_id);
-                        if let Some(halo_png) = halo_opt {
-                            halo_crops.push((rid, halo_png));
-                        }
+                        asset_map.insert(rid, asset_id);
                     }
                     Err((rid, err_code)) => {
                         tracing::warn!(
@@ -3980,7 +3611,6 @@ async fn process_physical_page(
                 image_path: preview_path.clone(),
                 width_px: page_w_for_unit,
                 height_px: page_h_for_unit,
-                halo_crops,
                 asset_map,
                 is_spread_half: false,
             },
@@ -4060,7 +3690,6 @@ async fn process_physical_page(
             image_path: lp_image_path,
             width_px: lp_w,
             height_px: lp_h,
-            halo_crops: lp_halos,
             asset_map: lp_asset_map,
             is_spread_half,
         },
@@ -4233,7 +3862,6 @@ async fn process_physical_page(
                                 1800,
                                 CASCADE_DPI300_MAX_LONG_EDGE,
                                 spread_crop,
-                                &lp_plan.regions,
                             )
                             .await
                             {
@@ -4254,7 +3882,6 @@ async fn process_physical_page(
                                     );
                                     let jpeg_150 = encode_vlm_jpeg_from_path(
                                         &lp_image_path,
-                                        &lp_plan.regions,
                                         DEFAULT_VLM_MAX_LONG_EDGE,
                                         &ctx.engine.high_dpi_render_sem,
                                     )
@@ -4265,7 +3892,6 @@ async fn process_physical_page(
                         } else {
                             let jpeg_150 = encode_vlm_jpeg_from_path(
                                 &lp_image_path,
-                                &lp_plan.regions,
                                 DEFAULT_VLM_MAX_LONG_EDGE,
                                 &ctx.engine.high_dpi_render_sem,
                             )
@@ -4563,7 +4189,6 @@ async fn process_physical_page(
                 1800,
                 CASCADE_DPI300_MAX_LONG_EDGE,
                 spread_crop,
-                &lp_plan.regions,
             )
             .await
             {
@@ -4678,7 +4303,6 @@ async fn process_physical_page(
                                         1200,
                                         CASCADE_DPI200_MAX_LONG_EDGE,
                                         spread_crop,
-                                        &lp_plan.regions,
                                     )
                                     .await,
                                     format!("{:?}:cascade_wonder_dpi200", lp_plan.route),
@@ -4689,7 +4313,6 @@ async fn process_physical_page(
                             } else {
                                 let load_res = encode_vlm_jpeg_from_path(
                                     &lp_image_path,
-                                    &lp_plan.regions,
                                     DEFAULT_VLM_MAX_LONG_EDGE,
                                     &ctx.engine.high_dpi_render_sem,
                                 )
@@ -4829,21 +4452,19 @@ async fn process_physical_page(
             }
         }
 
-        if vlm_first {
-            let snapped_regions = snap_and_hygiene_vlm_figures(&mut draft, &lp_sig);
-            materialize_pending_vlm_figure_assets(
-                &ctx,
-                page_num,
-                is_spread_half,
-                &lp_image_path,
-                &lp_sig,
-                &mut draft,
-                snapped_regions,
-                &mut lp_plan.regions,
-            )
-            .await?;
-            lp_plan.has_figures = !lp_plan.regions.is_empty();
-        }
+        let snapped_regions = snap_and_hygiene_vlm_figures(&mut draft, &lp_sig);
+        materialize_pending_vlm_figure_assets(
+            &ctx,
+            page_num,
+            is_spread_half,
+            &lp_image_path,
+            &lp_sig,
+            &mut draft,
+            snapped_regions,
+            &mut lp_plan.regions,
+        )
+        .await?;
+        lp_plan.has_figures = !lp_plan.regions.is_empty();
         dedup_page_figures(&mut draft);
 
         // Commit finalized E4 digital fusion telemetry ONCE on the settled page draft.
@@ -4939,99 +4560,10 @@ async fn process_physical_page(
             )
             .await;
 
-        // 2f. Tier 0 deterministic checks + optional Tier 1 Decisions audit (bypassed in `--vlm-first`!).
+        // 2f. Tier 0 deterministic verification checks.
         wait_while_paused_or_cancelled(&ctx.job).await?;
-        let mut checks = run_tier0_checks(&draft, &lp_sig, &lp_plan.regions);
-        let mut tiers_run = vec![0u8];
-        let run_tier1 = !vlm_first
-            && !ctx.is_replay
-            && ctx.decisions_provider.id() != "heuristic"
-            && !ctx.job.decisions_auth_failed.load(Ordering::SeqCst)
-            && match ctx.cfg.preset {
-                Preset::Fast => false,
-                Preset::Balanced => !matches!(
-                    draft.route,
-                    PageRoute::NativeFastPath | PageRoute::SkipBlank
-                ),
-                Preset::MaxAccuracy => draft.route != PageRoute::SkipBlank,
-            };
-        if run_tier1 {
-            let judge = DecisionsTier1Judge {
-                provider: Arc::clone(&ctx.decisions_provider),
-                job: Arc::clone(&ctx.job),
-                tier_costs: Arc::clone(&ctx.tier_cost_acc),
-            };
-            let t1_img = if !is_spread_half && !planning_jpeg.is_empty() {
-                planning_jpeg.clone()
-            } else {
-                let path_c = lp_image_path.clone();
-                let w_pt = lp_sig.transform.width_pt;
-                let h_pt = lp_sig.transform.height_pt;
-                tokio::task::spawn_blocking(move || -> Result<Vec<u8>, AppError> {
-                    let img = image::open(&path_c).map_err(|e| {
-                        AppError::InvalidPdf(format!("decode Tier-1 image failed: {e}"))
-                    })?;
-                    derive_planning_jpeg_from_image(&img, w_pt, h_pt)
-                })
-                .await
-                .map_err(|e| AppError::Other(format!("Tier-1 image encode task failed: {e}")))??
-            };
-            let halo_futs = lp_halos.iter().map(|(slot_id, halo_png)| {
-                let j = &judge;
-                async move {
-                    let res = j.judge_crop_halo(halo_png, slot_id).await;
-                    (slot_id.as_str(), res)
-                }
-            });
-            let (page_res, halo_results) = tokio::join!(
-                run_tier1_verify(&judge, &draft, &lp_sig, &t1_img, &[]),
-                futures::future::join_all(halo_futs),
-            );
-            match page_res {
-                Ok(t1_checks) => {
-                    checks.extend(t1_checks);
-                    tiers_run.push(1);
-                }
-                Err(err) => {
-                    if matches!(
-                        err,
-                        AppError::NonRetryable {
-                            status: 401 | 403,
-                            ..
-                        }
-                    ) {
-                        ctx.job.decisions_auth_failed.store(true, Ordering::SeqCst);
-                    }
-                    tracing::warn!(
-                        page_num = lp,
-                        error_code = classify_app_error(&err).as_str(),
-                        "Tier 1 verify failed"
-                    );
-                }
-            }
-            for (slot_id, res) in halo_results {
-                match res {
-                    Ok(crop_j) => checks.extend(crop_halo_to_checks(slot_id, &crop_j)),
-                    Err(err) => {
-                        if matches!(
-                            err,
-                            AppError::NonRetryable {
-                                status: 401 | 403,
-                                ..
-                            }
-                        ) {
-                            ctx.job.decisions_auth_failed.store(true, Ordering::SeqCst);
-                        }
-                        tracing::warn!(
-                            page_num = lp,
-                            slot_id,
-                            error_code = classify_app_error(&err).as_str(),
-                            "Tier 1 crop-halo verify failed"
-                        );
-                    }
-                }
-            }
-        }
+        let checks = run_tier0_checks(&draft, &lp_sig, &lp_plan.regions);
+        let tiers_run = vec![0u8];
 
         let proxy_score = compute_proxy_score(&checks);
         let char_basis = if draft.anchor_trust == AnchorTrust::None {
@@ -5040,72 +4572,25 @@ async fn process_physical_page(
             "native_match".to_string()
         };
 
-        // 2g. Build ReviewItems:
-        //     - `--vlm-first`: minimal deterministic hard-failure-only review gating (<2 rev/100p).
-        //     - legacy mode: full Tier 0 + Tier 1 HITL review queue unchanged.
-        let new_reviews = if vlm_first {
-            let reviews = build_vlm_first_review_items(
-                &ctx.job.job_id,
-                &draft,
-                &checks,
-                preview_visually_blank,
-                vlm_failed_unrecovered,
-                lp_sig.transform.spread_half,
-            );
-            draft.verify_state = if !reviews.is_empty() {
-                PageVerifyState::PendingReview
-            } else if draft.degraded == Some(DegradedReason::RasterFallback)
-                || (draft.route == PageRoute::FixedLayoutRaster && draft.degraded.is_some())
-            {
-                PageVerifyState::FallbackRaster
-            } else if draft.degraded.is_some() {
-                PageVerifyState::Degraded
-            } else {
-                PageVerifyState::Verified
-            };
-            reviews
+        // 2g. Build minimal deterministic hard-failure-only review items (<2 rev/100p).
+        let new_reviews = build_vlm_first_review_items(
+            &ctx.job.job_id,
+            &draft,
+            &checks,
+            preview_visually_blank,
+            vlm_failed_unrecovered,
+            lp_sig.transform.spread_half,
+        );
+        draft.verify_state = if !new_reviews.is_empty() {
+            PageVerifyState::PendingReview
+        } else if draft.degraded == Some(DegradedReason::RasterFallback)
+            || (draft.route == PageRoute::FixedLayoutRaster && draft.degraded.is_some())
+        {
+            PageVerifyState::FallbackRaster
+        } else if draft.degraded.is_some() {
+            PageVerifyState::Degraded
         } else {
-            let all_passed = checks.iter().all(|c| c.passed);
-            draft.verify_state = if draft.degraded == Some(DegradedReason::RasterFallback)
-                || (draft.route == PageRoute::FixedLayoutRaster && draft.degraded.is_some())
-            {
-                PageVerifyState::FallbackRaster
-            } else if draft.degraded.is_some() {
-                PageVerifyState::Degraded
-            } else if all_passed {
-                PageVerifyState::Verified
-            } else {
-                PageVerifyState::PendingReview
-            };
-
-            let reviews = build_review_items_for_spread(
-                &ctx.job.job_id,
-                &draft,
-                &checks,
-                &lp_plan.regions,
-                ctx.cfg.hitl_mode,
-                lp_sig.transform.spread_half,
-            );
-            if ctx.cfg.hitl_mode == HitlMode::Auto {
-                let full_candidates = build_review_items_for_spread(
-                    &ctx.job.job_id,
-                    &draft,
-                    &checks,
-                    &lp_plan.regions,
-                    HitlMode::AskOnUncertain,
-                    lp_sig.transform.spread_half,
-                );
-                let auto_suppressed = full_candidates.len().saturating_sub(reviews.len()) as u32;
-                if auto_suppressed > 0 {
-                    ctx.job
-                        .suppressed_auto_reviews
-                        .fetch_add(auto_suppressed, Ordering::Relaxed);
-                }
-            }
-            if !reviews.is_empty() {
-                draft.verify_state = PageVerifyState::PendingReview;
-            }
-            reviews
+            PageVerifyState::Verified
         };
 
         // Prevent standalone or inline-prepended academic journal submission strips
@@ -5244,7 +4729,6 @@ async fn record_cost(
     match bucket {
         CostBucket::Planning => tc.planning_usd += usd,
         CostBucket::Transcription => tc.transcription_usd += usd,
-        CostBucket::Verification => tc.verification_usd += usd,
         CostBucket::Escalation => tc.escalation_usd += usd,
     }
     tc.total_usd = tc.planning_usd + tc.transcription_usd + tc.verification_usd + tc.escalation_usd;
@@ -5252,209 +4736,17 @@ async fn record_cost(
     job.guard.record_spend(usd).await;
 }
 
-struct DecisionsTier1Judge {
-    provider: Arc<dyn DecisionsProvider>,
-    job: Arc<JobState>,
-    tier_costs: Arc<Mutex<TierCostBreakdown>>,
-}
-
-#[async_trait]
-impl Tier1Judge for DecisionsTier1Judge {
-    async fn judge_page(
-        &self,
-        page_img_jpeg: &[u8],
-        summary_json: serde_json::Value,
-    ) -> Result<Tier1Judgment, AppError> {
-        let mut questions = BTreeMap::new();
-        questions.insert(
-            "transcription_complete".into(),
-            Question::Noul {
-                instructions: "Is all visible main body text faithfully present in summary.text_excerpt without dropped paragraphs or truncation?".into(),
-            },
-        );
-        questions.insert(
-            "reading_order_correct".into(),
-            Question::Noul {
-                instructions: "Does the excerpt follow the natural visual reading order across columns, sidebars, and writing direction?".into(),
-            },
-        );
-        questions.insert(
-            "header_footer_leaked".into(),
-            Question::Noul {
-                instructions: "Did running headers, footers, or page numbers leak into body prose?"
-                    .into(),
-            },
-        );
-        questions.insert(
-            "any_unboxed_visual".into(),
-            Question::Noul {
-                instructions: "Is there any substantive photo, chart, diagram, or table visible on the page that is missing from slot_accounting?".into(),
-            },
-        );
-        questions.insert(
-            "overall_fidelity".into(),
-            Question::Score {
-                instructions: "Rate overall conversion fidelity from 0 (broken/truncated) to 4 (faithful publication-ready).".into(),
-                criteria: vec![
-                    "0: Unusable or severely truncated".into(),
-                    "1: Major omission or reading-order break".into(),
-                    "2: Minor defect (leak, clipped figure, or table issue)".into(),
-                    "3: Clean and readable with negligible cosmetic issues".into(),
-                    "4: Faithful, clean conversion".into(),
-                ],
-            },
-        );
-        questions.insert(
-            "needs_human_review".into(),
-            Question::Noul {
-                instructions: "Should a human review this page before final EPUB export?".into(),
-            },
-        );
-        questions.insert(
-            "review_reason".into(),
-            Question::Choice {
-                instructions: "Select the primary review reason if review is warranted.".into(),
-                criteria: BTreeMap::from([
-                    ("none".into(), "No issue".into()),
-                    (
-                        "figure_crop_ambiguous".into(),
-                        "Figure crop or legend may be clipped".into(),
-                    ),
-                    (
-                        "reading_order_ambiguous".into(),
-                        "Column or sidebar flow uncertain".into(),
-                    ),
-                    (
-                        "missing_or_garbled_text".into(),
-                        "Missing, garbled, or suspicious characters".into(),
-                    ),
-                    (
-                        "table_or_math_complex".into(),
-                        "Complex table or math equation".into(),
-                    ),
-                    ("damaged_scan".into(), "Blurry or damaged scan".into()),
-                ]),
-            },
-        );
-
-        let req = DecisionRequest::new(
-            Some(summary_json),
-            vec![DecisionImage::from_bytes(page_img_jpeg.to_vec())],
-            questions,
-        )
-        .with_stage("tier1_verify");
-        let resp = self.provider.decide(req).await?;
-        record_cost(
-            &self.job,
-            &self.tier_costs,
-            CostBucket::Verification,
-            resp.cost,
-        )
-        .await;
-
-        Ok(Tier1Judgment {
-            transcription_complete: answer_noul(&resp.answers, "transcription_complete", 0.0),
-            reading_order_correct: answer_noul(&resp.answers, "reading_order_correct", 0.0),
-            header_footer_leaked: answer_noul(&resp.answers, "header_footer_leaked", 1.0),
-            any_unboxed_visual: answer_noul(&resp.answers, "any_unboxed_visual", 1.0),
-            overall_fidelity: answer_score(&resp.answers, "overall_fidelity", 0.0),
-            needs_human_review: answer_noul(&resp.answers, "needs_human_review", 1.0),
-            review_reason: answer_choice(&resp.answers, "review_reason"),
-        })
-    }
-
-    async fn judge_crop_halo(
-        &self,
-        halo_png: &[u8],
-        slot_id: &str,
-    ) -> Result<CropHaloJudgment, AppError> {
-        let mut questions = BTreeMap::new();
-        questions.insert(
-            "crop_clips_content".into(),
-            Question::Noul {
-                instructions: "Does any figure content (axes, ticks, labels, legend, subject) cross outside the drawn crop cut-line into the dimmed outer halo?".into(),
-            },
-        );
-        questions.insert(
-            "crop_is_decorative".into(),
-            Question::Noul {
-                instructions: "Is this region purely decorative (rule, border, ornament, logo) and safe to discard?".into(),
-            },
-        );
-        questions.insert(
-            "crop_includes_body_or_caption".into(),
-            Question::Noul {
-                instructions: "Does surrounding body prose or an external prose caption sit inside the crop cut-line?".into(),
-            },
-        );
-
-        let req = DecisionRequest::new(
-            Some(json!({ "slot_id": slot_id })),
-            vec![DecisionImage::from_bytes(halo_png.to_vec())],
-            questions,
-        )
-        .with_stage("tier1_crop_halo");
-        let resp = self.provider.decide(req).await?;
-        record_cost(
-            &self.job,
-            &self.tier_costs,
-            CostBucket::Verification,
-            resp.cost,
-        )
-        .await;
-
-        Ok(CropHaloJudgment {
-            crop_clips_content: answer_noul(&resp.answers, "crop_clips_content", 1.0),
-            crop_is_decorative: answer_noul(&resp.answers, "crop_is_decorative", 0.0),
-            crop_includes_body_or_caption: answer_noul(
-                &resp.answers,
-                "crop_includes_body_or_caption",
-                1.0,
-            ),
-        })
-    }
-}
-
-fn answer_noul(answers: &BTreeMap<String, Answer>, key: &str, default_fail_closed: f32) -> f32 {
-    match answers.get(key) {
-        Some(Answer::Noul { probability }) => *probability,
-        _ => default_fail_closed,
-    }
-}
-
-fn answer_score(answers: &BTreeMap<String, Answer>, key: &str, default_fail_closed: f32) -> f32 {
-    match answers.get(key) {
-        Some(Answer::Score { score, .. }) => *score,
-        _ => default_fail_closed,
-    }
-}
-
-fn answer_choice(answers: &BTreeMap<String, Answer>, key: &str) -> Option<String> {
-    match answers.get(key) {
-        Some(Answer::Choice { choice, .. }) if choice != "none" => Some(choice.clone()),
-        _ => None,
-    }
-}
-
 fn spawn_backoff_forwarders(
     engine: Arc<PipelineEngine>,
     job: Arc<JobState>,
-    mut rx_dec: broadcast::Receiver<unspine_ai::ratelimit::BackoffNotice>,
     mut rx_vlm: broadcast::Receiver<unspine_ai::ratelimit::BackoffNotice>,
 ) -> Vec<tokio::task::JoinHandle<()>> {
-    let e1 = Arc::clone(&engine);
-    let j1 = Arc::clone(&job);
-    let h1 = tokio::spawn(async move {
-        while let Ok(notice) = rx_dec.recv().await {
-            e1.emit(&j1, None, 0, notice.into_event_kind()).await;
-        }
-    });
-    let h2 = tokio::spawn(async move {
+    let h = tokio::spawn(async move {
         while let Ok(notice) = rx_vlm.recv().await {
             engine.emit(&job, None, 0, notice.into_event_kind()).await;
         }
     });
-    vec![h1, h2]
+    vec![h]
 }
 
 struct AbortOnDrop(Vec<tokio::task::JoinHandle<()>>);
@@ -5528,7 +4820,7 @@ fn collect_repeated_margin_texts(signals: &[PageSignals]) -> Vec<String> {
     out
 }
 
-/// 100% deterministic VLM-First (`--vlm-first`) page router — zero `DecisionsProvider` calls!
+/// 100% deterministic VLM-First page router (zero external planning calls).
 ///
 /// - Blank page guard: routes to `SkipBlank` ONLY when deterministic visual ink inspection confirms
 ///   blankness AND there is 0 native text, 0 vectors, and no sub-page embedded images (never skips
@@ -9014,7 +8306,6 @@ struct LogicalPageUnit {
     image_path: PathBuf,
     width_px: u32,
     height_px: u32,
-    halo_crops: Vec<(String, Vec<u8>)>,
     asset_map: HashMap<String, String>,
     is_spread_half: bool,
 }
@@ -9306,32 +8597,6 @@ fn render_page_png_to_path_with_transform(
     Ok(dims)
 }
 
-/// Derive a 32px-aligned Planning JPEG directly in memory from an already-rendered page image
-/// via fast `FilterType::Triangle` downscale (avoids an extra `pdftoppm` + `pdfinfo` fork).
-fn derive_planning_jpeg_from_image(
-    img: &image::DynamicImage,
-    width_pt: f32,
-    height_pt: f32,
-) -> Result<Vec<u8>, AppError> {
-    let w_pt = if width_pt.is_finite() && width_pt > 1.0 {
-        width_pt
-    } else {
-        img.width().max(32) as f32
-    };
-    let h_pt = if height_pt.is_finite() && height_pt > 1.0 {
-        height_pt
-    } else {
-        img.height().max(32) as f32
-    };
-    let (plan_w, plan_h) = quantize_dimensions(w_pt, h_pt, 150.0, 1024, 1440, true);
-    if img.width() == plan_w && img.height() == plan_h {
-        encode_jpeg_under_limit(img, DEFAULT_MAX_API_IMAGE_BYTES)
-    } else {
-        let resized = img.resize_exact(plan_w, plan_h, FilterType::Triangle);
-        encode_jpeg_under_limit(&resized, DEFAULT_MAX_API_IMAGE_BYTES)
-    }
-}
-
 /// Lazily register a full-page raster PNG from disk ONLY when a page actually falls back to raster.
 async fn register_lazy_full_page_raster(
     job: &Arc<JobState>,
@@ -9372,13 +8637,12 @@ enum CascadeCallResult {
 }
 
 /// Open a rendered page PNG synchronously inside `spawn_blocking`, encode directly to VLM JPEG
-/// (`<= max_long_edge`, crisp `Lanczos3` downscale via `som.rs`), and drop the `DynamicImage`
+/// (`<= max_long_edge`, crisp `Lanczos3` downscale via `image_encode.rs`), and drop the `DynamicImage`
 /// BEFORE returning so zero uncompressed pixel buffers are held across `.await`.
 /// Guarded by `encode_sem` (`high_dpi_render_sem`) so concurrent workers never overlap two
 /// `Lanczos3` resize buffers in RAM.
 async fn encode_vlm_jpeg_from_path(
     image_path: &Path,
-    regions: &[RegionBox],
     max_long_edge: u32,
     encode_sem: &Semaphore,
 ) -> Result<Vec<u8>, AppError> {
@@ -9387,15 +8651,10 @@ async fn encode_vlm_jpeg_from_path(
         .await
         .map_err(|e| AppError::Other(format!("encode semaphore closed: {e}")))?;
     let path = image_path.to_path_buf();
-    let regs = regions.to_vec();
     tokio::task::spawn_blocking(move || -> Result<Vec<u8>, AppError> {
         let img = image::open(&path)
             .map_err(|e| AppError::InvalidPdf(format!("decode VLM image failed: {e}")))?;
-        let jpeg = if regs.is_empty() {
-            encode_clean_page_jpeg(&img, max_long_edge, MAX_VLM_JPEG_BYTES)?
-        } else {
-            draw_som_overlay_with_max_edge(&img, &regs, max_long_edge)?
-        };
+        let jpeg = encode_clean_page_jpeg(&img, max_long_edge, MAX_VLM_JPEG_BYTES)?;
         drop(img);
         Ok(jpeg)
     })
@@ -9417,7 +8676,6 @@ async fn render_cascade_page_jpeg(
     min_long_px: u32,
     max_long_px: u32,
     spread_crop: Option<(f32, bool, u8)>,
-    regions: &[RegionBox],
 ) -> Result<Vec<u8>, AppError> {
     let _high_dpi_permit = if dpi >= 250.0 {
         Some(
@@ -9445,7 +8703,6 @@ async fn render_cascade_page_jpeg(
         dpi.round() as u32
     ));
     let tf = transform.clone();
-    let regs = regions.to_vec();
     let render_max_long = if spread_crop.is_some() {
         max_long_px.max(4096)
     } else {
@@ -9480,11 +8737,7 @@ async fn render_cascade_page_jpeg(
             opened
         };
 
-        let bytes = if regs.is_empty() {
-            encode_clean_page_jpeg(&cropped, max_long_px, MAX_VLM_JPEG_BYTES)?
-        } else {
-            draw_som_overlay_with_max_edge(&cropped, &regs, max_long_px)?
-        };
+        let bytes = encode_clean_page_jpeg(&cropped, max_long_px, MAX_VLM_JPEG_BYTES)?;
         drop(cropped);
         Ok(bytes)
     })
@@ -9953,7 +9206,6 @@ fn resolve_cross_page_continuation(
     has_full_geom: bool,
     is_vlm_route: bool,
     vlm_continues: bool,
-    decisions_probe: Option<bool>,
 ) -> bool {
     let tail_trim = tail_b.text.trim_end();
     let head_trim = head_b.text.trim_start();
@@ -9983,8 +9235,6 @@ fn resolve_cross_page_continuation(
         StitchScore::Uncertain(s) => {
             if is_vlm_route && vlm_continues {
                 true
-            } else if let Some(probe) = decisions_probe {
-                probe
             } else {
                 s >= 0.55
             }
@@ -11207,7 +10457,6 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
         cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
-        cfg.decisions.provider = DecisionsProviderKind::None;
 
         let report = convert_pdf_to_epub(&pdf_path, &out_epub, &cfg, true)
             .await
@@ -11226,7 +10475,6 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
         cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
-        cfg.decisions.provider = DecisionsProviderKind::None;
 
         let engine = PipelineEngine::new(cfg).expect("engine");
         let samples = engine.list_samples().await;
@@ -11287,10 +10535,6 @@ mod tests {
                 vision_reasoning_effort: None,
                 vision_max_tokens: None,
                 vision_concurrency: None,
-                decisions_provider: None,
-                decisions_base_url: None,
-                decisions_model: None,
-                decisions_api_key: None,
                 reader_profile: None,
                 horizontalize_vertical: None,
             })
@@ -11299,40 +10543,6 @@ mod tests {
         let serialized = serde_json::to_string(&patched).expect("json");
         assert!(!serialized.contains("SUPER_SECRET_TEST_KEY_9876"));
         assert!(serialized.contains("…9876"));
-    }
-
-    #[tokio::test]
-    async fn engine_config_rejects_deprecated_liquid_model() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let mut cfg = AppConfig {
-            vlm_first: false,
-            ..Default::default()
-        };
-        cfg.pipeline.vlm_first = false;
-        cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
-        cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
-        let engine = PipelineEngine::new(cfg).expect("engine");
-        let err = engine
-            .update_config(ConfigPatch {
-                preset: None,
-                hitl_mode: None,
-                max_cost_usd: None,
-                vision_base_url: None,
-                vision_model: None,
-                vision_api_key: None,
-                vision_reasoning_effort: None,
-                vision_max_tokens: None,
-                vision_concurrency: None,
-                decisions_provider: Some(DecisionsProviderKind::Liquid),
-                decisions_base_url: None,
-                decisions_model: Some("d1".into()),
-                decisions_api_key: None,
-                reader_profile: None,
-                horizontalize_vertical: None,
-            })
-            .await
-            .expect_err("deprecated model must fail");
-        assert!(matches!(err, AppError::Config(_)));
     }
 
     fn make_span(
@@ -11803,7 +11013,6 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
         cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
-        cfg.decisions.provider = DecisionsProviderKind::None;
 
         let engine = PipelineEngine::new(cfg).expect("engine");
         let snap = engine
@@ -11845,30 +11054,14 @@ mod tests {
     }
 
     #[test]
-    fn local_fast_triage_routes_spotless_and_spot_checks_every_fifth() {
+    fn spotless_digital_prose_classifier_guards_vectors_tables_and_taint() {
         let mut sig = make_test_signals(1, LangTag::En, Vec::new());
         sig.text_health.verdict = Some(unspine_core::CmapVerdict::Clean);
         sig.text_health.char_count = 420;
 
         assert!(is_spotless_digital_prose(&sig));
-        assert!(should_use_local_fast_path(&sig, Preset::Fast, false, 4));
-        assert!(should_use_local_fast_path(&sig, Preset::Balanced, false, 0));
-        assert!(should_use_local_fast_path(&sig, Preset::Balanced, false, 3));
-        assert!(!should_use_local_fast_path(
-            &sig,
-            Preset::Balanced,
-            false,
-            4
-        ));
-        assert!(!should_use_local_fast_path(
-            &sig,
-            Preset::MaxAccuracy,
-            false,
-            0
-        ));
-        assert!(!should_use_local_fast_path(&sig, Preset::Fast, true, 0));
 
-        // Adding a non-trivial vector (>15 ops) or table grid disqualifies local fast path.
+        // Adding a non-trivial vector (>15 ops) or table grid disqualifies fast prose path.
         sig.vectors.push(unspine_core::VectorRegionHint {
             id: "v1".into(),
             bbox: NormBox::from([0.2, 0.5, 0.1, 0.9]),
@@ -12081,7 +11274,6 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
         cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
-        cfg.decisions.provider = DecisionsProviderKind::None;
         cfg.vision.concurrency = 4;
 
         let engine = PipelineEngine::new(cfg).expect("engine");
@@ -12142,8 +11334,6 @@ mod tests {
         cfg.vision.base_url = "https://private-gateway.example.internal/v1".into();
         cfg.vision.model = "acct9/muse-ember-1.1".into();
         cfg.vision.api_key = Some("sk-secret-key-9999".into());
-        cfg.decisions.base_url = "https://private-decisions.example.internal/v1".into();
-        cfg.decisions.api_key = Some("lq-secret-key-8888".into());
 
         let engine = PipelineEngine::new(cfg).expect("engine");
 
@@ -12153,8 +11343,6 @@ mod tests {
         assert_eq!(view.vision.model, "muse-ember-1.1");
         assert!(view.vision.key_configured);
         assert!(view.vision.key_hint.is_none());
-        assert!(!view.decisions.base_url.contains("example.internal"));
-        assert!(view.decisions.key_hint.is_none());
 
         // PUT /api/config in public mode rejects ALL global mutations with 403.
         let err = engine
@@ -12168,10 +11356,6 @@ mod tests {
                 vision_reasoning_effort: None,
                 vision_max_tokens: None,
                 vision_concurrency: None,
-                decisions_provider: None,
-                decisions_base_url: None,
-                decisions_model: None,
-                decisions_api_key: None,
                 reader_profile: None,
                 horizontalize_vertical: None,
             })
@@ -12197,10 +11381,6 @@ mod tests {
                 vision_reasoning_effort: None,
                 vision_max_tokens: None,
                 vision_concurrency: None,
-                decisions_provider: None,
-                decisions_base_url: None,
-                decisions_model: None,
-                decisions_api_key: None,
                 reader_profile: None,
                 horizontalize_vertical: None,
             })
@@ -12215,7 +11395,6 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
         cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
-        cfg.decisions.provider = DecisionsProviderKind::None;
 
         let engine = PipelineEngine::new(cfg).expect("engine");
         let snap = engine
@@ -12317,7 +11496,6 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
         cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
-        cfg.decisions.provider = DecisionsProviderKind::None;
 
         let engine = PipelineEngine::new(cfg).expect("engine");
         let snap = engine
@@ -13149,114 +12327,9 @@ mod tests {
         assert!(!is_spotless_digital_prose(&tbl_sig));
     }
 
-    #[tokio::test]
-    async fn text_only_png_jpeg_and_scanned_pdf_produce_zero_figure_slots_and_zero_reviews() {
+    #[test]
+    fn text_only_png_jpeg_and_scanned_pdf_prune_full_page_figures_while_keeping_subfigures() {
         use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
-        use unspine_ai::decisions::{
-            DecisionResponse, DecisionsProvider, ProviderCapabilities, RawDetectedBox,
-        };
-
-        struct FullPageBoxMockDecisions {
-            boxes: Vec<RawDetectedBox>,
-        }
-
-        #[async_trait]
-        impl DecisionsProvider for FullPageBoxMockDecisions {
-            fn id(&self) -> &'static str {
-                "mock_liquid"
-            }
-
-            fn model(&self) -> &str {
-                "mock-d1.3"
-            }
-
-            fn capabilities(&self) -> ProviderCapabilities {
-                ProviderCapabilities {
-                    boxes: true,
-                    multi_label: false,
-                    multi_image: true,
-                    calibrated: true,
-                    max_questions: 32,
-                    max_body_bytes: 16_000_000,
-                    max_images_with_boxes: 1,
-                }
-            }
-
-            async fn probe(&self) -> Result<String, AppError> {
-                Ok("ok".into())
-            }
-
-            async fn decide(&self, _req: DecisionRequest) -> Result<DecisionResponse, AppError> {
-                let mut answers = BTreeMap::new();
-                answers.insert(
-                    "layout_type".into(),
-                    Answer::Choice {
-                        choice: "text_only".into(),
-                        probabilities: BTreeMap::from([("text_only".into(), 0.94)]),
-                        confidence: 0.94,
-                    },
-                );
-                answers.insert(
-                    "column_layout".into(),
-                    Answer::Choice {
-                        choice: "single".into(),
-                        probabilities: BTreeMap::from([("single".into(), 0.98)]),
-                        confidence: 0.98,
-                    },
-                );
-                answers.insert(
-                    "writing_direction".into(),
-                    Answer::Choice {
-                        choice: "ltr_horizontal".into(),
-                        probabilities: BTreeMap::from([("ltr_horizontal".into(), 0.99)]),
-                        confidence: 0.99,
-                    },
-                );
-                answers.insert(
-                    "has_readable_text".into(),
-                    Answer::Noul { probability: 0.99 },
-                );
-                answers.insert("has_figures".into(), Answer::Noul { probability: 0.05 });
-                answers.insert("has_tables".into(), Answer::Noul { probability: 0.01 });
-                answers.insert("has_math".into(), Answer::Noul { probability: 0.01 });
-                answers.insert("has_footnotes".into(), Answer::Noul { probability: 0.02 });
-                answers.insert(
-                    "is_chapter_break".into(),
-                    Answer::Noul { probability: 0.05 },
-                );
-                answers.insert(
-                    "continues_prev_page".into(),
-                    Answer::Noul { probability: 0.02 },
-                );
-                answers.insert(
-                    "native_text_trust".into(),
-                    Answer::Score {
-                        score: 0.0,
-                        confidence: 0.95,
-                    },
-                );
-                answers.insert(
-                    "human_review_risk".into(),
-                    Answer::Score {
-                        score: 0.4,
-                        confidence: 0.95,
-                    },
-                );
-                answers.insert(
-                    "figure_boxes".into(),
-                    Answer::Boxes {
-                        boxes: self.boxes.clone(),
-                        at_least: false,
-                    },
-                );
-                Ok(DecisionResponse {
-                    provider: "mock_liquid".into(),
-                    model: "mock-d1.3".into(),
-                    answers,
-                    cost: CostEntry::default(),
-                })
-            }
-        }
 
         let encode_page_img = |fmt: ImageFormat| -> Vec<u8> {
             let img =
@@ -13266,22 +12339,14 @@ mod tests {
             cur.into_inner()
         };
 
-        let planner = PagePlanner::new();
-        let mock_full_box = FullPageBoxMockDecisions {
-            boxes: vec![RawDetectedBox {
-                bbox: NormBox::from([0.06, 0.97, 0.09, 0.91]),
-                found: 0.95,
-                confidence: 0.92,
-            }],
-        };
+        let sub_fig = NormBox::from([0.25, 0.55, 0.15, 0.85]);
 
-        // 1. Text-only PNG and JPEG uploads: full-page raster + full-page Figure box -> 0 Figure slots & 0 HITL reviews.
         for (name, fmt) in [
             ("text_page.png", ImageFormat::Png),
             ("text_page.jpg", ImageFormat::Jpeg),
         ] {
             let img_bytes = encode_page_img(fmt);
-            let pdf_bytes = pack_images_to_pdf(&[(name.into(), img_bytes.clone())]).expect("pack");
+            let pdf_bytes = pack_images_to_pdf(&[(name.into(), img_bytes)]).expect("pack");
             let tmp = tempfile::NamedTempFile::new().expect("tempfile");
             std::fs::write(tmp.path(), &pdf_bytes).expect("write pdf");
             let (_, signals) = inspect_pdf(tmp.path()).expect("inspect packed image pdf");
@@ -13290,22 +12355,9 @@ mod tests {
             assert_eq!(sig.text_health.char_count, 0);
             assert_eq!(sig.images.len(), 1);
 
-            let (mut plan, _) = planner
-                .plan_page(&mock_full_box, sig, &img_bytes, Preset::Balanced, None)
-                .await
-                .expect("plan");
-            prune_full_page_scan_figures(&mut plan, sig);
-
+            let mut plan = route_page_vlm_first(sig, Preset::Balanced, false, false, true);
             assert_eq!(plan.route, PageRoute::VlmImageOnly, "for {name}");
-            let fig_slots: Vec<_> = plan
-                .regions
-                .iter()
-                .filter(|r| r.kind == RegionKind::Figure)
-                .collect();
-            assert!(
-                fig_slots.is_empty(),
-                "{name} must produce 0 Figure slots, got {fig_slots:?}"
-            );
+            assert!(plan.regions.is_empty());
 
             // Simulate accurate VLM Korean transcription with 0 figures -> Tier 0 + HITL = 0 reviews!
             let draft = PageDraft {
@@ -13336,10 +12388,7 @@ mod tests {
                 degraded: None,
             };
             let checks = run_tier0_checks(&draft, sig, &plan.regions);
-            assert!(
-                checks.iter().all(|c| c.passed),
-                "{name} Tier 0 checks must all pass: {checks:?}"
-            );
+            assert!(checks.iter().all(|c| c.passed));
             let reviews = build_review_items(
                 "job_test",
                 &draft,
@@ -13347,65 +12396,10 @@ mod tests {
                 &plan.regions,
                 HitlMode::AskOnUncertain,
             );
-            assert!(
-                reviews.is_empty(),
-                "{name} must produce 0 HITL reviews, got {reviews:?}"
-            );
-        }
+            assert!(reviews.is_empty());
 
-        // 2. Scanned page with a genuine embedded sub-figure (0.25..0.55 x 0.15..0.85, area 0.21)
-        //    preserves that Figure slot while still suppressing any full-page scan box!
-        let sub_fig = NormBox::from([0.25, 0.55, 0.15, 0.85]);
-        let mock_mixed = FullPageBoxMockDecisions {
-            boxes: vec![
-                RawDetectedBox {
-                    bbox: NormBox::from([0.06, 0.97, 0.09, 0.91]),
-                    found: 0.90,
-                    confidence: 0.88,
-                },
-                RawDetectedBox {
-                    bbox: sub_fig,
-                    found: 0.94,
-                    confidence: 0.92,
-                },
-            ],
-        };
-        let png_bytes = encode_page_img(ImageFormat::Png);
-        let pdf_bytes =
-            pack_images_to_pdf(&[("scan_with_fig.png".into(), png_bytes.clone())]).expect("pack");
-        let tmp = tempfile::NamedTempFile::new().expect("tempfile");
-        std::fs::write(tmp.path(), &pdf_bytes).expect("write pdf");
-        let (_, signals) = inspect_pdf(tmp.path()).expect("inspect");
-        let sig = &signals[0];
-
-        let (mut plan_sub, _) = planner
-            .plan_page(&mock_mixed, sig, &png_bytes, Preset::Balanced, None)
-            .await
-            .expect("plan sub");
-        prune_full_page_scan_figures(&mut plan_sub, sig);
-        assert_eq!(plan_sub.regions.len(), 1);
-        assert_eq!(plan_sub.regions[0].kind, RegionKind::Figure);
-        assert_eq!(plan_sub.regions[0].snapped_bbox, sub_fig);
-
-        // 3. Direct pipeline defense-in-depth: prune_full_page_scan_figures strips a full-page
-        //    Figure region on a scanned/VlmImageOnly plan while keeping genuine sub-figures.
-        let mut raw_plan = PagePlan {
-            page_num: 1,
-            route: PageRoute::VlmImageOnly,
-            anchor_trust: AnchorTrust::None,
-            writing_direction: WritingDirection::LtrHorizontal,
-            column_layout: unspine_core::ColumnLayout::Single,
-            is_chapter_break: false,
-            chapter_title_hint: None,
-            printed_folio: None,
-            has_figures: true,
-            has_tables: false,
-            has_math: false,
-            has_footnotes: false,
-            needs_human_review: false,
-            review_reason: None,
-            confidence: 0.95,
-            regions: vec![
+            // Defense-in-depth: prune_full_page_scan_figures strips full-page Figure boxes while preserving sub-figures.
+            plan.regions = vec![
                 RegionBox {
                     id: "p0001_fig_01".into(),
                     kind: RegionKind::Figure,
@@ -13415,7 +12409,7 @@ mod tests {
                     precision: unspine_core::BboxPrecision::Snapped,
                     reading_order: 0,
                     confidence: 0.9,
-                    source: unspine_core::BoxSource::LiquidBox,
+                    source: unspine_core::BoxSource::VlmFallback,
                     anomalies: Vec::new(),
                 },
                 RegionBox {
@@ -13427,16 +12421,16 @@ mod tests {
                     precision: unspine_core::BboxPrecision::Snapped,
                     reading_order: 1,
                     confidence: 0.9,
-                    source: unspine_core::BoxSource::LiquidBox,
+                    source: unspine_core::BoxSource::VlmFallback,
                     anomalies: Vec::new(),
                 },
-            ],
-            seam_hint: unspine_core::SeamHint::default(),
-        };
-        prune_full_page_scan_figures(&mut raw_plan, sig);
-        assert_eq!(raw_plan.regions.len(), 1);
-        assert_eq!(raw_plan.regions[0].id, "p0001_fig_02");
-        assert!(raw_plan.has_figures);
+            ];
+            plan.has_figures = true;
+            prune_full_page_scan_figures(&mut plan, sig);
+            assert_eq!(plan.regions.len(), 1);
+            assert_eq!(plan.regions[0].id, "p0001_fig_02");
+            assert!(plan.has_figures);
+        }
     }
 
     fn collect_files_recursive(root: &Path) -> Vec<PathBuf> {
@@ -13475,141 +12469,46 @@ mod tests {
         use axum::{Json, Router};
 
         const VLM_SECRET: &str = "VISITOR_SECRET_TRANSCRIPT_999";
-        const DECISIONS_SECRET: &str = "DECISIONS_SECRET_888";
 
         let vlm_calls = Arc::new(AtomicU32::new(0));
-        let dec_calls = Arc::new(AtomicU32::new(0));
         let vlm_calls_srv = Arc::clone(&vlm_calls);
-        let dec_calls_srv = Arc::clone(&dec_calls);
 
-        let mock_app = Router::new()
-            .route(
-                "/v1/decisions",
-                post(move |Json(req): Json<serde_json::Value>| {
-                    let dec_calls = Arc::clone(&dec_calls_srv);
-                    async move {
-                        dec_calls.fetch_add(1, Ordering::SeqCst);
-                        let mut answers = Vec::new();
-                        if let Some(qs) = req.get("questions").and_then(|v| v.as_array()) {
-                            for q in qs {
-                                let name = q.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                                let qtype = q.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                                let ans = match (qtype, name) {
-                                    ("choice", "layout_type") => json!({
-                                        "name": name,
-                                        "type": "choice",
-                                        "choice": "text_only",
-                                        "probabilities": {"text_only": 0.96},
-                                        "confidence": 0.96
-                                    }),
-                                    ("choice", "column_layout") => json!({
-                                        "name": name,
-                                        "type": "choice",
-                                        "choice": "single",
-                                        "probabilities": {"single": 0.96},
-                                        "confidence": 0.96
-                                    }),
-                                    ("choice", "writing_direction") => json!({
-                                        "name": name,
-                                        "type": "choice",
-                                        "choice": "ltr_horizontal",
-                                        "probabilities": {"ltr_horizontal": 0.98},
-                                        "confidence": 0.98
-                                    }),
-                                    ("choice", _) => {
-                                        let first = q
-                                            .get("choices")
-                                            .and_then(|c| c.as_array())
-                                            .and_then(|arr| arr.first())
-                                            .and_then(|c| c.get("value"))
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or("other");
-                                        json!({
-                                            "name": name,
-                                            "type": "choice",
-                                            "choice": first,
-                                            "probabilities": {first: 0.9},
-                                            "confidence": 0.9
-                                        })
-                                    }
-                                    ("score", _) => json!({
-                                        "name": name,
-                                        "type": "score",
-                                        "score": 0.0,
-                                        "confidence": 0.95
-                                    }),
-                                    ("predicate", "has_readable_text") => json!({
-                                        "name": name,
-                                        "type": "predicate",
-                                        "probability": 0.98
-                                    }),
-                                    ("predicate", _) => json!({
-                                        "name": name,
-                                        "type": "predicate",
-                                        "probability": 0.02
-                                    }),
-                                    _ => json!({
-                                        "name": name,
-                                        "type": "predicate",
-                                        "probability": 0.05
-                                    }),
-                                };
-                                answers.push(ans);
+        let mock_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let vlm_calls = Arc::clone(&vlm_calls_srv);
+                async move {
+                    vlm_calls.fetch_add(1, Ordering::SeqCst);
+                    let content = json!({
+                        "schema_version": "1.0",
+                        "blocks": [
+                            {
+                                "type": "paragraph",
+                                "content": [VLM_SECRET]
                             }
+                        ],
+                        "continues_prev": false,
+                        "continues_next": false
+                    })
+                    .to_string();
+                    Json(json!({
+                        "model": "mock-vlm",
+                        "choices": [{
+                            "index": 0,
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": content
+                            }
+                        }],
+                        "usage": {
+                            "prompt_tokens": 120,
+                            "completion_tokens": 40
                         }
-                        answers.push(json!({
-                            "name": "sentinel_note",
-                            "type": "refusal",
-                            "reason": DECISIONS_SECRET
-                        }));
-                        Json(json!({
-                            "model": DECISIONS_SECRET,
-                            "answers": answers,
-                            "usage": {
-                                "input_tokens": 200,
-                                "cached_tokens": 0,
-                                "output_tokens": 0
-                            }
-                        }))
-                    }
-                }),
-            )
-            .route(
-                "/v1/chat/completions",
-                post(move || {
-                    let vlm_calls = Arc::clone(&vlm_calls_srv);
-                    async move {
-                        vlm_calls.fetch_add(1, Ordering::SeqCst);
-                        let content = json!({
-                            "schema_version": "1.0",
-                            "blocks": [
-                                {
-                                    "type": "paragraph",
-                                    "content": [VLM_SECRET]
-                                }
-                            ],
-                            "continues_prev": false,
-                            "continues_next": false
-                        })
-                        .to_string();
-                        Json(json!({
-                            "model": "mock-vlm",
-                            "choices": [{
-                                "index": 0,
-                                "finish_reason": "stop",
-                                "message": {
-                                    "role": "assistant",
-                                    "content": content
-                                }
-                            }],
-                            "usage": {
-                                "prompt_tokens": 120,
-                                "completion_tokens": 40
-                            }
-                        }))
-                    }
-                }),
-            );
+                    }))
+                }
+            }),
+        );
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -13620,12 +12519,16 @@ mod tests {
         });
         let base_url = format!("http://{addr}/v1");
 
-        // Build a tiny 1-page image-only PDF so it ALWAYS invokes BOTH Decisions planning AND VLM.
-        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
-            420,
-            600,
-            image::Rgb([245, 245, 242]),
-        ));
+        // Build a tiny 1-page inked image PDF so it ALWAYS invokes VLM (never blank-skipped).
+        let mut img_rgb = image::RgbImage::from_pixel(420, 600, image::Rgb([245, 245, 242]));
+        for y in 120..240 {
+            for x in 60..360 {
+                if (x / 4) % 2 == 0 && (y / 8) % 2 == 0 {
+                    img_rgb.put_pixel(x, y, image::Rgb([20, 20, 20]));
+                }
+            }
+        }
+        let img = image::DynamicImage::ImageRgb8(img_rgb);
         let mut png_cur = Cursor::new(Vec::new());
         img.write_to(&mut png_cur, image::ImageFormat::Png)
             .expect("encode test png");
@@ -13637,11 +12540,7 @@ mod tests {
         let pub_data_dir = tmp_pub.path().join("jobs");
         let pub_cache_dir = tmp_pub.path().join("cache");
 
-        let mut pub_cfg = AppConfig {
-            vlm_first: false,
-            ..Default::default()
-        };
-        pub_cfg.pipeline.vlm_first = false;
+        let mut pub_cfg = AppConfig::default();
         pub_cfg.pipeline.book_editor = None;
         pub_cfg.pipeline.cascade_mode = None;
         pub_cfg.server.public_mode = true;
@@ -13652,10 +12551,6 @@ mod tests {
         pub_cfg.vision.base_url = base_url.clone();
         pub_cfg.vision.model = "mock-vlm".into();
         pub_cfg.vision.api_key.replace("mock-vlm-token".into());
-        pub_cfg.decisions.provider = DecisionsProviderKind::OpenAi;
-        pub_cfg.decisions.base_url = base_url.clone();
-        pub_cfg.decisions.model = "mock-decisions".into();
-        pub_cfg.decisions.api_key.replace("mock-dec-token".into());
 
         let pub_engine = PipelineEngine::new(pub_cfg).expect("pub engine");
         let batch = pub_engine
@@ -13696,23 +12591,14 @@ mod tests {
             vlm_calls.load(Ordering::SeqCst) >= 1,
             "mock VLM must have been called"
         );
-        assert!(
-            dec_calls.load(Ordering::SeqCst) >= 1,
-            "mock Decisions must have been called"
-        );
 
         // While job is active/completed, secrets MUST live only inside `<job_dir>/cache`
         // and NEVER anywhere inside the global `cache_dir`.
         let job_cache_dir = pub_data_dir.join(&job_id).join("cache");
-        let job_cache_hits = find_sentinel_hits(&job_cache_dir, &[VLM_SECRET, DECISIONS_SECRET]);
+        let job_cache_hits = find_sentinel_hits(&job_cache_dir, &[VLM_SECRET]);
         assert!(
             job_cache_hits.iter().any(|(_, s)| s == VLM_SECRET),
             "expected VLM sentinel in job-scoped cache dir {}",
-            job_cache_dir.display()
-        );
-        assert!(
-            job_cache_hits.iter().any(|(_, s)| s == DECISIONS_SECRET),
-            "expected Decisions sentinel in job-scoped cache dir {}",
             job_cache_dir.display()
         );
 
@@ -13722,7 +12608,7 @@ mod tests {
             "global cache_dir must remain completely empty in public_mode, found: {global_cache_files_active:?}"
         );
         assert!(
-            find_sentinel_hits(&pub_cache_dir, &[VLM_SECRET, DECISIONS_SECRET]).is_empty(),
+            find_sentinel_hits(&pub_cache_dir, &[VLM_SECRET]).is_empty(),
             "sentinel leaked into global cache_dir while job was active"
         );
 
@@ -13737,8 +12623,8 @@ mod tests {
         assert_eq!(removed, 1, "expired public job must be reaped");
 
         // Scan EVERY file recursively under BOTH data_dir and cache_dir: 0 files / 0 bytes may contain sentinels.
-        let data_hits_after = find_sentinel_hits(&pub_data_dir, &[VLM_SECRET, DECISIONS_SECRET]);
-        let cache_hits_after = find_sentinel_hits(&pub_cache_dir, &[VLM_SECRET, DECISIONS_SECRET]);
+        let data_hits_after = find_sentinel_hits(&pub_data_dir, &[VLM_SECRET]);
+        let cache_hits_after = find_sentinel_hits(&pub_cache_dir, &[VLM_SECRET]);
         assert!(
             data_hits_after.is_empty(),
             "visitor sentinel survived under data_dir after TTL cleanup: {data_hits_after:?}"
@@ -13761,24 +12647,16 @@ mod tests {
         let local_data_dir = tmp_local.path().join("jobs");
         let local_cache_dir = tmp_local.path().join("cache");
 
-        let mut local_cfg = AppConfig {
-            vlm_first: false,
-            ..Default::default()
-        };
-        local_cfg.pipeline.vlm_first = false;
+        let mut local_cfg = AppConfig::default();
         local_cfg.pipeline.book_editor = None;
         local_cfg.pipeline.cascade_mode = None;
         local_cfg.server.public_mode = false;
         local_cfg.server.data_dir = local_data_dir.to_string_lossy().into_owned();
         local_cfg.cache_dir = local_cache_dir.to_string_lossy().into_owned();
         local_cfg.hitl_mode = HitlMode::Auto;
-        local_cfg.vision.base_url = base_url.clone();
+        local_cfg.vision.base_url = base_url;
         local_cfg.vision.model = "mock-vlm".into();
         local_cfg.vision.api_key.replace("mock-vlm-token".into());
-        local_cfg.decisions.provider = DecisionsProviderKind::OpenAi;
-        local_cfg.decisions.base_url = base_url;
-        local_cfg.decisions.model = "mock-decisions".into();
-        local_cfg.decisions.api_key.replace("mock-dec-token".into());
 
         let local_engine = PipelineEngine::new(local_cfg).expect("local engine");
         let local_batch = local_engine
@@ -13809,15 +12687,10 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
 
-        let local_global_hits =
-            find_sentinel_hits(&local_cache_dir, &[VLM_SECRET, DECISIONS_SECRET]);
+        let local_global_hits = find_sentinel_hits(&local_cache_dir, &[VLM_SECRET]);
         assert!(
             local_global_hits.iter().any(|(_, s)| s == VLM_SECRET),
             "local mode must still persist VLM cache in global cache_dir"
-        );
-        assert!(
-            local_global_hits.iter().any(|(_, s)| s == DECISIONS_SECRET),
-            "local mode must still persist Decisions cache in global cache_dir"
         );
 
         // Local mode cleanup_expired_jobs must NOT evict global cache_dir (preserves CLI/dev cache).
@@ -13845,7 +12718,7 @@ mod tests {
         let data_dir = tmp.path().join("jobs");
         let cache_dir = tmp.path().join("cache");
 
-        // Pre-populate legacy VLM and Decisions cache files in global cache_dir BEFORE engine startup.
+        // Pre-populate legacy cache files in global cache_dir BEFORE engine startup.
         let legacy_vlm_key = DiskCache::compute_key(&[b"legacy-vlm-visitor"]);
         let legacy_vlm_path = cache_dir
             .join(&legacy_vlm_key[..2])
@@ -13857,20 +12730,20 @@ mod tests {
         )
         .expect("write legacy vlm");
 
-        let legacy_dec_key = DiskCache::compute_key(&[b"legacy-decisions-visitor"]);
-        let legacy_dec_path = cache_dir
-            .join("decisions")
-            .join(&legacy_dec_key[..2])
-            .join(format!("{legacy_dec_key}.json"));
-        std::fs::create_dir_all(legacy_dec_path.parent().expect("dec parent")).expect("mkdir dec");
-        std::fs::write(&legacy_dec_path, br#"{"model":"LEGACY_DECISIONS_222"}"#)
-            .expect("write legacy dec");
+        let legacy_sub_key = DiskCache::compute_key(&[b"legacy-nested-visitor"]);
+        let legacy_sub_path = cache_dir
+            .join("nested")
+            .join(&legacy_sub_key[..2])
+            .join(format!("{legacy_sub_key}.json"));
+        std::fs::create_dir_all(legacy_sub_path.parent().expect("nested parent"))
+            .expect("mkdir nested");
+        std::fs::write(&legacy_sub_path, br#"{"model":"LEGACY_NESTED_222"}"#)
+            .expect("write legacy nested");
 
         let mut cfg = AppConfig::default();
         cfg.server.public_mode = true;
         cfg.server.data_dir = data_dir.to_string_lossy().into_owned();
         cfg.cache_dir = cache_dir.to_string_lossy().into_owned();
-        cfg.decisions.provider = DecisionsProviderKind::None;
 
         // Startup in public_mode immediately purges all pre-existing legacy global cache files.
         let engine = PipelineEngine::new(cfg).expect("engine");
@@ -13879,8 +12752,8 @@ mod tests {
             "startup must purge pre-existing legacy VLM cache file"
         );
         assert!(
-            !legacy_dec_path.exists(),
-            "startup must purge pre-existing legacy Decisions cache file"
+            !legacy_sub_path.exists(),
+            "startup must purge pre-existing nested legacy cache file"
         );
         assert!(
             collect_files_recursive(&cache_dir).is_empty(),
@@ -14045,7 +12918,7 @@ mod tests {
         assert!(!has_geom);
         let sc = score_cross_page(&tb, &hb);
         assert!(
-            resolve_cross_page_continuation(&tb, &hb, sc, has_geom, true, true, None),
+            resolve_cross_page_continuation(&tb, &hb, sc, has_geom, true, true),
             "VLM visual continues_prev_page=true must be preserved on non-terminal scan seams"
         );
 
@@ -14055,7 +12928,7 @@ mod tests {
             build_cross_page_boundaries(&d_prev_term, &d_next, None, None).expect("boundaries");
         let sc_t = score_cross_page(&tb_t, &hb_t);
         assert!(
-            !resolve_cross_page_continuation(&tb_t, &hb_t, sc_t, false, true, true, None),
+            !resolve_cross_page_continuation(&tb_t, &hb_t, sc_t, false, true, true),
             "terminal punctuation must always prevent cross-page merge"
         );
     }
@@ -14364,7 +13237,6 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
         cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
-        cfg.decisions.provider = DecisionsProviderKind::None;
         cfg.hitl_mode = HitlMode::AskOnUncertain;
 
         let engine = PipelineEngine::new(cfg).expect("engine");
@@ -14599,7 +13471,6 @@ mod tests {
         cfg.pipeline.cascade_mode = None;
         cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
         cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
-        cfg.decisions.provider = DecisionsProviderKind::None;
         cfg.hitl_mode = HitlMode::Auto;
         cfg.max_cost_usd = 5.0;
         cfg.vision.base_url = format!("http://{addr}/v1");
@@ -14791,7 +13662,6 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
         cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
-        cfg.decisions.provider = DecisionsProviderKind::None;
         cfg.preset = Preset::MaxAccuracy;
         cfg.hitl_mode = HitlMode::Auto;
         cfg.vision.api_key.take();
@@ -15388,96 +14258,83 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn e2_nodec_end_to_end_zero_decisions_chunk_rolling_state_figure_snap_and_billed_cost() {
+    async fn e2_nodec_end_to_end_chunk_rolling_state_figure_snap_and_billed_cost() {
         use axum::Router;
         use axum::routing::post;
 
-        let decisions_calls = Arc::new(AtomicU32::new(0));
-        let decisions_calls_route = Arc::clone(&decisions_calls);
         let vlm_requests: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
         let vlm_requests_route = Arc::clone(&vlm_requests);
         let page2_attempts = Arc::new(AtomicU32::new(0));
         let page2_attempts_route = Arc::clone(&page2_attempts);
 
-        let mock_app = Router::new()
-            .route(
-                "/decisions/v1/systemone",
-                post(move || {
-                    let dc = Arc::clone(&decisions_calls_route);
-                    async move {
-                        dc.fetch_add(1, Ordering::SeqCst);
-                        axum::Json(json!({ "error": "decisions must never be called in --vlm-first" }))
-                    }
-                }),
-            )
-            .route(
-                "/v1/chat/completions",
-                post(move |axum::Json(body): axum::Json<serde_json::Value>| {
-                    let reqs = Arc::clone(&vlm_requests_route);
-                    let p2_att = Arc::clone(&page2_attempts_route);
-                    async move {
-                        let meta_text = body["messages"][1]["content"]
-                            .as_array()
-                            .and_then(|arr| arr.get(1))
-                            .and_then(|v| v["text"].as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        reqs.lock().await.push(body);
-                        if meta_text.contains(r#""page_num":1"#) {
-                            // Page 1: heading + prose + table + valid subfigure bbox + full-page false figure.
+        let mock_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let reqs = Arc::clone(&vlm_requests_route);
+                let p2_att = Arc::clone(&page2_attempts_route);
+                async move {
+                    let meta_text = body["messages"][1]["content"]
+                        .as_array()
+                        .and_then(|arr| arr.get(1))
+                        .and_then(|v| v["text"].as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    reqs.lock().await.push(body);
+                    if meta_text.contains(r#""page_num":1"#) {
+                        // Page 1: heading + prose + table + valid subfigure bbox + full-page false figure.
+                        let content = json!({
+                            "schema_version": "1.0",
+                            "blocks": [
+                                {"type": "heading", "level": 1, "content": ["Chapter 1 VLM First"]},
+                                {"type": "paragraph", "content": ["This opening paragraph ends mid-thought so page two continues smoothly"]},
+                                {"type": "figure", "slot": "fig_1", "bbox": [0.22, 0.48, 0.15, 0.85], "alt": "Chart block", "caption": ["Fig 1"], "status": "keep"},
+                                {"type": "figure", "slot": "fig_false_full", "bbox": [0.01, 0.98, 0.01, 0.98], "alt": "Full page text", "status": "keep"},
+                                {"type": "table", "headers": ["Item", "Count"], "rows": [["Alpha", "10"]]}
+                            ],
+                            "slot_accounting": [],
+                            "dropped_elements": [],
+                            "continues_prev_page": false,
+                            "continues_next_page": true,
+                            "printed_folio": "1"
+                        })
+                        .to_string();
+                        axum::Json(json!({
+                            "model": "mock-vlm-first",
+                            "choices": [{"finish_reason": "stop", "message": {"content": content}}],
+                            "usage": {"prompt_tokens": 1000, "completion_tokens": 250}
+                        }))
+                    } else {
+                        // Page 2: first attempt returns malformed JSON (still billed!), Rung 1 succeeds!
+                        let attempt = p2_att.fetch_add(1, Ordering::SeqCst);
+                        if attempt == 0 {
+                            axum::Json(json!({
+                                "model": "mock-vlm-first",
+                                "choices": [{"finish_reason": "stop", "message": {"content": "{not valid json!!!"}}],
+                                "usage": {"prompt_tokens": 1200, "completion_tokens": 180}
+                            }))
+                        } else {
                             let content = json!({
                                 "schema_version": "1.0",
                                 "blocks": [
-                                    {"type": "heading", "level": 1, "content": ["Chapter 1 VLM First"]},
-                                    {"type": "paragraph", "content": ["This opening paragraph ends mid-thought so page two continues smoothly"]},
-                                    {"type": "figure", "slot": "fig_1", "bbox": [0.22, 0.48, 0.15, 0.85], "alt": "Chart block", "caption": ["Fig 1"], "status": "keep"},
-                                    {"type": "figure", "slot": "fig_false_full", "bbox": [0.01, 0.98, 0.01, 0.98], "alt": "Full page text", "status": "keep"},
-                                    {"type": "table", "headers": ["Item", "Count"], "rows": [["Alpha", "10"]]}
+                                    {"type": "paragraph", "content": ["into the second page with full rolling context."]}
                                 ],
                                 "slot_accounting": [],
                                 "dropped_elements": [],
-                                "continues_prev_page": false,
-                                "continues_next_page": true,
-                                "printed_folio": "1"
+                                "continues_prev_page": true,
+                                "continues_next_page": false,
+                                "printed_folio": "2"
                             })
                             .to_string();
                             axum::Json(json!({
                                 "model": "mock-vlm-first",
                                 "choices": [{"finish_reason": "stop", "message": {"content": content}}],
-                                "usage": {"prompt_tokens": 1000, "completion_tokens": 250}
+                                "usage": {"prompt_tokens": 1100, "completion_tokens": 150}
                             }))
-                        } else {
-                            // Page 2: first attempt returns malformed JSON (still billed!), Rung 1 succeeds!
-                            let attempt = p2_att.fetch_add(1, Ordering::SeqCst);
-                            if attempt == 0 {
-                                axum::Json(json!({
-                                    "model": "mock-vlm-first",
-                                    "choices": [{"finish_reason": "stop", "message": {"content": "{not valid json!!!"}}],
-                                    "usage": {"prompt_tokens": 1200, "completion_tokens": 180}
-                                }))
-                            } else {
-                                let content = json!({
-                                    "schema_version": "1.0",
-                                    "blocks": [
-                                        {"type": "paragraph", "content": ["into the second page with full rolling context."]}
-                                    ],
-                                    "slot_accounting": [],
-                                    "dropped_elements": [],
-                                    "continues_prev_page": true,
-                                    "continues_next_page": false,
-                                    "printed_folio": "2"
-                                })
-                                .to_string();
-                                axum::Json(json!({
-                                    "model": "mock-vlm-first",
-                                    "choices": [{"finish_reason": "stop", "message": {"content": content}}],
-                                    "usage": {"prompt_tokens": 1100, "completion_tokens": 150}
-                                }))
-                            }
                         }
                     }
-                }),
-            );
+                }
+            }),
+        );
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -15532,10 +14389,6 @@ mod tests {
         cfg.pipeline.cascade_mode = None;
         cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
         cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
-        // Configure Liquid pointing to our mock Decisions endpoint to PROVE zero calls happen!
-        cfg.decisions.provider = DecisionsProviderKind::Liquid;
-        cfg.decisions.base_url = format!("http://{addr}/decisions/v1");
-        cfg.decisions.api_key = Some("should-never-be-called".into());
         cfg.vision.base_url = format!("http://{addr}/v1");
         cfg.vision.model = "mock-vlm-first".into();
         cfg.vision.api_key = Some("test-vlm-token".into());
@@ -15565,14 +14418,7 @@ mod tests {
 
         engine.run_job(Arc::clone(&job)).await.expect("run_job");
 
-        // 1. ZERO Decisions provider calls and $0 planning/verification spend!
-        assert_eq!(
-            decisions_calls.load(Ordering::SeqCst),
-            0,
-            "--vlm-first must make ZERO Decisions HTTP calls"
-        );
-
-        // 2. Verify rolling state passed from p1 -> p2 and p3 blank was skipped (no VLM call on p3).
+        // Verify rolling state passed from p1 -> p2 and p3 blank was skipped (no VLM call on p3).
         let captured = vlm_requests.lock().await;
         assert_eq!(
             captured.len(),
@@ -16133,7 +14979,6 @@ mod tests {
             cfg.pipeline.digital_fusion = digital_fusion;
             cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
             cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
-            cfg.decisions.provider = DecisionsProviderKind::None;
             cfg.vision.base_url = format!("http://{addr}/v1");
             cfg.vision.model = "mock-fusion-vlm".into();
             cfg.vision.api_key = Some("test-local-token".into());
@@ -16450,7 +15295,6 @@ mod tests {
             cfg.vision.base_url = format!("http://{addr}/v1");
             cfg.vision.api_key = Some("test-key".into());
             cfg.vision.model = "mock-vlm".into();
-            cfg.decisions.provider = DecisionsProviderKind::None;
             cfg
         };
 
@@ -16520,14 +15364,13 @@ mod tests {
             "Digital Fusion corrections missing from EPUB XHTML"
         );
 
-        // 2. Explicit opt-out (`book_editor=None, digital_fusion=false, cascade=None, vlm_first=false`) -> zero fusion, zero book editor!
+        // 2. Explicit opt-out (`book_editor=None, digital_fusion=false, cascade=None`) -> zero fusion, zero book editor (VLM-First stays active)!
         saw_book_context_seed.store(false, Ordering::SeqCst);
         editor_calls.store(0, Ordering::SeqCst);
         let tmp_off = tempfile::tempdir().unwrap();
         let mut cfg_off = make_cfg(&tmp_off);
-        cfg_off.vlm_first = false;
         cfg_off.pipeline = PipelineOptions {
-            vlm_first: false,
+            vlm_first: true,
             book_editor: None,
             digital_fusion: false,
             cascade_mode: None,
@@ -16544,7 +15387,7 @@ mod tests {
         .await
         .expect("opt-out OFF pipeline run");
 
-        assert!(!saw_book_context_seed.load(Ordering::SeqCst));
+        assert!(saw_book_context_seed.load(Ordering::SeqCst));
         assert_eq!(editor_calls.load(Ordering::SeqCst), 0);
         assert!(tel_off.book_editor.is_none());
         assert_eq!(tel_off.fusion_pages_applied, 0);
@@ -16605,7 +15448,7 @@ mod tests {
                 build_cross_page_boundaries(&d1, &d2, None, None).expect("scan boundaries");
             let sc = score_cross_page(&tb, &hb);
             assert!(
-                resolve_cross_page_continuation(&tb, &hb, sc, has_geom, true, false, None),
+                resolve_cross_page_continuation(&tb, &hb, sc, has_geom, true, false),
                 "expected mid-sentence scan seam to JOIN: '{prev_txt}' / '{next_txt}' (score={sc:?})"
             );
         }
@@ -16641,8 +15484,8 @@ mod tests {
             "expected Uncertain(0.65), got {sc65:?}"
         );
         assert!(
-            resolve_cross_page_continuation(&tb65, &hb65, sc65, full65, true, false, None),
-            "mid-sentence digital paragraph at fill_ratio=0.65 must JOIN when decisions_probe is None"
+            resolve_cross_page_continuation(&tb65, &hb65, sc65, full65, true, false),
+            "mid-sentence digital paragraph at fill_ratio=0.65 must JOIN"
         );
 
         // 3. Digital/scan paragraph ending with `.` / `。` / `다.` / `?` / `!` -> strictly SPLIT!
@@ -16659,7 +15502,7 @@ mod tests {
                 build_cross_page_boundaries(&d1, &d2, None, None).expect("term boundaries");
             let sc = score_cross_page(&tb, &hb);
             assert!(
-                !resolve_cross_page_continuation(&tb, &hb, sc, has_geom, true, true, None),
+                !resolve_cross_page_continuation(&tb, &hb, sc, has_geom, true, true),
                 "terminal punctuation must strictly SPLIT: '{ended}'"
             );
         }
@@ -16685,7 +15528,7 @@ mod tests {
         .expect("indented boundaries");
         let sc_i = score_cross_page(&tb_i, &hb_i);
         assert!(
-            !resolve_cross_page_continuation(&tb_i, &hb_i, sc_i, full_i, true, true, None),
+            !resolve_cross_page_continuation(&tb_i, &hb_i, sc_i, full_i, true, true),
             "indented next paragraph must strictly SPLIT"
         );
 
@@ -16710,7 +15553,6 @@ mod tests {
             false,
             true,
             true,
-            None
         ));
 
         let d_list = mk_draft(
@@ -16734,7 +15576,6 @@ mod tests {
             false,
             true,
             true,
-            None
         ));
 
         let d_scene = mk_draft(2, mk_p(2, "* * *"));
@@ -16747,7 +15588,6 @@ mod tests {
             false,
             true,
             true,
-            None
         ));
 
         // 5. Short unpunctuated title/caption (`"그림 1. 요약"`, `fill_ratio = 0.30`) -> strictly SPLIT!
@@ -16768,7 +15608,7 @@ mod tests {
         let sc_c = score_cross_page(&tb_c, &hb_c);
         assert_eq!(sc_c, StitchScore::Split);
         assert!(
-            !resolve_cross_page_continuation(&tb_c, &hb_c, sc_c, full_c, true, true, None),
+            !resolve_cross_page_continuation(&tb_c, &hb_c, sc_c, full_c, true, true),
             "short caption/title tail at fill_ratio=0.30 must strictly SPLIT"
         );
 
@@ -17021,7 +15861,6 @@ mod tests {
             cfg.vision.base_url = format!("http://{addr}/v1");
             cfg.vision.api_key = Some("test-key".into());
             cfg.vision.model = "org-a/muse-ember-1.1".into();
-            cfg.decisions.provider = DecisionsProviderKind::None;
             cfg
         };
 
@@ -17316,7 +16155,6 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
         cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
-        cfg.decisions.provider = DecisionsProviderKind::None;
         cfg.hitl_mode = HitlMode::ReviewLater;
 
         let engine = PipelineEngine::new(cfg).expect("engine");

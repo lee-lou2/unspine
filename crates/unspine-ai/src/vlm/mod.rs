@@ -1,12 +1,12 @@
-//! OpenAI-schema Vision LLM client, Set-of-Mark overlays, typed `PageTranscriptionV1` schema,
+//! OpenAI-schema Vision LLM client, pure JPEG encoding & tiling, typed `PageTranscriptionV1` schema,
 //! and 4-rung recovery state machine.
 
 pub mod cascade;
 pub mod client;
 pub mod context;
+pub mod image_encode;
 pub mod recovery;
 pub mod schema;
-pub mod som;
 
 pub use cascade::{
     CASCADE_SPARK_INPUT_USD_PER_1M, CASCADE_SPARK_MODEL_SUFFIX, CASCADE_SPARK_OUTPUT_USD_PER_1M,
@@ -38,10 +38,10 @@ pub use schema::{
     parse_transcription_json, reconcile_special_cjk_from_anchor, stitch_tile_transcriptions,
     system_prompt_v1, system_prompt_vlm_first,
 };
-pub use som::{
+pub use image_encode::{
     CASCADE_DPI200_MAX_LONG_EDGE, CASCADE_DPI300_MAX_LONG_EDGE, DEFAULT_VLM_MAX_LONG_EDGE,
-    MAX_VLM_JPEG_BYTES, draw_som_overlay, draw_som_overlay_with_max_edge, encode_clean_page_jpeg,
-    is_som_slot, project_regions_to_tile, requires_slot_accounting, split_page_tiles,
+    MAX_VLM_JPEG_BYTES, encode_clean_page_jpeg, encode_image_for_vlm_with_cap,
+    project_regions_to_tile, requires_slot_accounting, split_page_tiles,
 };
 
 #[cfg(test)]
@@ -72,7 +72,7 @@ mod tests {
             precision: BboxPrecision::Exact,
             reading_order: 0,
             confidence: 0.92,
-            source: BoxSource::LiquidBox,
+            source: BoxSource::VlmFallback,
             anomalies: Vec::new(),
         }
     }
@@ -134,18 +134,13 @@ mod tests {
     }
 
     #[test]
-    fn som_overlay_draws_without_mutating_source_and_caps_size() {
+    fn encode_image_for_vlm_respects_resolution_cap_without_mutating_source() {
         let orig = white_page(1800, 2400);
         let orig_px_before = orig.to_rgb8().get_pixel(180, 240).0;
-        let slots = vec![
-            make_region("fig_1", RegionKind::Figure, [0.10, 0.45, 0.10, 0.90]),
-            make_region("tbl_1", RegionKind::Table, [0.55, 0.80, 0.10, 0.90]),
-            make_region("tiny_eq", RegionKind::Formula, [0.005, 0.02, 0.10, 0.30]),
-        ];
 
-        let jpeg = draw_som_overlay(&orig, &slots).expect("som overlay encode");
+        let jpeg =
+            encode_image_for_vlm_with_cap(&orig, DEFAULT_VLM_MAX_LONG_EDGE).expect("jpeg encode");
         assert!(jpeg.len() <= MAX_VLM_JPEG_BYTES);
-        // Original HD source must stay pure white.
         assert_eq!(orig.to_rgb8().get_pixel(180, 240).0, orig_px_before);
 
         let decoded = image::load_from_memory(&jpeg)
@@ -155,33 +150,10 @@ mod tests {
 
         // Explicit 300 DPI cascade override (`3200px`) must preserve high resolution above 1600px!
         let hd_orig = white_page(2200, 3000);
-        let hd_jpeg = draw_som_overlay_with_max_edge(
-            &hd_orig,
-            &slots,
-            CASCADE_DPI300_MAX_LONG_EDGE,
-        )
-        .expect("som overlay 3200 encode");
+        let hd_jpeg = encode_image_for_vlm_with_cap(&hd_orig, CASCADE_DPI300_MAX_LONG_EDGE)
+            .expect("jpeg 3200 encode");
         let hd_decoded = image::load_from_memory(&hd_jpeg).expect("decode hd jpeg");
         assert_eq!(hd_decoded.width().max(hd_decoded.height()), 3000);
-        // Fig border near top-left (10%, 10%) must be tinted blue-ish, not pure white.
-        let (fx, fy, _, _) = slots[0]
-            .snapped_bbox
-            .to_pixel_rect(decoded.width(), decoded.height());
-        let fig_px = decoded.get_pixel(fx, fy);
-        assert!(
-            fig_px[2] > fig_px[0] + 60,
-            "expected cyan/blue box pixel, got {fig_px:?}"
-        );
-
-        // Table border near (10%, 55%) must be tinted amber/orange, not pure white.
-        let (tx, ty, _, _) = slots[1]
-            .snapped_bbox
-            .to_pixel_rect(decoded.width(), decoded.height());
-        let tbl_px = decoded.get_pixel(tx, ty);
-        assert!(
-            tbl_px[0] > tbl_px[2] + 60,
-            "expected amber box pixel, got {tbl_px:?}"
-        );
     }
 
     #[test]

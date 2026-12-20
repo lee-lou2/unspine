@@ -1003,10 +1003,7 @@ fn check_slot_accounting_bijection(
             .find(|s| s.slot_id == region.id || s.region_id == region.id)
             && let SlotDisposition::Discarded(reason) = &entry.disposition
         {
-            let verified_source = matches!(
-                entry.verified_by.as_str(),
-                "tier1_crop_halo" | "user_hitl" | "tier0_native"
-            );
+            let verified_source = matches!(entry.verified_by.as_str(), "user_hitl" | "tier0_native");
             if region.snapped_bbox.area() >= 0.015 && (!verified_source || reason.trim().is_empty())
             {
                 unverified_discards.push(region.id.clone());

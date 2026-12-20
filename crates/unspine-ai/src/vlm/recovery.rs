@@ -23,9 +23,9 @@ use super::context::PageContextHint;
 use super::schema::{
     lower_to_page_draft_with_options, reconcile_special_cjk_from_anchor, stitch_tile_transcriptions,
 };
-use super::som::{
-    DEFAULT_VLM_MAX_LONG_EDGE, MAX_VLM_JPEG_BYTES, draw_som_overlay_with_max_edge,
-    encode_clean_page_jpeg, project_regions_to_tile, requires_slot_accounting, split_page_tiles,
+use super::image_encode::{
+    DEFAULT_VLM_MAX_LONG_EDGE, encode_image_for_vlm_with_cap, project_regions_to_tile,
+    requires_slot_accounting, split_page_tiles,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,7 +53,7 @@ pub struct RecoveryInput<'a> {
     /// and `lazy_image_path: Some(...)` so raw uncompressed pixel buffers are dropped BEFORE
     /// any network `.await` (critical for Peak RSS on concurrent 300 DPI scan pages).
     pub page_img: Option<&'a DynamicImage>,
-    /// Optional pre-encoded VLM JPEG bytes (clean or SoM-annotated) for Attempt 0 / Rung 1 / Rung 3.
+    /// Optional pre-encoded VLM JPEG bytes for Attempt 0 / Rung 1 / Rung 3.
     pub preencoded_jpeg: Option<Vec<u8>>,
     /// Optional disk path to reload the page PNG lazily ONLY if Rung 2 spatial tiling triggers.
     pub lazy_image_path: Option<PathBuf>,
@@ -198,25 +198,16 @@ pub async fn transcribe_with_recovery(
     let max_long_edge = input
         .max_long_edge_override
         .unwrap_or(DEFAULT_VLM_MAX_LONG_EDGE);
-    let som_jpeg = if let Some(pre) = input.preencoded_jpeg {
+    let page_jpeg = if let Some(pre) = input.preencoded_jpeg {
         pre
     } else if let Some(img) = input.page_img {
-        if input.plan.regions.is_empty() {
-            encode_clean_page_jpeg(img, max_long_edge, MAX_VLM_JPEG_BYTES)?
-        } else {
-            draw_som_overlay_with_max_edge(img, &input.plan.regions, max_long_edge)?
-        }
+        encode_image_for_vlm_with_cap(img, max_long_edge)?
     } else if let Some(ref path) = input.lazy_image_path {
         let p = path.clone();
-        let regions = input.plan.regions.clone();
         tokio::task::spawn_blocking(move || -> Result<Vec<u8>, AppError> {
             let img = image::open(&p)
                 .map_err(|e| AppError::InvalidPdf(format!("decode VLM image failed: {e}")))?;
-            let bytes = if regions.is_empty() {
-                encode_clean_page_jpeg(&img, max_long_edge, MAX_VLM_JPEG_BYTES)?
-            } else {
-                draw_som_overlay_with_max_edge(&img, &regions, max_long_edge)?
-            };
+            let bytes = encode_image_for_vlm_with_cap(&img, max_long_edge)?;
             drop(img);
             Ok(bytes)
         })
@@ -247,7 +238,7 @@ pub async fn transcribe_with_recovery(
         adaptive_attempt0_max_tokens(ctx.primary_cfg, input.plan, input.signals);
     let req0 = VlmPageRequest {
         page_num: input.page_num,
-        image_jpeg: som_jpeg.clone(),
+        image_jpeg: page_jpeg.clone(),
         anchor_text: if anchor_available {
             Some(input.signals.sanitized_text.clone())
         } else {
@@ -358,7 +349,7 @@ pub async fn transcribe_with_recovery(
 
         let req1 = VlmPageRequest {
             page_num: input.page_num,
-            image_jpeg: som_jpeg.clone(),
+            image_jpeg: page_jpeg.clone(),
             anchor_text: None, // Always drop anchor on Rung 1 to break suspected anchor poisoning.
             anchor_trust: AnchorTrust::None,
             expected_slots: input.plan.regions.clone(),
@@ -446,40 +437,22 @@ pub async fn transcribe_with_recovery(
         let slots_b = project_regions_to_tile(&input.plan.regions, two_col, true);
         let tile_jpegs: Option<(Vec<u8>, Vec<u8>)> = if let Some(img) = input.page_img {
             let (tile_a_img, tile_b_img) = split_page_tiles(img, two_col);
-            let jpeg_a = if slots_a.is_empty() {
-                encode_clean_page_jpeg(&tile_a_img, max_long_edge, MAX_VLM_JPEG_BYTES)?
-            } else {
-                draw_som_overlay_with_max_edge(&tile_a_img, &slots_a, max_long_edge)?
-            };
+            let jpeg_a = encode_image_for_vlm_with_cap(&tile_a_img, max_long_edge)?;
             drop(tile_a_img);
-            let jpeg_b = if slots_b.is_empty() {
-                encode_clean_page_jpeg(&tile_b_img, max_long_edge, MAX_VLM_JPEG_BYTES)?
-            } else {
-                draw_som_overlay_with_max_edge(&tile_b_img, &slots_b, max_long_edge)?
-            };
+            let jpeg_b = encode_image_for_vlm_with_cap(&tile_b_img, max_long_edge)?;
             drop(tile_b_img);
             Some((jpeg_a, jpeg_b))
         } else if let Some(ref path) = input.lazy_image_path {
             let p = path.clone();
-            let sa = slots_a.clone();
-            let sb = slots_b.clone();
             match tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, Vec<u8>), AppError> {
                 let loaded = image::open(&p).map_err(|e| {
                     AppError::InvalidPdf(format!("decode Rung 2 tile image failed: {e}"))
                 })?;
                 let (tile_a_img, tile_b_img) = split_page_tiles(&loaded, two_col);
                 drop(loaded);
-                let jpeg_a = if sa.is_empty() {
-                    encode_clean_page_jpeg(&tile_a_img, max_long_edge, MAX_VLM_JPEG_BYTES)?
-                } else {
-                    draw_som_overlay_with_max_edge(&tile_a_img, &sa, max_long_edge)?
-                };
+                let jpeg_a = encode_image_for_vlm_with_cap(&tile_a_img, max_long_edge)?;
                 drop(tile_a_img);
-                let jpeg_b = if sb.is_empty() {
-                    encode_clean_page_jpeg(&tile_b_img, max_long_edge, MAX_VLM_JPEG_BYTES)?
-                } else {
-                    draw_som_overlay_with_max_edge(&tile_b_img, &sb, max_long_edge)?
-                };
+                let jpeg_b = encode_image_for_vlm_with_cap(&tile_b_img, max_long_edge)?;
                 drop(tile_b_img);
                 Ok((jpeg_a, jpeg_b))
             })
@@ -651,7 +624,7 @@ pub async fn transcribe_with_recovery(
     {
         let req_sup = VlmPageRequest {
             page_num: input.page_num,
-            image_jpeg: som_jpeg,
+            image_jpeg: page_jpeg,
             anchor_text: None,
             anchor_trust: AnchorTrust::None,
             expected_slots: input.plan.regions.clone(),
