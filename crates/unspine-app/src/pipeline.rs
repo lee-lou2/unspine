@@ -90,7 +90,8 @@ use crate::server::guard::{
 };
 use crate::server::telemetry::{
     EscalationCounts, StageLatenciesMs, TelemetryErrorCode, TelemetryJobStatus,
-    build_job_telemetry, classify_app_error, emit_job_telemetry,
+    build_job_telemetry, classify_app_error, classify_preflight_reject_reason, emit_job_telemetry,
+    record_preflight_rejection,
 };
 
 const MAX_CROP_CACHE_ENTRIES: usize = 64;
@@ -613,9 +614,13 @@ impl PipelineEngine {
         job: &Arc<JobState>,
         status: TelemetryJobStatus,
         error_code: Option<TelemetryErrorCode>,
+        preflight_reject_reason: Option<&'static str>,
     ) {
         if job.telemetry_emitted.swap(true, Ordering::SeqCst) {
             return;
+        }
+        if let Some(reason) = preflight_reject_reason {
+            let _ = record_preflight_rejection(reason);
         }
         let (total_pages, drafts, ledger, reviews) = {
             let inner = job.inner.lock().await;
@@ -663,6 +668,7 @@ impl PipelineEngine {
             &reviews,
             suppressed_auto_reviews,
         );
+        event.preflight_reject_reason = preflight_reject_reason.map(str::to_string);
         event.fusion_pages_applied = job.fusion_pages_applied.load(Ordering::Relaxed);
         event.fusion_pages_rejected_untrusted =
             job.fusion_pages_rejected_untrusted.load(Ordering::Relaxed);
@@ -703,6 +709,7 @@ impl PipelineEngine {
                 if let Err(err) = run_res {
                     let is_cancelled = job_clone.cancelled.load(Ordering::SeqCst);
                     let err_code = classify_app_error(&err);
+                    let preflight_reason = classify_preflight_reject_reason(&err);
                     let msg = err.to_string();
                     let mut inner = job_clone.inner.lock().await;
                     let cancelled_state =
@@ -719,6 +726,7 @@ impl PipelineEngine {
                                 &job_clone,
                                 TelemetryJobStatus::Cancelled,
                                 Some(TelemetryErrorCode::Cancelled),
+                                None,
                             )
                             .await;
                     } else {
@@ -726,6 +734,7 @@ impl PipelineEngine {
                         tracing::error!(
                             job_id = %job_clone.job_id,
                             error_code = err_code.as_str(),
+                            preflight_reject_reason = preflight_reason,
                             "conversion job failed"
                         );
                         inner.snapshot.status = JobStatus::Failed;
@@ -739,6 +748,7 @@ impl PipelineEngine {
                                 &job_clone,
                                 TelemetryJobStatus::Failed,
                                 Some(err_code),
+                                preflight_reason,
                             )
                             .await;
                         engine
@@ -905,7 +915,7 @@ impl PipelineEngine {
                 inner.snapshot.updated_at_ms = now_ms();
                 persist_snapshot_raw(&job.job_dir, &inner.snapshot);
             }
-            self.emit_terminal_telemetry_once(&job, TelemetryJobStatus::Completed, None)
+            self.emit_terminal_telemetry_once(&job, TelemetryJobStatus::Completed, None, None)
                 .await;
             return Ok(());
         }
@@ -1526,7 +1536,7 @@ impl PipelineEngine {
         };
 
         if let Some(tel_status) = TelemetryJobStatus::from_job_status(terminal_status) {
-            self.emit_terminal_telemetry_once(&job, tel_status, None)
+            self.emit_terminal_telemetry_once(&job, tel_status, None, None)
                 .await;
         }
 
@@ -2262,6 +2272,7 @@ impl EngineHandle for PipelineEngine {
                 &job,
                 TelemetryJobStatus::Cancelled,
                 Some(TelemetryErrorCode::Cancelled),
+                None,
             )
             .await;
         }
@@ -2557,7 +2568,9 @@ impl EngineHandle for PipelineEngine {
         if let Some(m) = patch.vision_model
             && !m.trim().is_empty()
         {
+            let prev_model = cfg.vision.model.clone();
             cfg.vision.model = m.trim().to_string();
+            cfg.vision.sync_default_rates_for_model(&prev_model);
         }
         if let Some(k) = patch.vision_api_key {
             let trimmed = k.trim();
@@ -7247,9 +7260,59 @@ fn classify_heading_level(line: &VisualLine, body_pt: f32, line_fill: f32) -> Op
 }
 
 fn ends_with_terminal_punct(text: &str) -> bool {
-    text.trim_end().ends_with([
-        '.', '!', '?', '。', '！', '？', '”', '"', '’', '\'', '」', '』',
-    ])
+    unspine_core::cjk::ends_with_terminal_punct(text)
+}
+
+fn is_cjk_no_space_stitch_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2EE5F
+            | 0x3040..=0x30FF
+            | 0x31F0..=0x31FF
+    ) || matches!(
+        ch,
+        '（' | '「'
+            | '『'
+            | '【'
+            | '《'
+            | '〈'
+            | '［'
+            | '。'
+            | '，'
+            | '、'
+            | '；'
+            | '：'
+            | '！'
+            | '？'
+            | '）'
+            | '」'
+            | '』'
+            | '】'
+            | '》'
+            | '〉'
+            | '］'
+    )
+}
+
+fn should_insert_stitch_space(prev_trim: &str, next_trim: &str, dominant_lang: LangTag) -> bool {
+    let (Some(prev_last), Some(next_first)) =
+        (prev_trim.chars().next_back(), next_trim.chars().next())
+    else {
+        return false;
+    };
+    if is_cjk_no_space_stitch_char(prev_last) || is_cjk_no_space_stitch_char(next_first) {
+        return false;
+    }
+    if matches!(
+        dominant_lang,
+        LangTag::Ja | LangTag::ZhHans | LangTag::ZhHant
+    ) {
+        return prev_last.is_ascii_alphanumeric() && next_first.is_ascii_alphanumeric();
+    }
+    true
 }
 
 fn looks_like_caption_label(text: &str) -> bool {
@@ -7759,10 +7822,7 @@ fn assemble_book_ir_with_map(
                             .trim_end_matches(['-', '\u{00AD}', '\u{2010}'])
                             .to_string();
                         *text = trimmed;
-                    } else if !matches!(
-                        dominant_lang,
-                        LangTag::Ja | LangTag::ZhHans | LangTag::ZhHant
-                    ) {
+                    } else if should_insert_stitch_space(prev_trim, next_trim, dominant_lang) {
                         prev_content.push(Inline::Text {
                             text: " ".to_string(),
                         });
@@ -16014,5 +16074,141 @@ mod tests {
             .await
             .expect("re-exported epub download");
         assert!(epub_after.starts_with(b"PK"));
+    }
+
+    #[test]
+    fn chinese_mid_sentence_cross_page_stitch_inserts_zero_space_on_scan_and_preserves_footnote_neg_seam() {
+        let meta = unspine_core::PdfMetadata::default();
+        let cfg = AppConfig::default();
+
+        // Simulate a scanned Chinese book (`dominant_lang = LangTag::En` from empty PDF spans!)
+        // with:
+        // - p1->p2: mid-sentence Chinese cross-page stitch (`...上游修建混凝土` + `防渗水库截流影响...`)
+        // - p2->p3: negative seam ending with `。` + superscript footnote `<sup>1</sup>` (`...摄氏四十度以下。1`)
+        //   followed by a new paragraph `实践表明...` (MUST stay separate!).
+        let make_draft = |page: u32,
+                          cont_prev: bool,
+                          cont_next: bool,
+                          blocks: Vec<Block>|
+         -> PageDraft {
+            PageDraft {
+                page_num: page,
+                revision: 1,
+                route: PageRoute::VlmImageOnly,
+                anchor_trust: AnchorTrust::None,
+                verify_state: PageVerifyState::Verified,
+                human_locked: false,
+                writing_direction: WritingDirection::LtrHorizontal,
+                printed_folio: Some(page.to_string()),
+                is_chapter_break: false,
+                continues_prev_page: cont_prev,
+                continues_next_page: cont_next,
+                blocks,
+                slot_accounting: Vec::new(),
+                dropped_elements: Vec::new(),
+                anchor_discrepancies: Vec::new(),
+                uncertainty_flags: Vec::new(),
+                degraded: None,
+            }
+        };
+
+        let drafts = vec![
+            make_draft(
+                1,
+                false,
+                true,
+                vec![Block::Paragraph {
+                    id: "p0001_b001".into(),
+                    content: vec![Inline::Text {
+                        text: "二十世纪中期以来，受机电深井大规模抽采地下水与上游修建混凝土".into(),
+                    }],
+                    source_page: 1,
+                    origin: OriginTier::VlmPrimary,
+                    human_locked: false,
+                }],
+            ),
+            make_draft(
+                2,
+                true,
+                false,
+                vec![
+                    Block::Paragraph {
+                        id: "p0002_b001".into(),
+                        content: vec![Inline::Text {
+                            text: "防渗水库截流影响，吐鲁番盆地地下水位持续下降。".into(),
+                        }],
+                        source_page: 2,
+                        origin: OriginTier::VlmPrimary,
+                        human_locked: false,
+                    },
+                    Block::Paragraph {
+                        id: "p0002_b002".into(),
+                        content: vec![
+                            Inline::Text {
+                                text: "热力管道与给水管道若同舱布置，则必须采取双层气凝胶隔热层将舱内环境温度控制在摄氏四十度以下。".into(),
+                            },
+                            Inline::Sup {
+                                children: vec![Inline::Text { text: "1".into() }],
+                            },
+                        ],
+                        source_page: 2,
+                        origin: OriginTier::VlmPrimary,
+                        human_locked: false,
+                    },
+                ],
+            ),
+            make_draft(
+                3,
+                false,
+                false,
+                vec![Block::Paragraph {
+                    id: "p0003_b001".into(),
+                    content: vec![Inline::Text {
+                        text: "实践表明，综合管廊的规划成败取决于“入廊率”与“预留扩容系数”。".into(),
+                    }],
+                    source_page: 3,
+                    origin: OriginTier::VlmPrimary,
+                    human_locked: false,
+                }],
+            ),
+        ];
+
+        // Even when pre-VLM `dominant_lang` is `LangTag::En` (scan), Chinese stitch MUST NOT insert ASCII space!
+        let ir = assemble_book_ir("zh_seam_test", "zh.pdf", &meta, LangTag::En, &drafts, Vec::new(), &cfg);
+        let paras: Vec<String> = ir
+            .chapters
+            .iter()
+            .flat_map(|c| c.blocks.iter())
+            .filter_map(|b| match b {
+                Block::Paragraph { .. } => Some(b.plain_text()),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(
+            paras.len(),
+            3,
+            "expected 1 stitched p1+p2 para + p2 footnote-ended para + separate p3 para, got: {paras:?}"
+        );
+        assert!(
+            paras[0].contains("上游修建混凝土防渗水库截流影响"),
+            "Chinese scan cross-page stitch must join without spurious ASCII space, got: {:?}",
+            paras[0]
+        );
+        assert!(
+            !paras[0].contains("混凝土 防渗水库"),
+            "spurious ASCII space must never be inserted between Han characters: {:?}",
+            paras[0]
+        );
+        assert!(
+            paras[1].ends_with("摄氏四十度以下。1"),
+            "footnote-terminated paragraph must stay separate: {:?}",
+            paras[1]
+        );
+        assert!(
+            paras[2].starts_with("实践表明"),
+            "next page paragraph after footnote-terminated sentence must stay separate: {:?}",
+            paras[2]
+        );
     }
 }

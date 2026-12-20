@@ -429,14 +429,81 @@ where
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum VlmListItem {
     Runs(Vec<VlmInline>),
-    Object {
-        #[serde(alias = "content")]
-        runs: Vec<VlmInline>,
-    },
+    Object { runs: Vec<VlmInline> },
+}
+
+fn parse_list_item_value(value: serde_json::Value) -> Result<VlmListItem, String> {
+    match value {
+        serde_json::Value::Null => Ok(VlmListItem::Runs(Vec::new())),
+        serde_json::Value::String(s) => Ok(VlmListItem::Runs(if s.is_empty() {
+            Vec::new()
+        } else {
+            vec![VlmInline::Text(s)]
+        })),
+        serde_json::Value::Number(n) => {
+            Ok(VlmListItem::Runs(vec![VlmInline::Text(n.to_string())]))
+        }
+        serde_json::Value::Bool(b) => {
+            Ok(VlmListItem::Runs(vec![VlmInline::Text(b.to_string())]))
+        }
+        serde_json::Value::Array(arr) => {
+            if let Ok(runs) = serde_json::from_value::<Vec<VlmInline>>(serde_json::Value::Array(
+                arr.clone(),
+            )) {
+                return Ok(VlmListItem::Runs(runs));
+            }
+            let mut runs = Vec::with_capacity(arr.len());
+            for elem in arr {
+                runs.extend(parse_list_item_value(elem)?.into_runs());
+            }
+            Ok(VlmListItem::Runs(runs))
+        }
+        serde_json::Value::Object(mut map) => {
+            if map.is_empty() {
+                return Ok(VlmListItem::Runs(Vec::new()));
+            }
+            for key in ["runs", "content", "text", "t", "text_runs"] {
+                if let Some(payload) = map.remove(key) {
+                    let runs = match payload {
+                        serde_json::Value::Null => Vec::new(),
+                        other => {
+                            let wire: VlmCellContentWire = serde_json::from_value(other)
+                                .map_err(|e| e.to_string())?;
+                            wire.into_inlines()
+                        }
+                    };
+                    return Ok(VlmListItem::Object { runs });
+                }
+            }
+            if let Some(serde_json::Value::Array(blocks)) = map.remove("blocks") {
+                let mut runs = Vec::new();
+                for blk in blocks {
+                    if !runs.is_empty() {
+                        runs.push(VlmInline::Text(" ".into()));
+                    }
+                    runs.extend(parse_list_item_value(blk)?.into_runs());
+                }
+                return Ok(VlmListItem::Object { runs });
+            }
+            let inline: VlmInline =
+                serde_json::from_value(serde_json::Value::Object(map)).map_err(|e| e.to_string())?;
+            Ok(VlmListItem::Runs(vec![inline]))
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for VlmListItem {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        parse_list_item_value(value).map_err(serde::de::Error::custom)
+    }
 }
 
 impl VlmListItem {
@@ -2007,10 +2074,17 @@ impl<'a> LowerCtx<'a> {
     }
 
     /// Scans plain text for inline `{{FIGURE:slot_id}}` markers so zero literal placeholder tokens
-    /// can ever survive into `PageDraft` / EPUB XHTML.
+    /// can ever survive into `PageDraft` / EPUB XHTML, and normalizes CJK numeral circles (`○`/`◯`
+    /// -> `〇`) strictly inside CJK numeral sequences.
     fn lower_text_with_figure_tokens(&mut self, input: &str) -> Vec<Inline> {
         const PREFIX: &str = "{{FIGURE:";
         const SUFFIX: &str = "}}";
+        let normalized_cow = if input.contains('\u{25CB}') || input.contains('\u{25EF}') {
+            std::borrow::Cow::Owned(unspine_core::cjk::normalize_cjk_numeral_zeros(input))
+        } else {
+            std::borrow::Cow::Borrowed(input)
+        };
+        let input = normalized_cow.as_ref();
         if !input.contains(PREFIX) {
             return if input.is_empty() {
                 Vec::new()

@@ -485,6 +485,7 @@ pub fn normalize_span(raw: &str, ctx: &NormCtx) -> (String, CjkNormStats) {
         }
         out.push(ch);
     }
+    let out = normalize_cjk_numeral_zeros(&out);
 
     // Step 6: Diagnostics (FFFD and suspicious PUA, exempting a single leading bullet PUA).
     stats.fffd_count = out.chars().filter(|&c| c == '\u{FFFD}').count() as u32;
@@ -2082,7 +2083,56 @@ fn looks_like_mid_word_ko_split(prev_no_sp: &str, next_no_sp: &str) -> bool {
             .is_some_and(is_hangul_syllable_or_jamo)
 }
 
-pub fn ends_with_terminal_punct(s: &str) -> bool {
+/// Normalize visual circle glyphs (`○` U+25CB / `◯` U+25EF) to Ideographic Number Zero (`〇` U+3007)
+/// strictly inside CJK numeral sequences (e.g., `一八九○年` -> `一八九〇年`, `二○○九年` -> `二〇〇九年`).
+/// Standalone circle bullets (`○ 항목`), placeholders (`○○`), and non-numeral uses are untouched.
+pub fn normalize_cjk_numeral_zeros(s: &str) -> String {
+    if !s.contains('\u{25CB}') && !s.contains('\u{25EF}') {
+        return s.to_string();
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let is_cjk_num_strict = |c: char| {
+        matches!(
+            c,
+            '一' | '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十' | '零' | '〇'
+        )
+    };
+    let is_cjk_num_or_suffix = |c: char| {
+        is_cjk_num_strict(c)
+            || matches!(
+                c,
+                '年' | '月' | '日' | '代' | '世' | '至' | '到' | '號' | '号' | '條' | '条' | '—'
+                    | '–'
+                    | '-'
+                    | '~'
+                    | '～'
+            )
+    };
+    for i in 0..chars.len() {
+        let ch = chars[i];
+        if matches!(ch, '\u{25CB}' | '\u{25EF}') {
+            let mut l = i;
+            while l > 0 && matches!(chars[l - 1], '\u{25CB}' | '\u{25EF}') {
+                l -= 1;
+            }
+            let has_left_num = l > 0 && is_cjk_num_strict(chars[l - 1]);
+            let mut r = i + 1;
+            while r < chars.len() && matches!(chars[r], '\u{25CB}' | '\u{25EF}') {
+                r += 1;
+            }
+            let has_right_num_or_unit = r < chars.len() && is_cjk_num_or_suffix(chars[r]);
+            if has_left_num && has_right_num_or_unit {
+                out.push('\u{3007}');
+                continue;
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn ends_with_terminal_punct_core(s: &str) -> bool {
     if s.ends_with(['.', '!', '?', '。', '！', '？']) {
         return true;
     }
@@ -2095,6 +2145,66 @@ pub fn ends_with_terminal_punct(s: &str) -> bool {
         return true;
     }
     false
+}
+
+/// Strip a trailing footnote reference marker (`¹`, `[1]`, `*`, `†`, or 1-3 superscript digits
+/// directly following sentence-ending punctuation like `以下。1` or `sentence.1`) while never
+/// stripping decimal/section numbers like `3.14` or `v2.1`.
+fn strip_trailing_footnote_marker(s: &str) -> &str {
+    let mut cur = s.trim_end();
+    // 1. Unicode superscript digits and footnote daggers/asterisks.
+    let stripped_sup = cur.trim_end_matches([
+        '⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹', '†', '‡', '*',
+    ]);
+    if stripped_sup.len() < cur.len() && ends_with_terminal_punct_core(stripped_sup.trim_end()) {
+        return stripped_sup.trim_end();
+    }
+    // 2. Bracketed footnote marker (`[1]`..`[999]` or `(1)`..`(999)`) immediately after terminal punct.
+    if let Some((open, inner_end)) = cur
+        .strip_suffix(']')
+        .map(|rest| ('[', rest))
+        .or_else(|| cur.strip_suffix(')').map(|rest| ('(', rest)))
+        && let Some(pos) = inner_end.rfind(open)
+    {
+        let inside = &inner_end[pos + 1..];
+        let before = inner_end[..pos].trim_end();
+        if (1..=3).contains(&inside.len())
+            && inside.bytes().all(|b| b.is_ascii_digit())
+            && ends_with_terminal_punct_core(before)
+        {
+            return before;
+        }
+    }
+    // 3. Plain-text 1..=3 ASCII digits flattened from `<sup>1</sup>` / `NoteRef` directly after
+    //    sentence-ending punctuation (never after digit+dot like `3.14` or `v2.1`).
+    let bytes = cur.as_bytes();
+    let mut digit_start = bytes.len();
+    while digit_start > 0 && bytes[digit_start - 1].is_ascii_digit() {
+        digit_start -= 1;
+    }
+    let digit_len = bytes.len() - digit_start;
+    if (1..=3).contains(&digit_len) && digit_start > 0 {
+        let prefix = &cur[..digit_start];
+        if ends_with_terminal_punct_core(prefix) {
+            let is_decimal = prefix.ends_with('.')
+                && prefix
+                    .strip_suffix('.')
+                    .and_then(|p| p.chars().next_back())
+                    .is_some_and(|c| c.is_ascii_digit());
+            if !is_decimal {
+                cur = prefix;
+            }
+        }
+    }
+    cur
+}
+
+pub fn ends_with_terminal_punct(s: &str) -> bool {
+    let trimmed = s.trim_end();
+    if trimmed.is_empty() {
+        return false;
+    }
+    ends_with_terminal_punct_core(strip_trailing_footnote_marker(trimmed))
 }
 
 fn ends_with_ko_connective(s: &str) -> bool {
@@ -2712,5 +2822,44 @@ mod tests {
                 "false positive font audit on clean text: {clean} -> {font_audit:?}"
             );
         }
+    }
+
+    #[test]
+    fn terminal_punct_handles_trailing_footnote_markers_without_decimal_false_positives() {
+        assert!(ends_with_terminal_punct("控制环境温度在摄氏四十度以下。"));
+        assert!(ends_with_terminal_punct("控制环境温度在摄氏四十度以下。1"));
+        assert!(ends_with_terminal_punct("检出率提升至百分之九十六点二。3"));
+        assert!(ends_with_terminal_punct("This sentence ends with a footnote.1"));
+        assert!(ends_with_terminal_punct("문장이 각주와 함께 끝난다.[12]"));
+        assert!(ends_with_terminal_punct("끝났다.\"2"));
+        assert!(ends_with_terminal_punct("終わる。」1"));
+        assert!(ends_with_terminal_punct("했다.²"));
+
+        // Decimals, section numbers, and mid-sentence CJK clauses must remain false.
+        assert!(!ends_with_terminal_punct("Version 2.1"));
+        assert!(!ends_with_terminal_punct("safe factor is 1.05"));
+        assert!(!ends_with_terminal_punct("抓好变形缝橡胶止水带接头热硫"));
+        assert!(!ends_with_terminal_punct("Figure 1"));
+    }
+
+    #[test]
+    fn cjk_numeral_zero_normalizes_circles_only_inside_numeral_sequences() {
+        assert_eq!(
+            normalize_cjk_numeral_zeros("於一八七五年至一八九○年間相繼建成"),
+            "於一八七五年至一八九〇年間相繼建成"
+        );
+        assert_eq!(
+            normalize_cjk_numeral_zeros("銳減至二○○九年的二百三十八條"),
+            "銳減至二〇〇九年的二百三十八條"
+        );
+        assert_eq!(
+            normalize_cjk_numeral_zeros("一八七◯至一八九五年"),
+            "一八七〇至一八九五年"
+        );
+        // Bullets and non-numeral placeholders must stay untouched.
+        assert_eq!(
+            normalize_cjk_numeral_zeros("○ 첫 번째 항목과 ○○ 기관"),
+            "○ 첫 번째 항목과 ○○ 기관"
+        );
     }
 }

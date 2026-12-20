@@ -36,9 +36,6 @@ const WONDER_MODEL_SUFFIX: &str = "muse-wonder-1.0";
 const WONDER_INPUT_USD_PER_1M: f64 = 1.50;
 const WONDER_OUTPUT_USD_PER_1M: f64 = 6.00;
 
-const EMBER_INPUT_USD_PER_1M: f64 = 0.15;
-const EMBER_OUTPUT_USD_PER_1M: f64 = 0.60;
-
 fn default_dsl_version() -> u8 {
     1
 }
@@ -53,18 +50,7 @@ pub fn swap_model_suffix(base_model: &str, new_suffix: &str) -> String {
 }
 
 fn known_model_pricing(model: &str) -> Option<(f64, f64)> {
-    let suffix = model
-        .trim()
-        .rsplit_once('/')
-        .map_or(model.trim(), |(_, s)| s);
-    match suffix {
-        "muse-spark-1.3" | "spark-1.3" => Some((SPARK_INPUT_USD_PER_1M, SPARK_OUTPUT_USD_PER_1M)),
-        "muse-wonder-1.0" | "wonder-1.0" => {
-            Some((WONDER_INPUT_USD_PER_1M, WONDER_OUTPUT_USD_PER_1M))
-        }
-        "muse-ember-1.1" | "ember-1.1" => Some((EMBER_INPUT_USD_PER_1M, EMBER_OUTPUT_USD_PER_1M)),
-        _ => None,
-    }
+    VisionConfig::known_model_rates(model)
 }
 
 /// Normalize the `--book-editor` CLI value (`"off"` / blank -> `None`).
@@ -598,7 +584,7 @@ SCHEMA:
 RULES:
 1. `set_heading`: `level` MUST be 1, 2, or 3. Fix chapter/section hierarchy for clean EPUB TOC.
 2. `demote_heading_to_paragraph`: demote false headings (captions, journal mastheads, running headers, table labels).
-3. `set_seam`: `action` is `"merge"` or `"keep_separate"` for adjacent pages (`to_page == from_page + 1`).
+3. `set_seam`: `action` is `"merge"` or `"keep_separate"` for adjacent pages (`to_page == from_page + 1`). NEVER emit `"merge"` when `from_page`'s last non-floating block has `tp: true` (ends with terminal punctuation `. ! ? 。 ！ ？`), is a heading/list/scene break, or when `to_page`'s first non-floating block is a heading/list/scene break or starts an indented new paragraph.
 4. `remove_running_hf`: ONLY include short (`<= 120` chars) running headers, footers, printed page numbers, or journal mastheads (in top/bottom 12% edge band, repeating across >=2 pages, or folio/masthead). NEVER delete body paragraphs, figures, tables, or numeric/financial data.
 5. `merge_tables`: ONLY merge a continuation table (`first` at end of page p, `second` at start of page p+1) with matching column count.
 6. Use the exact `id` strings from the skeleton. If no edits are needed, return `{"schema_version": 1, "ops": []}`. Output valid JSON only with no markdown fences or commentary."#
@@ -690,13 +676,17 @@ pub fn apply_book_edit_plan(
     let total_ops = plan.ops.len();
     let mut ops_applied = 0usize;
     let mut ops_rejected = 0usize;
+    let mut hard_ops_rejected = 0usize;
+    let mut soft_skipped_seams = 0usize;
     let mut rejected_reasons: Vec<String> = Vec::new();
+    let mut pending_seams: Vec<(u32, u32, SeamAction)> = Vec::new();
 
     for op in &plan.ops {
         match op {
             BookEditOp::SetHeading { block_id, level } => {
                 if !(1..=3).contains(level) {
                     ops_rejected += 1;
+                    hard_ops_rejected += 1;
                     rejected_reasons
                         .push(format!("set_heading invalid level {level} for {block_id}"));
                     continue;
@@ -706,6 +696,7 @@ pub fn apply_book_edit_plan(
                     || merged_second_table_ids.contains(&real_id)
                 {
                     ops_rejected += 1;
+                    hard_ops_rejected += 1;
                     rejected_reasons.push(format!("set_heading targets removed block {real_id}"));
                     continue;
                 }
@@ -713,6 +704,7 @@ pub fn apply_book_edit_plan(
                     Some((draft_locked, blk)) => {
                         if draft_locked {
                             ops_rejected += 1;
+                            hard_ops_rejected += 1;
                             rejected_reasons
                                 .push(format!("set_heading draft locked for {real_id}"));
                             continue;
@@ -747,6 +739,7 @@ pub fn apply_book_edit_plan(
                             }
                             _ => {
                                 ops_rejected += 1;
+                                hard_ops_rejected += 1;
                                 rejected_reasons.push(format!(
                                     "set_heading unsupported or locked block {real_id}"
                                 ));
@@ -755,6 +748,7 @@ pub fn apply_book_edit_plan(
                     }
                     None => {
                         ops_rejected += 1;
+                        hard_ops_rejected += 1;
                         rejected_reasons.push(format!("set_heading unknown block {real_id}"));
                     }
                 }
@@ -766,6 +760,7 @@ pub fn apply_book_edit_plan(
                     || merged_second_table_ids.contains(&real_id)
                 {
                     ops_rejected += 1;
+                    hard_ops_rejected += 1;
                     rejected_reasons.push(format!("demote targets removed block {real_id}"));
                     continue;
                 }
@@ -773,6 +768,7 @@ pub fn apply_book_edit_plan(
                     Some((draft_locked, blk)) => {
                         if draft_locked {
                             ops_rejected += 1;
+                            hard_ops_rejected += 1;
                             rejected_reasons.push(format!("demote draft locked for {real_id}"));
                             continue;
                         }
@@ -798,6 +794,7 @@ pub fn apply_book_edit_plan(
                             }
                             _ => {
                                 ops_rejected += 1;
+                                hard_ops_rejected += 1;
                                 rejected_reasons
                                     .push(format!("demote unsupported block kind {real_id}"));
                             }
@@ -805,6 +802,7 @@ pub fn apply_book_edit_plan(
                     }
                     None => {
                         ops_rejected += 1;
+                        hard_ops_rejected += 1;
                         rejected_reasons.push(format!("demote unknown block {real_id}"));
                     }
                 }
@@ -815,34 +813,13 @@ pub fn apply_book_edit_plan(
                 to_page,
                 action,
             } => {
-                if *from_page == 0 || *to_page != from_page.saturating_add(1) {
-                    ops_rejected += 1;
-                    rejected_reasons.push(format!(
-                        "set_seam non-adjacent pages {from_page}->{to_page}"
-                    ));
-                    continue;
-                }
-                let from_idx = working.iter().position(|d| d.page_num == *from_page);
-                let to_idx = working.iter().position(|d| d.page_num == *to_page);
-                match (from_idx, to_idx) {
-                    (Some(fi), Some(ti)) => {
-                        let merge = *action == SeamAction::Merge;
-                        working[fi].continues_next_page = merge;
-                        working[ti].continues_prev_page = merge;
-                        seam_overrides.insert((*from_page, *to_page), *action);
-                        ops_applied += 1;
-                    }
-                    _ => {
-                        ops_rejected += 1;
-                        rejected_reasons
-                            .push(format!("set_seam missing page(s) {from_page}->{to_page}"));
-                    }
-                }
+                pending_seams.push((*from_page, *to_page, *action));
             }
 
             BookEditOp::RemoveRunningHF { block_ids, reason } => {
                 if block_ids.is_empty() {
                     ops_rejected += 1;
+                    hard_ops_rejected += 1;
                     rejected_reasons.push("remove_running_hf empty block_ids".into());
                     continue;
                 }
@@ -893,6 +870,7 @@ pub fn apply_book_edit_plan(
                 }
                 if let Some(why) = rejection {
                     ops_rejected += 1;
+                    hard_ops_rejected += 1;
                     rejected_reasons.push(why);
                     continue;
                 }
@@ -932,21 +910,25 @@ pub fn apply_book_edit_plan(
                 let second_id = resolve_block_id(second_block_id, alias_to_real);
                 if first_id == second_id {
                     ops_rejected += 1;
+                    hard_ops_rejected += 1;
                     rejected_reasons.push("merge_tables identical block IDs".into());
                     continue;
                 }
                 let Some((p1, i1)) = find_block_pos(&working, &first_id) else {
                     ops_rejected += 1;
+                    hard_ops_rejected += 1;
                     rejected_reasons.push(format!("merge_tables missing first table {first_id}"));
                     continue;
                 };
                 let Some((p2, i2)) = find_block_pos(&working, &second_id) else {
                     ops_rejected += 1;
+                    hard_ops_rejected += 1;
                     rejected_reasons.push(format!("merge_tables missing second table {second_id}"));
                     continue;
                 };
                 if (p1, i1) >= (p2, i2) {
                     ops_rejected += 1;
+                    hard_ops_rejected += 1;
                     rejected_reasons.push(format!(
                         "merge_tables out of order {first_id} -> {second_id}"
                     ));
@@ -954,11 +936,13 @@ pub fn apply_book_edit_plan(
                 }
                 if working[p1].human_locked || working[p2].human_locked {
                     ops_rejected += 1;
+                    hard_ops_rejected += 1;
                     rejected_reasons.push("merge_tables draft human_locked".into());
                     continue;
                 }
                 if has_intervening_table(&working, (p1, i1), (p2, i2)) {
                     ops_rejected += 1;
+                    hard_ops_rejected += 1;
                     rejected_reasons.push(format!(
                         "merge_tables intervening table between {first_id} and {second_id}"
                     ));
@@ -1014,6 +998,7 @@ pub fn apply_book_edit_plan(
                     Ok(v) => v,
                     Err(why) => {
                         ops_rejected += 1;
+                        hard_ops_rejected += 1;
                         rejected_reasons.push(why);
                         continue;
                     }
@@ -1055,6 +1040,51 @@ pub fn apply_book_edit_plan(
         }
     }
 
+    // Validate and apply `SetSeam` ops AFTER structural block edits (headings / running HF removal)
+    // so boundary checks inspect the final first/last non-floating blocks. Inadmissible
+    // `SetSeam::Merge` ops are softly skipped with a log counter so valid TOC/HF edits never roll back.
+    for (from_page, to_page, action) in pending_seams {
+        if from_page == 0 || to_page != from_page.saturating_add(1) {
+            ops_rejected += 1;
+            hard_ops_rejected += 1;
+            rejected_reasons.push(format!("set_seam non-adjacent pages {from_page}->{to_page}"));
+            continue;
+        }
+        let from_idx = working.iter().position(|d| d.page_num == from_page);
+        let to_idx = working.iter().position(|d| d.page_num == to_page);
+        match (from_idx, to_idx) {
+            (Some(fi), Some(ti)) => {
+                if action == SeamAction::Merge
+                    && let Err(why) = validate_seam_merge_admissible(&working[fi], &working[ti])
+                {
+                    ops_rejected += 1;
+                    soft_skipped_seams += 1;
+                    rejected_reasons.push(format!(
+                        "set_seam merge skipped {from_page}->{to_page}: {why}"
+                    ));
+                    tracing::info!(
+                        from_page,
+                        to_page,
+                        reason = why,
+                        soft_skipped_seams,
+                        "book_editor softly skipped inadmissible set_seam merge"
+                    );
+                    continue;
+                }
+                let merge = action == SeamAction::Merge;
+                working[fi].continues_next_page = merge;
+                working[ti].continues_prev_page = merge;
+                seam_overrides.insert((from_page, to_page), action);
+                ops_applied += 1;
+            }
+            _ => {
+                ops_rejected += 1;
+                hard_ops_rejected += 1;
+                rejected_reasons.push(format!("set_seam missing page(s) {from_page}->{to_page}"));
+            }
+        }
+    }
+
     // O(N) block-ID conservation & body text invariance verification.
     let ids_conserved = verify_block_id_conservation(
         &pre_drafts,
@@ -1070,7 +1100,7 @@ pub fn apply_book_edit_plan(
     let table_score = linear_invariance_score(&pre_tables, &post_tables);
     let invariance_score = prose_score.min(table_score);
 
-    let too_many_rejected = total_ops > 0 && ops_rejected * 5 > total_ops;
+    let too_many_rejected = total_ops > 0 && hard_ops_rejected * 5 > total_ops;
     let rollback_reason = if !ids_conserved {
         Some("block_id_conservation_failed".to_string())
     } else if invariance_score < MIN_BODY_INVARIANCE {
@@ -1079,7 +1109,7 @@ pub fn apply_book_edit_plan(
         ))
     } else if too_many_rejected {
         Some(format!(
-            "rejected_ops_ratio_exceeded ({ops_rejected}/{total_ops} > 20%)"
+            "rejected_ops_ratio_exceeded ({hard_ops_rejected}/{total_ops} > 20%)"
         ))
     } else {
         None
@@ -1817,10 +1847,70 @@ fn block_kind_short(blk: &Block) -> &'static str {
     }
 }
 
+fn is_seam_floating_block(blk: &Block) -> bool {
+    matches!(
+        blk,
+        Block::PageBreak { .. }
+            | Block::Figure { .. }
+            | Block::Table { .. }
+            | Block::FootnoteDef { .. }
+    )
+}
+
+fn validate_seam_merge_admissible(
+    from_draft: &PageDraft,
+    to_draft: &PageDraft,
+) -> Result<(), &'static str> {
+    let Some(from_blk) = from_draft
+        .blocks
+        .iter()
+        .rev()
+        .find(|b| !is_seam_floating_block(b))
+    else {
+        return Err("from_page_no_non_floating_block");
+    };
+    if matches!(
+        from_blk,
+        Block::Heading { .. } | Block::List { .. } | Block::ThematicBreak { .. }
+    ) {
+        return Err("from_block_heading_list_or_scene_break");
+    }
+    let from_raw = from_blk.plain_text();
+    let from_trim = from_raw.trim_end();
+    if from_trim.trim().is_empty() {
+        return Err("from_block_empty");
+    }
+    if unspine_core::cjk::ends_with_terminal_punct(from_trim) {
+        return Err("from_block_terminal_punct");
+    }
+    if unspine_core::cjk::is_scene_break(from_trim.trim()) {
+        return Err("from_block_scene_break");
+    }
+
+    let Some(to_blk) = to_draft.blocks.iter().find(|b| !is_seam_floating_block(b)) else {
+        return Err("to_page_no_non_floating_block");
+    };
+    if matches!(
+        to_blk,
+        Block::Heading { .. } | Block::List { .. } | Block::ThematicBreak { .. }
+    ) {
+        return Err("to_block_heading_list_or_scene_break");
+    }
+    let to_raw = to_blk.plain_text();
+    if to_raw.trim().is_empty() {
+        return Err("to_block_empty");
+    }
+    if unspine_core::cjk::is_scene_break(to_raw.trim()) {
+        return Err("to_block_scene_break");
+    }
+    if to_raw.starts_with('\u{3000}') || to_raw.starts_with("  ") {
+        return Err("to_block_indented_paragraph");
+    }
+    Ok(())
+}
+
 fn ends_with_terminal_punct(text: &str) -> bool {
-    text.trim_end().ends_with([
-        '.', '!', '?', '。', '！', '？', '”', '"', '’', '\'', '」', '』',
-    ])
+    unspine_core::cjk::ends_with_terminal_punct(text)
 }
 
 fn collapse_ws(s: &str) -> String {
@@ -2591,5 +2681,104 @@ mod tests {
         );
         assert!(dropped < 0.995, "dropped={dropped}");
         assert!(dropped > 0.0);
+    }
+
+    #[test]
+    fn set_seam_merge_across_terminal_punct_and_headings_is_skipped_without_rollback() {
+        let mut drafts = vec![
+            draft(
+                1,
+                vec![
+                    para("p1_h", 1, "Chapter 1 Overview"),
+                    para("p1_end", 1, "This sentence finishes cleanly with a period."),
+                ],
+            ),
+            draft(
+                2,
+                vec![
+                    para("p2_start", 2, "Next paragraph on page two ends with CJK period。"),
+                ],
+            ),
+            draft(
+                3,
+                vec![
+                    para("p3_start", 3, "한국어 문장이 마침표로 끝난다."),
+                ],
+            ),
+            draft(
+                4,
+                vec![
+                    para("p4_mid", 4, "Mid-sentence clause without terminal punctuation"),
+                ],
+            ),
+            draft(
+                5,
+                vec![
+                    heading("p5_h", 5, 2, "Section 2 Heading"),
+                    para("p5_mid", 5, "Another mid-sentence clause without punctuation"),
+                ],
+            ),
+            draft(
+                6,
+                vec![
+                    para("p6_indent", 6, "\u{3000}Indented new CJK paragraph."),
+                ],
+            ),
+        ];
+
+        // 1 valid SetHeading + 5 inadmissible SetSeam::Merge ops (83% skipped > 20%):
+        // all inadmissible merges must be softly skipped WITHOUT rolling back the valid SetHeading!
+        let plan = BookEditPlan {
+            schema_version: 1,
+            ops: vec![
+                BookEditOp::SetHeading {
+                    block_id: "p1_h".into(),
+                    level: 1,
+                },
+                BookEditOp::SetSeam {
+                    from_page: 1,
+                    to_page: 2,
+                    action: SeamAction::Merge,
+                },
+                BookEditOp::SetSeam {
+                    from_page: 2,
+                    to_page: 3,
+                    action: SeamAction::Merge,
+                },
+                BookEditOp::SetSeam {
+                    from_page: 3,
+                    to_page: 4,
+                    action: SeamAction::Merge,
+                },
+                BookEditOp::SetSeam {
+                    from_page: 4,
+                    to_page: 5,
+                    action: SeamAction::Merge,
+                },
+                BookEditOp::SetSeam {
+                    from_page: 5,
+                    to_page: 6,
+                    action: SeamAction::Merge,
+                },
+            ],
+        };
+
+        let out = apply_book_edit_plan(&mut drafts, &plan, &HashMap::new(), &HashMap::new());
+        assert!(
+            out.committed && !out.rolled_back,
+            "inadmissible SetSeam::Merge must NOT roll back valid SetHeading: {:?}",
+            out.rollback_reason
+        );
+        assert_eq!(out.ops_applied, 1);
+        assert_eq!(out.ops_rejected, 5);
+        assert!(out.seam_overrides.is_empty());
+        assert!(matches!(
+            &drafts[0].blocks[0],
+            Block::Heading { id, level: 1, .. } if id == "p1_h"
+        ));
+        for d in &drafts {
+            assert!(!d.continues_prev_page);
+            assert!(!d.continues_next_page);
+        }
     }
 }

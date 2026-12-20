@@ -299,7 +299,9 @@ pub async fn run() -> anyhow::Result<()> {
                 config.decisions.provider = d.into();
             }
             if let Some(m) = model {
+                let prev_model = config.vision.model.clone();
                 config.vision.model = m;
+                config.vision.sync_default_rates_for_model(&prev_model);
             }
             if let Some(u) = base_url {
                 config.vision.base_url = u;

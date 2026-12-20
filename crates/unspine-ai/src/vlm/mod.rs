@@ -359,7 +359,7 @@ mod tests {
         assert!(billed.estimated_usd > 0.0);
 
         // Repetition loop HTTP 200 must also carry billed cost!
-        let rep_content = "이것은 무한 반복되는 문장입니다. ".repeat(5);
+        let rep_content = "이것은 실제 무한 반복 루프에 빠진 오류 문장입니다. ".repeat(8);
         let rep_body = serde_json::json!({
             "model": "muse-ember-1.1",
             "choices": [{"finish_reason": "stop", "message": {"content": rep_content}}],
@@ -391,16 +391,46 @@ mod tests {
         assert_eq!(json_err.billed_cost().unwrap().output_tokens, 200);
         assert!(json_err.billed_cost().unwrap().estimated_usd > 0.0);
 
-        let loop_text = "이것은 무한 반복되는 문장입니다. ".repeat(5);
+        // Check 1a: >= 6 consecutive repeats of a >= 24-char chunk triggers.
+        let loop_text = "이것은 실제 무한 반복 루프에 빠진 오류 문장입니다. ".repeat(8);
         assert!(detect_repetition_loop(&loop_text));
-        let loop_exact_24 = "Repeated looping phrase! ".repeat(3);
+        let loop_exact_24 = "Repeated runaway phrase! ".repeat(6);
         assert!(detect_repetition_loop(&loop_exact_24));
+        // Check 1b: >= 3 consecutive repeats of a >= 80-char pure-prose chunk triggers.
+        let long_prose = "This single sentence is intentionally well over eighty characters long to verify back-to-back verbatim runaway loop detection. ";
+        assert!(detect_repetition_loop(&long_prose.repeat(3)));
+        // Check 2: >= 8 occurrences of a >= 40-char pure-prose chunk within 600 chars triggers.
+        let near_prose: String = (1..=8)
+            .map(|i| format!("This runaway near-consecutive sentence repeats endlessly in output {i}. "))
+            .collect();
+        assert!(detect_repetition_loop(&near_prose));
+
         assert!(!detect_repetition_loop(
             "일반적인 한국어 문단입니다. 서로 다른 문장으로 구성됩니다."
         ));
         // Repeated JSON schema keys across distinct paragraphs must NOT false-positive.
         let json_many_paras = r#"{"blocks":[{"type":"paragraph","content":["첫째 문단입니다."]},{"type":"paragraph","content":["둘째 문단입니다."]},{"type":"paragraph","content":["셋째 문단입니다."]},{"type":"paragraph","content":["넷째 문단입니다."]}]}"#;
         assert!(!detect_repetition_loop(json_many_paras));
+        // Empty-cell JSON templates must NOT false-positive even repeated 8x.
+        let empty_json_cells = r#"{"type":"paragraph","content":[""]},"#.repeat(8);
+        assert!(!detect_repetition_loop(&empty_json_cells));
+        // Real Korean bibliography / dense table with 4 repeated journal names/rows must NOT false-positive!
+        let ko_bibliography = r#"{"schema_version":"1.0","blocks":[
+            {"type":"paragraph","content":["1. 김민수, 이지영. 공중보건 전문인력 수급 현황 분석. 주간 건강과 질병 (Public Health Weekly Report), 2024;17(12):410-421."]},
+            {"type":"paragraph","content":["2. 박철호, 최수진. 역학조사관 교육과정 개편 연구. 주간 건강과 질병 (Public Health Weekly Report), 2024;17(15):512-524."]},
+            {"type":"paragraph","content":["3. 정현우, 한소희. 지역보건의료기관 인력 배치 평가. 주간 건강과 질병 (Public Health Weekly Report), 2024;17(19):640-653."]},
+            {"type":"paragraph","content":["4. 오세훈, 강다은. 감염병 대응 전문인력 양성 전략. 주간 건강과 질병 (Public Health Weekly Report), 2024;17(22):715-728."]},
+            {"type":"table","headers":["연도","구분","인원(명)","비율(%)"],"rows":[
+                ["2021","정규직 보건인력 (중앙부처)","120","24.0%"],
+                ["2022","정규직 보건인력 (중앙부처)","125","25.0%"],
+                ["2023","정규직 보건인력 (중앙부처)","130","26.0%"],
+                ["2024","정규직 보건인력 (중앙부처)","135","27.0%"]
+            ]}
+        ]}"#;
+        assert!(
+            !detect_repetition_loop(ko_bibliography),
+            "Korean bibliography & dense table with 4 repeated entries must NOT trigger repetition_loop"
+        );
 
         let ok_body = r#"{
             "model":"muse-ember-1.1",
@@ -1183,7 +1213,7 @@ mod tests {
         use crate::ratelimit::{AimdLimiter, RetryPolicy, is_retryable, with_retry};
 
         let cfg = VisionConfig::default();
-        let repeated_prose = "이 문장은 반복 루프 오류를 유발하는 테스트 문장입니다. ".repeat(5);
+        let repeated_prose = "이 문장은 반복 루프 오류를 유발하는 테스트 문장입니다. ".repeat(8);
         let loop_body = serde_json::json!({
             "model": "muse-ember-1.1",
             "choices": [{
@@ -1907,5 +1937,71 @@ mod tests {
             }
             other => panic!("expected Figure, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn vlm_list_item_accepts_all_common_vlm_json_shapes_and_cjk_numeral_zero() {
+        let raw = r#"{
+            "schema_version": "1.0",
+            "blocks": [
+                {
+                    "type": "list",
+                    "ordered": false,
+                    "items": [
+                        "◎ 2020 年鋼鐵總值提升 15-16%",
+                        ["◎ 2020 年占製造業 ", {"b": "20-21%"}],
+                        {"b": "◎ 單一粗體項目"},
+                        {"text": "◎ 物件 text 字串項目"},
+                        {"content": "◎ 物件 content 字串項目"},
+                        {"runs": ["◎ 物件 runs 陣列", {"i": "斜體"}]},
+                        {"type": "paragraph", "content": ["◎ 包裝段落項目"]},
+                        {"t": "◎ 精簡 t 欄位"}
+                    ]
+                },
+                {
+                    "type": "paragraph",
+                    "content": ["於一八七五年至一八九○年間相繼建成，至二○○九年仍有紀錄。"]
+                }
+            ]
+        }"#;
+        let tx = parse_transcription_json(raw).expect("tolerant VlmListItem parse must succeed");
+        let draft = lower_to_page_draft_with_options(
+            tx,
+            8,
+            PageRoute::VlmAnchored,
+            AnchorTrust::High,
+            unspine_core::OriginTier::VlmPrimary,
+            WritingDirection::LtrHorizontal,
+            &[],
+            &HashMap::new(),
+            true,
+        )
+        .expect("lower tolerant list");
+        match &draft.blocks[0] {
+            Block::List { items, .. } => {
+                assert_eq!(items.len(), 8);
+                assert_eq!(
+                    items[0].iter().map(Inline::plain_text).collect::<String>(),
+                    "◎ 2020 年鋼鐵總值提升 15-16%"
+                );
+                assert_eq!(
+                    items[2].iter().map(Inline::plain_text).collect::<String>(),
+                    "◎ 單一粗體項目"
+                );
+                assert_eq!(
+                    items[3].iter().map(Inline::plain_text).collect::<String>(),
+                    "◎ 物件 text 字串項目"
+                );
+                assert_eq!(
+                    items[6].iter().map(Inline::plain_text).collect::<String>(),
+                    "◎ 包裝段落項目"
+                );
+            }
+            other => panic!("expected List, got {other:?}"),
+        }
+        assert_eq!(
+            draft.blocks[1].plain_text(),
+            "於一八七五年至一八九〇年間相繼建成，至二〇〇九年仍有紀錄。"
+        );
     }
 }

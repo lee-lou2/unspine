@@ -58,6 +58,9 @@ pub enum PhotoCodec {
     Webp,
 }
 
+pub const DEFAULT_VISION_INPUT_USD_PER_1M: f64 = 0.15;
+pub const DEFAULT_VISION_OUTPUT_USD_PER_1M: f64 = 0.60;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VisionConfig {
     pub base_url: String,
@@ -84,9 +87,72 @@ impl Default for VisionConfig {
             max_tokens_ceiling: 24576,
             concurrency: 6,
             timeout_secs: 120,
-            input_usd_per_1m: 0.15,
-            output_usd_per_1m: 0.60,
+            input_usd_per_1m: DEFAULT_VISION_INPUT_USD_PER_1M,
+            output_usd_per_1m: DEFAULT_VISION_OUTPUT_USD_PER_1M,
         }
+    }
+}
+
+impl VisionConfig {
+    /// Look up canonical `(input_usd_per_1m, output_usd_per_1m)` rates by bare model suffix
+    /// (stripping any provider/account `prefix/`). Never hardcodes any proxy prefix.
+    pub fn known_model_rates(model: &str) -> Option<(f64, f64)> {
+        let suffix = model
+            .trim()
+            .rsplit_once('/')
+            .map_or(model.trim(), |(_, tail)| tail.trim());
+        match suffix {
+            "muse-ember-1.1" | "ember-1.1" => Some((0.15, 0.60)),
+            "muse-spark-1.3" | "spark-1.3" => Some((0.35, 1.40)),
+            "muse-wonder-1.0" | "wonder-1.0" => Some((1.50, 6.00)),
+            "muse-wonder-full-1.0" | "wonder-full-1.0" => Some((3.00, 12.00)),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when both token cost rates are still at the default baseline (`0.15 / 0.60`).
+    pub fn has_default_rates(&self) -> bool {
+        (self.input_usd_per_1m - DEFAULT_VISION_INPUT_USD_PER_1M).abs() < 1e-12
+            && (self.output_usd_per_1m - DEFAULT_VISION_OUTPUT_USD_PER_1M).abs() < 1e-12
+    }
+
+    /// Returns `true` when rates match either the baseline default or the known rates for `model`.
+    pub fn rates_match_model_default(&self, model: &str) -> bool {
+        self.has_default_rates()
+            || Self::known_model_rates(model).is_some_and(|(in_r, out_r)| {
+                (self.input_usd_per_1m - in_r).abs() < 1e-12
+                    && (self.output_usd_per_1m - out_r).abs() < 1e-12
+            })
+    }
+
+    /// Effective `(input_usd_per_1m, output_usd_per_1m)` rates for cost estimation:
+    /// preserves any explicit non-default rate override, and otherwise selects exact rates by
+    /// bare model suffix (`muse-spark-1.3`, `muse-wonder-1.0`, `muse-wonder-full-1.0`, `muse-ember-1.1`).
+    pub fn effective_rates(&self) -> (f64, f64) {
+        if self.has_default_rates()
+            && let Some(rates) = Self::known_model_rates(&self.model)
+        {
+            return rates;
+        }
+        (self.input_usd_per_1m, self.output_usd_per_1m)
+    }
+
+    /// Update `input_usd_per_1m` and `output_usd_per_1m` from `self.model` when rates have not
+    /// been explicitly customized away from `prev_model`'s defaults.
+    pub fn sync_default_rates_for_model(&mut self, prev_model: &str) {
+        if self.rates_match_model_default(prev_model)
+            && let Some((in_rate, out_rate)) = Self::known_model_rates(&self.model)
+        {
+            self.input_usd_per_1m = in_rate;
+            self.output_usd_per_1m = out_rate;
+        }
+    }
+
+    /// Estimate USD cost for `input_tokens` + `output_tokens` using model-aware rates.
+    pub fn estimate_cost_usd(&self, input_tokens: u64, output_tokens: u64) -> f64 {
+        let (in_rate, out_rate) = self.effective_rates();
+        (input_tokens as f64 / 1_000_000.0) * in_rate.max(0.0)
+            + (output_tokens as f64 / 1_000_000.0) * out_rate.max(0.0)
     }
 }
 
@@ -514,10 +580,24 @@ impl AppConfig {
         {
             self.vision.api_key = Some(v);
         }
+        let prev_vision_model = self.vision.model.clone();
         if let Ok(v) = std::env::var("UNSPINE_VISION_MODEL")
             && !v.trim().is_empty()
         {
             self.vision.model = v;
+        }
+        self.vision.sync_default_rates_for_model(&prev_vision_model);
+        if let Some(rate) = parse_f64_env_any(&[
+            "UNSPINE_VISION_INPUT_COST_PER_1M",
+            "UNSPINE_VISION_INPUT_USD_PER_1M",
+        ]) {
+            self.vision.input_usd_per_1m = rate.max(0.0);
+        }
+        if let Some(rate) = parse_f64_env_any(&[
+            "UNSPINE_VISION_OUTPUT_COST_PER_1M",
+            "UNSPINE_VISION_OUTPUT_USD_PER_1M",
+        ]) {
+            self.vision.output_usd_per_1m = rate.max(0.0);
         }
         if let Ok(v) = std::env::var("UNSPINE_VISION_REASONING_EFFORT") {
             let t = v.trim();
@@ -870,6 +950,18 @@ fn parse_bool_env(v: &str) -> bool {
     )
 }
 
+fn parse_f64_env_any(keys: &[&str]) -> Option<f64> {
+    for &key in keys {
+        if let Ok(v) = std::env::var(key)
+            && let Ok(n) = v.trim().parse::<f64>()
+            && n.is_finite()
+        {
+            return Some(n);
+        }
+    }
+    None
+}
+
 fn strip_account_prefix(model: &str) -> String {
     let trimmed = model.trim();
     trimmed
@@ -1109,5 +1201,83 @@ mod tests {
         let h2: HitlMode = serde_json::from_str("\"review-later\"").unwrap();
         assert_eq!(h1, HitlMode::ReviewLater);
         assert_eq!(h2, HitlMode::ReviewLater);
+    }
+
+    #[test]
+    fn vision_model_aware_pricing_selects_suffix_rates_and_preserves_env_overrides() {
+        let cases = [
+            ("muse-ember-1.1", 0.15, 0.60),
+            ("org-a/muse-ember-1.1", 0.15, 0.60),
+            ("muse-spark-1.3", 0.35, 1.40),
+            ("tenant/team/muse-spark-1.3", 0.35, 1.40),
+            ("muse-wonder-1.0", 1.50, 6.00),
+            ("acct/muse-wonder-1.0", 1.50, 6.00),
+            ("muse-wonder-full-1.0", 3.00, 12.00),
+            ("acct/muse-wonder-full-1.0", 3.00, 12.00),
+            ("custom/unknown-vlm", 0.15, 0.60),
+        ];
+        for (model, exp_in, exp_out) in cases {
+            let vcfg = VisionConfig {
+                model: model.into(),
+                ..Default::default()
+            };
+            let (in_r, out_r) = vcfg.effective_rates();
+            assert!(
+                (in_r - exp_in).abs() < 1e-12 && (out_r - exp_out).abs() < 1e-12,
+                "model={model}: expected ({exp_in}, {exp_out}), got ({in_r}, {out_r})"
+            );
+            let cost = vcfg.estimate_cost_usd(1_000_000, 1_000_000);
+            assert!((cost - (exp_in + exp_out)).abs() < 1e-9);
+        }
+
+        // Env model selection updates default rates, while explicit env overrides take precedence.
+        let keys = [
+            "UNSPINE_VISION_MODEL",
+            "UNSPINE_VISION_INPUT_COST_PER_1M",
+            "UNSPINE_VISION_OUTPUT_COST_PER_1M",
+            "UNSPINE_VISION_INPUT_USD_PER_1M",
+            "UNSPINE_VISION_OUTPUT_USD_PER_1M",
+        ];
+        let saved: Vec<(&str, Option<String>)> =
+            keys.iter().map(|&k| (k, std::env::var(k).ok())).collect();
+
+        // SAFETY: test restores all mutated env vars before returning.
+        unsafe {
+            for &k in &keys {
+                std::env::remove_var(k);
+            }
+            std::env::set_var("UNSPINE_VISION_MODEL", "acct-x/muse-wonder-full-1.0");
+        }
+        let mut cfg = AppConfig::default();
+        cfg.apply_env();
+        assert!((cfg.vision.input_usd_per_1m - 3.00).abs() < 1e-12);
+        assert!((cfg.vision.output_usd_per_1m - 12.00).abs() < 1e-12);
+
+        // Switching to spark via env without custom override updates to spark rates.
+        unsafe {
+            std::env::set_var("UNSPINE_VISION_MODEL", "acct-x/muse-spark-1.3");
+        }
+        cfg.apply_env();
+        assert!((cfg.vision.input_usd_per_1m - 0.35).abs() < 1e-12);
+        assert!((cfg.vision.output_usd_per_1m - 1.40).abs() < 1e-12);
+
+        // Explicit env overrides win over model defaults.
+        unsafe {
+            std::env::set_var("UNSPINE_VISION_INPUT_COST_PER_1M", "0.77");
+            std::env::set_var("UNSPINE_VISION_OUTPUT_COST_PER_1M", "2.88");
+        }
+        cfg.apply_env();
+        assert!((cfg.vision.input_usd_per_1m - 0.77).abs() < 1e-12);
+        assert!((cfg.vision.output_usd_per_1m - 2.88).abs() < 1e-12);
+        assert!((cfg.vision.estimate_cost_usd(1_000_000, 1_000_000) - 3.65).abs() < 1e-9);
+
+        unsafe {
+            for (k, v) in saved {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
     }
 }

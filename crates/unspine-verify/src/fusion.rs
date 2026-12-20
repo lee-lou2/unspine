@@ -1804,14 +1804,95 @@ fn is_ocr_confusable_pair(v_slice: &[char], d_slice: &[char]) -> bool {
     has_digit && all_ocr_num_chars
 }
 
+fn is_hangul_or_cjk_char(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0xAC00..=0xD7A3
+            | 0x1100..=0x11FF
+            | 0x3130..=0x318F
+            | 0xA960..=0xA97F
+            | 0xD7B0..=0xD7FF
+            | 0x4E00..=0x9FFF
+            | 0x3400..=0x4DBF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2EE5F
+            | 0x3040..=0x30FF
+            | 0x31F0..=0x31FF
+    )
+}
+
+fn strip_ascii_spaces(slice: &[char]) -> Vec<char> {
+    slice.iter().copied().filter(|&c| c != ' ').collect()
+}
+
+fn has_ascii_space_adjacent_to_hangul_or_cjk(
+    slice: &[char],
+    prev_ch: Option<char>,
+    next_ch: Option<char>,
+) -> bool {
+    for (idx, &ch) in slice.iter().enumerate() {
+        if ch != ' ' {
+            continue;
+        }
+        let left = if idx > 0 {
+            Some(slice[idx - 1])
+        } else {
+            prev_ch
+        };
+        let right = slice.get(idx + 1).copied().or(next_ch);
+        if left.is_some_and(is_hangul_or_cjk_char) || right.is_some_and(is_hangul_or_cjk_char) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Rejects `pdftotext` kerning mid-word space injections and whitespace-only edits adjacent to
+/// Hangul syllables (`U+AC00..=U+D7A3`) or CJK Unified Ideographs/Kana (e.g. `기울기를 -> 기 울기를`,
+/// `국무총리 -> 국무 총리`, `热硫化 -> 热 硫化`).
+fn is_hangul_cjk_space_injection_or_ws_only(
+    v_slice: &[char],
+    d_slice: &[char],
+    prev_ch: Option<char>,
+    next_ch: Option<char>,
+) -> bool {
+    let v_only_ws = v_slice.iter().all(|c| c.is_whitespace());
+    let d_only_ws = d_slice.iter().all(|c| c.is_whitespace());
+    if v_only_ws
+        && d_only_ws
+        && (prev_ch.is_some_and(is_hangul_or_cjk_char)
+            || next_ch.is_some_and(is_hangul_or_cjk_char))
+    {
+        return true;
+    }
+
+    let v_has_ascii_space = v_slice.contains(&' ');
+    let d_inserts_cjk_space =
+        has_ascii_space_adjacent_to_hangul_or_cjk(d_slice, prev_ch, next_ch);
+    if d_inserts_cjk_space
+        && !v_has_ascii_space
+        && (strip_ascii_spaces(v_slice) == strip_ascii_spaces(d_slice) || !d_only_ws)
+    {
+        return true;
+    }
+
+    false
+}
+
 fn is_surgical_hunk_allowed(
     v_slice: &[char],
     d_slice: &[char],
     prev_ch: Option<char>,
     next_ch: Option<char>,
-    lang: LangTag,
-    block_similarity: f32,
+    _lang: LangTag,
+    _block_similarity: f32,
 ) -> bool {
+    // 0. Hard guard against Hangul/CJK mid-word ASCII space injection and CJK whitespace-only churn.
+    if is_hangul_cjk_space_injection_or_ws_only(v_slice, d_slice, prev_ch, next_ch) {
+        return false;
+    }
+
     // 1. Lossless Unicode restoration: IVS (U+E0100..=U+E01EF), JIS compat ideographs, Old Hangul.
     if d_slice.iter().any(|&c| is_variation_selector_char(c)) {
         // Pure IVS insertion immediately after a Han base character (never replace the base!).
@@ -1838,15 +1919,11 @@ fn is_surgical_hunk_allowed(
         return true;
     }
 
-    // 3. Pure whitespace fix for Korean eojeol spacing on very high similarity blocks.
+    // 3. Reject whitespace-only edits (never inject/drop spacing via digital span kerning).
     let v_only_ws = v_slice.iter().all(|c| c.is_whitespace());
     let d_only_ws = d_slice.iter().all(|c| c.is_whitespace());
     if v_only_ws && d_only_ws {
-        let near_hangul = prev_ch.is_some_and(|c| classify_script(c) == ScriptFamily::Hangul)
-            || next_ch.is_some_and(|c| classify_script(c) == ScriptFamily::Hangul);
-        return (lang == LangTag::Ko || near_hangul)
-            && block_similarity >= 0.92
-            && v_slice.len().max(d_slice.len()) == 1;
+        return false;
     }
 
     // 4. Same-script localized character/spelling repair (Hangul<->Hangul, Han<->Han,
@@ -2222,6 +2299,99 @@ mod tests {
         assert_eq!(
             draft.blocks[3].plain_text(),
             "葛\u{E0100}城市の手続と\u{FA2D}見町の最新統計を確認した。"
+        );
+    }
+
+    #[test]
+    fn fusion_rejects_hangul_and_cjk_mid_word_space_injection_while_keeping_real_fixes() {
+        // Digital PDF text layer exhibits pdftotext kerning space splits (`기 울기를`, `온 도가`,
+        // `국무 총리`, `비 공개`, `热 硫化`) while ALSO carrying genuine character fixes
+        // (`기울기롤` -> `기울기를`, `2024` -> `2025`, `热硫化学焊接` -> `热硫化焊接`).
+        let sig = clean_digital_signals(
+            &[
+                (
+                    "시행규칙은 보행 경사로의 표준 기 울기를 1/12 이하로 규정하며 체감 온 도가 떨어진다.",
+                    0.15,
+                ),
+                (
+                    "신속한 해결을 위하여 국무 총리 소속 위원회는 2025년 기준 비 공개 정보에 해당하지 않는다.",
+                    0.25,
+                ),
+                (
+                    "抓好变形缝橡胶止水带接头热硫化焊接质量与穿墙套管柔性封堵即可消除渗漏。",
+                    0.35,
+                ),
+                (
+                    "变形缝橡胶止水带接头热 硫化焊接质量与穿墙套管柔性封堵。",
+                    0.45,
+                ),
+            ],
+            LangTag::Mixed,
+        );
+
+        let mut draft = vlm_draft_with_blocks(vec![
+            Block::Paragraph {
+                id: "ko_kerning_and_typo".into(),
+                content: vec![Inline::Text {
+                    text: "시행규칙은 보행 경사로의 표준 기울기롤 1/12 이하로 규정하며 체감 온도가 떨어진다."
+                        .into(),
+                }],
+                source_page: 1,
+                origin: OriginTier::VlmPrimary,
+                human_locked: false,
+            },
+            Block::Paragraph {
+                id: "ko_law_kerning_and_year".into(),
+                content: vec![Inline::Text {
+                    text: "신속한 해결을 위하여 국무총리 소속 위원회는 2024년 기준 비공개 정보에 해당하지 않는다."
+                        .into(),
+                }],
+                source_page: 1,
+                origin: OriginTier::VlmPrimary,
+                human_locked: false,
+            },
+            Block::Paragraph {
+                id: "zh_genuine_fix".into(),
+                content: vec![Inline::Text {
+                    text: "抓好变形缝橡胶止水带接头热硫化学焊接质量与穿墙套管柔性封堵即可消除渗漏。"
+                        .into(),
+                }],
+                source_page: 1,
+                origin: OriginTier::VlmPrimary,
+                human_locked: false,
+            },
+            Block::Paragraph {
+                id: "zh_kerning_reject".into(),
+                content: vec![Inline::Text {
+                    text: "变形缝橡胶止水带接头热硫化焊接质量与穿墙套管柔性封堵。".into(),
+                }],
+                source_page: 1,
+                origin: OriginTier::VlmPrimary,
+                human_locked: false,
+            },
+        ]);
+
+        let outcome = fuse_vlm_draft_with_digital_spans(&mut draft, &sig);
+        assert!(outcome.trust_gate.is_trusted_for_fusion());
+        assert!(outcome.applied);
+
+        // Mid-word kerning spaces (`기 울기를`, `온 도가`, `국무 총리`, `비 공개`, `热 硫化`) MUST be rejected,
+        // while genuine character fixes (`기울기롤->기울기를`, `2024->2025`, `热硫化学焊接->热硫化焊接`) MUST succeed!
+        assert_eq!(
+            draft.blocks[0].plain_text(),
+            "시행규칙은 보행 경사로의 표준 기울기를 1/12 이하로 규정하며 체감 온도가 떨어진다."
+        );
+        assert_eq!(
+            draft.blocks[1].plain_text(),
+            "신속한 해결을 위하여 국무총리 소속 위원회는 2025년 기준 비공개 정보에 해당하지 않는다."
+        );
+        assert_eq!(
+            draft.blocks[2].plain_text(),
+            "抓好变形缝橡胶止水带接头热硫化焊接质量与穿墙套管柔性封堵即可消除渗漏。"
+        );
+        assert_eq!(
+            draft.blocks[3].plain_text(),
+            "变形缝橡胶止水带接头热硫化焊接质量与穿墙套管柔性封堵。"
         );
     }
 }

@@ -31,6 +31,7 @@ use crate::server::guard::{
     REQUEST_CLIENT_IP, UPLOAD_DECODE_PERMIT_TIMEOUT, UPLOAD_DECODE_SEMAPHORE, extract_client_ip,
     format_usd, run_blocking_with_decode_permit,
 };
+use crate::server::telemetry::{classify_preflight_reject_reason, record_preflight_rejection};
 
 pub(crate) type AppState = Arc<dyn EngineHandle>;
 
@@ -551,7 +552,12 @@ pub(crate) async fn submit_jobs(
             }
             resp
         }
-        Err(err) => ApiError(err).into_response(),
+        Err(err) => {
+            if let Some(reason) = classify_preflight_reject_reason(&err) {
+                let _ = record_preflight_rejection(reason);
+            }
+            ApiError(err).into_response()
+        }
     }
 }
 

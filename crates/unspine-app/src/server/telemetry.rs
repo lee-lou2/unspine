@@ -7,6 +7,7 @@
 //! - `error_code` is a closed static enum slug (never raw `AppError::to_string()`).
 
 use std::collections::BTreeMap;
+use std::sync::{LazyLock, Mutex};
 
 use serde::{Deserialize, Serialize};
 use unspine_core::{
@@ -15,6 +16,97 @@ use unspine_core::{
 
 /// Closed schema identifier for per-job operational telemetry events.
 pub const TELEMETRY_SCHEMA_V1: &str = "unspine.job_telemetry.v1";
+
+/// Closed schema identifier for zero-PII preflight PDF safety rejection telemetry events.
+pub const PREFLIGHT_REJECT_SCHEMA_V1: &str = "unspine.preflight_reject.v1";
+
+static PREFLIGHT_REJECT_COUNTERS: LazyLock<Mutex<BTreeMap<&'static str, u64>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// Closed-schema zero-PII telemetry event emitted whenever PDF safety preflight rejects a file.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PreflightRejectTelemetryEventV1 {
+    pub schema: String,
+    pub preflight_reject_reason: String,
+    pub count_for_reason: u64,
+    pub total_rejections: u64,
+}
+
+/// Classify a `pdf_safety_rejected:` `AppError` into a closed static zero-PII reason code
+/// (`"stream_size"`, `"q_stack"`, `"text_ops"`, `"mediabox"`, `"form_cycle"`, `"form_depth"`,
+/// `"form_invocations"`, `"page_tree"`, or `"other"`). Returns `None` for non-preflight errors.
+pub fn classify_preflight_reject_reason(err: &AppError) -> Option<&'static str> {
+    let AppError::InvalidPdf(msg) = err else {
+        return None;
+    };
+    let rest = msg.strip_prefix("pdf_safety_rejected:")?.trim();
+    if rest.contains("graphics state stack depth") {
+        Some("q_stack")
+    } else if rest.contains("operator count exceeds") {
+        Some("text_ops")
+    } else if rest.contains("dimensions (") && rest.contains("exceed safety limit") {
+        Some("mediabox")
+    } else if rest.contains("cyclic Form XObject") {
+        Some("form_cycle")
+    } else if rest.contains("Form XObject nesting depth") {
+        Some("form_depth")
+    } else if rest.contains("Form XObject invocation count")
+        || rest.contains("distinct Form XObject count")
+    {
+        Some("form_invocations")
+    } else if rest.contains("content stream exceeds")
+        || rest.contains("content streams exceed")
+        || rest.contains("content stream parts")
+        || rest.contains("Form XObject stream exceeds")
+        || rest.contains("compressed object or stream exceeds")
+    {
+        Some("stream_size")
+    } else if rest.contains("cyclic or over-deep object/page references") {
+        Some("page_tree")
+    } else {
+        Some("other")
+    }
+}
+
+/// Increment process-wide zero-PII preflight rejection counters and emit one single-line
+/// structured JSON event on target `"unspine_telemetry"`.
+pub fn record_preflight_rejection(reason: &'static str) -> PreflightRejectTelemetryEventV1 {
+    let (count_for_reason, total_rejections) = {
+        let mut map = PREFLIGHT_REJECT_COUNTERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(reason).or_insert(0);
+        *entry = entry.saturating_add(1);
+        let c = *entry;
+        let total = map.values().copied().fold(0u64, u64::saturating_add);
+        (c, total)
+    };
+    let event = PreflightRejectTelemetryEventV1 {
+        schema: PREFLIGHT_REJECT_SCHEMA_V1.to_string(),
+        preflight_reject_reason: reason.to_string(),
+        count_for_reason,
+        total_rejections,
+    };
+    let json = serde_json::to_string(&event).unwrap_or_else(|_| {
+        format!(
+            "{{\"schema\":\"{PREFLIGHT_REJECT_SCHEMA_V1}\",\"preflight_reject_reason\":\"{reason}\",\"count_for_reason\":{count_for_reason},\"total_rejections\":{total_rejections}}}"
+        )
+    });
+    #[cfg(test)]
+    tracing::callsite::rebuild_interest_cache();
+    tracing::info!(target: "unspine_telemetry", "{json}");
+    event
+}
+
+/// Snapshot of zero-PII preflight rejection counts keyed by static reason code.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn preflight_rejection_counts() -> BTreeMap<String, u64> {
+    let map = PREFLIGHT_REJECT_COUNTERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.iter().map(|(&k, &v)| (k.to_string(), v)).collect()
+}
 
 /// Terminal job state reported in `unspine.job_telemetry.v1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,6 +274,8 @@ pub struct JobTelemetryEventV1 {
     pub cost_usd: f64,
     pub stage_latencies_ms: StageLatenciesMs,
     pub error_code: Option<TelemetryErrorCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preflight_reject_reason: Option<String>,
     pub review_requests: u32,
     pub auto_resolved_reviews: u32,
     #[serde(default)]
@@ -308,6 +402,7 @@ pub fn build_job_telemetry(
         cost_usd: round_usd_6(ledger.total_usd),
         stage_latencies_ms,
         error_code,
+        preflight_reject_reason: None,
         review_requests,
         auto_resolved_reviews,
         fusion_pages_applied: 0,
@@ -595,5 +690,106 @@ mod tests {
                 "PRIVACY LEAK: raw client IP persisted in daily_budget.json:\n{budget_raw}"
             );
         }
+    }
+
+    #[test]
+    fn preflight_reject_reason_telemetry_maps_all_safety_variants_with_zero_pii() {
+        use unspine_pdf::PdfSafetyError;
+
+        let variants = [
+            PdfSafetyError::ContentStreamTooLarge {
+                page: 1,
+                limit_bytes: 4 * 1024 * 1024,
+            },
+            PdfSafetyError::DocumentContentTooLarge {
+                limit_bytes: 64 * 1024 * 1024,
+            },
+            PdfSafetyError::TooManyContentStreams {
+                page: 1,
+                count: 5000,
+                limit: 4096,
+            },
+            PdfSafetyError::FormStreamTooLarge {
+                page: 1,
+                limit_bytes: 16 * 1024 * 1024,
+            },
+            PdfSafetyError::DecompressionBomb {
+                detail: "SECRET_FILENAME.pdf exceeded cap".into(),
+            },
+            PdfSafetyError::GStateStackTooDeep {
+                page: 2,
+                depth: 200,
+                limit: 128,
+            },
+            PdfSafetyError::TooManyOperators {
+                page: 3,
+                limit: 500_000,
+            },
+            PdfSafetyError::TooManyTextOperators {
+                page: 3,
+                limit: 200_000,
+            },
+            PdfSafetyError::GiantPageBox {
+                page: 4,
+                box_name: "MediaBox",
+                width_pt: 50_000,
+                height_pt: 50_000,
+            },
+            PdfSafetyError::CyclicFormXObject { page: 5 },
+            PdfSafetyError::FormXObjectTooDeep { page: 6, limit: 24 },
+            PdfSafetyError::TooManyDistinctFormXObjects {
+                page: 7,
+                limit: 8192,
+            },
+            PdfSafetyError::TooManyFormXObjects {
+                page: 7,
+                limit: 100_000,
+            },
+            PdfSafetyError::TooManyNestedFormXObjects {
+                page: 7,
+                limit: 100_000,
+            },
+            PdfSafetyError::InvalidPageTree,
+        ];
+
+        for variant in variants {
+            let expected = variant.reason_code();
+            let app_err = AppError::from(variant);
+            let classified = classify_preflight_reject_reason(&app_err);
+            assert_eq!(classified, Some(expected), "mismatch for {app_err}");
+        }
+        assert_eq!(
+            classify_preflight_reject_reason(&AppError::InvalidPdf("normal corrupt pdf".into())),
+            None
+        );
+
+        // Verify counter increments and emits closed-schema zero-PII JSON event.
+        let writer = SharedBufWriter::default();
+        let subscriber = build_capturing_subscriber(writer.clone());
+        let dispatch = tracing::Dispatch::new(subscriber);
+        let before = preflight_rejection_counts()
+            .get("q_stack")
+            .copied()
+            .unwrap_or(0);
+        let ev = tracing::dispatcher::with_default(&dispatch, || {
+            record_preflight_rejection("q_stack")
+        });
+        assert_eq!(ev.schema, PREFLIGHT_REJECT_SCHEMA_V1);
+        assert_eq!(ev.preflight_reject_reason, "q_stack");
+        assert_eq!(ev.count_for_reason, before + 1);
+        assert!(ev.total_rejections >= ev.count_for_reason);
+
+        let captured = writer.contents();
+        let parsed_events: Vec<PreflightRejectTelemetryEventV1> = captured
+            .lines()
+            .filter(|l| l.contains("unspine_telemetry") && l.contains(PREFLIGHT_REJECT_SCHEMA_V1))
+            .filter_map(|l| {
+                let start = l.find('{')?;
+                serde_json::from_str::<PreflightRejectTelemetryEventV1>(&l[start..]).ok()
+            })
+            .collect();
+        assert_eq!(parsed_events.len(), 1, "captured={captured}");
+        assert_eq!(parsed_events[0].preflight_reject_reason, "q_stack");
+        assert!(!captured.contains("SECRET_FILENAME"));
     }
 }
