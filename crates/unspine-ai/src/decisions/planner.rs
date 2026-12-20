@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use unspine_core::cjk::{LineBoundary, StitchScore, score_cross_page};
 use unspine_core::{
     AnchorTrust, AppError, BboxPrecision, BoxSource, CmapVerdict, ColumnLayout, CostEntry,
-    CropAnomaly, PagePlan, PageRoute, PageSignals, Preset, RegionBox, RegionKind, SeamHint,
-    SpanTrust, WritingDirection,
+    CropAnomaly, NormBox, PagePlan, PageRoute, PageSignals, Preset, RegionBox, RegionKind,
+    SeamHint, SpanTrust, WritingDirection,
 };
 
 use super::{
@@ -21,6 +21,45 @@ const MAX_HEADER_FOOTER_BOXES: u8 = 4;
 const MIN_BOX_SIDE: f32 = 0.015;
 const MIN_HEADER_FOOTER_FOUND: f32 = 0.72;
 const MIN_CONTENT_BOX_FOUND: f32 = 0.55;
+const FULL_PAGE_SCAN_AREA_MIN: f32 = 0.60;
+const FULL_PAGE_SCAN_WIDTH_MIN: f32 = 0.78;
+const FULL_PAGE_SCAN_HEIGHT_MIN: f32 = 0.72;
+const TILED_SCAN_STRIP_WIDTH_MIN: f32 = 0.94;
+
+/// Returns true when a normalized bounding box spans nearly the whole page
+/// (`area >= 0.60` or `width >= 0.78 && height >= 0.72`), indicating a full-page
+/// scan or uploaded page raster rather than an embedded sub-figure.
+pub fn is_full_page_scan_box(bbox: NormBox) -> bool {
+    bbox.area() >= FULL_PAGE_SCAN_AREA_MIN
+        || (bbox.width() >= FULL_PAGE_SCAN_WIDTH_MIN && bbox.height() >= FULL_PAGE_SCAN_HEIGHT_MIN)
+}
+
+/// Returns true when `signals` represents an image-only upload or scanned page where
+/// a near-full-page `Figure` box is the page scan raster itself rather than an embedded figure.
+pub fn is_scanned_or_image_page(signals: &PageSignals) -> bool {
+    let h = &signals.text_health;
+    let single_full_page_raster = signals.images.len() == 1
+        && is_full_page_scan_box(signals.images[0].bbox)
+        && (signals.images[0].bbox.area() >= 0.85
+            || signals.spans.is_empty()
+            || signals.spans.iter().any(|s| {
+                let b = signals.images[0].bbox;
+                s.bbox.left >= b.left - 0.02
+                    && s.bbox.right <= b.right + 0.02
+                    && s.bbox.top >= b.top - 0.02
+                    && s.bbox.bottom <= b.bottom + 0.02
+            }));
+    h.char_count < 30
+        || matches!(
+            h.verdict,
+            Some(CmapVerdict::InvisibleOcr | CmapVerdict::BrokenCMap)
+        )
+        || h.tr3_invisible_ratio > 0.10
+        || h.tainted_span_ratio > 0.30
+        || signals.writing_direction == WritingDirection::VerticalRl
+        || single_full_page_raster
+        || (signals.images.is_empty() && signals.image_coverage_pct >= 85.0)
+}
 
 #[derive(Debug, Default)]
 pub struct PagePlanner;
@@ -404,7 +443,7 @@ fn build_page_questions(caps: ProviderCapabilities) -> BTreeMap<String, Question
         qs.insert(
             "figure_boxes".into(),
             Question::Boxes {
-                instructions: "Locate every standalone photo, illustration, chart, graph, or diagram. Include axes, ticks, legends, and multi-panel (a)/(b) labels sharing a caption; exclude external prose captions.".into(),
+                instructions: "Locate every standalone photo, illustration, chart, graph, or diagram. Include axes, ticks, legends, and multi-panel (a)/(b) labels sharing a caption; exclude external prose captions and do NOT box an entire scanned page itself.".into(),
                 max: MAX_FIGURE_BOXES,
             },
         );
@@ -493,14 +532,15 @@ fn synthesize_plan(
     let native_trust = score_val(answers, "native_text_trust").unwrap_or(0.0);
     let review_risk = score_val(answers, "human_review_risk").unwrap_or(4.0);
 
-    let (regions, box_truncated, telemetry_mismatch) = build_regions(
-        signals,
-        answers,
-        caps.boxes,
-        layout_type,
-        column_layout,
-        writing_direction,
-    );
+    let (regions, box_truncated, telemetry_mismatch, suppressed_all_decisions_figures) =
+        build_regions(
+            signals,
+            answers,
+            caps.boxes,
+            layout_type,
+            column_layout,
+            writing_direction,
+        );
     if box_truncated {
         review_reasons.push("boxes_at_least_truncated".into());
     }
@@ -508,13 +548,17 @@ fn synthesize_plan(
         review_reasons.push("unboxed_visual_telemetry_mismatch".into());
     }
 
-    let has_figures = has_figures_p >= 0.50
-        || regions.iter().any(|r| {
-            matches!(
-                r.kind,
-                RegionKind::Figure | RegionKind::Chart | RegionKind::Diagram
-            )
-        });
+    let has_figure_region = regions.iter().any(|r| {
+        matches!(
+            r.kind,
+            RegionKind::Figure | RegionKind::Chart | RegionKind::Diagram
+        )
+    });
+    let has_figures = if suppressed_all_decisions_figures && !has_figure_region {
+        false
+    } else {
+        has_figures_p >= 0.50 || has_figure_region
+    };
     let has_tables = has_tables_p >= 0.50 || regions.iter().any(|r| r.kind == RegionKind::Table);
     let has_math = has_math_p >= 0.50;
     let has_footnotes = has_footnotes_p >= 0.50;
@@ -770,10 +814,14 @@ fn build_regions(
     layout_type: &str,
     column_layout: ColumnLayout,
     writing_direction: WritingDirection,
-) -> (Vec<RegionBox>, bool, bool) {
+) -> (Vec<RegionBox>, bool, bool, bool) {
     let mut regions: Vec<RegionBox> = Vec::new();
     let mut truncated = false;
     let mut telemetry_mismatch = false;
+    let mut suppressed_full_page_fig_count = 0usize;
+    let mut decisions_fig_count = 0usize;
+    let suppress_full_page_fig =
+        is_scanned_or_image_page(signals) || writing_direction == WritingDirection::VerticalRl;
 
     if provider_supports_boxes {
         let mut fig_count = 0usize;
@@ -788,6 +836,10 @@ fn build_regions(
                 writing_direction,
             );
             for b in filtered {
+                if suppress_full_page_fig && is_full_page_scan_box(b.bbox) {
+                    suppressed_full_page_fig_count += 1;
+                    continue;
+                }
                 fig_count += 1;
                 let mut anomalies = Vec::new();
                 if *at_least {
@@ -807,6 +859,7 @@ fn build_regions(
                 });
             }
         }
+        decisions_fig_count = fig_count;
 
         if let Some(Answer::Boxes { boxes, at_least }) = answers.get("table_boxes") {
             if *at_least {
@@ -870,25 +923,27 @@ fn build_regions(
             }
         }
 
-        // Cross-check Decisions boxes against independent native PDF telemetry.
+        // Cross-check Decisions boxes against independent native PDF telemetry,
+        // ignoring full-page scan rasters so scanned/image-only pages do not falsely fire.
         let non_table_vec_ops: u32 = signals
             .vectors
             .iter()
             .filter(|v| !v.looks_like_table_grid)
             .map(|v| v.op_count)
             .sum();
+        let embedded_img_cov = non_scan_image_coverage_pct(signals, suppress_full_page_fig);
         if fig_count == 0
             && !matches!(
                 layout_type,
                 "image_only" | "cover" | "comic_fixed" | "blank"
             )
-            && (signals.image_coverage_pct > 25.0 || non_table_vec_ops > 40)
+            && (embedded_img_cov > 25.0 || non_table_vec_ops > 40)
         {
             telemetry_mismatch = true;
-            append_native_proposals(signals, &mut regions, fig_count);
+            append_native_proposals(signals, &mut regions, fig_count, suppress_full_page_fig);
         }
     } else {
-        append_native_proposals(signals, &mut regions, 0);
+        append_native_proposals(signals, &mut regions, 0, suppress_full_page_fig);
     }
 
     // Re-sort all regions into unified reading order and assign sequential reading_order indices.
@@ -908,7 +963,14 @@ fn build_regions(
         })
         .collect();
 
-    (ordered, truncated, telemetry_mismatch)
+    let suppressed_all_decisions_figures =
+        suppressed_full_page_fig_count > 0 && decisions_fig_count == 0;
+    (
+        ordered,
+        truncated,
+        telemetry_mismatch,
+        suppressed_all_decisions_figures,
+    )
 }
 
 fn filter_and_sort_boxes(
@@ -938,10 +1000,73 @@ fn filter_and_sort_boxes(
     kept
 }
 
+fn is_tiled_scan_strip_set(signals: &PageSignals, suppress_full_page_fig: bool) -> bool {
+    if !suppress_full_page_fig || signals.images.len() < 2 {
+        return false;
+    }
+    let full_width_strips: Vec<NormBox> = signals
+        .images
+        .iter()
+        .map(|i| i.bbox)
+        .filter(|b| b.width() >= TILED_SCAN_STRIP_WIDTH_MIN)
+        .collect();
+    if full_width_strips.len() < 2 {
+        return false;
+    }
+    let Some(union) = full_width_strips.iter().copied().reduce(|a, b| a.union(&b)) else {
+        return false;
+    };
+    let sum_area: f32 = full_width_strips.iter().map(NormBox::area).sum();
+    is_full_page_scan_box(union) && sum_area >= FULL_PAGE_SCAN_AREA_MIN
+}
+
+fn is_native_scan_raster_image(
+    bbox: NormBox,
+    suppress_full_page_fig: bool,
+    tiled_strips: bool,
+) -> bool {
+    suppress_full_page_fig
+        && (is_full_page_scan_box(bbox)
+            || (tiled_strips && bbox.width() >= TILED_SCAN_STRIP_WIDTH_MIN))
+}
+
+fn non_scan_image_coverage_pct(signals: &PageSignals, suppress_full_page_fig: bool) -> f32 {
+    if signals.images.is_empty() {
+        return if suppress_full_page_fig
+            && signals.image_coverage_pct >= FULL_PAGE_SCAN_AREA_MIN * 100.0
+        {
+            0.0
+        } else {
+            signals.image_coverage_pct
+        };
+    }
+    let tiled_strips = is_tiled_scan_strip_set(signals, suppress_full_page_fig);
+    let kept: Vec<NormBox> = signals
+        .images
+        .iter()
+        .map(|img| img.bbox)
+        .filter(|&bbox| {
+            let area = bbox.area();
+            area >= 0.0005
+                && !(area >= 0.88 && signals.text_health.char_count >= 30)
+                && !is_native_scan_raster_image(bbox, suppress_full_page_fig, tiled_strips)
+        })
+        .collect();
+    let mut total = 0.0f32;
+    for (i, bbox) in kept.iter().enumerate() {
+        let dup = kept[..i].iter().any(|prev| prev.iou(bbox) >= 0.80);
+        if !dup {
+            total += bbox.area();
+        }
+    }
+    (total * 100.0).clamp(0.0, 100.0)
+}
+
 fn append_native_proposals(
     signals: &PageSignals,
     regions: &mut Vec<RegionBox>,
     start_fig_idx: usize,
+    suppress_full_page_fig: bool,
 ) {
     let mut fig_idx = start_fig_idx;
     let mut tbl_idx = regions
@@ -949,10 +1074,14 @@ fn append_native_proposals(
         .filter(|r| r.kind == RegionKind::Table)
         .count();
     let mut cal_idx = 0usize;
+    let tiled_strips = is_tiled_scan_strip_set(signals, suppress_full_page_fig);
 
     for img in &signals.images {
         let area = img.bbox.area();
-        if area < 0.0005 || (area >= 0.88 && signals.text_health.char_count >= 30) {
+        if area < 0.0005
+            || (area >= 0.88 && signals.text_health.char_count >= 30)
+            || is_native_scan_raster_image(img.bbox, suppress_full_page_fig, tiled_strips)
+        {
             continue;
         }
         fig_idx += 1;
@@ -1062,8 +1191,7 @@ mod tests {
     use super::*;
     use crate::decisions::compat::HeuristicDecisionsProvider;
     use unspine_core::{
-        ImageObjectHint, LangTag, NormBox, PageTextHealth, PageTransform, RawTextSpan,
-        VectorRegionHint,
+        ImageObjectHint, LangTag, PageTextHealth, PageTransform, RawTextSpan, VectorRegionHint,
     };
 
     fn clean_signals(page_num: u32) -> PageSignals {
@@ -1458,5 +1586,202 @@ mod tests {
         blank_broken.text_health.verdict = Some(CmapVerdict::BrokenCMap);
         let plan_bb = synthesize_plan(&blank_broken, &ans_blank, caps, Preset::Balanced);
         assert_eq!(plan_bb.route, PageRoute::SkipBlank);
+    }
+
+    #[test]
+    fn scanned_and_image_pages_suppress_full_page_scan_figures_but_preserve_subfigures() {
+        let liquid_caps = crate::decisions::liquid::liquid_capabilities();
+        let openai_caps = crate::decisions::openai::openai_capabilities();
+
+        // Build a text-only PNG/JPEG packed page (char_count == 0, single full-page raster).
+        let mut scan_sig = clean_signals(1);
+        scan_sig.spans.clear();
+        scan_sig.sanitized_text.clear();
+        scan_sig.text_health.char_count = 0;
+        scan_sig.images = vec![ImageObjectHint {
+            id: "Im0".into(),
+            bbox: NormBox::from([0.0, 1.0, 0.0, 1.0]),
+            pixel_width: 827,
+            pixel_height: 1169,
+            has_alpha: false,
+        }];
+        scan_sig.image_coverage_pct = 100.0;
+
+        // 1. Decisions returns the exact full-page box [0.06, 0.97, 0.09, 0.91] -> 0 Figure slots, no review.
+        let mut ans_full_box = calibrated_text_only_answers();
+        ans_full_box.insert(
+            "has_readable_text".into(),
+            Answer::Noul { probability: 0.98 },
+        );
+        ans_full_box.insert(
+            "figure_boxes".into(),
+            Answer::Boxes {
+                boxes: vec![RawDetectedBox {
+                    bbox: NormBox::from([0.06, 0.97, 0.09, 0.91]),
+                    found: 0.92,
+                    confidence: 0.88,
+                }],
+                at_least: false,
+            },
+        );
+        let plan_full = synthesize_plan(&scan_sig, &ans_full_box, liquid_caps, Preset::Balanced);
+        assert_eq!(plan_full.route, PageRoute::VlmImageOnly);
+        assert!(
+            plan_full
+                .regions
+                .iter()
+                .all(|r| r.kind != RegionKind::Figure),
+            "full-page scan box must be suppressed: {:?}",
+            plan_full.regions
+        );
+        assert!(!plan_full.has_figures);
+        assert!(!plan_full.needs_human_review, "{:?}", plan_full.review_reason);
+
+        // 2. Decisions returns empty figure_boxes on text_only scan -> no telemetry_mismatch & 0 Figure slots.
+        let mut ans_empty_boxes = calibrated_text_only_answers();
+        ans_empty_boxes.insert(
+            "has_readable_text".into(),
+            Answer::Noul { probability: 0.99 },
+        );
+        ans_empty_boxes.insert(
+            "figure_boxes".into(),
+            Answer::Boxes {
+                boxes: Vec::new(),
+                at_least: false,
+            },
+        );
+        let plan_empty =
+            synthesize_plan(&scan_sig, &ans_empty_boxes, liquid_caps, Preset::Balanced);
+        assert_eq!(plan_empty.route, PageRoute::VlmImageOnly);
+        assert!(
+            plan_empty.regions.is_empty(),
+            "full-page scan raster must not trigger native fallback: {:?}",
+            plan_empty.regions
+        );
+        assert!(
+            !plan_empty.needs_human_review,
+            "full-page scan raster must not trigger telemetry_mismatch: {:?}",
+            plan_empty.review_reason
+        );
+
+        // 3. Non-box provider (OpenAI / heuristic) on full-page scan -> 0 Figure slots.
+        let plan_non_box =
+            synthesize_plan(&scan_sig, &ans_empty_boxes, openai_caps, Preset::Balanced);
+        assert_eq!(plan_non_box.route, PageRoute::VlmImageOnly);
+        assert!(
+            plan_non_box.regions.is_empty(),
+            "non-box fallback must skip full-page scan raster: {:?}",
+            plan_non_box.regions
+        );
+
+        // 4. Scanned PDF with InvisibleOcr (Tr=3) and full-page scan raster -> 0 Figure slots.
+        let mut ocr_scan = clean_signals(2);
+        ocr_scan.text_health.verdict = Some(CmapVerdict::InvisibleOcr);
+        ocr_scan.text_health.tr3_invisible_ratio = 1.0;
+        ocr_scan.images = vec![ImageObjectHint {
+            id: "Im0".into(),
+            bbox: NormBox::from([0.02, 0.98, 0.02, 0.98]),
+            pixel_width: 1200,
+            pixel_height: 1600,
+            has_alpha: false,
+        }];
+        ocr_scan.image_coverage_pct = 92.2;
+        let plan_ocr = synthesize_plan(&ocr_scan, &ans_full_box, liquid_caps, Preset::Balanced);
+        assert_eq!(plan_ocr.route, PageRoute::VlmImageOnly);
+        assert!(plan_ocr.regions.is_empty());
+
+        // 5. Genuine embedded sub-figure (0.25..0.55 x 0.15..0.85, area 0.21) on scanned page MUST be preserved
+        //    even if Decisions also emitted a full-page box.
+        let sub_fig_bbox = NormBox::from([0.25, 0.55, 0.15, 0.85]);
+        assert!((sub_fig_bbox.area() - 0.21).abs() < 1e-4);
+        let mut ans_with_subfig = calibrated_text_only_answers();
+        ans_with_subfig.insert(
+            "has_readable_text".into(),
+            Answer::Noul { probability: 0.96 },
+        );
+        ans_with_subfig.insert("has_figures".into(), Answer::Noul { probability: 0.92 });
+        ans_with_subfig.insert(
+            "figure_boxes".into(),
+            Answer::Boxes {
+                boxes: vec![
+                    RawDetectedBox {
+                        bbox: NormBox::from([0.06, 0.97, 0.09, 0.91]),
+                        found: 0.85,
+                        confidence: 0.80,
+                    },
+                    RawDetectedBox {
+                        bbox: sub_fig_bbox,
+                        found: 0.94,
+                        confidence: 0.91,
+                    },
+                ],
+                at_least: false,
+            },
+        );
+        let plan_sub =
+            synthesize_plan(&scan_sig, &ans_with_subfig, liquid_caps, Preset::Balanced);
+        assert_eq!(plan_sub.route, PageRoute::VlmImageOnly);
+        assert_eq!(plan_sub.regions.len(), 1);
+        assert_eq!(plan_sub.regions[0].kind, RegionKind::Figure);
+        assert_eq!(plan_sub.regions[0].snapped_bbox, sub_fig_bbox);
+        assert!(plan_sub.has_figures);
+
+        // 6. Non-box provider on scanned PDF with BOTH full-page raster AND genuine embedded sub-figure
+        //    suppresses full-page raster and preserves the embedded sub-figure.
+        let mut scan_plus_sub = scan_sig.clone();
+        scan_plus_sub.images.push(ImageObjectHint {
+            id: "Im1".into(),
+            bbox: sub_fig_bbox,
+            pixel_width: 400,
+            pixel_height: 220,
+            has_alpha: false,
+        });
+        let plan_non_box_sub =
+            synthesize_plan(&scan_plus_sub, &ans_empty_boxes, openai_caps, Preset::Balanced);
+        assert_eq!(plan_non_box_sub.regions.len(), 1);
+        assert_eq!(plan_non_box_sub.regions[0].kind, RegionKind::Figure);
+        assert_eq!(plan_non_box_sub.regions[0].snapped_bbox, sub_fig_bbox);
+
+        // 7. Clean born-digital page with a genuine large 63% figure outside text spans preserves it.
+        let mut digital_large_fig = clean_signals(3);
+        digital_large_fig.spans[0].bbox = NormBox::from([0.85, 0.92, 0.10, 0.90]);
+        let large_fig_bbox = NormBox::from([0.10, 0.80, 0.05, 0.95]);
+        digital_large_fig.images.push(ImageObjectHint {
+            id: "ImChart".into(),
+            bbox: large_fig_bbox,
+            pixel_width: 1000,
+            pixel_height: 700,
+            has_alpha: false,
+        });
+        digital_large_fig.image_coverage_pct = 63.0;
+        let mut ans_digital_fig = calibrated_text_only_answers();
+        ans_digital_fig.insert(
+            "layout_type".into(),
+            Answer::Choice {
+                choice: "mixed_text_figures".into(),
+                probabilities: BTreeMap::from([("mixed_text_figures".into(), 0.95)]),
+                confidence: 0.94,
+            },
+        );
+        ans_digital_fig.insert("has_figures".into(), Answer::Noul { probability: 0.95 });
+        ans_digital_fig.insert(
+            "figure_boxes".into(),
+            Answer::Boxes {
+                boxes: vec![RawDetectedBox {
+                    bbox: large_fig_bbox,
+                    found: 0.95,
+                    confidence: 0.95,
+                }],
+                at_least: false,
+            },
+        );
+        let plan_digital = synthesize_plan(
+            &digital_large_fig,
+            &ans_digital_fig,
+            liquid_caps,
+            Preset::Balanced,
+        );
+        assert_eq!(plan_digital.regions.len(), 1);
+        assert_eq!(plan_digital.regions[0].snapped_bbox, large_fig_bbox);
     }
 }
