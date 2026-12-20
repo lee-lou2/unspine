@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use tracing::debug;
 use unicode_normalization::UnicodeNormalization;
 use unspine_core::cjk::{
-    CjkNormStats, FontHealthHint, NormCtx, detect_broken_cmap, detect_broken_cmap_page,
-    detect_dominant_lang, normalize_span,
+    CjkNormStats, FontHealthHint, NormCtx, detect_broken_cmap, detect_broken_cmap_font,
+    detect_broken_cmap_page, detect_caesar_shifted_cmap, detect_dominant_lang, normalize_span,
 };
 use unspine_core::{
     AppError, CmapVerdict, ImageObjectHint, LangTag, NormBox, PageSignals, PageTextHealth,
@@ -136,6 +136,9 @@ struct FontMeta {
     weight_est: u16,
     is_italic: bool,
     is_mono: bool,
+    is_type3: bool,
+    has_tounicode: bool,
+    has_custom_differences: bool,
     missing_tounicode: bool,
     is_embedded: bool,
 }
@@ -150,7 +153,15 @@ pub(crate) struct StreamTextEntry {
     pub(crate) fill_lum: f32,
     pub(crate) angle_deg: f32,
     pub(crate) z_index: usize,
+    pub(crate) is_clipped: bool,
     pub(crate) text_hint: String,
+}
+
+#[derive(Debug, Clone)]
+struct PaintedImage {
+    bbox: NormBox,
+    has_alpha: bool,
+    z_index: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -170,6 +181,7 @@ struct GraphicsState {
     font_key: u32,
     font_size: f32,
     clip_box: Option<[f32; 4]>,
+    clip_degenerate: bool,
 }
 
 impl Default for GraphicsState {
@@ -182,6 +194,7 @@ impl Default for GraphicsState {
             font_key: EMPTY_FONT_KEY,
             font_size: 10.0,
             clip_box: None,
+            clip_degenerate: false,
         }
     }
 }
@@ -446,11 +459,13 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
         let mut font_map: HashMap<u32, FontMeta> = HashMap::new();
         let mut text_entries: Vec<StreamTextEntry> = Vec::new();
         let mut filled_rects: Vec<FilledRect> = Vec::new();
+        let mut painted_images: Vec<PaintedImage> = Vec::new();
         let mut images: Vec<ImageObjectHint> = Vec::new();
         let mut vectors: Vec<VectorRegionHint> = Vec::new();
         let mut total_text_ops = 0usize;
         let mut tr3_text_ops = 0usize;
         let mut missing_tu_ops = 0usize;
+        let mut type3_text_ops = 0usize;
         let mut vector_op_count = 0u32;
 
         if let (Some(doc), Some(&page_id)) = (lopdf_doc.as_ref(), pages_by_num.get(&page_num)) {
@@ -470,7 +485,7 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
                 doc,
                 page_id,
                 &geom,
-                &font_map,
+                &mut font_map,
                 &mut font_interner,
                 &mut visited_forms,
                 0,
@@ -480,11 +495,13 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
                 &mut walk_stats,
                 &mut text_entries,
                 &mut filled_rects,
+                &mut painted_images,
                 &mut images,
                 &mut raw_vec_boxes,
                 &mut total_text_ops,
                 &mut tr3_text_ops,
                 &mut missing_tu_ops,
+                &mut type3_text_ops,
                 &mut vector_op_count,
             );
             vectors = cluster_vector_regions(raw_vec_boxes);
@@ -519,6 +536,20 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
         }
 
         let mut spans: Vec<RawTextSpan> = Vec::new();
+        let mut has_occluded_text = text_entries.iter().any(|e| {
+            e.is_clipped
+                || e.fill_alpha < 0.05
+                || painted_images.iter().any(|img| {
+                    !img.has_alpha
+                        && img.z_index > e.z_index
+                        && containment(&e.bbox, &img.bbox) >= 0.70
+                })
+        });
+        let mut hard_occluded_chars = 0usize;
+        let max_text_z = text_entries.iter().map(|e| e.z_index).max().unwrap_or(0);
+        let all_entries_clipped =
+            !text_entries.is_empty() && text_entries.iter().all(|e| e.is_clipped);
+
         if let Some(bp) = bbox_page {
             let plain_lines: HashMap<usize, String> = if used_plain_fallback && tr3_text_ops > 0 {
                 let mut acc: HashMap<usize, Vec<&str>> = HashMap::new();
@@ -546,27 +577,44 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
                 } else {
                     0
                 };
-                let (font_meta, size_pt, mut tr_mode, fill_alpha, fill_lum, angle_deg, z_idx) =
-                    match matched {
-                        Some(entry) => (
-                            font_map.get(&entry.font_key),
-                            entry.size_pt,
-                            entry.tr_mode,
-                            entry.fill_alpha,
-                            entry.fill_lum,
-                            entry.angle_deg,
-                            entry.z_index,
-                        ),
-                        None => (
-                            None,
-                            estimate_size_pt(&word_bbox, geom.height_pt),
-                            default_tr,
-                            1.0,
-                            0.0,
-                            0.0,
-                            0,
-                        ),
-                    };
+                let default_angle = if !text_entries.is_empty()
+                    && text_entries.iter().all(|e| is_rotated_angle(e.angle_deg))
+                {
+                    text_entries[0].angle_deg
+                } else {
+                    0.0
+                };
+                let (
+                    font_meta,
+                    size_pt,
+                    mut tr_mode,
+                    fill_alpha,
+                    fill_lum,
+                    angle_deg,
+                    z_idx,
+                    is_clipped,
+                ) = match matched {
+                    Some(entry) => (
+                        font_map.get(&entry.font_key),
+                        entry.size_pt,
+                        entry.tr_mode,
+                        entry.fill_alpha,
+                        entry.fill_lum,
+                        entry.angle_deg,
+                        entry.z_index,
+                        entry.is_clipped,
+                    ),
+                    None => (
+                        None,
+                        estimate_size_pt(&word_bbox, geom.height_pt),
+                        default_tr,
+                        1.0,
+                        0.0,
+                        default_angle,
+                        0,
+                        all_entries_clipped,
+                    ),
+                };
 
                 // On plain-text fallback (no real bboxes), suppress `3 Tr` lines/words by content.
                 if tr_mode != 3
@@ -586,26 +634,51 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
                     tr_mode = 3;
                 }
 
-                // Detect invisible alpha, white-on-white text (unless painted on a darker fill behind it),
-                // translucent rotated watermark stamps (`fill_alpha < 0.35 && rotated`),
-                // or text buried under a higher-z opaque whiteout/blackout redaction rectangle.
-                let has_dark_backdrop = filled_rects.iter().any(|r| {
-                    r.z_index < z_idx
-                        && r.alpha >= 0.5
-                        && r.lum < 0.70
-                        && containment(&word_bbox, &r.bbox) >= 0.80
-                });
+                // Fix 3: Detect invisible alpha, white-on-white text (unless painted on a darker
+                // fill behind it), degenerate `W`/`W*` clip box, text buried under a higher-z
+                // opaque image XObject (`0 Tr` behind raster image) or higher-z opaque redaction
+                // rectangle, plus translucent rotated watermark stamps (`fill_alpha < 0.35 && rotated`).
+                let has_dark_backdrop = matched.is_some()
+                    && filled_rects.iter().any(|r| {
+                        r.z_index < z_idx
+                            && r.alpha >= 0.5
+                            && r.lum < 0.70
+                            && containment(&word_bbox, &r.bbox) >= 0.80
+                    });
                 let white_on_white = fill_lum >= 0.98 && !has_dark_backdrop;
                 let translucent_rotated_wm = fill_alpha < 0.35 && is_rotated_angle(angle_deg);
-                let is_occluded = fill_alpha < 0.05
-                    || white_on_white
-                    || translucent_rotated_wm
-                    || filled_rects.iter().any(|r| {
+                let occluded_by_rect = matched.is_some()
+                    && filled_rects.iter().any(|r| {
                         r.z_index > z_idx
                             && r.alpha >= 0.85
                             && (r.lum >= 0.96 || r.lum <= 0.12)
                             && containment(&word_bbox, &r.bbox) >= 0.80
                     });
+                let occluded_by_image = if matched.is_some() {
+                    painted_images.iter().any(|img| {
+                        !img.has_alpha
+                            && img.z_index > z_idx
+                            && containment(&word_bbox, &img.bbox) >= 0.70
+                    })
+                } else if !text_entries.is_empty() {
+                    painted_images.iter().any(|img| {
+                        !img.has_alpha
+                            && img.z_index > max_text_z
+                            && containment(&word_bbox, &img.bbox) >= 0.70
+                    })
+                } else {
+                    false
+                };
+                let hard_occluded = fill_alpha < 0.05
+                    || white_on_white
+                    || is_clipped
+                    || occluded_by_rect
+                    || occluded_by_image;
+                if hard_occluded {
+                    has_occluded_text = true;
+                    hard_occluded_chars += w.text.chars().count().max(1);
+                }
+                let is_occluded = hard_occluded || translucent_rotated_wm;
 
                 spans.push(RawTextSpan {
                     text: w.text.clone(),
@@ -644,6 +717,59 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
             preserve_old_hangul: true,
         };
 
+        let font_missing_tu: HashMap<String, bool> = font_map
+            .values()
+            .map(|f| (f.name.clone(), f.missing_tounicode))
+            .collect();
+        let font_is_type3: HashMap<String, bool> = font_map
+            .values()
+            .map(|f| (f.name.clone(), f.is_type3))
+            .collect();
+        let font_custom_diff_no_tu: HashMap<String, bool> = font_map
+            .values()
+            .map(|f| (f.name.clone(), f.has_custom_differences && !f.has_tounicode))
+            .collect();
+        let all_ops_type3 = total_text_ops > 0 && type3_text_ops == total_text_ops;
+        let has_type3_font = font_map.values().any(|f| f.is_type3) || type3_text_ops > 0;
+
+        // Fix 2 & Fix 4: Per-font / script-isolated CMap integrity audit BEFORE page-level aggregation
+        // so clean Latin prose in one font can NEVER dilute a broken CJK or shifted font on the same page.
+        let mut per_font_samples: BTreeMap<String, String> = BTreeMap::new();
+        for s in &spans {
+            if s.tr_mode == 3 || s.is_occluded {
+                continue;
+            }
+            let entry = per_font_samples.entry(s.font_name.clone()).or_default();
+            if !entry.is_empty() {
+                entry.push(' ');
+            }
+            entry.push_str(&s.text);
+        }
+        let mut tainted_fonts: HashSet<String> = HashSet::new();
+        let mut has_tainted_font = false;
+        let mut has_shifted_cmap = false;
+        let mut font_audit_notes: Vec<String> = Vec::new();
+        for (fname, ftext) in &per_font_samples {
+            let (norm_font_text, _) = normalize_span(ftext, &norm_ctx);
+            let struct_taint = font_is_type3.get(fname).copied().unwrap_or(false)
+                || font_missing_tu.get(fname).copied().unwrap_or(false)
+                || font_custom_diff_no_tu.get(fname).copied().unwrap_or(false);
+            let audit = detect_broken_cmap_font(&norm_font_text);
+            if audit.is_shifted {
+                has_shifted_cmap = true;
+            }
+            if struct_taint || audit.is_broken {
+                tainted_fonts.insert(fname.clone());
+                has_tainted_font = true;
+                if !audit.reasons.is_empty() {
+                    font_audit_notes
+                        .push(format!("font_tainted:{fname}:{}", audit.reasons.join(",")));
+                } else {
+                    font_audit_notes.push(format!("font_tainted:{fname}:structural"));
+                }
+            }
+        }
+
         let mut agg_stats = CjkNormStats::default();
         let mut total_chars = 0usize;
         let mut kangxi_chars = 0usize;
@@ -651,14 +777,10 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
         let mut cid_literal_chars = 0usize;
         let mut old_hangul_seen = false;
         let mut tainted_chars = 0usize;
+        let mut type3_chars = 0usize;
         let mut tr3_chars = 0usize;
         let mut sanitized_parts: Vec<String> = Vec::new();
         let mut final_spans: Vec<RawTextSpan> = Vec::with_capacity(spans.len());
-
-        let font_missing_tu: HashMap<String, bool> = font_map
-            .values()
-            .map(|f| (f.name.clone(), f.missing_tounicode))
-            .collect();
 
         for mut span in spans {
             let (norm_text, stats) = normalize_span(&span.text, &norm_ctx);
@@ -674,6 +796,9 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
                 .get(&span.font_name)
                 .copied()
                 .unwrap_or(false);
+            let is_type3_span =
+                all_ops_type3 || font_is_type3.get(&span.font_name).copied().unwrap_or(false);
+            let font_tainted = tainted_fonts.contains(&span.font_name);
 
             total_chars += span_chars;
             kangxi_chars += span_kangxi;
@@ -711,7 +836,12 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
                 SpanTrust::LegacyOcrTr3
             } else if span.is_occluded {
                 SpanTrust::Occluded
+            } else if is_type3_span {
+                type3_chars += span_chars;
+                tainted_chars += span_chars;
+                SpanTrust::TaintedCMap
             } else if missing_tu
+                || font_tainted
                 || span_cid_lit > 0
                 || fffd_ratio > 0.05
                 || (pua_ratio > 0.05 && span_chars > 1)
@@ -749,6 +879,7 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
         } else {
             0.0
         };
+        let type3_char_ratio = (type3_chars as f32 / denom).clamp(0.0, 1.0);
         let tainted_span_ratio = (tainted_chars as f32 / denom).clamp(0.0, 1.0);
         let cid_unmapped_ratio =
             ((cid_literal_chars as f32 / denom) + missing_tu_ratio).clamp(0.0, 1.0);
@@ -761,6 +892,13 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
         };
         let (page_script_broken, ks_x_1001_ratio, page_cmap_reasons) =
             detect_broken_cmap_page(&sanitized_text);
+        if detect_caesar_shifted_cmap(&sanitized_text).is_some() {
+            has_shifted_cmap = true;
+            has_tainted_font = true;
+        }
+        if page_script_broken {
+            has_tainted_font = true;
+        }
         let page_cmap_verdict = detect_broken_cmap(
             &agg_stats,
             &FontHealthHint {
@@ -772,9 +910,17 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
             final_lang,
         );
 
-        let page_verdict = if tr3_invisible_ratio > 0.5 {
+        let image_occluded_all = has_occluded_text
+            && hard_occluded_chars > 0
+            && hard_occluded_chars * 2 >= total_chars.max(1)
+            && sanitized_text.trim().is_empty();
+
+        let page_verdict = if tr3_invisible_ratio > 0.5 || image_occluded_all {
             CmapVerdict::InvisibleOcr
         } else if cid_unmapped_ratio > 0.15
+            || type3_char_ratio > 0.35
+            || (has_type3_font && total_text_ops > 0 && type3_text_ops * 2 >= total_text_ops)
+            || has_shifted_cmap
             || (agg_stats.fffd_count as f32 / denom) > 0.01
             || (pua_chars as f32 / denom) > 0.04
             || tainted_span_ratio > 0.35
@@ -782,7 +928,11 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
             || page_cmap_verdict == CmapVerdict::BrokenCMap
         {
             CmapVerdict::BrokenCMap
-        } else if tainted_span_ratio > 0.01 || missing_tu_ratio > 0.01 {
+        } else if tainted_span_ratio > 0.01
+            || missing_tu_ratio > 0.01
+            || has_type3_font
+            || has_tainted_font
+        {
             CmapVerdict::PartialTaint
         } else if agg_stats.nfd_repaired > 0 {
             CmapVerdict::RecoverableNfd
@@ -791,6 +941,16 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
         };
 
         let mut notes = Vec::new();
+        if has_type3_font {
+            notes.push("type3_font_detected".into());
+        }
+        if has_occluded_text {
+            notes.push("occluded_text_detected".into());
+        }
+        if has_shifted_cmap {
+            notes.push("caesar_shifted_cmap_detected".into());
+        }
+        notes.extend(font_audit_notes);
         if missing_tu_ratio > 0.0 {
             notes.push(format!(
                 "missing_tounicode_ops={:.1}%",
@@ -830,6 +990,12 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
             old_hangul_detected: old_hangul_seen,
             tainted_span_ratio,
             ks_x_1001_ratio,
+            has_type3_font,
+            type3_char_ratio,
+            has_tainted_font,
+            has_occluded_text,
+            has_shifted_cmap,
+            used_plain_fallback,
             notes,
         };
 
@@ -1549,68 +1715,119 @@ fn extract_page_fonts(
     };
     for (key, dict) in fonts {
         let key_id = font_interner.intern(&key);
-        let base_raw = dict
-            .get(b"BaseFont")
-            .and_then(Object::as_name)
-            .map(|n| String::from_utf8_lossy(n).into_owned())
-            .unwrap_or_else(|_| "unknown".into());
-        let name = strip_subset_prefix(&base_raw).to_string();
-        let subtype = dict
-            .get(b"Subtype")
-            .and_then(Object::as_name)
-            .map(|n| n.to_vec())
-            .unwrap_or_default();
-        let is_type0 = subtype == b"Type0";
-        let has_tounicode = dict.has(b"ToUnicode");
-        let encoding_identity = dict
-            .get(b"Encoding")
-            .and_then(Object::as_name)
-            .is_ok_and(|e| e == b"Identity-H" || e == b"Identity-V");
-        let has_std_encoding = dict
-            .get(b"Encoding")
-            .and_then(Object::as_name)
-            .is_ok_and(|e| {
-                e == b"WinAnsiEncoding" || e == b"MacRomanEncoding" || e == b"StandardEncoding"
-            });
-        let missing_tounicode = (is_type0 && encoding_identity && !has_tounicode)
-            || (!is_type0 && !has_tounicode && !has_std_encoding && dict.has(b"Encoding"));
-
-        let (is_embedded, stem_v, flags) = extract_font_descriptor_hints(doc, dict, is_type0);
-        let lower = name.to_ascii_lowercase();
-        let is_bold = lower.contains("bold")
-            || lower.contains("heavy")
-            || lower.contains("black")
-            || lower.contains("semibold")
-            || lower.contains("-w6")
-            || lower.contains("-w7")
-            || lower.contains("-w8")
-            || stem_v.is_some_and(|v| v >= 110.0);
-        let is_italic = lower.contains("italic")
-            || lower.contains("oblique")
-            || lower.contains("slant")
-            || (flags & 0x40) != 0;
-        let is_mono = lower.contains("mono")
-            || lower.contains("courier")
-            || lower.contains("consolas")
-            || lower.contains("menlo")
-            || lower.contains("monaco")
-            || lower.contains("d2coding")
-            || lower.contains("inconsolata")
-            || (flags & 0x01) != 0;
-
-        map.insert(
-            key_id,
-            FontMeta {
-                name,
-                weight_est: if is_bold { 700 } else { 400 },
-                is_italic,
-                is_mono,
-                missing_tounicode,
-                is_embedded,
-            },
-        );
+        map.insert(key_id, build_font_meta(doc, &key, dict));
     }
     map
+}
+
+fn extract_fonts_from_resources(
+    doc: &Document,
+    resources: &Dictionary,
+    font_interner: &mut FontKeyInterner,
+) -> HashMap<u32, FontMeta> {
+    let mut map = HashMap::new();
+    let Some(font_dict) = resources.get(b"Font").ok().and_then(|o| match o {
+        Object::Reference(id) => doc.get_dictionary(*id).ok(),
+        Object::Dictionary(d) => Some(d),
+        _ => None,
+    }) else {
+        return map;
+    };
+    for (key, val) in font_dict.iter() {
+        let dict = match val {
+            Object::Reference(id) => doc.get_dictionary(*id).ok(),
+            Object::Dictionary(d) => Some(d),
+            _ => None,
+        };
+        if let Some(d) = dict {
+            let key_id = font_interner.intern(key);
+            map.insert(key_id, build_font_meta(doc, key, d));
+        }
+    }
+    map
+}
+
+fn font_encoding_has_differences(doc: &Document, dict: &Dictionary) -> bool {
+    let enc_dict = dict.get(b"Encoding").ok().and_then(|o| match o {
+        Object::Reference(id) => doc.get_dictionary(*id).ok(),
+        Object::Dictionary(d) => Some(d),
+        _ => None,
+    });
+    enc_dict.is_some_and(|d| d.has(b"Differences"))
+}
+
+fn build_font_meta(doc: &Document, key: &[u8], dict: &Dictionary) -> FontMeta {
+    let subtype = dict
+        .get(b"Subtype")
+        .and_then(Object::as_name)
+        .map(|n| n.to_vec())
+        .unwrap_or_default();
+    let is_type0 = subtype == b"Type0";
+    let is_type3 = subtype == b"Type3";
+    let base_raw = dict
+        .get(b"BaseFont")
+        .and_then(Object::as_name)
+        .map(|n| String::from_utf8_lossy(n).into_owned())
+        .unwrap_or_else(|_| {
+            if is_type3 {
+                let bounded = &key[..key.len().min(MAX_FONT_KEY_BYTES)];
+                format!("Type3_{}", String::from_utf8_lossy(bounded))
+            } else {
+                "unknown".into()
+            }
+        });
+    let name = strip_subset_prefix(&base_raw).to_string();
+    let has_tounicode = dict.has(b"ToUnicode");
+    let has_custom_differences = font_encoding_has_differences(doc, dict);
+    let encoding_identity = dict
+        .get(b"Encoding")
+        .and_then(Object::as_name)
+        .is_ok_and(|e| e == b"Identity-H" || e == b"Identity-V");
+    let has_std_encoding = dict
+        .get(b"Encoding")
+        .and_then(Object::as_name)
+        .is_ok_and(|e| {
+            e == b"WinAnsiEncoding" || e == b"MacRomanEncoding" || e == b"StandardEncoding"
+        });
+    let missing_tounicode = (is_type0 && encoding_identity && !has_tounicode)
+        || (is_type3 && !has_tounicode)
+        || (has_custom_differences && !has_tounicode)
+        || (!is_type0 && !has_tounicode && !has_std_encoding && dict.has(b"Encoding"));
+
+    let (is_embedded, stem_v, flags) = extract_font_descriptor_hints(doc, dict, is_type0);
+    let lower = name.to_ascii_lowercase();
+    let is_bold = lower.contains("bold")
+        || lower.contains("heavy")
+        || lower.contains("black")
+        || lower.contains("semibold")
+        || lower.contains("-w6")
+        || lower.contains("-w7")
+        || lower.contains("-w8")
+        || stem_v.is_some_and(|v| v >= 110.0);
+    let is_italic = lower.contains("italic")
+        || lower.contains("oblique")
+        || lower.contains("slant")
+        || (flags & 0x40) != 0;
+    let is_mono = lower.contains("mono")
+        || lower.contains("courier")
+        || lower.contains("consolas")
+        || lower.contains("menlo")
+        || lower.contains("monaco")
+        || lower.contains("d2coding")
+        || lower.contains("inconsolata")
+        || (flags & 0x01) != 0;
+
+    FontMeta {
+        name,
+        weight_est: if is_bold { 700 } else { 400 },
+        is_italic,
+        is_mono,
+        is_type3,
+        has_tounicode,
+        has_custom_differences,
+        missing_tounicode,
+        is_embedded,
+    }
 }
 
 fn strip_subset_prefix(name: &str) -> &str {
@@ -1672,7 +1889,7 @@ fn walk_page_content(
     doc: &Document,
     page_id: ObjectId,
     geom: &PageGeom,
-    font_map: &HashMap<u32, FontMeta>,
+    font_map: &mut HashMap<u32, FontMeta>,
     font_interner: &mut FontKeyInterner,
     visited_forms: &mut HashSet<ObjectId>,
     depth: usize,
@@ -1682,11 +1899,13 @@ fn walk_page_content(
     walk_stats: &mut ContentWalkStats,
     text_entries: &mut Vec<StreamTextEntry>,
     filled_rects: &mut Vec<FilledRect>,
+    painted_images: &mut Vec<PaintedImage>,
     images: &mut Vec<ImageObjectHint>,
     raw_vec_boxes: &mut Vec<(NormBox, u32, bool)>,
     total_text_ops: &mut usize,
     tr3_text_ops: &mut usize,
     missing_tu_ops: &mut usize,
+    type3_text_ops: &mut usize,
     vector_op_count: &mut u32,
 ) {
     let limit = MAX_CONTENT_DECOMPRESS_BYTES.min(*remaining_doc_bytes);
@@ -1719,11 +1938,13 @@ fn walk_page_content(
         walk_stats,
         text_entries,
         filled_rects,
+        painted_images,
         images,
         raw_vec_boxes,
         total_text_ops,
         tr3_text_ops,
         missing_tu_ops,
+        type3_text_ops,
         vector_op_count,
     );
 }
@@ -1734,7 +1955,7 @@ fn walk_content_bytes(
     raw_bytes: &[u8],
     resources: Option<&Dictionary>,
     geom: &PageGeom,
-    font_map: &HashMap<u32, FontMeta>,
+    font_map: &mut HashMap<u32, FontMeta>,
     font_interner: &mut FontKeyInterner,
     visited_forms: &mut HashSet<ObjectId>,
     depth: usize,
@@ -1744,11 +1965,13 @@ fn walk_content_bytes(
     walk_stats: &mut ContentWalkStats,
     text_entries: &mut Vec<StreamTextEntry>,
     filled_rects: &mut Vec<FilledRect>,
+    painted_images: &mut Vec<PaintedImage>,
     images: &mut Vec<ImageObjectHint>,
     raw_vec_boxes: &mut Vec<(NormBox, u32, bool)>,
     total_text_ops: &mut usize,
     tr3_text_ops: &mut usize,
     missing_tu_ops: &mut usize,
+    type3_text_ops: &mut usize,
     vector_op_count: &mut u32,
 ) {
     if depth > MAX_FORM_DEPTH || walk_stats.ops_processed >= MAX_OPS_PER_PAGE {
@@ -1901,6 +2124,9 @@ fn walk_content_bytes(
                 {
                     *missing_tu_ops += 1;
                 }
+                if font_map.get(&gs.font_key).is_some_and(|f| f.is_type3) {
+                    *type3_text_ops += 1;
+                }
                 *z_counter += 1;
                 let combined = mat_mul(text_mat, gs.ctm);
                 let eff_sz = (gs.font_size
@@ -1909,13 +2135,13 @@ fn walk_content_bytes(
                 .clamp(1.0, 300.0);
                 let angle_deg = combined[1].atan2(combined[0]).to_degrees();
                 let glyph_units = estimate_text_op_glyph_units(&op.operands);
-                let est_w = (eff_sz * (glyph_units.max(1.0) * 0.58)).max(eff_sz * 2.0);
-                let rect = [
-                    combined[4],
-                    combined[5] - eff_sz * 0.25,
-                    combined[4] + est_w,
-                    combined[5] + eff_sz,
-                ];
+                let raw_w = (gs.font_size * (glyph_units.max(1.0) * 0.58)).max(gs.font_size * 2.0);
+                let rect =
+                    transform_rect([0.0, -gs.font_size * 0.25, raw_w, gs.font_size], combined);
+                let is_clipped = gs.clip_degenerate
+                    || gs
+                        .clip_box
+                        .is_some_and(|cb| !rect_overlaps_meaningfully(rect, cb));
                 if let Some(bbox) = geom.pdf_rect_to_norm(rect) {
                     let text_hint = extract_text_op_hint(&op.operands);
                     text_entries.push(StreamTextEntry {
@@ -1927,6 +2153,7 @@ fn walk_content_bytes(
                         fill_lum: gs.fill_lum,
                         angle_deg,
                         z_index: *z_counter,
+                        is_clipped,
                         text_hint,
                     });
                 }
@@ -1971,11 +2198,8 @@ fn walk_content_bytes(
                 pending_clip = true;
             }
             "n" => {
-                if pending_clip && let Some(pb) = cur_path_bbox {
-                    gs.clip_box = Some(match gs.clip_box {
-                        Some(cb) => intersect_rect(cb, pb),
-                        None => pb,
-                    });
+                if pending_clip {
+                    apply_pending_clip(&mut gs, cur_path_bbox);
                 }
                 cur_path_bbox = None;
                 cur_path_ops = 0;
@@ -1990,12 +2214,18 @@ fn walk_content_bytes(
                     "f" | "F" | "f*" | "B" | "B*" | "b" | "b*"
                 );
                 if let Some(pb) = cur_path_bbox {
-                    let clipped = match gs.clip_box {
-                        Some(cb) => intersect_rect(pb, cb),
-                        None => pb,
+                    let clipped = if gs.clip_degenerate {
+                        None
+                    } else {
+                        match gs.clip_box {
+                            Some(cb) => intersect_rect_checked(pb, cb),
+                            None => Some(pb),
+                        }
                     };
-                    if let Some(norm) = geom.pdf_rect_to_norm(clipped) {
-                        if is_fill && cur_path_has_rect && norm.area() < 0.90 {
+                    if let Some(clipped) = clipped
+                        && let Some(norm) = geom.pdf_rect_to_norm(clipped)
+                    {
+                        if is_fill && cur_path_has_rect {
                             filled_rects.push(FilledRect {
                                 bbox: norm,
                                 alpha: gs.fill_alpha,
@@ -2008,8 +2238,10 @@ fn walk_content_bytes(
                         }
                     }
                     if pending_clip {
-                        gs.clip_box = Some(clipped);
+                        apply_pending_clip(&mut gs, Some(pb));
                     }
+                } else if pending_clip {
+                    apply_pending_clip(&mut gs, None);
                 }
                 cur_path_bbox = None;
                 cur_path_ops = 0;
@@ -2028,11 +2260,16 @@ fn walk_content_bytes(
                         .unwrap_or_default();
                     if subtype == b"Image" {
                         let raw_rect = transform_rect([0.0, 0.0, 1.0, 1.0], gs.ctm);
-                        let clipped = match gs.clip_box {
-                            Some(cb) => intersect_rect(raw_rect, cb),
-                            None => raw_rect,
+                        let clipped = if gs.clip_degenerate {
+                            None
+                        } else {
+                            match gs.clip_box {
+                                Some(cb) => intersect_rect_checked(raw_rect, cb),
+                                None => Some(raw_rect),
+                            }
                         };
-                        if let Some(norm) = geom.pdf_rect_to_norm(clipped)
+                        if let Some(clipped) = clipped
+                            && let Some(norm) = geom.pdf_rect_to_norm(clipped)
                             && norm.width() >= 0.005
                             && norm.height() >= 0.005
                         {
@@ -2047,6 +2284,11 @@ fn walk_content_bytes(
                                 .and_then(Object::as_i64)
                                 .unwrap_or(0) as u32;
                             let has_alpha = xobj.dict.has(b"SMask") || xobj.dict.has(b"Mask");
+                            painted_images.push(PaintedImage {
+                                bbox: norm,
+                                has_alpha,
+                                z_index: *z_counter,
+                            });
                             images.push(ImageObjectHint {
                                 id: format!("img_{}", images.len() + 1),
                                 bbox: norm,
@@ -2087,6 +2329,13 @@ fn walk_content_bytes(
                                 _ => None,
                             })
                             .or(resources);
+                        if let Some(fres) = form_res {
+                            let form_fonts =
+                                extract_fonts_from_resources(doc, fres, font_interner);
+                            for (fk, fm) in form_fonts {
+                                font_map.entry(fk).or_insert(fm);
+                            }
+                        }
                         walk_content_bytes(
                             doc,
                             &form_bytes,
@@ -2102,11 +2351,13 @@ fn walk_content_bytes(
                             walk_stats,
                             text_entries,
                             filled_rects,
+                            painted_images,
                             images,
                             raw_vec_boxes,
                             total_text_ops,
                             tr3_text_ops,
                             missing_tu_ops,
+                            type3_text_ops,
                             vector_op_count,
                         );
                         visited_forms.remove(&obj_id);
@@ -2212,16 +2463,50 @@ fn transform_rect(r: [f32; 4], m: [f32; 6]) -> [f32; 4] {
     [min_x, min_y, max_x, max_y]
 }
 
-fn intersect_rect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+fn intersect_rect_checked(a: [f32; 4], b: [f32; 4]) -> Option<[f32; 4]> {
     let x0 = a[0].max(b[0]);
     let y0 = a[1].max(b[1]);
     let x1 = a[2].min(b[2]);
     let y1 = a[3].min(b[3]);
-    if x1 > x0 && y1 > y0 {
-        [x0, y0, x1, y1]
+    if x1 > x0 + 0.5 && y1 > y0 + 0.5 {
+        Some([x0, y0, x1, y1])
     } else {
-        a
+        None
     }
+}
+
+fn apply_pending_clip(gs: &mut GraphicsState, path_bbox: Option<[f32; 4]>) {
+    let Some(pb) = path_bbox else {
+        gs.clip_degenerate = true;
+        return;
+    };
+    if (pb[2] - pb[0]) <= 0.5 || (pb[3] - pb[1]) <= 0.5 {
+        gs.clip_degenerate = true;
+        gs.clip_box = Some([pb[0], pb[1], pb[0], pb[1]]);
+        return;
+    }
+    match gs.clip_box {
+        Some(cb) => match intersect_rect_checked(cb, pb) {
+            Some(inter) => gs.clip_box = Some(inter),
+            None => {
+                gs.clip_degenerate = true;
+                gs.clip_box = Some([cb[0], cb[1], cb[0], cb[1]]);
+            }
+        },
+        None => gs.clip_box = Some(pb),
+    }
+}
+
+fn rect_overlaps_meaningfully(text_rect: [f32; 4], clip_rect: [f32; 4]) -> bool {
+    let ix = (text_rect[2].min(clip_rect[2]) - text_rect[0].max(clip_rect[0])).max(0.0);
+    let iy = (text_rect[3].min(clip_rect[3]) - text_rect[1].max(clip_rect[1])).max(0.0);
+    let inter_area = ix * iy;
+    let text_area =
+        ((text_rect[2] - text_rect[0]).max(0.0)) * ((text_rect[3] - text_rect[1]).max(0.0));
+    if text_area <= 0.0 {
+        return false;
+    }
+    (inter_area / text_area) >= 0.10
 }
 
 fn expand_rect(target: &mut Option<[f32; 4]>, x: f32, y: f32) {
@@ -2715,18 +3000,20 @@ mod tests {
             cropbox_clips_mediabox: false,
         };
         let mut font_interner = FontKeyInterner::new();
-        let font_map = HashMap::new();
+        let mut font_map = HashMap::new();
         let mut visited_forms = HashSet::new();
         let mut z_counter = 0usize;
         let mut remaining_doc_bytes = MAX_DOC_CONTENT_DECOMPRESS_BYTES;
         let mut walk_stats = ContentWalkStats::default();
         let mut text_entries = Vec::new();
         let mut filled_rects = Vec::new();
+        let mut painted_images = Vec::new();
         let mut images = Vec::new();
         let mut raw_vec_boxes = Vec::new();
         let mut total_text_ops = 0usize;
         let mut tr3_text_ops = 0usize;
         let mut missing_tu_ops = 0usize;
+        let mut type3_text_ops = 0usize;
         let mut vector_op_count = 0u32;
 
         walk_content_bytes(
@@ -2734,7 +3021,7 @@ mod tests {
             &raw,
             None,
             &geom,
-            &font_map,
+            &mut font_map,
             &mut font_interner,
             &mut visited_forms,
             0,
@@ -2744,11 +3031,13 @@ mod tests {
             &mut walk_stats,
             &mut text_entries,
             &mut filled_rects,
+            &mut painted_images,
             &mut images,
             &mut raw_vec_boxes,
             &mut total_text_ops,
             &mut tr3_text_ops,
             &mut missing_tu_ops,
+            &mut type3_text_ops,
             &mut vector_op_count,
         );
         assert_eq!(walk_stats.ops_processed, 50_000);
@@ -2781,7 +3070,7 @@ mod tests {
             cropbox_clips_mediabox: false,
         };
         let mut font_interner = FontKeyInterner::new();
-        let font_map = HashMap::new();
+        let mut font_map = HashMap::new();
         let mut visited_forms = HashSet::new();
         let mut z_counter = 0usize;
         let mut remaining_doc_bytes = MAX_DOC_CONTENT_DECOMPRESS_BYTES;
@@ -2791,11 +3080,13 @@ mod tests {
         };
         let mut text_entries = Vec::new();
         let mut filled_rects = Vec::new();
+        let mut painted_images = Vec::new();
         let mut images = Vec::new();
         let mut raw_vec_boxes = Vec::new();
         let mut total_text_ops = 0usize;
         let mut tr3_text_ops = 0usize;
         let mut missing_tu_ops = 0usize;
+        let mut type3_text_ops = 0usize;
         let mut vector_op_count = 0u32;
 
         // 20 `q` ops when only 5 ops remain before MAX_OPS_PER_PAGE.
@@ -2805,7 +3096,7 @@ mod tests {
             &raw,
             None,
             &geom,
-            &font_map,
+            &mut font_map,
             &mut font_interner,
             &mut visited_forms,
             0,
@@ -2815,11 +3106,13 @@ mod tests {
             &mut walk_stats,
             &mut text_entries,
             &mut filled_rects,
+            &mut painted_images,
             &mut images,
             &mut raw_vec_boxes,
             &mut total_text_ops,
             &mut tr3_text_ops,
             &mut missing_tu_ops,
+            &mut type3_text_ops,
             &mut vector_op_count,
         );
         assert_eq!(walk_stats.ops_processed, MAX_OPS_PER_PAGE);
@@ -2850,18 +3143,20 @@ mod tests {
             cropbox_clips_mediabox: false,
         };
         let mut font_interner = FontKeyInterner::new();
-        let font_map = HashMap::new();
+        let mut font_map = HashMap::new();
         let mut visited_forms = HashSet::new();
         let mut z_counter = 0usize;
         let mut remaining_doc_bytes = MAX_DOC_CONTENT_DECOMPRESS_BYTES;
         let mut walk_stats = ContentWalkStats::default();
         let mut text_entries = Vec::new();
         let mut filled_rects = Vec::new();
+        let mut painted_images = Vec::new();
         let mut images = Vec::new();
         let mut raw_vec_boxes = Vec::new();
         let mut total_text_ops = 0usize;
         let mut tr3_text_ops = 0usize;
         let mut missing_tu_ops = 0usize;
+        let mut type3_text_ops = 0usize;
         let mut vector_op_count = 0u32;
 
         let rss_before_kib = current_rss_kib();
@@ -2870,7 +3165,7 @@ mod tests {
             &raw,
             None,
             &geom,
-            &font_map,
+            &mut font_map,
             &mut font_interner,
             &mut visited_forms,
             0,
@@ -2880,11 +3175,13 @@ mod tests {
             &mut walk_stats,
             &mut text_entries,
             &mut filled_rects,
+            &mut painted_images,
             &mut images,
             &mut raw_vec_boxes,
             &mut total_text_ops,
             &mut tr3_text_ops,
             &mut missing_tu_ops,
+            &mut type3_text_ops,
             &mut vector_op_count,
         );
         let rss_after_kib = current_rss_kib();
@@ -2948,18 +3245,20 @@ mod tests {
             cropbox_clips_mediabox: false,
         };
         let mut font_interner = FontKeyInterner::new();
-        let font_map = HashMap::new();
+        let mut font_map = HashMap::new();
         let mut visited_forms = HashSet::new();
         let mut z_counter = 0usize;
         let mut remaining_doc_bytes = MAX_DOC_CONTENT_DECOMPRESS_BYTES;
         let mut walk_stats = ContentWalkStats::default();
         let mut text_entries = Vec::new();
         let mut filled_rects = Vec::new();
+        let mut painted_images = Vec::new();
         let mut images = Vec::new();
         let mut raw_vec_boxes = Vec::new();
         let mut total_text_ops = 0usize;
         let mut tr3_text_ops = 0usize;
         let mut missing_tu_ops = 0usize;
+        let mut type3_text_ops = 0usize;
         let mut vector_op_count = 0u32;
 
         let rss_before_kib = current_rss_kib();
@@ -2968,7 +3267,7 @@ mod tests {
             &huge_q_32mib,
             None,
             &geom,
-            &font_map,
+            &mut font_map,
             &mut font_interner,
             &mut visited_forms,
             0,
@@ -2978,11 +3277,13 @@ mod tests {
             &mut walk_stats,
             &mut text_entries,
             &mut filled_rects,
+            &mut painted_images,
             &mut images,
             &mut raw_vec_boxes,
             &mut total_text_ops,
             &mut tr3_text_ops,
             &mut missing_tu_ops,
+            &mut type3_text_ops,
             &mut vector_op_count,
         );
         let rss_after_kib = current_rss_kib();

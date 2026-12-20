@@ -22,21 +22,11 @@ pub enum Preset {
 #[serde(rename_all = "snake_case")]
 pub enum HitlMode {
     Auto,
-    #[default]
     AskOnUncertain,
     AlwaysReviewComplex,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum DecisionsProviderKind {
     #[default]
-    Liquid,
-    #[serde(alias = "openai")]
-    OpenAi,
-    #[serde(alias = "openai_compat")]
-    OpenAiCompat,
-    None,
+    #[serde(alias = "review-later")]
+    ReviewLater,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -55,6 +45,9 @@ pub enum PhotoCodec {
     Jpeg,
     Webp,
 }
+
+pub const DEFAULT_VISION_INPUT_USD_PER_1M: f64 = 0.15;
+pub const DEFAULT_VISION_OUTPUT_USD_PER_1M: f64 = 0.60;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VisionConfig {
@@ -82,35 +75,72 @@ impl Default for VisionConfig {
             max_tokens_ceiling: 24576,
             concurrency: 6,
             timeout_secs: 120,
-            input_usd_per_1m: 0.15,
-            output_usd_per_1m: 0.60,
+            input_usd_per_1m: DEFAULT_VISION_INPUT_USD_PER_1M,
+            output_usd_per_1m: DEFAULT_VISION_OUTPUT_USD_PER_1M,
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DecisionsConfig {
-    pub provider: DecisionsProviderKind,
-    pub base_url: String,
-    pub model: String,
-    #[serde(skip_serializing)]
-    pub api_key: Option<String>,
-    pub concurrency: usize,
-    pub timeout_secs: u64,
-    pub input_usd_per_1m: f64,
-}
-
-impl Default for DecisionsConfig {
-    fn default() -> Self {
-        Self {
-            provider: DecisionsProviderKind::Liquid,
-            base_url: "https://api.liquid.ai/decisions/v1".into(),
-            model: "d1.3-ultra".into(),
-            api_key: None,
-            concurrency: 8,
-            timeout_secs: 45,
-            input_usd_per_1m: 0.042,
+impl VisionConfig {
+    /// Look up canonical `(input_usd_per_1m, output_usd_per_1m)` rates by bare model suffix
+    /// (stripping any provider/account `prefix/`). Never hardcodes any proxy prefix.
+    pub fn known_model_rates(model: &str) -> Option<(f64, f64)> {
+        let suffix = model
+            .trim()
+            .rsplit_once('/')
+            .map_or(model.trim(), |(_, tail)| tail.trim());
+        match suffix {
+            "muse-ember-1.1" | "ember-1.1" => Some((0.15, 0.60)),
+            "muse-spark-1.3" | "spark-1.3" => Some((0.35, 1.40)),
+            "muse-wonder-1.0" | "wonder-1.0" => Some((1.50, 6.00)),
+            "muse-wonder-full-1.0" | "wonder-full-1.0" => Some((3.00, 12.00)),
+            _ => None,
         }
+    }
+
+    /// Returns `true` when both token cost rates are still at the default baseline (`0.15 / 0.60`).
+    pub fn has_default_rates(&self) -> bool {
+        (self.input_usd_per_1m - DEFAULT_VISION_INPUT_USD_PER_1M).abs() < 1e-12
+            && (self.output_usd_per_1m - DEFAULT_VISION_OUTPUT_USD_PER_1M).abs() < 1e-12
+    }
+
+    /// Returns `true` when rates match either the baseline default or the known rates for `model`.
+    pub fn rates_match_model_default(&self, model: &str) -> bool {
+        self.has_default_rates()
+            || Self::known_model_rates(model).is_some_and(|(in_r, out_r)| {
+                (self.input_usd_per_1m - in_r).abs() < 1e-12
+                    && (self.output_usd_per_1m - out_r).abs() < 1e-12
+            })
+    }
+
+    /// Effective `(input_usd_per_1m, output_usd_per_1m)` rates for cost estimation:
+    /// preserves any explicit non-default rate override, and otherwise selects exact rates by
+    /// bare model suffix (`muse-spark-1.3`, `muse-wonder-1.0`, `muse-wonder-full-1.0`, `muse-ember-1.1`).
+    pub fn effective_rates(&self) -> (f64, f64) {
+        if self.has_default_rates()
+            && let Some(rates) = Self::known_model_rates(&self.model)
+        {
+            return rates;
+        }
+        (self.input_usd_per_1m, self.output_usd_per_1m)
+    }
+
+    /// Update `input_usd_per_1m` and `output_usd_per_1m` from `self.model` when rates have not
+    /// been explicitly customized away from `prev_model`'s defaults.
+    pub fn sync_default_rates_for_model(&mut self, prev_model: &str) {
+        if self.rates_match_model_default(prev_model)
+            && let Some((in_rate, out_rate)) = Self::known_model_rates(&self.model)
+        {
+            self.input_usd_per_1m = in_rate;
+            self.output_usd_per_1m = out_rate;
+        }
+    }
+
+    /// Estimate USD cost for `input_tokens` + `output_tokens` using model-aware rates.
+    pub fn estimate_cost_usd(&self, input_tokens: u64, output_tokens: u64) -> f64 {
+        let (in_rate, out_rate) = self.effective_rates();
+        (input_tokens as f64 / 1_000_000.0) * in_rate.max(0.0)
+            + (output_tokens as f64 / 1_000_000.0) * out_rate.max(0.0)
     }
 }
 
@@ -322,11 +352,143 @@ fn default_pdftotext_timeout_secs() -> u64 {
 fn default_pdfinfo_timeout_secs() -> u64 {
     15
 }
+fn default_max_job_wall_secs() -> u64 {
+    1800
+}
 fn default_poppler_max_mem_mb() -> u64 {
     768
 }
 fn default_max_poppler_procs() -> usize {
     2
+}
+
+pub const DEFAULT_ESCALATION_BUDGET_PCT: u8 = 15;
+
+fn default_escalation_budget_pct() -> u8 {
+    DEFAULT_ESCALATION_BUDGET_PCT
+}
+fn default_true() -> bool {
+    true
+}
+fn default_book_editor() -> Option<String> {
+    Some("same".into())
+}
+fn default_cascade_mode() -> Option<String> {
+    Some("aged-scan-300".into())
+}
+
+/// Normalize `--cascade` / `UNSPINE_CASCADE_MODE` (`"off"` / blank -> `None`).
+pub fn normalize_cascade_mode(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed == "0"
+    {
+        None
+    } else {
+        let lower = trimmed.to_ascii_lowercase();
+        match lower.as_str() {
+            "aged_scan_300" => Some("aged-scan-300".into()),
+            "aged_scan_wonder" => Some("aged-scan-wonder".into()),
+            _ => Some(lower),
+        }
+    }
+}
+
+/// Unified pipeline mode configuration (VLM-First + BookEditor + DigitalFusion + R4b Cascade).
+/// Defaults to the validated M2 RC pipeline; every component remains cleanly opt-out via CLI/env.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PipelineOptions {
+    /// Run VLM-First chunk-parallel rolling state (`--vlm-first`, default `true`).
+    #[serde(default = "default_true")]
+    pub vlm_first: bool,
+    /// Book-level editor DSL mode (`Some("same")` default; `"off"` / `None` disables; `"spark"`, `"wonder"`, or explicit model ID).
+    #[serde(default = "default_book_editor")]
+    pub book_editor: Option<String>,
+    /// Surgical alignment fusing trusted born-digital PDF text spans onto VLM output (default `true`; `--no-digital-fusion` disables).
+    #[serde(default = "default_true")]
+    pub digital_fusion: bool,
+    /// Aged-scan 300 DPI retry & targeted model cascade (`Some("aged-scan-300")` default; `"off"` / `None` disables; `"archival"`, `"auto"`, `"aged-scan-wonder"`).
+    #[serde(default = "default_cascade_mode")]
+    pub cascade_mode: Option<String>,
+    /// Maximum percentage of book pages allowed for Tier-2 model escalation (default: `15`).
+    #[serde(default = "default_escalation_budget_pct")]
+    pub escalation_budget_pct: u8,
+    /// EPUB 3.3 `titlepage` landmark separation: emit standalone page-1 cover/titlepage as the
+    /// first spine item linked from `<nav epub:type="landmarks">` while omitting it from
+    /// `<nav epub:type="toc">` (default `true`; `--no-titlepage-landmark` / `--titlepage-landmark=false` disables).
+    #[serde(default = "default_true")]
+    pub titlepage_landmark: bool,
+}
+
+impl Default for PipelineOptions {
+    fn default() -> Self {
+        Self {
+            vlm_first: true,
+            book_editor: default_book_editor(),
+            digital_fusion: true,
+            cascade_mode: default_cascade_mode(),
+            escalation_budget_pct: DEFAULT_ESCALATION_BUDGET_PCT,
+            titlepage_landmark: true,
+        }
+    }
+}
+
+impl From<&AppConfig> for PipelineOptions {
+    fn from(cfg: &AppConfig) -> Self {
+        Self {
+            vlm_first: cfg.vlm_first && cfg.pipeline.vlm_first,
+            book_editor: cfg.pipeline.book_editor.clone(),
+            digital_fusion: cfg.pipeline.digital_fusion,
+            cascade_mode: cfg.pipeline.cascade_mode.clone(),
+            escalation_budget_pct: cfg.pipeline.escalation_budget_pct.min(100),
+            titlepage_landmark: cfg.pipeline.titlepage_landmark,
+        }
+    }
+}
+
+impl PipelineOptions {
+    /// Merge explicit caller-supplied options with `AppConfig` settings so explicit overrides
+    /// (including disabling a default-ON feature via `--no-titlepage-landmark`, `--book-editor off`,
+    /// `--no-digital-fusion`, or `--cascade off`) always take precedence over `cfg.pipeline`.
+    pub fn merged_with_config(&self, cfg: &AppConfig) -> Self {
+        let def = Self::default();
+        let cfg_vlm_first = cfg.vlm_first && cfg.pipeline.vlm_first;
+        Self {
+            vlm_first: if self.vlm_first != def.vlm_first {
+                self.vlm_first
+            } else {
+                cfg_vlm_first
+            },
+            book_editor: if self.book_editor != def.book_editor {
+                self.book_editor.clone()
+            } else {
+                cfg.pipeline.book_editor.clone()
+            },
+            digital_fusion: if self.digital_fusion != def.digital_fusion {
+                self.digital_fusion
+            } else {
+                cfg.pipeline.digital_fusion
+            },
+            cascade_mode: if self.cascade_mode != def.cascade_mode {
+                self.cascade_mode.clone()
+            } else {
+                cfg.pipeline.cascade_mode.clone()
+            },
+            escalation_budget_pct: if self.escalation_budget_pct != def.escalation_budget_pct {
+                self.escalation_budget_pct.min(100)
+            } else {
+                cfg.pipeline.escalation_budget_pct.min(100)
+            },
+            titlepage_landmark: if self.titlepage_landmark != def.titlepage_landmark {
+                self.titlepage_landmark
+            } else {
+                cfg.pipeline.titlepage_landmark
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -335,6 +497,12 @@ pub struct AppConfig {
     pub hitl_mode: HitlMode,
     pub max_cost_usd: f64,
     pub cache_dir: String,
+    /// VLM-First chunk-parallel rolling-state pipeline (default `true`).
+    #[serde(default = "default_true")]
+    pub vlm_first: bool,
+    /// Hard wall-clock deadline (in seconds) for a running conversion job (`0` = disabled).
+    #[serde(default = "default_max_job_wall_secs")]
+    pub max_job_wall_secs: u64,
     #[serde(default = "default_render_timeout_secs")]
     pub render_timeout_secs: u64,
     #[serde(default = "default_pdftotext_timeout_secs")]
@@ -346,29 +514,32 @@ pub struct AppConfig {
     #[serde(default = "default_max_poppler_procs")]
     pub max_poppler_procs: usize,
     pub vision: VisionConfig,
-    pub decisions: DecisionsConfig,
     pub supervisor: Option<VisionConfig>,
     pub epub: EpubConfig,
     pub server: ServerConfig,
+    #[serde(default)]
+    pub pipeline: PipelineOptions,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             preset: Preset::Balanced,
-            hitl_mode: HitlMode::AskOnUncertain,
+            hitl_mode: HitlMode::ReviewLater,
             max_cost_usd: default_max_cost_usd_cap(),
             cache_dir: default_cache_dir(),
+            vlm_first: true,
+            max_job_wall_secs: default_max_job_wall_secs(),
             render_timeout_secs: default_render_timeout_secs(),
             pdftotext_timeout_secs: default_pdftotext_timeout_secs(),
             pdfinfo_timeout_secs: default_pdfinfo_timeout_secs(),
             poppler_max_mem_mb: default_poppler_max_mem_mb(),
             max_poppler_procs: default_max_poppler_procs(),
             vision: VisionConfig::default(),
-            decisions: DecisionsConfig::default(),
             supervisor: None,
             epub: EpubConfig::default(),
             server: ServerConfig::default(),
+            pipeline: PipelineOptions::default(),
         }
     }
 }
@@ -406,10 +577,24 @@ impl AppConfig {
         {
             self.vision.api_key = Some(v);
         }
+        let prev_vision_model = self.vision.model.clone();
         if let Ok(v) = std::env::var("UNSPINE_VISION_MODEL")
             && !v.trim().is_empty()
         {
             self.vision.model = v;
+        }
+        self.vision.sync_default_rates_for_model(&prev_vision_model);
+        if let Some(rate) = parse_f64_env_any(&[
+            "UNSPINE_VISION_INPUT_COST_PER_1M",
+            "UNSPINE_VISION_INPUT_USD_PER_1M",
+        ]) {
+            self.vision.input_usd_per_1m = rate.max(0.0);
+        }
+        if let Some(rate) = parse_f64_env_any(&[
+            "UNSPINE_VISION_OUTPUT_COST_PER_1M",
+            "UNSPINE_VISION_OUTPUT_USD_PER_1M",
+        ]) {
+            self.vision.output_usd_per_1m = rate.max(0.0);
         }
         if let Ok(v) = std::env::var("UNSPINE_VISION_REASONING_EFFORT") {
             let t = v.trim();
@@ -435,55 +620,6 @@ impl AppConfig {
             self.vision.timeout_secs = n.max(1);
         }
 
-        if let Ok(v) = std::env::var("UNSPINE_DECISIONS_PROVIDER") {
-            match v.trim().to_ascii_lowercase().as_str() {
-                "liquid" => self.decisions.provider = DecisionsProviderKind::Liquid,
-                "openai" => self.decisions.provider = DecisionsProviderKind::OpenAi,
-                "openai_compat" | "compat" => {
-                    self.decisions.provider = DecisionsProviderKind::OpenAiCompat
-                }
-                "none" | "off" => self.decisions.provider = DecisionsProviderKind::None,
-                _ => {}
-            }
-        }
-        if let Ok(v) = std::env::var("UNSPINE_DECISIONS_API_BASE")
-            && !v.trim().is_empty()
-        {
-            self.decisions.base_url = v;
-        }
-        if let Ok(v) = std::env::var("UNSPINE_DECISIONS_API_KEY")
-            && !v.trim().is_empty()
-        {
-            self.decisions.api_key = Some(v);
-        } else if self.decisions.api_key.is_none() {
-            match self.decisions.provider {
-                DecisionsProviderKind::Liquid => {
-                    if let Ok(v) = std::env::var("LIQUID_API_KEY")
-                        && !v.trim().is_empty()
-                    {
-                        self.decisions.api_key = Some(v);
-                    }
-                }
-                DecisionsProviderKind::OpenAi => {
-                    if let Ok(v) = std::env::var("OPENAI_API_KEY")
-                        && !v.trim().is_empty()
-                    {
-                        self.decisions.api_key = Some(v);
-                    }
-                }
-                _ => {}
-            }
-        }
-        if let Ok(v) = std::env::var("UNSPINE_DECISIONS_MODEL")
-            && !v.trim().is_empty()
-        {
-            self.decisions.model = v;
-        }
-        if let Ok(v) = std::env::var("UNSPINE_DECISIONS_TIMEOUT_SECS")
-            && let Ok(n) = v.parse::<u64>()
-        {
-            self.decisions.timeout_secs = n.max(1);
-        }
         if let Ok(v) = std::env::var("UNSPINE_PRESET") {
             match v.trim().to_ascii_lowercase().as_str() {
                 "fast" => self.preset = Preset::Fast,
@@ -497,6 +633,7 @@ impl AppConfig {
                 "auto" => self.hitl_mode = HitlMode::Auto,
                 "ask_on_uncertain" => self.hitl_mode = HitlMode::AskOnUncertain,
                 "always_review_complex" => self.hitl_mode = HitlMode::AlwaysReviewComplex,
+                "review_later" | "review-later" => self.hitl_mode = HitlMode::ReviewLater,
                 _ => {}
             }
         }
@@ -613,11 +750,43 @@ impl AppConfig {
         {
             self.server.max_pause_secs = n.max(1);
         }
+        if let Ok(v) = std::env::var("UNSPINE_VLM_FIRST") {
+            let enabled = parse_bool_env(&v);
+            self.vlm_first = enabled;
+            self.pipeline.vlm_first = enabled;
+        }
+        if let Ok(v) = std::env::var("UNSPINE_BOOK_EDITOR") {
+            let trimmed = v.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off") {
+                self.pipeline.book_editor = None;
+            } else {
+                self.pipeline.book_editor = Some(trimmed.to_string());
+            }
+        }
+        if let Ok(v) = std::env::var("UNSPINE_MAX_JOB_WALL_SECS")
+            && let Ok(n) = v.parse::<u64>()
+        {
+            self.max_job_wall_secs = n;
+        }
         if let Ok(v) = std::env::var("UNSPINE_TRUST_PROXY_HEADERS") {
             self.server.trust_proxy_headers = parse_bool_env(&v);
         }
         if let Ok(v) = std::env::var("UNSPINE_PUBLIC_MODE") {
             self.server.public_mode = parse_bool_env(&v);
+        }
+        if let Ok(v) = std::env::var("UNSPINE_DIGITAL_FUSION") {
+            self.pipeline.digital_fusion = parse_bool_env(&v);
+        }
+        if let Ok(v) = std::env::var("UNSPINE_CASCADE_MODE") {
+            self.pipeline.cascade_mode = normalize_cascade_mode(&v);
+        }
+        if let Ok(v) = std::env::var("UNSPINE_ESCALATION_BUDGET_PCT")
+            && let Ok(n) = v.trim().parse::<u8>()
+        {
+            self.pipeline.escalation_budget_pct = n.min(100);
+        }
+        if let Ok(v) = std::env::var("UNSPINE_TITLEPAGE_LANDMARK") {
+            self.pipeline.titlepage_landmark = parse_bool_env(&v);
         }
         // Enforce server-configured per-job cost cap regardless of lower-precedence settings.
         if self.server.max_cost_usd_cap > 0.0
@@ -628,13 +797,16 @@ impl AppConfig {
     }
 
     pub fn validate(&self) -> Result<(), AppError> {
-        if self.decisions.provider == DecisionsProviderKind::Liquid {
-            let m = self.decisions.model.trim();
-            if matches!(m, "d1" | "d1.1" | "d1-ultra") {
-                return Err(AppError::Config(format!(
-                    "deprecated Liquid model '{m}'; use 'd1.3-ultra' (or 'd1.2-ultra' / 'd1.2')"
-                )));
-            }
+        if let Some(raw_cascade) = self.pipeline.cascade_mode.as_deref()
+            && let Some(norm) = normalize_cascade_mode(raw_cascade)
+            && !matches!(
+                norm.as_str(),
+                "auto" | "archival" | "aged-scan-300" | "aged-scan-wonder"
+            )
+        {
+            return Err(AppError::Config(format!(
+                "invalid cascade_mode '{raw_cascade}'; expected 'off', 'auto', 'archival', 'aged-scan-300', or 'aged-scan-wonder'"
+            )));
         }
         Ok(())
     }
@@ -645,6 +817,7 @@ impl AppConfig {
             preset: self.preset,
             hitl_mode: self.hitl_mode,
             max_cost_usd: self.max_cost_usd,
+            vlm_first: true,
             vision: SafeVisionConfigView {
                 base_url: if public {
                     "OpenAI-compatible VLM".into()
@@ -669,30 +842,6 @@ impl AppConfig {
                 reasoning_effort: self.vision.reasoning_effort.clone(),
                 max_tokens: self.vision.max_tokens,
                 concurrency: self.vision.concurrency,
-            },
-            decisions: SafeDecisionsConfigView {
-                provider: self.decisions.provider,
-                base_url: if public {
-                    "managed".into()
-                } else {
-                    self.decisions.base_url.clone()
-                },
-                model: if public {
-                    strip_account_prefix(&self.decisions.model)
-                } else {
-                    self.decisions.model.clone()
-                },
-                key_configured: self
-                    .decisions
-                    .api_key
-                    .as_deref()
-                    .is_some_and(|k| !k.trim().is_empty()),
-                key_hint: if public {
-                    None
-                } else {
-                    mask_key(self.decisions.api_key.as_deref())
-                },
-                supports_boxes: self.decisions.provider == DecisionsProviderKind::Liquid,
             },
             epub: self.epub.clone(),
             limits: SafeLimitsView {
@@ -720,6 +869,18 @@ fn parse_bool_env(v: &str) -> bool {
         v.trim().to_ascii_lowercase().as_str(),
         "1" | "true" | "yes" | "on"
     )
+}
+
+fn parse_f64_env_any(keys: &[&str]) -> Option<f64> {
+    for &key in keys {
+        if let Ok(v) = std::env::var(key)
+            && let Ok(n) = v.trim().parse::<f64>()
+            && n.is_finite()
+        {
+            return Some(n);
+        }
+    }
+    None
 }
 
 fn strip_account_prefix(model: &str) -> String {
@@ -750,16 +911,6 @@ pub struct SafeVisionConfigView {
     pub concurrency: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SafeDecisionsConfigView {
-    pub provider: DecisionsProviderKind,
-    pub base_url: String,
-    pub model: String,
-    pub key_configured: bool,
-    pub key_hint: Option<String>,
-    pub supports_boxes: bool,
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SafeLimitsView {
     pub max_cost_usd_cap: f64,
@@ -784,8 +935,9 @@ pub struct SafeConfigView {
     pub preset: Preset,
     pub hitl_mode: HitlMode,
     pub max_cost_usd: f64,
+    #[serde(default)]
+    pub vlm_first: bool,
     pub vision: SafeVisionConfigView,
-    pub decisions: SafeDecisionsConfigView,
     pub epub: EpubConfig,
     #[serde(default)]
     pub limits: SafeLimitsView,
@@ -796,23 +948,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decisions_provider_kind_accepts_canonical_and_alias_names() {
-        let a: DecisionsProviderKind = serde_json::from_str("\"openai\"").unwrap();
-        let b: DecisionsProviderKind = serde_json::from_str("\"open_ai\"").unwrap();
-        let c: DecisionsProviderKind = serde_json::from_str("\"openai_compat\"").unwrap();
-        let d: DecisionsProviderKind = serde_json::from_str("\"open_ai_compat\"").unwrap();
-        assert_eq!(a, DecisionsProviderKind::OpenAi);
-        assert_eq!(b, DecisionsProviderKind::OpenAi);
-        assert_eq!(c, DecisionsProviderKind::OpenAiCompat);
-        assert_eq!(d, DecisionsProviderKind::OpenAiCompat);
-    }
-
-    #[test]
     fn apply_env_parses_timeouts_and_ip_quota_alias() {
         // Use unique single-threaded test mutation and restore previous values cleanly.
         let keys = [
             "UNSPINE_VISION_TIMEOUT_SECS",
-            "UNSPINE_DECISIONS_TIMEOUT_SECS",
             "UNSPINE_RENDER_TIMEOUT_SECS",
             "UNSPINE_PDFTOTEXT_TIMEOUT_SECS",
             "UNSPINE_PDFINFO_TIMEOUT_SECS",
@@ -823,6 +962,13 @@ mod tests {
             "UNSPINE_MAX_FREE_JOBS_PER_IP_PER_DAY",
             "UNSPINE_IP_MAX_FREE_JOBS_PER_DAY",
             "UNSPINE_MAX_PAUSE_SECS",
+            "UNSPINE_VLM_FIRST",
+            "UNSPINE_BOOK_EDITOR",
+            "UNSPINE_DIGITAL_FUSION",
+            "UNSPINE_CASCADE_MODE",
+            "UNSPINE_ESCALATION_BUDGET_PCT",
+            "UNSPINE_HITL_MODE",
+            "UNSPINE_MAX_JOB_WALL_SECS",
         ];
         let saved: Vec<(&str, Option<String>)> =
             keys.iter().map(|&k| (k, std::env::var(k).ok())).collect();
@@ -830,7 +976,6 @@ mod tests {
         // SAFETY: unit test restores all mutated env vars; no concurrent test reads these keys.
         unsafe {
             std::env::set_var("UNSPINE_VISION_TIMEOUT_SECS", "75");
-            std::env::set_var("UNSPINE_DECISIONS_TIMEOUT_SECS", "20");
             std::env::set_var("UNSPINE_RENDER_TIMEOUT_SECS", "90");
             std::env::set_var("UNSPINE_PDFTOTEXT_TIMEOUT_SECS", "35");
             std::env::set_var("UNSPINE_PDFINFO_TIMEOUT_SECS", "25");
@@ -841,8 +986,27 @@ mod tests {
             std::env::remove_var("UNSPINE_IP_MAX_FREE_JOBS_PER_DAY");
             std::env::set_var("UNSPINE_MAX_FREE_JOBS_PER_IP_PER_DAY", "35");
             std::env::set_var("UNSPINE_MAX_PAUSE_SECS", "45");
+            std::env::set_var("UNSPINE_VLM_FIRST", "true");
+            std::env::set_var("UNSPINE_BOOK_EDITOR", "spark");
+            std::env::set_var("UNSPINE_DIGITAL_FUSION", "true");
+            std::env::set_var("UNSPINE_CASCADE_MODE", "archival");
+            std::env::set_var("UNSPINE_ESCALATION_BUDGET_PCT", "20");
+            std::env::set_var("UNSPINE_HITL_MODE", "review-later");
+            std::env::set_var("UNSPINE_MAX_JOB_WALL_SECS", "420");
         }
         let mut cfg = AppConfig::default();
+        assert!(cfg.vlm_first);
+        assert!(cfg.pipeline.vlm_first);
+        assert_eq!(cfg.pipeline.book_editor.as_deref(), Some("same"));
+        assert!(cfg.pipeline.digital_fusion);
+        assert_eq!(cfg.pipeline.cascade_mode.as_deref(), Some("aged-scan-300"));
+        assert!(cfg.pipeline.titlepage_landmark);
+        assert_eq!(cfg.hitl_mode, HitlMode::ReviewLater);
+        assert_eq!(
+            cfg.pipeline.escalation_budget_pct,
+            DEFAULT_ESCALATION_BUDGET_PCT
+        );
+        assert_eq!(cfg.max_job_wall_secs, 1800);
         assert_eq!(cfg.render_timeout_secs, 60);
         assert_eq!(cfg.pdftotext_timeout_secs, 20);
         assert_eq!(cfg.pdfinfo_timeout_secs, 15);
@@ -851,8 +1015,15 @@ mod tests {
         assert_eq!(cfg.server.max_pause_secs, 300);
         assert_eq!(cfg.server.ip_max_free_jobs_per_day, 20);
         cfg.apply_env();
+        assert!(cfg.vlm_first);
+        assert!(cfg.pipeline.vlm_first);
+        assert_eq!(cfg.pipeline.book_editor.as_deref(), Some("spark"));
+        assert!(cfg.pipeline.digital_fusion);
+        assert_eq!(cfg.pipeline.cascade_mode.as_deref(), Some("archival"));
+        assert_eq!(cfg.pipeline.escalation_budget_pct, 20);
+        assert_eq!(cfg.hitl_mode, HitlMode::ReviewLater);
+        assert_eq!(cfg.max_job_wall_secs, 420);
         assert_eq!(cfg.vision.timeout_secs, 75);
-        assert_eq!(cfg.decisions.timeout_secs, 20);
         assert_eq!(cfg.render_timeout_secs, 90);
         assert_eq!(cfg.pdftotext_timeout_secs, 35);
         assert_eq!(cfg.pdfinfo_timeout_secs, 25);
@@ -868,6 +1039,175 @@ mod tests {
         }
         cfg.apply_env();
         assert_eq!(cfg.server.ip_max_jobs_per_day, 12);
+
+        unsafe {
+            for (k, v) in saved {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vlm_first_defaults_true_and_legacy_json_deserializes() {
+        let cfg = AppConfig::default();
+        assert!(cfg.vlm_first);
+        assert!(cfg.safe_view().vlm_first);
+
+        // Legacy serialized AppConfig JSON without `vlm_first` or `max_job_wall_secs` deserializes cleanly.
+        let mut val = serde_json::to_value(&cfg).unwrap();
+        let obj = val.as_object_mut().unwrap();
+        obj.remove("vlm_first");
+        obj.remove("max_job_wall_secs");
+        let back: AppConfig = serde_json::from_value(val).unwrap();
+        assert!(back.vlm_first);
+        assert_eq!(back.max_job_wall_secs, 1800);
+        assert!(back.validate().is_ok());
+        assert!(back.safe_view().vlm_first);
+    }
+
+    #[test]
+    fn cascade_mode_and_hitl_review_later_serde_and_validation() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.pipeline.cascade_mode.as_deref(), Some("aged-scan-300"));
+        assert_eq!(cfg.pipeline.escalation_budget_pct, 15);
+        assert!(cfg.validate().is_ok());
+
+        // Partial PipelineOptions JSON without cascade fields deserializes with winning M2 RC defaults.
+        let legacy: PipelineOptions = serde_json::from_str(r#"{"vlm_first":true}"#).unwrap();
+        assert!(legacy.vlm_first);
+        assert_eq!(legacy.book_editor.as_deref(), Some("same"));
+        assert!(legacy.digital_fusion);
+        assert_eq!(legacy.cascade_mode.as_deref(), Some("aged-scan-300"));
+        assert_eq!(legacy.escalation_budget_pct, 15);
+        assert!(legacy.titlepage_landmark);
+
+        cfg.pipeline.cascade_mode = Some("auto".into());
+        assert!(cfg.validate().is_ok());
+        cfg.pipeline.cascade_mode = Some("archival".into());
+        assert!(cfg.validate().is_ok());
+        cfg.pipeline.cascade_mode = Some("aged-scan-300".into());
+        assert!(cfg.validate().is_ok());
+        cfg.pipeline.cascade_mode = Some("aged-scan-wonder".into());
+        assert!(cfg.validate().is_ok());
+        assert_eq!(
+            normalize_cascade_mode("aged_scan_300").as_deref(),
+            Some("aged-scan-300")
+        );
+        assert_eq!(
+            normalize_cascade_mode("aged_scan_wonder").as_deref(),
+            Some("aged-scan-wonder")
+        );
+        cfg.pipeline.cascade_mode = Some("bogus".into());
+        assert!(cfg.validate().is_err());
+
+        // `titlepage_landmark` defaults true and parses `UNSPINE_TITLEPAGE_LANDMARK=false` cleanly.
+        assert!(cfg.pipeline.titlepage_landmark);
+        let prev_tp = std::env::var("UNSPINE_TITLEPAGE_LANDMARK").ok();
+        // SAFETY: test restores env var before returning.
+        unsafe {
+            std::env::set_var("UNSPINE_TITLEPAGE_LANDMARK", "false");
+        }
+        let mut cfg_env = AppConfig::default();
+        cfg_env.apply_env();
+        assert!(!cfg_env.pipeline.titlepage_landmark);
+        unsafe {
+            match prev_tp {
+                Some(v) => std::env::set_var("UNSPINE_TITLEPAGE_LANDMARK", v),
+                None => std::env::remove_var("UNSPINE_TITLEPAGE_LANDMARK"),
+            }
+        }
+
+        // Explicit opt-out overrides survive `merged_with_config` against default-ON AppConfig.
+        let opt_out = PipelineOptions {
+            vlm_first: true,
+            book_editor: None,
+            digital_fusion: false,
+            cascade_mode: None,
+            escalation_budget_pct: 15,
+            titlepage_landmark: false,
+        };
+        let merged = opt_out.merged_with_config(&AppConfig::default());
+        assert!(merged.book_editor.is_none());
+        assert!(!merged.digital_fusion);
+        assert!(merged.cascade_mode.is_none());
+        assert!(!merged.titlepage_landmark);
+
+        let h1: HitlMode = serde_json::from_str("\"review_later\"").unwrap();
+        let h2: HitlMode = serde_json::from_str("\"review-later\"").unwrap();
+        assert_eq!(h1, HitlMode::ReviewLater);
+        assert_eq!(h2, HitlMode::ReviewLater);
+    }
+
+    #[test]
+    fn vision_model_aware_pricing_selects_suffix_rates_and_preserves_env_overrides() {
+        let cases = [
+            ("muse-ember-1.1", 0.15, 0.60),
+            ("org-a/muse-ember-1.1", 0.15, 0.60),
+            ("muse-spark-1.3", 0.35, 1.40),
+            ("tenant/team/muse-spark-1.3", 0.35, 1.40),
+            ("muse-wonder-1.0", 1.50, 6.00),
+            ("acct/muse-wonder-1.0", 1.50, 6.00),
+            ("muse-wonder-full-1.0", 3.00, 12.00),
+            ("acct/muse-wonder-full-1.0", 3.00, 12.00),
+            ("custom/unknown-vlm", 0.15, 0.60),
+        ];
+        for (model, exp_in, exp_out) in cases {
+            let vcfg = VisionConfig {
+                model: model.into(),
+                ..Default::default()
+            };
+            let (in_r, out_r) = vcfg.effective_rates();
+            assert!(
+                (in_r - exp_in).abs() < 1e-12 && (out_r - exp_out).abs() < 1e-12,
+                "model={model}: expected ({exp_in}, {exp_out}), got ({in_r}, {out_r})"
+            );
+            let cost = vcfg.estimate_cost_usd(1_000_000, 1_000_000);
+            assert!((cost - (exp_in + exp_out)).abs() < 1e-9);
+        }
+
+        // Env model selection updates default rates, while explicit env overrides take precedence.
+        let keys = [
+            "UNSPINE_VISION_MODEL",
+            "UNSPINE_VISION_INPUT_COST_PER_1M",
+            "UNSPINE_VISION_OUTPUT_COST_PER_1M",
+            "UNSPINE_VISION_INPUT_USD_PER_1M",
+            "UNSPINE_VISION_OUTPUT_USD_PER_1M",
+        ];
+        let saved: Vec<(&str, Option<String>)> =
+            keys.iter().map(|&k| (k, std::env::var(k).ok())).collect();
+
+        // SAFETY: test restores all mutated env vars before returning.
+        unsafe {
+            for &k in &keys {
+                std::env::remove_var(k);
+            }
+            std::env::set_var("UNSPINE_VISION_MODEL", "acct-x/muse-wonder-full-1.0");
+        }
+        let mut cfg = AppConfig::default();
+        cfg.apply_env();
+        assert!((cfg.vision.input_usd_per_1m - 3.00).abs() < 1e-12);
+        assert!((cfg.vision.output_usd_per_1m - 12.00).abs() < 1e-12);
+
+        // Switching to spark via env without custom override updates to spark rates.
+        unsafe {
+            std::env::set_var("UNSPINE_VISION_MODEL", "acct-x/muse-spark-1.3");
+        }
+        cfg.apply_env();
+        assert!((cfg.vision.input_usd_per_1m - 0.35).abs() < 1e-12);
+        assert!((cfg.vision.output_usd_per_1m - 1.40).abs() < 1e-12);
+
+        // Explicit env overrides win over model defaults.
+        unsafe {
+            std::env::set_var("UNSPINE_VISION_INPUT_COST_PER_1M", "0.77");
+            std::env::set_var("UNSPINE_VISION_OUTPUT_COST_PER_1M", "2.88");
+        }
+        cfg.apply_env();
+        assert!((cfg.vision.input_usd_per_1m - 0.77).abs() < 1e-12);
+        assert!((cfg.vision.output_usd_per_1m - 2.88).abs() < 1e-12);
+        assert!((cfg.vision.estimate_cost_usd(1_000_000, 1_000_000) - 3.65).abs() < 1e-9);
 
         unsafe {
             for (k, v) in saved {

@@ -216,6 +216,7 @@ mod tests {
                         }],
                         source_page: 1,
                     }],
+                    is_titlepage: false,
                 },
                 Chapter {
                     id: "ch-2".into(),
@@ -271,6 +272,7 @@ mod tests {
                         },
                     ],
                     footnotes: vec![],
+                    is_titlepage: false,
                 },
             ],
             assets: vec![
@@ -707,6 +709,7 @@ mod tests {
                     },
                 ],
                 footnotes: Vec::new(),
+                is_titlepage: false,
             },
             Chapter {
                 id: "ch-002".into(),
@@ -734,6 +737,7 @@ mod tests {
                     }],
                     source_page: 2,
                 }],
+                is_titlepage: false,
             },
         ];
 
@@ -1033,6 +1037,242 @@ mod tests {
         ] {
             assert!(!nav.contains(junk), "junk `{junk}` leaked into nav:\n{nav}");
         }
+    }
+
+    #[test]
+    fn nav_emits_3_level_nested_ol_and_preserves_short_cjk_korean_section_headings() {
+        let mut ir = rich_book_ir(LangTag::Ko, WritingDirection::LtrHorizontal, None);
+        ir.assets.clear();
+        ir.chapters = vec![Chapter {
+            id: "ch-001".into(),
+            title: "1. 연구 개요".into(),
+            language: Some("ko".into()),
+            writing_direction: Some(WritingDirection::LtrHorizontal),
+            start_page: 1,
+            end_page: 2,
+            blocks: vec![
+                Block::Heading {
+                    id: "h1".into(),
+                    level: 1,
+                    content: vec![Inline::Text {
+                        text: "1. 연구 개요".into(),
+                    }],
+                    source_page: 1,
+                    origin: OriginTier::VlmPrimary,
+                },
+                Block::Heading {
+                    id: "h2-abs".into(),
+                    level: 2,
+                    content: vec![Inline::Text {
+                        text: "초 록".into(),
+                    }],
+                    source_page: 1,
+                    origin: OriginTier::VlmPrimary,
+                },
+                Block::Heading {
+                    id: "h2-intro".into(),
+                    level: 2,
+                    content: vec![Inline::Text {
+                        text: "서 론".into(),
+                    }],
+                    source_page: 1,
+                    origin: OriginTier::VlmPrimary,
+                },
+                Block::Heading {
+                    id: "h2-zh".into(),
+                    level: 2,
+                    content: vec![Inline::Text {
+                        text: "引言".into(),
+                    }],
+                    source_page: 1,
+                    origin: OriginTier::VlmPrimary,
+                },
+                Block::Heading {
+                    id: "h3-sub1".into(),
+                    level: 3,
+                    content: vec![Inline::Text {
+                        text: "가. 민·관공동위원회 개요".into(),
+                    }],
+                    source_page: 1,
+                    origin: OriginTier::VlmPrimary,
+                },
+                Block::Heading {
+                    id: "h3-sub2".into(),
+                    level: 3,
+                    content: vec![Inline::Text {
+                        text: "나. 추진 경과".into(),
+                    }],
+                    source_page: 2,
+                    origin: OriginTier::VlmPrimary,
+                },
+                Block::Heading {
+                    id: "h3-label".into(),
+                    level: 3,
+                    content: vec![Inline::Text {
+                        text: "Note:".into(),
+                    }],
+                    source_page: 2,
+                    origin: OriginTier::VlmPrimary,
+                },
+                Block::Heading {
+                    id: "h2-end".into(),
+                    level: 2,
+                    content: vec![Inline::Text {
+                        text: "결 론".into(),
+                    }],
+                    source_page: 2,
+                    origin: OriginTier::VlmPrimary,
+                },
+            ],
+            footnotes: Vec::new(),
+            is_titlepage: false,
+        }];
+
+        let epub = pack_epub_bytes(&ir, &HashMap::new(), &PackOptions::default()).unwrap();
+        let report = validate_epub_bytes(&epub, ReaderProfile::Universal);
+        assert!(report.valid, "Tier-A errors: {:?}", report.issues);
+
+        let nav = read_zip_entry_str(&epub, "OEBPS/nav.xhtml");
+        assert!(nav.contains(">초 록<"), "2-char spaced KO heading dropped:\n{nav}");
+        assert!(nav.contains(">서 론<"), "2-char spaced KO heading dropped:\n{nav}");
+        assert!(nav.contains(">引言<"), "2-char CJK heading dropped:\n{nav}");
+        assert!(nav.contains(">결 론<"), "2-char spaced KO heading dropped:\n{nav}");
+        assert!(!nav.contains(">Note:<"), "colon H3 run-in leaked:\n{nav}");
+
+        // Verify true 3-level nested <ol>: H1 -> ol -> H2 (引言) -> ol -> H3 (가./나.).
+        let doc = roxmltree::Document::parse_with_options(
+            &nav,
+            roxmltree::ParsingOptions {
+                allow_dtd: true,
+                ..Default::default()
+            },
+        )
+        .expect("parse nav.xhtml");
+        let toc_nav = doc
+            .descendants()
+            .find(|n| n.has_tag_name("nav") && n.attribute("id") == Some("toc"))
+            .expect("toc nav");
+        let top_ol = toc_nav
+            .children()
+            .find(|n| n.has_tag_name("ol"))
+            .expect("top ol");
+        let ch_li = top_ol
+            .children()
+            .find(|n| n.has_tag_name("li"))
+            .expect("chapter li");
+        let l2_ol = ch_li
+            .children()
+            .find(|n| n.has_tag_name("ol"))
+            .expect("L2 ol");
+        let zh_li = l2_ol
+            .children()
+            .filter(|n| n.has_tag_name("li"))
+            .find(|li| li.descendants().any(|d| d.text() == Some("引言")))
+            .expect("引言 L2 li");
+        let l3_ol = zh_li
+            .children()
+            .find(|n| n.has_tag_name("ol"))
+            .expect("L3 nested ol under L2");
+        let l3_titles: Vec<&str> = l3_ol
+            .children()
+            .filter(|n| n.has_tag_name("li"))
+            .filter_map(|li| li.descendants().find(|d| d.has_tag_name("a"))?.text())
+            .collect();
+        assert_eq!(l3_titles, vec!["가. 민·관공동위원회 개요", "나. 추진 경과"]);
+    }
+
+    #[test]
+    fn titlepage_landmark_separates_frontmatter_from_toc_valid_epub3() {
+        let mut ir = rich_book_ir(LangTag::En, WritingDirection::LtrHorizontal, None);
+        ir.assets.clear();
+        ir.chapters = vec![
+            Chapter {
+                id: "ch-001".into(),
+                title: "My Book Title".into(),
+                language: Some("en".into()),
+                writing_direction: Some(WritingDirection::LtrHorizontal),
+                start_page: 1,
+                end_page: 1,
+                blocks: vec![
+                    Block::Heading {
+                        id: "h-tp".into(),
+                        level: 1,
+                        content: vec![Inline::Text {
+                            text: "My Book Title".into(),
+                        }],
+                        source_page: 1,
+                        origin: OriginTier::VlmPrimary,
+                    },
+                    Block::Paragraph {
+                        id: "p-author".into(),
+                        content: vec![Inline::Text {
+                            text: "By Jane Doe".into(),
+                        }],
+                        source_page: 1,
+                        origin: OriginTier::VlmPrimary,
+                        human_locked: false,
+                    },
+                ],
+                footnotes: Vec::new(),
+                is_titlepage: true,
+            },
+            Chapter {
+                id: "ch-002".into(),
+                title: "Chapter 1: Dawn".into(),
+                language: Some("en".into()),
+                writing_direction: Some(WritingDirection::LtrHorizontal),
+                start_page: 2,
+                end_page: 2,
+                blocks: vec![
+                    Block::Heading {
+                        id: "h-c1".into(),
+                        level: 1,
+                        content: vec![Inline::Text {
+                            text: "Chapter 1: Dawn".into(),
+                        }],
+                        source_page: 2,
+                        origin: OriginTier::VlmPrimary,
+                    },
+                    Block::Paragraph {
+                        id: "p-c1".into(),
+                        content: vec![Inline::Text {
+                            text: "Body text begins here.".into(),
+                        }],
+                        source_page: 2,
+                        origin: OriginTier::VlmPrimary,
+                        human_locked: false,
+                    },
+                ],
+                footnotes: Vec::new(),
+                is_titlepage: false,
+            },
+        ];
+
+        // 1. With is_titlepage = true: ch-001 stays in spine & landmarks (epub:type="titlepage"), omitted from toc.
+        let epub_tp = pack_epub_bytes(&ir, &HashMap::new(), &PackOptions::default()).unwrap();
+        let report_tp = validate_epub_bytes(&epub_tp, ReaderProfile::Universal);
+        assert!(report_tp.valid, "Tier-A errors: {:?}", report_tp.issues);
+        let nav_tp = read_zip_entry_str(&epub_tp, "OEBPS/nav.xhtml");
+        let ch1_tp = read_zip_entry_str(&epub_tp, "OEBPS/text/ch-001.xhtml");
+        assert!(ch1_tp.contains("epub:type=\"frontmatter titlepage\""));
+        let toc_start = nav_tp.find("<nav id=\"toc\"").unwrap();
+        let toc_end = nav_tp[toc_start..].find("</nav>").unwrap() + toc_start;
+        let toc_sec = &nav_tp[toc_start..toc_end];
+        assert!(!toc_sec.contains("My Book Title"), "titlepage must be omitted from toc:\n{toc_sec}");
+        assert!(toc_sec.contains("Chapter 1: Dawn"), "body chapter must be in toc:\n{toc_sec}");
+        let lm_start = nav_tp.find("epub:type=\"landmarks\"").unwrap();
+        let lm_end = nav_tp[lm_start..].find("</nav>").unwrap() + lm_start;
+        let lm_sec = &nav_tp[lm_start..lm_end];
+        assert!(lm_sec.contains("epub:type=\"titlepage\" href=\"text/ch-001.xhtml\""), "landmarks:\n{lm_sec}");
+        assert!(lm_sec.contains("epub:type=\"bodymatter\" href=\"text/ch-002.xhtml\""), "landmarks:\n{lm_sec}");
+
+        // 2. With is_titlepage = false: ch-001 remains in toc identically to baseline.
+        ir.chapters[0].is_titlepage = false;
+        let epub_off = pack_epub_bytes(&ir, &HashMap::new(), &PackOptions::default()).unwrap();
+        let nav_off = read_zip_entry_str(&epub_off, "OEBPS/nav.xhtml");
+        let toc_start2 = nav_off.find("<nav id=\"toc\"").unwrap();
+        let toc_end2 = nav_off[toc_start2..].find("</nav>").unwrap() + toc_start2;
+        assert!(nav_off[toc_start2..toc_end2].contains("My Book Title"));
     }
 
     #[test]

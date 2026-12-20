@@ -271,8 +271,8 @@ mod tests {
             RunLedger {
                 tool: "unspine".into(),
                 tool_version: "0.1.0".into(),
-                model_id: Some("d1.3-ultra".into()),
-                provider: Some("liquid".into()),
+                model_id: Some("muse-ember-1.1".into()),
+                provider: Some("openai_compat".into()),
                 split: "dev".into(),
                 doc_id: "d1".into(),
                 cold_ms: 900,

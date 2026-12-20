@@ -167,6 +167,28 @@ pub enum PdfSafetyError {
     DecompressionBomb { detail: String },
 }
 
+impl PdfSafetyError {
+    /// Static zero-PII reason slug for operational telemetry and rejection counters.
+    pub const fn reason_code(&self) -> &'static str {
+        match self {
+            Self::ContentStreamTooLarge { .. }
+            | Self::DocumentContentTooLarge { .. }
+            | Self::TooManyContentStreams { .. }
+            | Self::FormStreamTooLarge { .. }
+            | Self::DecompressionBomb { .. } => "stream_size",
+            Self::GStateStackTooDeep { .. } => "q_stack",
+            Self::TooManyOperators { .. } | Self::TooManyTextOperators { .. } => "text_ops",
+            Self::GiantPageBox { .. } => "mediabox",
+            Self::CyclicFormXObject { .. } => "form_cycle",
+            Self::FormXObjectTooDeep { .. } => "form_depth",
+            Self::TooManyDistinctFormXObjects { .. }
+            | Self::TooManyFormXObjects { .. }
+            | Self::TooManyNestedFormXObjects { .. } => "form_invocations",
+            Self::InvalidPageTree => "page_tree",
+        }
+    }
+}
+
 impl From<PdfSafetyError> for AppError {
     fn from(err: PdfSafetyError) -> Self {
         AppError::InvalidPdf(format!("pdf_safety_rejected: {err}"))

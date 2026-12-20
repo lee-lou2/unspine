@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 use regex::Regex;
-use unicode_normalization::UnicodeNormalization;
 use unspine_core::{
     AnchorTrust, Block, DegradedReason, Inline, LangTag, NormBox, PageDraft, PageRoute,
     PageSignals, PageVerifyState, RawTextSpan, RegionBox, RegionKind, SlotDisposition, VerifyCheck,
@@ -128,12 +127,12 @@ fn check_weight(name: &str) -> f32 {
     }
 }
 
-/// Returns true if `s` contains canonically composable NFD sequences (such as decomposed modern Hangul).
-/// Valid Old Hangul (non-composable Jamo) and Ideographic Variation Selectors (U+E0100..=U+E01EF)
-/// remain unchanged under NFC and therefore return `false`.
+/// Returns true if `s` contains canonically composable NFD sequences (such as decomposed modern Hangul)
+/// outside protected CJK sequences. Preserved JIS compatibility ideographs (`U+FA0E..=U+FA2D`,
+/// `U+FA6B..=U+FA6D`), valid Old Hangul (archaic Jamo clusters), and Ideographic/Standard Variation
+/// Selectors (`U+E0100..=U+E01EF`, `U+FE00..=U+FE0F`) remain unchanged and therefore return `false`.
 pub fn has_composable_nfd(s: &str) -> bool {
-    let nfc: String = s.nfc().collect();
-    nfc != s
+    unspine_core::cjk::nfc_preserving_protected(s) != s
 }
 
 fn is_kangxi_radical(c: char) -> bool {
@@ -396,7 +395,144 @@ fn looks_like_titled_page_folio(text: &str) -> bool {
     !prefix.chars().any(|c| c.is_ascii_digit())
 }
 
-fn has_financial_or_multi_numeric_tokens(text_preview: &str) -> bool {
+fn has_ascii_word(haystack_lower: &str, word: &str) -> bool {
+    haystack_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == word)
+}
+
+fn has_issue_no_cue(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i + 2 <= bytes.len() {
+        if &bytes[i..i + 2] == b"no" {
+            let left_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let mut j = i + 2;
+            let has_dot = j < bytes.len() && bytes[j] == b'.';
+            if has_dot {
+                j += 1;
+            }
+            let right_sep = j < bytes.len() && !bytes[j].is_ascii_alphanumeric();
+            if left_ok && right_sep {
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'#' | b':') {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j].is_ascii_digit() {
+                    let num_start = j;
+                    while j < bytes.len() && bytes[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    let num_len = j - num_start;
+                    let not_decimal = j >= bytes.len() || bytes[j] != b'.';
+                    if (1..=4).contains(&num_len) && not_decimal {
+                        if has_dot {
+                            return true;
+                        }
+                        let next_after = lower[j..].trim_start();
+                        if next_after.is_empty()
+                            || next_after.starts_with(',')
+                            || next_after.starts_with('(')
+                            || next_after.starts_with('/')
+                            || next_after.starts_with('-')
+                            || next_after.starts_with('·')
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_cjk_vol_issue(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    for (idx, &c) in chars.iter().enumerate() {
+        if matches!(c, '권' | '호' | '巻' | '号') && idx > 0 && chars[idx - 1].is_ascii_digit() {
+            let mut k = idx - 1;
+            while k > 0 && chars[k - 1].is_ascii_digit() {
+                k -= 1;
+            }
+            if matches!(c, '권' | '巻') || (k > 0 && matches!(chars[k - 1], '제' | '第')) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn looks_like_year_only_header(text: &str) -> bool {
+    let numeric_tokens: Vec<String> = extract_critical_tokens(text)
+        .into_keys()
+        .filter(|tok| tok.chars().any(|c| c.is_ascii_digit()))
+        .collect();
+    if numeric_tokens.is_empty() {
+        return false;
+    }
+    numeric_tokens.iter().all(|tok| {
+        tok.len() == 4
+            && tok.bytes().all(|b| b.is_ascii_digit())
+            && matches!(tok.parse::<u32>(), Ok(1900..=2099))
+    })
+}
+
+fn has_substantive_contact_cues(text_preview: &str) -> bool {
+    let lower = text_preview.to_ascii_lowercase();
+    lower.contains("corresponding author")
+        || lower.contains("e-mail")
+        || lower.contains("email:")
+        || lower.contains("tel:")
+        || lower.contains("tel.")
+        || lower.contains("fax:")
+        || text_preview.contains("교신저자")
+        || text_preview.contains("연락처")
+        || text_preview.split_whitespace().any(|tok| {
+            let trimmed =
+                tok.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ';' | '<' | '>'));
+            if let Some((local, domain)) = trimmed.split_once('@') {
+                !local.is_empty() && domain.contains('.') && domain.len() >= 4
+            } else {
+                false
+            }
+        })
+}
+
+fn looks_like_bibliographic_journal_hf(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 220 {
+        return false;
+    }
+    if trimmed
+        .chars()
+        .any(|c| matches!(c, '₩' | '$' | '¥' | '€' | '£' | '%' | '\t' | '|'))
+    {
+        return false;
+    }
+    if has_substantive_contact_cues(trimmed) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let has_issn =
+        lower.contains("eissn") || lower.contains("pissn") || has_ascii_word(&lower, "issn");
+    let has_doi =
+        lower.contains("doi.org/") || lower.contains("doi:") || has_ascii_word(&lower, "doi");
+    let has_www =
+        lower.contains("www.") || lower.contains("http://") || lower.contains("https://");
+    let has_vol = has_ascii_word(&lower, "vol")
+        || has_ascii_word(&lower, "volume")
+        || has_cjk_vol_issue(trimmed);
+    let has_no = has_issue_no_cue(&lower);
+    has_issn
+        || has_doi
+        || has_www
+        || has_vol
+        || has_no
+        || looks_like_year_only_header(trimmed)
+}
+
+fn has_financial_or_multi_numeric_tokens(text_preview: &str, allow_biblio_hf: bool) -> bool {
     if text_preview
         .chars()
         .any(|c| matches!(c, '₩' | '$' | '¥' | '€' | '£'))
@@ -404,6 +540,9 @@ fn has_financial_or_multi_numeric_tokens(text_preview: &str) -> bool {
         return true;
     }
     if looks_like_page_number(text_preview) || looks_like_titled_page_folio(text_preview) {
+        return false;
+    }
+    if allow_biblio_hf && looks_like_bibliographic_journal_hf(text_preview) {
         return false;
     }
     let numeric_count: usize = extract_critical_tokens(text_preview)
@@ -420,11 +559,15 @@ fn is_verified_dropped_element(
     bbox: Option<NormBox>,
     spans: &[RawTextSpan],
 ) -> bool {
-    if has_financial_or_multi_numeric_tokens(text_preview) {
+    if has_substantive_contact_cues(text_preview) {
         return false;
     }
     let k = kind.to_ascii_lowercase();
     let is_hf_kind = is_header_footer_kind(&k);
+    let allow_biblio_hf = is_hf_kind && (spans.is_empty() || bbox.is_none());
+    if has_financial_or_multi_numeric_tokens(text_preview, allow_biblio_hf) {
+        return false;
+    }
     match (is_hf_kind, bbox) {
         (true, Some(b)) => is_header_footer_bbox(b),
         (true, None) => {
@@ -860,10 +1003,7 @@ fn check_slot_accounting_bijection(
             .find(|s| s.slot_id == region.id || s.region_id == region.id)
             && let SlotDisposition::Discarded(reason) = &entry.disposition
         {
-            let verified_source = matches!(
-                entry.verified_by.as_str(),
-                "tier1_crop_halo" | "user_hitl" | "tier0_native"
-            );
+            let verified_source = matches!(entry.verified_by.as_str(), "user_hitl" | "tier0_native");
             if region.snapped_bbox.area() >= 0.015 && (!verified_source || reason.trim().is_empty())
             {
                 unverified_discards.push(region.id.clone());
@@ -882,10 +1022,12 @@ fn check_slot_accounting_bijection(
     let mut unverified_drops = Vec::new();
     for el in &draft.dropped_elements {
         let k = el.kind.to_ascii_lowercase();
-        let hf_or_wm = is_header_footer_kind(&k) || k == "watermark";
-        let tolerated_rot_or_empty = page_rotated_or_empty_spans
-            && hf_or_wm
-            && !has_financial_or_multi_numeric_tokens(&el.text_preview);
+        let is_hf = is_header_footer_kind(&k);
+        let hf_or_wm = is_hf || k == "watermark";
+        let allow_biblio_hf = is_hf && (signals.spans.is_empty() || el.bbox.is_none());
+        let blocked_drop = has_substantive_contact_cues(&el.text_preview)
+            || has_financial_or_multi_numeric_tokens(&el.text_preview, allow_biblio_hf);
+        let tolerated_rot_or_empty = page_rotated_or_empty_spans && hf_or_wm && !blocked_drop;
         if !is_verified_dropped_element(&el.kind, &el.text_preview, el.bbox, &signals.spans)
             && !tolerated_rot_or_empty
         {
@@ -1453,5 +1595,301 @@ pub(crate) fn truncate_chars(s: &str, max_chars: usize) -> String {
         format!("{collected}…")
     } else {
         collected
+    }
+}
+
+fn is_hangul_char(c: char) -> bool {
+    matches!(c as u32, 0xAC00..=0xD7A3 | 0x1100..=0x11FF | 0x3131..=0x318E)
+}
+
+fn is_cjk_han_or_kana(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x3040..=0x30FF
+    )
+}
+
+fn looks_like_list_or_outline_line(t: &str) -> bool {
+    let s = t.trim_start();
+    if s.starts_with(['○', '●', '▪', '▫', '•', '·', '※', '–', '—', '-', '*'])
+        || s.starts_with("《")
+        || s.starts_with("「")
+        || s.starts_with("『")
+    {
+        return true;
+    }
+    if let Some(first) = s.chars().next()
+        && ('①'..='⑳').contains(&first)
+    {
+        return true;
+    }
+    // Korean outline items like `가. `, `나. `, `다. ` or `(1) ` or `1. `.
+    let mut chars = s.chars();
+    if let (Some(c0), Some(c1)) = (chars.next(), chars.next()) {
+        if c0 == '(' && c1.is_ascii_digit() {
+            return true;
+        }
+        if (c0.is_ascii_digit() || matches!(c0, '가' | '나' | '다' | '라' | '마' | '바' | '사'))
+            && matches!(c1, '.' | ')')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_mid_word_open_prose_para(blk: &Block) -> Option<String> {
+    let Block::Paragraph { content, .. } = blk else {
+        return None;
+    };
+    let raw: String = content.iter().map(Inline::plain_text).collect();
+    let trimmed = raw.trim();
+    if trimmed.chars().count() < 15 {
+        return None;
+    }
+    if unspine_core::cjk::is_explicit_float_note_text(trimmed)
+        || unspine_core::cjk::is_caption_label_text(trimmed)
+        || looks_like_list_or_outline_line(trimmed)
+    {
+        return None;
+    }
+    if unspine_core::cjk::inlines_end_with_terminal_punct(content) {
+        return None;
+    }
+    let last = trimmed.chars().last()?;
+    if matches!(
+        last,
+        ':' | '：' | ';' | '；' | '…' | ')' | '）' | ']' | '】' | '”' | '’' | '」' | '』'
+    ) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn is_splice_non_prose_block(blk: &Block) -> bool {
+    match blk {
+        Block::Callout { .. } => true,
+        Block::Paragraph { content, .. } => {
+            let txt: String = content.iter().map(Inline::plain_text).collect();
+            let t = txt.trim();
+            if t.is_empty() || t.chars().count() > 260 {
+                return false;
+            }
+            unspine_core::cjk::is_journal_submission_strip(t)
+                || unspine_core::cjk::is_explicit_float_note_text(t)
+                || unspine_core::cjk::is_caption_label_text(t)
+                || looks_like_page_number(t)
+                || looks_like_titled_page_folio(t)
+                || looks_like_bibliographic_journal_hf(t)
+        }
+        _ => false,
+    }
+}
+
+fn continues_broken_word_or_sentence(prev_trim: &str, next_trim: &str) -> bool {
+    let (Some(prev_last), Some(next_first)) =
+        (prev_trim.chars().last(), next_trim.chars().next())
+    else {
+        return false;
+    };
+    if unspine_core::cjk::is_explicit_float_note_text(next_trim)
+        || unspine_core::cjk::is_caption_label_text(next_trim)
+        || looks_like_list_or_outline_line(next_trim)
+    {
+        return false;
+    }
+    if matches!(prev_last, '-' | '\u{00AD}' | '\u{2010}')
+        && (next_first.is_ascii_lowercase() || is_hangul_char(next_first))
+    {
+        return true;
+    }
+    if prev_last.is_ascii_alphabetic() && next_first.is_ascii_lowercase() {
+        return true;
+    }
+    if is_hangul_char(prev_last) && is_hangul_char(next_first) {
+        if unspine_core::cjk::is_ko_attached_continuation(prev_last, next_trim) {
+            return true;
+        }
+        // Short 1-2 syllable Hangul fragment ending a broken word before punctuation or space
+        // (e.g. `말라리` + `아, ...` or `귀솟음 기` + `법이 ...`).
+        let first_tok = next_trim.split_whitespace().next().unwrap_or("");
+        let hangul_prefix = first_tok
+            .chars()
+            .take_while(|&c| is_hangul_char(c))
+            .count();
+        let after_hangul = first_tok
+            .chars()
+            .nth(hangul_prefix)
+            .is_none_or(|c| matches!(c, ',' | '.' | '!' | '?' | ';' | '，' | '。'));
+        if (1..=2).contains(&hangul_prefix) && after_hangul {
+            return true;
+        }
+    }
+    if is_cjk_han_or_kana(prev_last)
+        && is_cjk_han_or_kana(next_first)
+        && !matches!(
+            next_first,
+            '「' | '『' | '（' | '【' | '《' | '※' | '○' | '●'
+        )
+    {
+        return true;
+    }
+    false
+}
+
+/// Deterministic zero-cost detector for mid-word / mid-sentence non-prose splices on a page:
+/// 1. Inline-prepended journal submission strip inside a continuing paragraph right after an open
+///    mid-word paragraph (e.g., `...말라리` + `Received ... Accepted ... 아, 뎅기열...`).
+/// 2. One or more non-prose metadata/folio/running-HF/callout blocks (`k+1..=k+m`) sandwiched
+///    between a mid-word open paragraph `k` and its continuing prose paragraph `k+m+1`.
+pub fn detect_mid_word_splice_warning(blocks: &[Block]) -> Option<String> {
+    let n = blocks.len();
+    for k in 0..n {
+        let Some(prev_txt) = is_mid_word_open_prose_para(&blocks[k]) else {
+            continue;
+        };
+
+        // Pattern 1: inline-prepended journal submission strip at the start of block k+1.
+        if k + 1 < n
+            && let Block::Paragraph { content, .. } = &blocks[k + 1]
+        {
+            let next_raw: String = content.iter().map(Inline::plain_text).collect();
+            if let Some((strip, rem)) =
+                unspine_core::cjk::split_leading_journal_submission_strip(next_raw.trim())
+                && !rem.trim().is_empty()
+                && continues_broken_word_or_sentence(&prev_txt, rem.trim())
+            {
+                return Some(format!(
+                    "inline metadata splice between {} and {}: {}",
+                    blocks[k].id(),
+                    blocks[k + 1].id(),
+                    truncate_chars(strip, 60)
+                ));
+            }
+        }
+
+        // Pattern 2: 1..=6 non-prose metadata/folio/callout blocks inserted between k and k+m+1.
+        let mut m = 0usize;
+        while k + 1 + m < n && m < 6 && is_splice_non_prose_block(&blocks[k + 1 + m]) {
+            m += 1;
+        }
+        if m > 0
+            && k + 1 + m < n
+            && let Block::Paragraph { content, .. } = &blocks[k + 1 + m]
+        {
+            let next_raw: String = content.iter().map(Inline::plain_text).collect();
+            let next_trim = next_raw.trim();
+            if next_trim.chars().count() >= 4
+                && continues_broken_word_or_sentence(&prev_txt, next_trim)
+            {
+                let mid_preview = blocks[k + 1].plain_text();
+                return Some(format!(
+                    "non-prose block {} spliced between {} and {}: {}",
+                    blocks[k + 1].id(),
+                    blocks[k].id(),
+                    blocks[k + 1 + m].id(),
+                    truncate_chars(mid_preview.trim(), 60)
+                ));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn has_composable_nfd_preserves_jis_compat_ideographs_and_catches_real_nfd() {
+        // JIS-protected compat ideographs (including U+FA2D 鶴) must NOT be flagged as NFD.
+        let jis = "鶴見\u{FA2D}町 \u{FA10}野 \u{FA20}山 \u{FA6B}谷";
+        assert!(!has_composable_nfd(jis));
+        let check_jis = check_unicode_nfc_and_mojibake(jis);
+        assert!(
+            check_jis.passed,
+            "JIS compat ideographs should pass tier0 NFC check, got: {}",
+            check_jis.detail
+        );
+        assert_eq!(check_jis.score, Some(1.0));
+
+        // Old Hangul and IVS remain protected and pass cleanly.
+        let old_ivs = "\u{1112}\u{119E}\u{11AB} 葛\u{E0101}飾区";
+        assert!(!has_composable_nfd(old_ivs));
+        assert!(check_unicode_nfc_and_mojibake(old_ivs).passed);
+
+        // Genuine modern NFD Hangul, voiced kana NFD, and unprotected compat ideographs still fail.
+        for bad in [
+            "\u{1112}\u{1161}\u{11AB}글",
+            "か\u{3099}き",
+            "\u{F90A}沢",
+            "鶴見\u{FA2D}町 \u{1112}\u{1161}\u{11AB}",
+        ] {
+            assert!(has_composable_nfd(bad), "expected NFD failure for {bad:?}");
+            let check = check_unicode_nfc_and_mojibake(bad);
+            assert!(
+                !check.passed,
+                "expected tier0 NFC check to fail for {bad:?}, got: {}",
+                check.detail
+            );
+            assert!(check.detail.contains("composable_nfd"));
+        }
+    }
+
+    #[test]
+    fn mid_word_splice_warning_detects_inline_and_block_splices_with_zero_fp_on_clean_pages() {
+        use unspine_core::OriginTier;
+        let mk_p = |id: &str, text: &str| Block::Paragraph {
+            id: id.into(),
+            content: vec![Inline::Text { text: text.into() }],
+            source_page: 1,
+            origin: OriginTier::VlmPrimary,
+            human_locked: false,
+        };
+
+        // 1. Inline-prepended journal submission strip (travel_scan p1 exact pattern).
+        let inline_case = vec![
+            mk_p("p1_b12", "여행 중 감염될 수 있는 질환으로는 말라리"),
+            mk_p(
+                "p1_b13",
+                "Received August 11, 2025 Revised August 22, 2025 Accepted August 25, 2025 아, 뎅기열, 장티푸스 등이 포함된다.",
+            ),
+        ];
+        assert!(detect_mid_word_splice_warning(&inline_case).is_some());
+
+        // 2. Standalone metadata block sandwiched between broken Hangul word fragments.
+        let block_case = vec![
+            mk_p("p1_b12", "여행 중 감염될 수 있는 질환으로는 말라리"),
+            mk_p(
+                "p1_b13",
+                "Received August 11, 2025 Revised August 22, 2025 Accepted August 25, 2025",
+            ),
+            mk_p("p1_b14", "아, 뎅기열, 장티푸스 등이 포함된다."),
+        ];
+        assert!(detect_mid_word_splice_warning(&block_case).is_some());
+
+        // 3. Clean page with normal sentence breaks, cover frontmatter, or equation mid-sentence -> None!
+        let clean_case = vec![
+            mk_p("p1_b1", "다중 도메인 평가 결과에서 유의미한 향상을 확인하였다."),
+            mk_p(
+                "p1_b2",
+                "Received August 11, 2025 Revised August 22, 2025 Accepted August 25, 2025",
+            ),
+            mk_p("p1_b3", "후속 연구에서는 장기 추적 데이터를 확보할 예정이다."),
+        ];
+        assert!(detect_mid_word_splice_warning(&clean_case).is_none());
+
+        let equation_case = vec![
+            mk_p("p5_b1", "本文将个体选民偏好量子态规范表达为："),
+            Block::Equation {
+                id: "p5_b2".into(),
+                latex: "|\\psi\\rangle = \\alpha|S\\rangle".into(),
+                label: None,
+                fallback_asset_id: None,
+                source_page: 5,
+            },
+            mk_p("p5_b3", "式中，表示选民的偏好量子态。"),
+        ];
+        assert!(detect_mid_word_splice_warning(&equation_case).is_none());
     }
 }

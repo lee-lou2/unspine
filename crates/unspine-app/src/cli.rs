@@ -5,9 +5,9 @@ use std::process::Command;
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use unspine_ai::decisions::build_decisions_provider;
+use unspine_ai::book_editor::normalize_book_editor_mode;
 use unspine_ai::vlm::{OpenAiVlmClient, VlmProvider};
-use unspine_core::{AppConfig, DecisionsProviderKind, EpubCheckStatus, Preset, ReaderProfile};
+use unspine_core::{AppConfig, EpubCheckStatus, HitlMode, Preset, ReaderProfile};
 use unspine_epub::validate::{IssueSeverity, run_epubcheck_cli, validate_epub_bytes};
 use unspine_eval::{
     BookRunLedger, RunLedger, generate_book_markdown_report, generate_markdown_report,
@@ -19,7 +19,7 @@ use unspine_pdf::inspect::inspect_pdf;
 use unspine_pdf::render::check_poppler_available;
 
 use crate::pipeline::{
-    PipelineEngine, convert_inputs_to_epub_with_telemetry, load_inputs_as_pdf_bytes,
+    PipelineEngine, PipelineOptions, convert_inputs_to_epub_with_options, load_inputs_as_pdf_bytes,
 };
 
 #[derive(Debug, Parser)]
@@ -50,9 +50,6 @@ pub enum Commands {
         /// Quality/cost preset.
         #[arg(long, value_enum)]
         preset: Option<PresetArg>,
-        /// Decisions routing provider.
-        #[arg(long, value_enum)]
-        decisions: Option<DecisionsArg>,
         /// Vision LLM model ID (OpenAI-compatible schema).
         #[arg(long)]
         model: Option<String>,
@@ -65,12 +62,45 @@ pub enum Commands {
         /// Convert vertical-rl CJK text to horizontal LTR layout.
         #[arg(long)]
         horizontalize: bool,
+        /// Surgical alignment fusing trusted born-digital PDF text spans onto VLM output (default: true; use `--no-digital-fusion` or `--digital-fusion=false` to disable).
+        #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+        digital_fusion: Option<bool>,
+        /// Disable born-digital PDF text-layer fusion.
+        #[arg(long, conflicts_with = "digital_fusion")]
+        no_digital_fusion: bool,
+        /// Override local disk cache directory (env: UNSPINE_CACHE_DIR).
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
         /// Write the JSON verification report to this path.
         #[arg(long)]
         report: Option<PathBuf>,
         /// Run in offline replay mode (zero external API calls).
         #[arg(long)]
         replay: bool,
+        /// Use VLM-First chunk-parallel rolling-state pipeline (enabled by default).
+        #[arg(long)]
+        vlm_first: bool,
+        /// Book-Level Editor DSL mode: same (default), off, spark, wonder, or explicit model ID.
+        #[arg(long)]
+        book_editor: Option<String>,
+        /// Aged-scan 300 DPI retry & targeted model cascade (default: aged-scan-300; off | aged-scan-300 | archival | auto; env: UNSPINE_CASCADE_MODE).
+        #[arg(long, value_enum)]
+        cascade: Option<CascadeArg>,
+        /// Max percentage of book pages allowed for Tier-2 model escalation (default: 15; 0..=100).
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
+        escalation_budget_pct: Option<u8>,
+        /// Human-in-the-loop review mode (default: review-later; auto, ask-on-uncertain, always-review-complex, review-later).
+        #[arg(long, value_enum)]
+        hitl: Option<HitlArg>,
+        /// Non-blocking review mode: complete & build EPUB immediately while keeping review cards inspectable (default).
+        #[arg(long, default_value_t = false)]
+        review_later: bool,
+        /// EPUB 3.3 `titlepage` landmark separation (default: true; use `--no-titlepage-landmark` or `--titlepage-landmark=false` to disable).
+        #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+        titlepage_landmark: Option<bool>,
+        /// Disable EPUB 3.3 `titlepage` landmark separation (keep page-1 titlepage in TOC).
+        #[arg(long, conflicts_with = "titlepage_landmark")]
+        no_titlepage_landmark: bool,
     },
 
     /// Start the local Axum visual Web Studio server.
@@ -162,26 +192,6 @@ impl From<PresetArg> for Preset {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum DecisionsArg {
-    Liquid,
-    Openai,
-    #[value(name = "openai_compat")]
-    OpenAiCompat,
-    None,
-}
-
-impl From<DecisionsArg> for DecisionsProviderKind {
-    fn from(v: DecisionsArg) -> Self {
-        match v {
-            DecisionsArg::Liquid => Self::Liquid,
-            DecisionsArg::Openai => Self::OpenAi,
-            DecisionsArg::OpenAiCompat => Self::OpenAiCompat,
-            DecisionsArg::None => Self::None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum ProfileArg {
     Universal,
     #[value(name = "kindle_friendly")]
@@ -200,6 +210,51 @@ impl From<ProfileArg> for ReaderProfile {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum CascadeArg {
+    Off,
+    Auto,
+    Archival,
+    #[value(name = "aged-scan-300", alias = "aged_scan_300")]
+    AgedScan300,
+    #[value(name = "aged-scan-wonder", alias = "aged_scan_wonder")]
+    AgedScanWonder,
+}
+
+impl CascadeArg {
+    pub fn as_option_string(self) -> Option<String> {
+        match self {
+            Self::Off => None,
+            Self::Auto => Some("auto".into()),
+            Self::Archival => Some("archival".into()),
+            Self::AgedScan300 => Some("aged-scan-300".into()),
+            Self::AgedScanWonder => Some("aged-scan-wonder".into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum HitlArg {
+    Auto,
+    #[value(name = "ask-on-uncertain", alias = "ask_on_uncertain")]
+    AskOnUncertain,
+    #[value(name = "always-review-complex", alias = "always_review_complex")]
+    AlwaysReviewComplex,
+    #[value(name = "review-later", alias = "review_later")]
+    ReviewLater,
+}
+
+impl From<HitlArg> for HitlMode {
+    fn from(v: HitlArg) -> Self {
+        match v {
+            HitlArg::Auto => Self::Auto,
+            HitlArg::AskOnUncertain => Self::AskOnUncertain,
+            HitlArg::AlwaysReviewComplex => Self::AlwaysReviewComplex,
+            HitlArg::ReviewLater => Self::ReviewLater,
+        }
+    }
+}
+
 pub async fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let default_toml = Path::new("unspine.toml");
@@ -214,22 +269,31 @@ pub async fn run() -> anyhow::Result<()> {
             input,
             output,
             preset,
-            decisions,
             model,
             base_url,
             profile,
             horizontalize,
+            digital_fusion,
+            no_digital_fusion,
+            cache_dir,
             report,
             replay,
+            vlm_first,
+            book_editor,
+            cascade,
+            escalation_budget_pct,
+            hitl,
+            review_later,
+            titlepage_landmark,
+            no_titlepage_landmark,
         } => {
             if let Some(p) = preset {
                 config.preset = p.into();
             }
-            if let Some(d) = decisions {
-                config.decisions.provider = d.into();
-            }
             if let Some(m) = model {
+                let prev_model = config.vision.model.clone();
                 config.vision.model = m;
+                config.vision.sync_default_rates_for_model(&prev_model);
             }
             if let Some(u) = base_url {
                 config.vision.base_url = u;
@@ -240,10 +304,34 @@ pub async fn run() -> anyhow::Result<()> {
             if horizontalize {
                 config.epub.horizontalize_vertical = true;
             }
+            if let Some(cd) = cache_dir {
+                config.cache_dir = cd.to_string_lossy().into_owned();
+            }
+            let effective_digital_fusion = if no_digital_fusion {
+                Some(false)
+            } else {
+                digital_fusion
+            };
+            let effective_titlepage_landmark = if no_titlepage_landmark {
+                Some(false)
+            } else {
+                titlepage_landmark
+            };
+            let options = build_convert_pipeline_options(
+                &mut config,
+                vlm_first,
+                book_editor.as_deref(),
+                effective_digital_fusion,
+                cascade,
+                escalation_budget_pct,
+                hitl,
+                review_later,
+                effective_titlepage_landmark,
+            );
             config.validate()?;
-
             let (verify_report, telemetry) =
-                convert_inputs_to_epub_with_telemetry(&input, &output, &config, replay).await?;
+                convert_inputs_to_epub_with_options(&input, &output, &config, replay, &options)
+                    .await?;
             if let Some(report_path) = report {
                 if let Some(parent) = report_path.parent()
                     && !parent.as_os_str().is_empty()
@@ -283,6 +371,46 @@ pub async fn run() -> anyhow::Result<()> {
                 telemetry.total_cost_usd,
                 telemetry.elapsed_ms,
             );
+            if let Some(be) = &telemetry.book_editor {
+                println!(
+                    "BookEditor: model={} | cache_hit={} | ops={}/{} (rej={}) | inv={:.4} | rollback={} | tok={}/{} | cost=${:.4}",
+                    be.model,
+                    be.cache_hit,
+                    be.ops_applied,
+                    be.ops_total,
+                    be.ops_rejected,
+                    be.invariance_score,
+                    be.rolled_back,
+                    be.input_tokens,
+                    be.output_tokens,
+                    be.estimated_usd,
+                );
+            }
+            if config.pipeline.digital_fusion
+                || telemetry.fusion_pages_applied > 0
+                || telemetry.fusion_pages_rejected_untrusted > 0
+            {
+                println!(
+                    "DigitalFusion: applied={} | rejected_untrusted={} | char_edits={}",
+                    telemetry.fusion_pages_applied,
+                    telemetry.fusion_pages_rejected_untrusted,
+                    telemetry.fusion_char_edits,
+                );
+            }
+            if config.pipeline.cascade_mode.is_some()
+                || telemetry.cascade_dpi300_retries > 0
+                || telemetry.cascade_spark_escalations > 0
+                || telemetry.cascade_wonder_escalations > 0
+            {
+                println!(
+                    "Cascade: mode={} | dpi300_retries={} | spark={} | wonder={} | accepted={}",
+                    config.pipeline.cascade_mode.as_deref().unwrap_or("off"),
+                    telemetry.cascade_dpi300_retries,
+                    telemetry.cascade_spark_escalations,
+                    telemetry.cascade_wonder_escalations,
+                    telemetry.cascade_accepted,
+                );
+            }
             for caveat in &verify_report.caveats {
                 println!("  note: {caveat}");
             }
@@ -307,7 +435,10 @@ pub async fn run() -> anyhow::Result<()> {
             let _temp_pdf;
             let inspect_path = if input.is_file()
                 && std::fs::read(&input)
-                    .map(|b| b.get(..b.len().min(1024)).is_some_and(|h| h.windows(5).any(|w| w == b"%PDF-")))
+                    .map(|b| {
+                        b.get(..b.len().min(1024))
+                            .is_some_and(|h| h.windows(5).any(|w| w == b"%PDF-"))
+                    })
                     .unwrap_or(false)
             {
                 input.clone()
@@ -505,23 +636,6 @@ async fn run_doctor(config: &AppConfig) -> anyhow::Result<()> {
             },
             Err(e) => println!("  Vision probe     : FAIL ({e})"),
         }
-    }
-
-    println!(
-        "  Decisions config : provider={:?} model={} boxes={} key={}",
-        safe.decisions.provider,
-        safe.decisions.model,
-        safe.decisions.supports_boxes,
-        if safe.decisions.key_configured {
-            safe.decisions.key_hint.as_deref().unwrap_or("set")
-        } else {
-            "missing"
-        }
-    );
-    let dp = build_decisions_provider(&config.decisions, None);
-    match dp.probe().await {
-        Ok(msg) => println!("  Decisions probe  : OK ({msg})"),
-        Err(e) => println!("  Decisions probe  : FAIL ({e})"),
     }
     Ok(())
 }
@@ -1141,5 +1255,257 @@ fn epub_valid_score(report: &unspine_epub::validate::ValidationReport) -> f64 {
         0.50
     } else {
         0.20
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_convert_pipeline_options(
+    config: &mut AppConfig,
+    vlm_first: bool,
+    book_editor: Option<&str>,
+    digital_fusion: Option<bool>,
+    cascade: Option<CascadeArg>,
+    escalation_budget_pct: Option<u8>,
+    hitl: Option<HitlArg>,
+    review_later: bool,
+    titlepage_landmark: Option<bool>,
+) -> PipelineOptions {
+    if vlm_first {
+        config.vlm_first = true;
+        config.pipeline.vlm_first = true;
+    }
+    if let Some(df) = digital_fusion {
+        config.pipeline.digital_fusion = df;
+    }
+    if let Some(raw_editor) = book_editor {
+        config.pipeline.book_editor = normalize_book_editor_mode(raw_editor);
+    }
+    if let Some(c) = cascade {
+        config.pipeline.cascade_mode = c.as_option_string();
+    }
+    if let Some(pct) = escalation_budget_pct {
+        config.pipeline.escalation_budget_pct = pct.min(100);
+    }
+    if let Some(h) = hitl {
+        config.hitl_mode = h.into();
+    }
+    if review_later {
+        config.hitl_mode = HitlMode::ReviewLater;
+    }
+    if let Some(tp) = titlepage_landmark {
+        config.pipeline.titlepage_landmark = tp;
+    }
+    PipelineOptions::from(&*config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_convert_defaults_to_winning_m2_rc_pipeline_and_supports_opt_outs() {
+        // 1. ZERO extra flags: winning M2 RC pipeline is ON by default.
+        let default_cli = Cli::try_parse_from(["unspine", "convert", "in.pdf", "-o", "out.epub"])
+            .expect("parse default convert");
+        let Commands::Convert {
+            vlm_first,
+            book_editor,
+            digital_fusion,
+            no_digital_fusion,
+            cascade,
+            escalation_budget_pct,
+            hitl,
+            review_later,
+            titlepage_landmark,
+            no_titlepage_landmark,
+            cache_dir,
+            ..
+        } = default_cli.command
+        else {
+            panic!("expected Convert");
+        };
+        assert!(cache_dir.is_none());
+        let mut cfg_default = AppConfig::default();
+        let opts_default = build_convert_pipeline_options(
+            &mut cfg_default,
+            vlm_first,
+            book_editor.as_deref(),
+            if no_digital_fusion {
+                Some(false)
+            } else {
+                digital_fusion
+            },
+            cascade,
+            escalation_budget_pct,
+            hitl,
+            review_later,
+            if no_titlepage_landmark {
+                Some(false)
+            } else {
+                titlepage_landmark
+            },
+        );
+        assert_eq!(opts_default, PipelineOptions::default());
+        assert!(cfg_default.vlm_first);
+        assert_eq!(cfg_default.pipeline.book_editor.as_deref(), Some("same"));
+        assert!(cfg_default.pipeline.digital_fusion);
+        assert_eq!(
+            cfg_default.pipeline.cascade_mode.as_deref(),
+            Some("aged-scan-300")
+        );
+        assert_eq!(cfg_default.pipeline.escalation_budget_pct, 15);
+        assert!(cfg_default.pipeline.titlepage_landmark);
+        assert_eq!(cfg_default.hitl_mode, HitlMode::ReviewLater);
+
+        // 2. Clean opt-outs via `--no-titlepage-landmark`, `--no-digital-fusion`, `--book-editor off`,
+        //    `--cascade off`, and `--cache-dir`.
+        let opt_out_cli = Cli::try_parse_from([
+            "unspine",
+            "convert",
+            "in.pdf",
+            "-o",
+            "out.epub",
+            "--no-titlepage-landmark",
+            "--no-digital-fusion",
+            "--book-editor",
+            "off",
+            "--cascade",
+            "off",
+            "--cache-dir",
+            "/tmp/test-cache",
+        ])
+        .expect("parse opt-out flags");
+        let Commands::Convert {
+            vlm_first,
+            book_editor,
+            digital_fusion,
+            no_digital_fusion,
+            cascade,
+            escalation_budget_pct,
+            hitl,
+            review_later,
+            titlepage_landmark,
+            no_titlepage_landmark,
+            cache_dir,
+            ..
+        } = opt_out_cli.command
+        else {
+            panic!("expected Convert");
+        };
+        assert_eq!(cache_dir.as_deref(), Some(Path::new("/tmp/test-cache")));
+        let mut cfg_opt_out = AppConfig::default();
+        let opts_out = build_convert_pipeline_options(
+            &mut cfg_opt_out,
+            vlm_first,
+            book_editor.as_deref(),
+            if no_digital_fusion {
+                Some(false)
+            } else {
+                digital_fusion
+            },
+            cascade,
+            escalation_budget_pct,
+            hitl,
+            review_later,
+            if no_titlepage_landmark {
+                Some(false)
+            } else {
+                titlepage_landmark
+            },
+        );
+        assert!(opts_out.vlm_first);
+        assert!(opts_out.book_editor.is_none());
+        assert!(!opts_out.digital_fusion);
+        assert!(opts_out.cascade_mode.is_none());
+        assert!(!opts_out.titlepage_landmark);
+
+        // 3. Explicit `=false` form (`--titlepage-landmark=false --digital-fusion=false`).
+        let eq_cli = Cli::try_parse_from([
+            "unspine",
+            "convert",
+            "--titlepage-landmark=false",
+            "--digital-fusion=false",
+            "in.pdf",
+            "-o",
+            "out.epub",
+        ])
+        .expect("parse =false flags");
+        let Commands::Convert {
+            digital_fusion,
+            titlepage_landmark,
+            input,
+            ..
+        } = eq_cli.command
+        else {
+            panic!("expected Convert");
+        };
+        assert_eq!(input, vec![PathBuf::from("in.pdf")]);
+        assert_eq!(digital_fusion, Some(false));
+        assert_eq!(titlepage_landmark, Some(false));
+
+        // 4. Explicit bare `--titlepage-landmark` before positional input never swallows input path!
+        let bare_cli = Cli::try_parse_from([
+            "unspine",
+            "convert",
+            "--titlepage-landmark",
+            "--digital-fusion",
+            "--book-editor",
+            "spark",
+            "--cascade",
+            "archival",
+            "--escalation-budget-pct",
+            "20",
+            "--hitl",
+            "auto",
+            "in.pdf",
+            "-o",
+            "out.epub",
+        ])
+        .expect("parse bare flags before input");
+        let Commands::Convert {
+            vlm_first,
+            book_editor,
+            digital_fusion,
+            no_digital_fusion,
+            cascade,
+            escalation_budget_pct,
+            hitl,
+            review_later,
+            titlepage_landmark,
+            no_titlepage_landmark,
+            input,
+            ..
+        } = bare_cli.command
+        else {
+            panic!("expected Convert");
+        };
+        assert_eq!(input, vec![PathBuf::from("in.pdf")]);
+        let mut cfg_combined = AppConfig::default();
+        let opts_combined = build_convert_pipeline_options(
+            &mut cfg_combined,
+            vlm_first,
+            book_editor.as_deref(),
+            if no_digital_fusion {
+                Some(false)
+            } else {
+                digital_fusion
+            },
+            cascade,
+            escalation_budget_pct,
+            hitl,
+            review_later,
+            if no_titlepage_landmark {
+                Some(false)
+            } else {
+                titlepage_landmark
+            },
+        );
+        assert!(opts_combined.vlm_first);
+        assert_eq!(opts_combined.book_editor.as_deref(), Some("spark"));
+        assert!(opts_combined.digital_fusion);
+        assert_eq!(opts_combined.cascade_mode.as_deref(), Some("archival"));
+        assert_eq!(opts_combined.escalation_budget_pct, 20);
+        assert!(opts_combined.titlepage_landmark);
+        assert_eq!(cfg_combined.hitl_mode, HitlMode::Auto);
     }
 }

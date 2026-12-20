@@ -66,10 +66,10 @@ const I18N = {
     hitlAuto: "Auto (minimal pauses)",
     hitlUncertain: "Ask when uncertain",
     hitlComplex: "Review complex pages",
+    hitlReviewLater: "Review later (non-blocking)",
     readerProfileLabel: "Reader Profile",
     horizontalizeLabel: "Convert vertical CJK to horizontal",
     visionLabel: "Vision LLM (OpenAI Schema)",
-    decisionsLabel: "Decisions Engine",
     baseUrl: "Base URL",
     model: "Model",
     provider: "Provider",
@@ -102,6 +102,7 @@ const I18N = {
     visualFigurePlaceholder: "(Visual figure / cropped region)",
     textCheckHint: "Some digits or symbols differ slightly from the source PDF. Inspect the left crop and click Approve or Edit Text.",
     reviewWaitingPill: (n) => `Review (${n})`,
+    reviewLaterPill: (n) => `Optional Review (${n})`,
     reviewFoundToast: (n) => `${n} region${n > 1 ? "s" : ""} flagged for quick review`,
     routes: {
       native_fast_path: "Fast Text",
@@ -138,7 +139,6 @@ const I18N = {
       figure_crop: "Figure Crop",
       table_crop: "Table Crop",
       tier0_mismatch: "Number / Text Check",
-      tier1_uncertain: "Quality Check",
       reading_order: "Reading Order",
       length_exhausted: "Long Page Check",
       chapter_break: "Chapter Break",
@@ -213,10 +213,10 @@ const I18N = {
     hitlAuto: "자동 (최소 개입)",
     hitlUncertain: "불확실한 영역만 확인",
     hitlComplex: "복잡한 페이지 확인",
+    hitlReviewLater: "나중에 확인 (즉시 완료)",
     readerProfileLabel: "리더 프로필",
     horizontalizeLabel: "세로쓰기 문서를 가로쓰기로 변환",
     visionLabel: "비전 LLM (OpenAI 스키마)",
-    decisionsLabel: "Decisions 엔진",
     baseUrl: "Base URL",
     model: "모델",
     provider: "제공자",
@@ -249,6 +249,7 @@ const I18N = {
     visualFigurePlaceholder: "(이미지·그림 영역)",
     textCheckHint: "원본과 일부 숫자·기호 차이가 감지되었습니다. 왼쪽 원본을 확인한 뒤 승인하거나 텍스트를 수정하세요.",
     reviewWaitingPill: (n) => `검수 대기 (${n})`,
+    reviewLaterPill: (n) => `선택 검수 (${n})`,
     reviewFoundToast: (n) => `확인이 필요한 영역 ${n}건이 감지되었습니다`,
     routes: {
       native_fast_path: "고속 텍스트",
@@ -285,7 +286,6 @@ const I18N = {
       figure_crop: "그림 자르기 확인",
       table_crop: "표 자르기 확인",
       tier0_mismatch: "숫자·글자 누락 확인",
-      tier1_uncertain: "변환 품질 확인",
       reading_order: "읽는 순서 확인",
       length_exhausted: "긴 페이지 누락 확인",
       chapter_break: "장 구분 확인",
@@ -580,7 +580,7 @@ function applyServerLimits(cfg) {
 function updateProviderDot(cfg) {
   const dot = $("providerStatusDot");
   if (!cfg) return;
-  const ok = cfg.vision?.key_configured || cfg.decisions?.provider === "none" || cfg.limits?.public_mode;
+  const ok = cfg.vision?.key_configured || cfg.limits?.public_mode;
   dot.className = `status-dot ${ok ? "dot-ok" : "dot-warn"}`;
   dot.title = ok
     ? (state.lang === "ko" ? "AI 엔진 연결됨" : "AI engine ready")
@@ -605,17 +605,6 @@ function populateConfigForm(cfg) {
   $("cfgVisionEffort").value = cfg.vision?.reasoning_effort || "";
   $("cfgVisionMaxTokens").value = cfg.vision?.max_tokens || 6144;
   $("cfgVisionConc").value = cfg.vision?.concurrency || 6;
-
-  $("cfgDecProvider").value = cfg.decisions?.provider || "liquid";
-  $("cfgDecBase").value = cfg.decisions?.base_url || "";
-  $("cfgDecModel").value = cfg.decisions?.model || "";
-  $("cfgDecKey").value = "";
-  $("cfgDecKeyHint").textContent = cfg.decisions?.key_configured
-    ? `saved ${cfg.decisions.key_hint || ""}`
-    : "not set";
-  const boxes = !!cfg.decisions?.supports_boxes;
-  $("cfgBoxesBadge").textContent = boxes ? "boxes ✓" : "fallback boxes";
-  $("cfgBoxesBadge").className = `badge mono ${boxes ? "badge-emerald" : "badge-neutral"}`;
 
   $("cfgReaderProfile").value = state.localJobOpts?.reader_profile || cfg.epub?.reader_profile || "universal";
   $("cfgHorizontalize").checked =
@@ -655,14 +644,9 @@ async function saveConfig(ev) {
     vision_reasoning_effort: $("cfgVisionEffort").value || null,
     vision_max_tokens: Number($("cfgVisionMaxTokens").value) || null,
     vision_concurrency: Number($("cfgVisionConc").value) || null,
-    decisions_provider: $("cfgDecProvider").value,
-    decisions_base_url: $("cfgDecBase").value.trim() || null,
-    decisions_model: $("cfgDecModel").value.trim() || null,
   };
   const vKey = $("cfgVisionKey").value.trim();
-  const dKey = $("cfgDecKey").value.trim();
   if (vKey) patch.vision_api_key = vKey;
-  if (dKey) patch.decisions_api_key = dKey;
 
   try {
     const saved = await apiFetch("/api/config", {
@@ -689,7 +673,6 @@ async function testConnection() {
     const res = await apiFetch("/api/config/test", { method: "POST" });
     box.innerHTML = `
       <div><strong>Vision:</strong> ${res.vision_ok ? "OK" : "FAIL"} (${res.vision_ms}ms) — ${escapeHtml(res.vision_detail)}</div>
-      <div><strong>Decisions:</strong> ${res.decisions_ok ? "OK" : "FAIL"} (${res.decisions_ms}ms) — ${escapeHtml(res.decisions_detail)}</div>
     `;
   } catch (err) {
     box.textContent = `Test failed: ${err.message}`;
@@ -1746,12 +1729,13 @@ function updateJobControls() {
   const pendingRev = Math.max(state.reviews.length, snap.pending_reviews || 0);
   const isWaitingReview = snap.status === "waiting_review" || (pendingRev > 0 && snap.completed_pages >= snap.total_pages && snap.total_pages > 0 && snap.status !== "completed");
   const isWorking = !isWaitingReview && (snap.status === "running" || snap.status === "queued" || snap.status === "paused");
-  const isCompleted = snap.status === "completed" && snap.epub_ready && pendingRev === 0;
+  const isCompleted = snap.status === "completed" && snap.epub_ready;
+  const hasOptionalReviewLater = isCompleted && pendingRev > 0;
   const rasterPages = getDegradedRasterPages(snap, state.latestReport);
   const textFallbackPages = getTextLayerFallbackPages(snap, state.latestReport);
 
   ctrlGroup.hidden = !isWorking;
-  topReviewPill.hidden = !(isWaitingReview && pendingRev > 0);
+  topReviewPill.hidden = !((isWaitingReview || hasOptionalReviewLater) && pendingRev > 0);
   verifiedPill.hidden = !isCompleted;
 
   if (isCompleted && (rasterPages.length > 0 || textFallbackPages.length > 0)) {
@@ -1777,7 +1761,9 @@ function updateJobControls() {
     $("jobPauseLabel").textContent = isPaused ? t("resumeJob") : t("pauseJob");
   }
 
-  if (isWaitingReview && pendingRev > 0) {
+  if (hasOptionalReviewLater) {
+    $("topReviewPillText").textContent = t("reviewLaterPill")(pendingRev);
+  } else if (isWaitingReview && pendingRev > 0) {
     $("topReviewPillText").textContent = t("reviewWaitingPill")(pendingRev);
   }
 

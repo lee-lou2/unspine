@@ -392,12 +392,12 @@ mod tests {
 
     #[test]
     fn aimd_halves_on_rate_limit_and_recovers_additively() {
-        let limiter = AimdLimiter::new("liquid", 8, 1, 10, 3);
+        let limiter = AimdLimiter::new("vlm", 8, 1, 10, 3);
         let mut rx = limiter.subscribe_backoff();
         assert_eq!(limiter.current_concurrency(), 8);
 
         let notice = limiter.record_rate_limit(Some(Duration::from_millis(50)));
-        assert_eq!(notice.provider, "liquid");
+        assert_eq!(notice.provider, "vlm");
         assert_eq!(notice.wait_ms, 50);
         assert_eq!(notice.concurrency, 4);
         assert_eq!(limiter.current_concurrency(), 4);
@@ -488,7 +488,7 @@ mod tests {
 
     #[tokio::test]
     async fn with_retry_recovers_after_rate_limit_and_transient() {
-        let limiter = AimdLimiter::new("liquid", 4, 1, 4, 1);
+        let limiter = AimdLimiter::new("vlm", 4, 1, 4, 1);
         let mut rx = limiter.subscribe_backoff();
         let policy = RetryPolicy {
             max_attempts: 4,
@@ -557,7 +557,7 @@ mod tests {
     #[test]
     fn backoff_notice_maps_to_job_event_kind() {
         let notice = BackoffNotice {
-            provider: "liquid".to_string(),
+            provider: "vlm".to_string(),
             wait_ms: 1500,
             concurrency: 4,
         };
@@ -567,7 +567,7 @@ mod tests {
                 wait_ms,
                 concurrency,
             } => {
-                assert_eq!(provider, "liquid");
+                assert_eq!(provider, "vlm");
                 assert_eq!(wait_ms, 1500);
                 assert_eq!(concurrency, 4);
             }

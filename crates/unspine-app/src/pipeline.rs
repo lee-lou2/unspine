@@ -1,43 +1,53 @@
 //! End-to-end PDF-to-EPUB conversion pipeline orchestrator implementing `EngineHandle`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{Cursor, Write};
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::Utc;
 use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::{Mutex, RwLock, broadcast};
+use tokio::sync::{Mutex, RwLock, Semaphore, broadcast};
+use tracing::instrument::WithSubscriber;
+use unspine_ai::book_editor::{
+    BookEditorTelemetry, SeamAction, resolve_book_editor_config, run_book_editor,
+};
 use unspine_ai::cache::DiskCache;
-use unspine_ai::decisions::planner::{
-    PagePlanner, is_full_page_scan_box, is_scanned_or_image_page,
-};
-use unspine_ai::decisions::{
-    Answer, DecisionImage, DecisionRequest, DecisionsProvider, Question, build_decisions_provider,
-};
+use unspine_ai::layout::{is_full_page_scan_box, is_scanned_or_image_page};
 use unspine_ai::ratelimit::{AimdLimiter, RetryPolicy, with_retry};
 use unspine_ai::replay::ReplayVlmProvider;
+#[cfg(test)]
+use unspine_ai::vlm::BookContextSeed;
 use unspine_ai::vlm::{
-    OpenAiVlmClient, PageTranscriptionV1, RecoveryContext, RecoveryInput, RecoveryRung,
-    VlmPageOutcome, VlmPageRequest, VlmProvider, transcribe_with_recovery,
+    CASCADE_DPI200_MAX_LONG_EDGE, CASCADE_DPI300_MAX_LONG_EDGE, CascadeMode,
+    DEFAULT_VLM_MAX_LONG_EDGE, MAX_VLM_JPEG_BYTES, OpenAiVlmClient, PENDING_VLM_ASSET_PREFIX,
+    PageContextHint, PageTranscriptionV1, RecoveryContext, RecoveryInput, RecoveryRung,
+    RollingState, Tier2EscalationTarget, Tier2TriggerInput, VlmPageOutcome, VlmPageRequest,
+    VlmProvider, adaptive_attempt0_max_tokens, build_book_context_seed, draft_non_ws_chars,
+    encode_clean_page_jpeg, has_aged_scan_flag, lower_to_page_draft_with_options,
+    max_tier2_escalations, reconcile_special_cjk_from_anchor, release_tier2_escalation_slot,
+    resolve_spark_escalation_config, resolve_wonder_escalation_config, seed_chunk_rolling_state,
+    select_tier2_escalation, should_accept_dpi300_retry, should_accept_tier2_escalation,
+    should_trigger_dpi300_retry, transcribe_with_recovery, try_reserve_tier2_escalation_slot,
 };
 use unspine_core::cjk::{
     JoinDecision, LineBoundary, StitchScore, detect_dominant_lang, join_lines, score_cross_page,
 };
 use unspine_core::{
     AnchorTrust, AppConfig, AppError, AssetEntry, BatchSnapshot, Block, BookIr, BookMetadata,
-    Chapter, CostEntry, CostLedger, DarkModeHint, DecisionsProviderKind, DegradedPage,
-    DegradedReason, DroppedElement, EpubCheckStatus, FigurePlacement, HitlMode, Inline, JobEvent,
-    JobEventKind, JobSnapshot, JobStatus, LangTag, NormBox, OriginTier, PageDraft, PagePlan,
-    PageRoute, PageSignals, PageTextHealth, PageVerifyState, PageVerifySummary, Preset, RegionBox,
-    RegionKind, ReviewAction, ReviewActionKind, ReviewItem, ReviewKind, ReviewPhase,
-    ReviewSeverity, ReviewStatus, SafeConfigView, SlotDisposition, SlotLedgerEntry, SpanTrust,
-    SpreadHalf, TableRenderMode, TierCostBreakdown, VerifyCheck, VerifyReport, WritingDirection,
+    Chapter, CostEntry, CostLedger, DarkModeHint, DegradedPage, DegradedReason, DroppedElement,
+    EpubCheckStatus, FigurePlacement, HitlMode, Inline, JobEvent, JobEventKind, JobSnapshot,
+    JobStatus, LangTag, NormBox, OriginTier, PageDraft, PagePlan, PageRoute, PageSignals,
+    PageTextHealth, PageVerifyState, PageVerifySummary, Preset, RegionBox, RegionKind,
+    ReviewAction, ReviewActionKind, ReviewItem, ReviewKind, ReviewPhase, ReviewSeverity,
+    ReviewStatus, SafeConfigView, SlotDisposition, SlotLedgerEntry, SpanTrust, SpreadHalf,
+    TableRenderMode, TierCostBreakdown, VerifyCheck, VerifyReport, WritingDirection,
 };
 use unspine_epub::css::build_css_bundle;
 use unspine_epub::pack::{PackOptions, pack_epub_bytes};
@@ -49,17 +59,17 @@ use unspine_pdf::image_pack::{
 };
 use unspine_pdf::inspect::{detect_two_up_spread, inspect_pdf};
 use unspine_pdf::render::{
-    DEFAULT_MAX_API_IMAGE_BYTES, PdfRenderer, PopplerRenderer, RenderPurpose,
-    encode_jpeg_under_limit, encode_png, is_image_visually_blank,
+    PdfRenderer, PopplerRenderer, RenderPurpose, detect_aged_scan_low_contrast, encode_png,
+    is_image_visually_blank, quantize_dimensions,
 };
 use unspine_verify::book_audit::run_tier3_book_audit;
+use unspine_verify::fusion::fuse_vlm_draft_with_digital_spans;
 #[cfg(test)]
 use unspine_verify::hitl::build_review_items;
-use unspine_verify::hitl::{
-    apply_review_action_to_draft, build_review_items_for_spread, validate_resolution,
+use unspine_verify::hitl::{apply_review_action_to_draft, validate_resolution};
+use unspine_verify::tier0::{
+    compute_proxy_score, detect_mid_word_splice_warning, draft_plain_text, run_tier0_checks,
 };
-use unspine_verify::tier0::{compute_proxy_score, run_tier0_checks};
-use unspine_verify::tier1::{CropHaloJudgment, Tier1Judge, Tier1Judgment, run_tier1_verify};
 use uuid::Uuid;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
@@ -72,12 +82,27 @@ use crate::server::guard::{
     AdmissionGuard, UPLOAD_DECODE_PERMIT_TIMEOUT, UPLOAD_DECODE_SEMAPHORE, count_pdf_pages_fast,
     run_blocking_with_decode_permit,
 };
+use crate::server::telemetry::{
+    EscalationCounts, StageLatenciesMs, TelemetryErrorCode, TelemetryJobStatus,
+    build_job_telemetry, classify_app_error, classify_preflight_reject_reason, emit_job_telemetry,
+    record_preflight_rejection,
+};
 
 const MAX_CROP_CACHE_ENTRIES: usize = 64;
 const DEFAULT_JOB_CHANNEL_CAP: usize = 2048;
 const DEFAULT_ALL_CHANNEL_CAP: usize = 2048;
-const COST_PLANNING_FALLBACK_RATE_PER_PAGE: f64 = 0.0002;
+const DEFAULT_RENDER_CONCURRENCY: usize = 2;
 const COST_VLM_FALLBACK_RATE_PER_PAGE: f64 = 0.0020;
+
+fn render_concurrency_permits() -> usize {
+    std::env::var("UNSPINE_RENDER_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_RENDER_CONCURRENCY)
+        .clamp(1, 16)
+}
+
+pub use unspine_core::PipelineOptions;
 
 /// Exact per-conversion speed, routing, token, and cost telemetry.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -86,12 +111,28 @@ pub struct ConvertTelemetry {
     pub vlm_pages: u32,
     pub fixed_raster_pages: u32,
     pub skipped_pages: u32,
+    #[serde(default)]
+    pub fusion_pages_applied: u32,
+    #[serde(default)]
+    pub fusion_pages_rejected_untrusted: u32,
+    #[serde(default)]
+    pub fusion_char_edits: u32,
+    #[serde(default)]
+    pub cascade_dpi300_retries: u32,
+    #[serde(default)]
+    pub cascade_spark_escalations: u32,
+    #[serde(default)]
+    pub cascade_wonder_escalations: u32,
+    #[serde(default)]
+    pub cascade_accepted: u32,
     pub tokens_in: u64,
     pub tokens_out: u64,
     pub reasoning_tokens: u64,
     pub cached_tokens: u64,
     pub total_cost_usd: f64,
     pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub book_editor: Option<BookEditorTelemetry>,
 }
 
 /// Public CLI entry point converting a single PDF file to a validated EPUB 3.3 file.
@@ -232,6 +273,25 @@ pub async fn convert_inputs_to_epub_with_telemetry(
     config: &AppConfig,
     replay_mode: bool,
 ) -> Result<(VerifyReport, ConvertTelemetry), AppError> {
+    convert_inputs_to_epub_with_options(
+        inputs,
+        output_epub,
+        config,
+        replay_mode,
+        &PipelineOptions::from(config),
+    )
+    .await
+}
+
+/// Convert one PDF, one image, multiple images, or an image directory into a validated EPUB 3.3 book
+/// with opt-in `PipelineOptions` (e.g., `--book-editor`).
+pub async fn convert_inputs_to_epub_with_options(
+    inputs: &[PathBuf],
+    output_epub: &Path,
+    config: &AppConfig,
+    replay_mode: bool,
+    options: &PipelineOptions,
+) -> Result<(VerifyReport, ConvertTelemetry), AppError> {
     let (filename, pdf_bytes) = load_inputs_as_pdf_bytes(inputs).await?;
 
     let engine = PipelineEngine::new(config.clone())?;
@@ -240,13 +300,16 @@ pub async fn convert_inputs_to_epub_with_telemetry(
         ulid::Ulid::generate().to_string().to_ascii_lowercase()
     );
     let mode = if replay_mode { "replay" } else { "live" };
-    let job = engine.create_job(
+    let job = engine.create_job_with_options(
         job_id.clone(),
         None,
         filename,
         pdf_bytes,
         false,
         mode.into(),
+        config.clone(),
+        None,
+        options.clone(),
     )?;
     engine
         .jobs
@@ -276,6 +339,13 @@ pub struct PipelineEngine {
     data_dir: PathBuf,
     cache: DiskCache,
     renderer: Arc<PopplerRenderer>,
+    /// Bounds concurrent heavy Poppler `pdftoppm` subprocesses across all jobs
+    /// for ARM64 2-vCPU / 2-GiB stability (`UNSPINE_RENDER_CONCURRENCY`, default 2).
+    render_sem: Arc<Semaphore>,
+    render_permits: u32,
+    /// Serializes heavy high-DPI (`>= 250 DPI`, e.g. `aged-scan-300`) render + decode + JPEG-encode
+    /// to 1 page at a time so concurrent workers never overlap two 300 DPI uncompressed pixel buffers.
+    high_dpi_render_sem: Arc<Semaphore>,
     guard: Arc<AdmissionGuard>,
     jobs: RwLock<HashMap<String, Arc<JobState>>>,
     batches: RwLock<HashMap<String, Vec<String>>>,
@@ -294,10 +364,8 @@ struct JobMutable {
     summaries: BTreeMap<u32, PageVerifySummary>,
     reviews: BTreeMap<String, ReviewItem>,
     assets: BTreeMap<String, AssetEntry>,
-    asset_bytes: HashMap<String, Vec<u8>>,
     asset_sha_to_id: HashMap<String, String>,
     ir: Option<BookIr>,
-    epub_bytes: Option<Vec<u8>>,
     report: Option<VerifyReport>,
     telemetry: Option<ConvertTelemetry>,
     source_to_logical: HashMap<u32, u32>,
@@ -307,6 +375,7 @@ struct JobMutable {
     degraded: Vec<DegradedPage>,
     crop_cache: HashMap<String, Vec<u8>>,
     crop_order: Vec<String>,
+    seam_overrides: HashMap<(u32, u32), SeamAction>,
 }
 
 struct JobState {
@@ -318,10 +387,29 @@ struct JobState {
     dry_run: bool,
     mode: String,
     config: AppConfig,
+    options: PipelineOptions,
+    started_at: Instant,
     paused: AtomicBool,
     paused_since_ms: AtomicI64,
     cancelled: AtomicBool,
-    decisions_auth_failed: AtomicBool,
+    telemetry_emitted: AtomicBool,
+    stage_inspect_ms: AtomicU64,
+    stage_render_ms: AtomicU64,
+    stage_vlm_ms: AtomicU64,
+    stage_pack_ms: AtomicU64,
+    esc_budget_or_flip: AtomicU32,
+    esc_tile_splits: AtomicU32,
+    esc_supervisor: AtomicU32,
+    esc_native_fallbacks: AtomicU32,
+    esc_raster_fallbacks: AtomicU32,
+    suppressed_auto_reviews: AtomicU32,
+    fusion_pages_applied: AtomicU32,
+    fusion_pages_rejected_untrusted: AtomicU32,
+    fusion_char_edits: AtomicU32,
+    cascade_dpi300_retries: AtomicU32,
+    cascade_spark_escalations: AtomicU32,
+    cascade_wonder_escalations: AtomicU32,
+    cascade_accepted: AtomicU32,
     tx: broadcast::Sender<JobEvent>,
     guard: Arc<AdmissionGuard>,
     inner: Mutex<JobMutable>,
@@ -348,12 +436,16 @@ impl PipelineEngine {
         }
         let (all_tx, _) = broadcast::channel(DEFAULT_ALL_CHANNEL_CAP);
         let guard = Arc::new(AdmissionGuard::new(&data_dir));
+        let render_permits = render_concurrency_permits();
         Ok(Arc::new_cyclic(|weak| Self {
             self_ref: weak.clone(),
             config: RwLock::new(config),
             data_dir,
             cache,
             renderer: Arc::new(PopplerRenderer::new()),
+            render_sem: Arc::new(Semaphore::new(render_permits)),
+            render_permits: render_permits as u32,
+            high_dpi_render_sem: Arc::new(Semaphore::new(1)),
             guard,
             jobs: RwLock::new(HashMap::new()),
             batches: RwLock::new(HashMap::new()),
@@ -363,7 +455,7 @@ impl PipelineEngine {
     }
 
     /// Selects the disk cache for a job:
-    /// - When `public_mode == true`, isolates all VLM and Decisions caches inside
+    /// - When `public_mode == true`, isolates all VLM caches inside
     ///   `<job_dir>/cache` so the global `cache_dir` is never read or written and
     ///   `cleanup_expired_jobs` wipes 100% of visitor data atomically with `job_dir`.
     /// - When `public_mode == false` (local CLI/dev mode), reuses the shared `self.cache`.
@@ -373,25 +465,6 @@ impl PipelineEngine {
         } else {
             self.cache.clone()
         }
-    }
-
-    fn create_job(
-        &self,
-        job_id: String,
-        batch_id: Option<String>,
-        filename: String,
-        pdf_bytes: Vec<u8>,
-        dry_run: bool,
-        mode: String,
-    ) -> Result<Arc<JobState>, AppError> {
-        let cfg = self
-            .config
-            .try_read()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-        self.create_job_with_config(
-            job_id, batch_id, filename, pdf_bytes, dry_run, mode, cfg, None,
-        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -406,6 +479,36 @@ impl PipelineEngine {
         config: AppConfig,
         owner_token: Option<String>,
     ) -> Result<Arc<JobState>, AppError> {
+        let options = PipelineOptions::from(&config);
+        self.create_job_with_options(
+            job_id,
+            batch_id,
+            filename,
+            pdf_bytes,
+            dry_run,
+            mode,
+            config,
+            owner_token,
+            options,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_job_with_options(
+        &self,
+        job_id: String,
+        batch_id: Option<String>,
+        filename: String,
+        pdf_bytes: Vec<u8>,
+        dry_run: bool,
+        mode: String,
+        mut config: AppConfig,
+        owner_token: Option<String>,
+        options: PipelineOptions,
+    ) -> Result<Arc<JobState>, AppError> {
+        let options = options.merged_with_config(&config);
+        config.vlm_first = options.vlm_first;
+        config.pipeline = options.clone();
         if !has_pdf_magic_in_head(&pdf_bytes) {
             return Err(AppError::InvalidPdf(format!(
                 "file '{filename}' does not contain a %PDF- header in the first 1024 bytes"
@@ -450,10 +553,29 @@ impl PipelineEngine {
             dry_run,
             mode,
             config,
+            options,
+            started_at: Instant::now(),
             paused: AtomicBool::new(false),
             paused_since_ms: AtomicI64::new(0),
             cancelled: AtomicBool::new(false),
-            decisions_auth_failed: AtomicBool::new(false),
+            telemetry_emitted: AtomicBool::new(false),
+            stage_inspect_ms: AtomicU64::new(0),
+            stage_render_ms: AtomicU64::new(0),
+            stage_vlm_ms: AtomicU64::new(0),
+            stage_pack_ms: AtomicU64::new(0),
+            esc_budget_or_flip: AtomicU32::new(0),
+            esc_tile_splits: AtomicU32::new(0),
+            esc_supervisor: AtomicU32::new(0),
+            esc_native_fallbacks: AtomicU32::new(0),
+            esc_raster_fallbacks: AtomicU32::new(0),
+            suppressed_auto_reviews: AtomicU32::new(0),
+            fusion_pages_applied: AtomicU32::new(0),
+            fusion_pages_rejected_untrusted: AtomicU32::new(0),
+            fusion_char_edits: AtomicU32::new(0),
+            cascade_dpi300_retries: AtomicU32::new(0),
+            cascade_spark_escalations: AtomicU32::new(0),
+            cascade_wonder_escalations: AtomicU32::new(0),
+            cascade_accepted: AtomicU32::new(0),
             tx,
             guard: Arc::clone(&self.guard),
             inner: Mutex::new(JobMutable {
@@ -467,10 +589,8 @@ impl PipelineEngine {
                 summaries: BTreeMap::new(),
                 reviews: BTreeMap::new(),
                 assets: BTreeMap::new(),
-                asset_bytes: HashMap::new(),
                 asset_sha_to_id: HashMap::new(),
                 ir: None,
-                epub_bytes: None,
                 report: None,
                 telemetry: None,
                 source_to_logical: HashMap::new(),
@@ -480,9 +600,77 @@ impl PipelineEngine {
                 degraded: Vec::new(),
                 crop_cache: HashMap::new(),
                 crop_order: Vec::new(),
+                seam_overrides: HashMap::new(),
             }),
         });
         Ok(state)
+    }
+
+    async fn emit_terminal_telemetry_once(
+        &self,
+        job: &Arc<JobState>,
+        status: TelemetryJobStatus,
+        error_code: Option<TelemetryErrorCode>,
+        preflight_reject_reason: Option<&'static str>,
+    ) {
+        if job.telemetry_emitted.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Some(reason) = preflight_reject_reason {
+            let _ = record_preflight_rejection(reason);
+        }
+        let (total_pages, drafts, ledger, reviews) = {
+            let inner = job.inner.lock().await;
+            (
+                inner.snapshot.total_pages,
+                inner.drafts.values().cloned().collect::<Vec<_>>(),
+                inner.ledger.clone(),
+                inner.reviews.clone(),
+            )
+        };
+        let budget_or_flip = job.esc_budget_or_flip.load(Ordering::Relaxed);
+        let tile_splits = job.esc_tile_splits.load(Ordering::Relaxed);
+        let supervisor = job.esc_supervisor.load(Ordering::Relaxed);
+        let native_fallbacks = job.esc_native_fallbacks.load(Ordering::Relaxed);
+        let raster_fallbacks = job.esc_raster_fallbacks.load(Ordering::Relaxed);
+        let escalations = EscalationCounts {
+            budget_or_flip,
+            tile_splits,
+            supervisor,
+            native_fallbacks,
+            raster_fallbacks,
+            total: budget_or_flip
+                .saturating_add(tile_splits)
+                .saturating_add(supervisor)
+                .saturating_add(native_fallbacks)
+                .saturating_add(raster_fallbacks),
+        };
+        let stage_latencies_ms = StageLatenciesMs {
+            inspect_ms: job.stage_inspect_ms.load(Ordering::Relaxed),
+            render_ms: job.stage_render_ms.load(Ordering::Relaxed),
+            vlm_ms: job.stage_vlm_ms.load(Ordering::Relaxed),
+            pack_ms: job.stage_pack_ms.load(Ordering::Relaxed),
+            total_ms: job.started_at.elapsed().as_millis() as u64,
+        };
+        let suppressed_auto_reviews = job.suppressed_auto_reviews.load(Ordering::Relaxed);
+        let mut event = build_job_telemetry(
+            &job.job_id,
+            status,
+            total_pages,
+            &drafts,
+            &ledger,
+            escalations,
+            stage_latencies_ms,
+            error_code,
+            &reviews,
+            suppressed_auto_reviews,
+        );
+        event.preflight_reject_reason = preflight_reject_reason.map(str::to_string);
+        event.fusion_pages_applied = job.fusion_pages_applied.load(Ordering::Relaxed);
+        event.fusion_pages_rejected_untrusted =
+            job.fusion_pages_rejected_untrusted.load(Ordering::Relaxed);
+        event.fusion_char_edits = job.fusion_char_edits.load(Ordering::Relaxed);
+        let _ = emit_job_telemetry(&event);
     }
 
     async fn register_and_spawn(&self, job: Arc<JobState>) -> JobSnapshot {
@@ -510,40 +698,69 @@ impl PipelineEngine {
             return snap;
         };
         let job_clone = Arc::clone(&job);
-        tokio::spawn(async move {
-            let run_res = engine.run_job(Arc::clone(&job_clone)).await;
-            engine.guard.finish_active_job(&job_clone.job_id).await;
-            if let Err(err) = run_res {
-                let is_cancelled = job_clone.cancelled.load(Ordering::SeqCst);
-                let msg = err.to_string();
-                let mut inner = job_clone.inner.lock().await;
-                let cancelled_state = is_cancelled || inner.snapshot.status == JobStatus::Cancelled;
-                if cancelled_state {
-                    inner.snapshot.status = JobStatus::Cancelled;
-                    inner.snapshot.updated_at_ms = now_ms();
-                    let snap = inner.snapshot.clone();
-                    drop(inner);
-                    persist_snapshot_raw(&job_clone.job_dir, &snap);
-                    tracing::info!(job_id = %job_clone.job_id, "conversion job cancelled");
-                } else {
-                    tracing::error!(job_id = %job_clone.job_id, error = %err, "conversion job failed");
-                    inner.snapshot.status = JobStatus::Failed;
-                    inner.snapshot.error = Some(msg.clone());
-                    inner.snapshot.updated_at_ms = now_ms();
-                    let snap = inner.snapshot.clone();
-                    drop(inner);
-                    persist_snapshot_raw(&job_clone.job_dir, &snap);
-                    engine
-                        .emit(
-                            &job_clone,
-                            None,
-                            0,
-                            JobEventKind::JobFailed { message: msg },
-                        )
-                        .await;
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        tokio::spawn(
+            async move {
+                let run_res = engine.run_job(Arc::clone(&job_clone)).await;
+                engine.guard.finish_active_job(&job_clone.job_id).await;
+                if let Err(err) = run_res {
+                    let is_cancelled = job_clone.cancelled.load(Ordering::SeqCst);
+                    let err_code = classify_app_error(&err);
+                    let preflight_reason = classify_preflight_reject_reason(&err);
+                    let msg = err.to_string();
+                    let mut inner = job_clone.inner.lock().await;
+                    let cancelled_state =
+                        is_cancelled || inner.snapshot.status == JobStatus::Cancelled;
+                    if cancelled_state {
+                        inner.snapshot.status = JobStatus::Cancelled;
+                        inner.snapshot.updated_at_ms = now_ms();
+                        let snap = inner.snapshot.clone();
+                        drop(inner);
+                        persist_snapshot_raw(&job_clone.job_dir, &snap);
+                        tracing::info!(job_id = %job_clone.job_id, "conversion job cancelled");
+                        engine
+                            .emit_terminal_telemetry_once(
+                                &job_clone,
+                                TelemetryJobStatus::Cancelled,
+                                Some(TelemetryErrorCode::Cancelled),
+                                None,
+                            )
+                            .await;
+                    } else {
+                        // Zero-PII log: emit static error_code only, never raw error strings/filenames.
+                        tracing::error!(
+                            job_id = %job_clone.job_id,
+                            error_code = err_code.as_str(),
+                            preflight_reject_reason = preflight_reason,
+                            "conversion job failed"
+                        );
+                        inner.snapshot.status = JobStatus::Failed;
+                        inner.snapshot.error = Some(msg.clone());
+                        inner.snapshot.updated_at_ms = now_ms();
+                        let snap = inner.snapshot.clone();
+                        drop(inner);
+                        persist_snapshot_raw(&job_clone.job_dir, &snap);
+                        engine
+                            .emit_terminal_telemetry_once(
+                                &job_clone,
+                                TelemetryJobStatus::Failed,
+                                Some(err_code),
+                                preflight_reason,
+                            )
+                            .await;
+                        engine
+                            .emit(
+                                &job_clone,
+                                None,
+                                0,
+                                JobEventKind::JobFailed { message: msg },
+                            )
+                            .await;
+                    }
                 }
             }
-        });
+            .with_subscriber(dispatch),
+        );
 
         snap
     }
@@ -575,9 +792,28 @@ impl PipelineEngine {
     }
 
     async fn run_job(self: &Arc<Self>, job: Arc<JobState>) -> Result<(), AppError> {
+        let wall_secs = job.config.max_job_wall_secs;
+        if wall_secs > 0 {
+            let remaining = Duration::from_secs(wall_secs).saturating_sub(job.started_at.elapsed());
+            match tokio::time::timeout(remaining, self.run_job_inner(Arc::clone(&job))).await {
+                Ok(res) => res,
+                Err(_) => {
+                    self.guard.finish_active_job(&job.job_id).await;
+                    Err(AppError::Other(format!(
+                        "job wall-clock timeout ({wall_secs}s) exceeded"
+                    )))
+                }
+            }
+        } else {
+            self.run_job_inner(job).await
+        }
+    }
+
+    async fn run_job_inner(self: &Arc<Self>, job: Arc<JobState>) -> Result<(), AppError> {
         let job_start = Instant::now();
         let cfg = job.config.clone();
         let is_replay = job.mode == "replay";
+        let pipeline_opts = job.options.merged_with_config(&cfg);
 
         {
             let mut inner = job.inner.lock().await;
@@ -587,10 +823,15 @@ impl PipelineEngine {
         }
 
         // 1. Inspect PDF (metadata, outline, PageSignals, text health, CMap verdict).
+        let inspect_start = Instant::now();
         let pdf_path = job.input_pdf_path.clone();
         let (metadata, signals_list) = tokio::task::spawn_blocking(move || inspect_pdf(&pdf_path))
             .await
             .map_err(|e| AppError::Other(format!("PDF inspect task panicked: {e}")))??;
+        job.stage_inspect_ms.store(
+            inspect_start.elapsed().as_millis() as u64,
+            Ordering::Relaxed,
+        );
 
         let total_pages = signals_list.len() as u32;
         if total_pages == 0 {
@@ -599,12 +840,23 @@ impl PipelineEngine {
 
         let dominant_lang = detect_book_language(&signals_list);
         let repeated_hf = collect_repeated_margin_lines(&signals_list);
-        let (est_native, est_vlm) = estimate_preflight_split(&signals_list);
+        let repeated_hf_texts = collect_repeated_margin_texts(&signals_list);
+        let book_seed = build_book_context_seed(
+            &metadata,
+            &signals_list,
+            dominant_lang,
+            &repeated_hf_texts,
+        );
+        let (est_native, est_vlm) = if cfg.preset == Preset::Fast {
+            estimate_preflight_split(&signals_list)
+        } else {
+            let non_blank = signals_list.iter().filter(|s| !s.is_blank).count() as u32;
+            (0, non_blank)
+        };
         let est_cost_usd = if is_replay {
             0.0
         } else {
-            (total_pages as f64) * COST_PLANNING_FALLBACK_RATE_PER_PAGE
-                + (est_vlm as f64) * COST_VLM_FALLBACK_RATE_PER_PAGE
+            (est_vlm as f64) * COST_VLM_FALLBACK_RATE_PER_PAGE
         };
 
         {
@@ -642,29 +894,19 @@ impl PipelineEngine {
 
         if job.dry_run {
             self.guard.finish_active_job(&job.job_id).await;
-            let mut inner = job.inner.lock().await;
-            inner.snapshot.status = JobStatus::Completed;
-            inner.snapshot.updated_at_ms = now_ms();
-            persist_snapshot_raw(&job.job_dir, &inner.snapshot);
+            {
+                let mut inner = job.inner.lock().await;
+                inner.snapshot.status = JobStatus::Completed;
+                inner.snapshot.updated_at_ms = now_ms();
+                persist_snapshot_raw(&job.job_dir, &inner.snapshot);
+            }
+            self.emit_terminal_telemetry_once(&job, TelemetryJobStatus::Completed, None, None)
+                .await;
             return Ok(());
         }
 
-        // Build providers & AIMD limiters.
+        // Build VLM provider & AIMD limiter.
         let job_cache = self.cache_for_job(&job);
-        let decisions_provider: Arc<dyn DecisionsProvider> = if is_replay {
-            let mut offline_cfg = cfg.decisions.clone();
-            offline_cfg.provider = DecisionsProviderKind::None;
-            build_decisions_provider(&offline_cfg, None)
-        } else {
-            build_decisions_provider(&cfg.decisions, Some(job_cache.root().to_path_buf()))
-        };
-        let decisions_limiter = AimdLimiter::new(
-            decisions_provider.id(),
-            cfg.decisions.concurrency.max(1),
-            1,
-            cfg.decisions.concurrency.max(1),
-            8,
-        );
         let vlm_limiter = AimdLimiter::new(
             "vlm",
             cfg.vision.concurrency.max(1),
@@ -673,13 +915,13 @@ impl PipelineEngine {
             8,
         );
 
-        // Forward AIMD backoff notifications into SSE stream.
-        let backoff_forwarders = spawn_backoff_forwarders(
+        // Forward AIMD backoff notifications into SSE stream; AbortOnDrop ensures clean teardown
+        // even if wall-clock timeout cancels `run_job_inner`.
+        let _backoff_guard = AbortOnDrop(spawn_backoff_forwarders(
             Arc::clone(self),
             Arc::clone(&job),
-            decisions_limiter.subscribe_backoff(),
             vlm_limiter.subscribe_backoff(),
-        );
+        ));
 
         let vlm_provider: Option<Arc<dyn VlmProvider>> = if is_replay {
             Some(Arc::new(build_replay_vlm_for_signals(&signals_list)))
@@ -692,7 +934,10 @@ impl PipelineEngine {
             match OpenAiVlmClient::new(cfg.vision.clone()) {
                 Ok(c) => Some(Arc::new(c)),
                 Err(err) => {
-                    tracing::warn!(error = %err, "VLM client init failed; falling back to native/raster");
+                    tracing::warn!(
+                        error_code = classify_app_error(&err).as_str(),
+                        "VLM client init failed; falling back to native/raster"
+                    );
                     None
                 }
             }
@@ -710,17 +955,21 @@ impl PipelineEngine {
         };
 
         let tier_cost_acc = Arc::new(Mutex::new(TierCostBreakdown::default()));
-        let planner = PagePlanner::new();
         let page_concurrency = if is_replay {
             cfg.vision.concurrency.clamp(1, 4)
         } else {
             cfg.vision.concurrency.max(1)
         };
 
-        // Pre-compute deterministic spotless-prose indices and lightweight previous-page tails
-        // so pages execute concurrently with zero serialization bottleneck.
-        let mut spotless_counter = 0usize;
-        let work_items: Vec<(PageSignals, Option<usize>, Option<String>)> = signals_list
+        struct PageWorkItem {
+            sig: PageSignals,
+            prev_tail_hint: Option<String>,
+            prev_continuation_risk: bool,
+        }
+
+        // Pre-compute deterministic continuation risks and lightweight previous-page tails
+        // so VLM-first chunks execute concurrently.
+        let work_items: Vec<PageWorkItem> = signals_list
             .iter()
             .enumerate()
             .map(|(i, sig)| {
@@ -728,13 +977,6 @@ impl PipelineEngine {
                     && (page_likely_ends_with_table(&signals_list[i - 1])
                         || has_unresolved_footnote_hint(&signals_list[i - 1].sanitized_text)
                         || starts_with_endnotes_heading(&sig.sanitized_text));
-                let spotless_idx = if !prev_continuation_risk && is_spotless_digital_prose(sig) {
-                    let idx = spotless_counter;
-                    spotless_counter += 1;
-                    Some(idx)
-                } else {
-                    None
-                };
                 let prev_tail_hint = if i > 0 {
                     let t = signals_list[i - 1].sanitized_text.trim();
                     if t.is_empty() {
@@ -747,10 +989,22 @@ impl PipelineEngine {
                 } else {
                     None
                 };
-                (sig.clone(), spotless_idx, prev_tail_hint)
+                PageWorkItem {
+                    sig: sig.clone(),
+                    prev_tail_hint,
+                    prev_continuation_risk,
+                }
             })
             .collect();
 
+        let cascade_mode = CascadeMode::from_option(pipeline_opts.cascade_mode.as_deref());
+        let cascade_tier2_cap = if cascade_mode == CascadeMode::AgedScanWonder
+            && pipeline_opts.escalation_budget_pct == unspine_core::DEFAULT_ESCALATION_BUDGET_PCT
+        {
+            total_pages
+        } else {
+            max_tier2_escalations(total_pages, pipeline_opts.escalation_budget_pct)
+        };
         let page_ctx = Arc::new(RunPageCtx {
             engine: Arc::clone(self),
             job: Arc::clone(&job),
@@ -762,34 +1016,73 @@ impl PipelineEngine {
             repeated_hf: Arc::new(repeated_hf),
             metadata_title: metadata.title.clone(),
             metadata_author: metadata.author.clone(),
-            decisions_provider: Arc::clone(&decisions_provider),
-            decisions_limiter: Arc::new(decisions_limiter),
             vlm_provider,
             vlm_limiter: Arc::new(vlm_limiter),
             supervisor_provider,
             tier_cost_acc: Arc::clone(&tier_cost_acc),
             completed_pages: AtomicU32::new(0),
+            cascade_mode,
+            cascade_tier2_used: AtomicU32::new(0),
+            cascade_tier2_cap,
         });
 
-        // 2. Process physical pages concurrently (bounded by `page_concurrency` + AIMD limiters).
-        let raw_results: Vec<Result<ProcessedPhysicalPage, AppError>> = stream::iter(work_items)
-            .map(|(sig, spotless_idx, prev_tail_hint)| {
-                let ctx = Arc::clone(&page_ctx);
-                async move { process_physical_page(ctx, sig, spotless_idx, prev_tail_hint).await }
-            })
-            .buffer_unordered(page_concurrency)
-            .collect()
-            .await;
-
-        // Stop backoff forwarders once page fan-out completes.
-        for h in backoff_forwarders {
-            h.abort();
+        // 2. Process physical pages in chunk-parallel windows (chunk_size 1..=8) with
+        //    sequential RollingState updates within each chunk, parallel across chunks
+        //    bounded by `page_concurrency`.
+        let mut processed_pages: Vec<ProcessedPhysicalPage> = Vec::with_capacity(work_items.len());
+        let chunk_size = compute_vlm_first_chunk_size(work_items.len(), page_concurrency);
+        let mut chunk_batches: Vec<(RollingState, Vec<PageWorkItem>)> = Vec::new();
+        let mut offset = 0usize;
+        let mut remaining = work_items.into_iter();
+        while offset < signals_list.len() {
+            let batch: Vec<PageWorkItem> = remaining.by_ref().take(chunk_size).collect();
+            if batch.is_empty() {
+                break;
+            }
+            let first_page_num = batch[0].sig.page_num;
+            let prev_sig = offset.checked_sub(1).and_then(|idx| signals_list.get(idx));
+            let init_state = seed_chunk_rolling_state(&metadata, prev_sig, first_page_num);
+            chunk_batches.push((init_state, batch));
+            offset += chunk_size;
         }
 
-        let mut processed_pages = Vec::with_capacity(raw_results.len());
-        for res in raw_results {
-            processed_pages.push(res?);
+        let seed_arc = Arc::new(book_seed);
+        let chunk_results: Vec<Result<Vec<ProcessedPhysicalPage>, AppError>> =
+            stream::iter(chunk_batches)
+                .map(|(mut rolling_state, batch)| {
+                    let ctx = Arc::clone(&page_ctx);
+                    let seed = Arc::clone(&seed_arc);
+                    async move {
+                        let mut chunk_out = Vec::with_capacity(batch.len());
+                        for item in batch {
+                            let hint = PageContextHint::from_seed_and_state(
+                                (*seed).clone(),
+                                &rolling_state,
+                            );
+                            let page_res = process_physical_page(
+                                Arc::clone(&ctx),
+                                item.sig,
+                                item.prev_tail_hint,
+                                item.prev_continuation_risk,
+                                Some(hint),
+                            )
+                            .await?;
+                            for lp in &page_res.logical_pages {
+                                rolling_state.update_from_draft(&lp.draft);
+                            }
+                            chunk_out.push(page_res);
+                        }
+                        Ok(chunk_out)
+                    }
+                })
+                .buffer_unordered(page_concurrency)
+                .collect()
+                .await;
+
+        for chunk_res in chunk_results {
+            processed_pages.extend(chunk_res?);
         }
+        drop(_backoff_guard);
         processed_pages.sort_by_key(|p| p.source_pdf_page);
 
         // Flatten in strict `(source_pdf_page, spread_idx)` order and assign sequential logical pages.
@@ -799,6 +1092,7 @@ impl PipelineEngine {
         let mut ordered_summaries: Vec<PageVerifySummary> = Vec::new();
         let mut ordered_reviews: Vec<Vec<ReviewItem>> = Vec::new();
         let mut ordered_fig_counts: Vec<usize> = Vec::new();
+        let mut ordered_seam_geoms: Vec<Option<PageSeamGeometry>> = Vec::new();
         let mut next_logical_page = 1u32;
 
         for mut page in processed_pages {
@@ -830,6 +1124,7 @@ impl PipelineEngine {
                 ordered_summaries.push(lp.summary);
                 ordered_reviews.push(lp.reviews);
                 ordered_fig_counts.push(lp.emitted_fig_count);
+                ordered_seam_geoms.push(lp.seam_geom);
             }
         }
 
@@ -847,81 +1142,138 @@ impl PipelineEngine {
             }
         }
 
-        // Sequential cross-page paragraph stitching in deterministic page order.
+        // Sequential cross-page paragraph stitching in deterministic page order using real
+        // span/line geometry (never hardcoded `0.90`/`false`) and preserving VLM visual signals.
         for i in 1..ordered_drafts.len() {
-            let prev_tail = ordered_drafts[i - 1]
-                .blocks
-                .iter()
-                .rev()
-                .find(|b| matches!(b, Block::Paragraph { .. }))
-                .map(Block::plain_text)
-                .filter(|s| !s.trim().is_empty());
-            let Some(prev_text) = prev_tail else {
+            let Some((tail_b, head_b, has_full_geom)) = build_cross_page_boundaries(
+                &ordered_drafts[i - 1],
+                &ordered_drafts[i],
+                ordered_seam_geoms[i - 1],
+                ordered_seam_geoms[i],
+            ) else {
                 continue;
             };
-            let head_text = ordered_drafts[i]
-                .blocks
-                .first()
-                .map(Block::plain_text)
-                .unwrap_or_default();
-            if head_text.trim().is_empty() {
-                continue;
-            }
-            let tail_b = LineBoundary {
-                text: prev_text.clone(),
-                fill_ratio: 0.90,
-                has_indent: false,
-                is_heading_or_list: false,
-            };
-            let head_b = LineBoundary {
-                text: head_text,
-                fill_ratio: 0.90,
-                has_indent: false,
-                is_heading_or_list: matches!(
-                    ordered_drafts[i].blocks.first(),
-                    Some(Block::Heading { .. } | Block::List { .. })
-                ),
-            };
-            let continues = match score_cross_page(&tail_b, &head_b) {
-                StitchScore::Join => true,
-                StitchScore::Split => false,
-                StitchScore::Uncertain(_) => {
-                    if !is_replay
-                        && cfg.preset != Preset::Fast
-                        && decisions_provider.id() != "heuristic"
-                        && !job.decisions_auth_failed.load(Ordering::SeqCst)
-                    {
-                        match planner
-                            .probe_cross_page_seam_with_cost(
-                                decisions_provider.as_ref(),
-                                &tail_b,
-                                &head_b,
-                            )
-                            .await
-                        {
-                            Ok((seam, seam_cost)) => {
-                                if seam_cost.calls > 0 || seam_cost.estimated_usd > 0.0 {
-                                    record_cost(
-                                        &job,
-                                        &tier_cost_acc,
-                                        CostBucket::Planning,
-                                        seam_cost,
-                                    )
-                                    .await;
-                                }
-                                seam.continues_prev
-                            }
-                            Err(_) => false,
-                        }
-                    } else {
-                        false
-                    }
-                }
-            };
-            ordered_drafts[i].continues_prev_page = continues;
+            let is_vlm_route = matches!(
+                ordered_drafts[i].route,
+                PageRoute::VlmAnchored | PageRoute::VlmImageOnly | PageRoute::NativePlusVlmRegion
+            );
+            let vlm_continues =
+                ordered_drafts[i].continues_prev_page || ordered_drafts[i - 1].continues_next_page;
+            let score = score_cross_page(&tail_b, &head_b);
+            ordered_drafts[i].continues_prev_page = resolve_cross_page_continuation(
+                &tail_b,
+                &head_b,
+                score,
+                has_full_geom,
+                is_vlm_route,
+                vlm_continues,
+            );
         }
 
-        // In replay mode, deterministically attach one realistic HITL review item on page 1 (or first figure page).
+        // Refresh dominant language from actual transcribed drafts so 0-char scans (whose preflight
+        // `signals_list` had `LangTag::Und`) pass accurate `ko`/`zh-Hans`/`zh-Hant`/`ja`/`en`
+        // to both `BookEditor` and cross-page seam stitching!
+        let effective_lang = detect_drafts_language(&ordered_drafts, dominant_lang);
+
+        // Opt-in decoupled Book-Level Editor DSL (disabled with zero change when `book_editor` is None/"off").
+        let mut book_editor_telemetry: Option<BookEditorTelemetry> = None;
+        let mut book_editor_caveats: Vec<String> = Vec::new();
+        let mut book_editor_seam_overrides: HashMap<(u32, u32), SeamAction> = HashMap::new();
+        if let Some(editor_cfg) =
+            resolve_book_editor_config(pipeline_opts.book_editor.as_deref(), &cfg.vision)
+        {
+            if is_replay {
+                book_editor_caveats.push("book_editor skipped in offline replay mode".into());
+            } else if !editor_cfg
+                .api_key
+                .as_deref()
+                .is_some_and(|k| !k.trim().is_empty())
+            {
+                tracing::warn!(
+                    job_id = %job.job_id,
+                    model = %editor_cfg.model,
+                    "book_editor requested but vision api_key is missing; skipping"
+                );
+                book_editor_caveats
+                    .push("book_editor skipped: vision API key not configured".into());
+            } else {
+                match OpenAiVlmClient::new(editor_cfg.clone()) {
+                    Ok(editor_client) => {
+                        let editor_title = metadata
+                            .title
+                            .clone()
+                            .filter(|t| !t.trim().is_empty())
+                            .unwrap_or_else(|| {
+                                Path::new(&job.filename)
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("Untitled")
+                                    .to_string()
+                            });
+                        let editor_cache = self.cache_for_job(&job);
+                        // Remap PDF outline page numbers to logical pages when 2-up splits expanded pages.
+                        let mapped_outline: Vec<unspine_core::PdfOutlineItem> = metadata
+                            .outline
+                            .iter()
+                            .map(|o| {
+                                let mut item = o.clone();
+                                if let Some(&lp) = source_to_logical.get(&o.page_num) {
+                                    item.page_num = lp;
+                                }
+                                item
+                            })
+                            .collect();
+                        let res = run_book_editor(
+                            &editor_client,
+                            Some(&editor_cache),
+                            &editor_title,
+                            effective_lang,
+                            &mapped_outline,
+                            &mut ordered_drafts,
+                            &signals_list,
+                        )
+                        .await;
+                        if let Some(cost) = res.cost_to_record {
+                            record_cost(&job, &tier_cost_acc, CostBucket::Planning, cost).await;
+                        }
+                        if res.telemetry.rolled_back {
+                            let reason = res
+                                .telemetry
+                                .rollback_reason
+                                .as_deref()
+                                .unwrap_or("unknown");
+                            tracing::warn!(
+                                job_id = %job.job_id,
+                                model = %res.telemetry.model,
+                                reason = %reason,
+                                invariance = res.telemetry.invariance_score,
+                                "book_editor rolled back atomically; keeping pre-DSL drafts"
+                            );
+                            book_editor_caveats
+                                .push(format!("book_editor rolled back atomically: {reason}"));
+                        } else {
+                            book_editor_seam_overrides = res.seam_overrides;
+                        }
+                        book_editor_telemetry = Some(res.telemetry);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            job_id = %job.job_id,
+                            error_code = classify_app_error(&err).as_str(),
+                            "book_editor client init failed; keeping pre-DSL drafts"
+                        );
+                        book_editor_caveats.push(format!(
+                            "book_editor skipped: client init failed ({})",
+                            classify_app_error(&err).as_str()
+                        ));
+                    }
+                }
+            }
+        }
+
+        // In offline replay mode, deterministically attach one realistic HITL review item on page 1
+        // (or first figure page) so Web Studio "Try Sample" demonstrates optional review cards
+        // while completing immediately under default `HitlMode::ReviewLater`.
         let mut replay_reviews_to_emit: Vec<ReviewItem> = Vec::new();
         if is_replay && !ordered_drafts.is_empty() {
             let target_idx = ordered_fig_counts.iter().position(|&c| c > 0).unwrap_or(0);
@@ -940,6 +1292,7 @@ impl PipelineEngine {
         {
             let mut inner = job.inner.lock().await;
             inner.source_to_logical = source_to_logical.clone();
+            inner.seam_overrides = book_editor_seam_overrides.clone();
             for plan in &ordered_plans {
                 inner.plans.insert(plan.page_num, plan.clone());
             }
@@ -972,29 +1325,33 @@ impl PipelineEngine {
             .await;
         }
 
-        // 3. Assemble BookIr -> pack EPUB 3.3 -> validate -> Tier 3 audit.
-        let (ir, asset_bytes, summaries, degraded, tier_costs, ledger_snap) = {
+        // 3. Assemble BookIr -> load ONLY referenced assets from disk -> pack EPUB 3.3 -> validate -> Tier 3 audit.
+        let pack_start = Instant::now();
+        let (ir, summaries, degraded, tier_costs, ledger_snap) = {
             let inner = job.inner.lock().await;
             let assets: Vec<AssetEntry> = inner.assets.values().cloned().collect();
+            let seam_overrides_ref =
+                (!inner.seam_overrides.is_empty()).then_some(&inner.seam_overrides);
             let ir = assemble_book_ir_with_map(
                 &job.job_id,
                 &job.filename,
                 &inner.metadata,
-                dominant_lang,
+                effective_lang,
                 &ordered_drafts,
                 assets,
                 &cfg,
                 Some(&source_to_logical),
+                seam_overrides_ref,
             );
             (
                 ir,
-                inner.asset_bytes.clone(),
                 ordered_summaries,
                 inner.degraded.clone(),
                 inner.tier_costs.clone(),
                 inner.ledger.clone(),
             )
         };
+        let asset_bytes = load_assets_from_disk(&job.job_dir, &ir.assets).await;
 
         let pack_opts = PackOptions {
             profile: cfg.epub.reader_profile,
@@ -1003,16 +1360,23 @@ impl PipelineEngine {
             reproducible: true,
         };
         let epub_bytes = pack_epub_bytes(&ir, &asset_bytes, &pack_opts)?;
+        // Drop disk-loaded asset buffers immediately after packing so RAM is never held across validation/review.
+        drop(asset_bytes);
         let epub_filename = epub_output_filename(&job.filename);
         let epub_path = job.job_dir.join("output").join(&epub_filename);
         atomic_write_bytes(&epub_path, &epub_bytes)?;
 
         let validation = validate_epub_bytes(&epub_bytes, cfg.epub.reader_profile);
+        let epub_size_bytes = epub_bytes.len() as u64;
+        // Evict full EPUB byte buffer unconditionally once persisted on disk (Completed AND WaitingReview).
+        drop(epub_bytes);
         let epubcheck_path = epub_path.clone();
         let epubcheck_status =
             tokio::task::spawn_blocking(move || run_epubcheck_cli(&epubcheck_path))
                 .await
                 .unwrap_or(EpubCheckStatus::SkippedNotInstalled);
+        job.stage_pack_ms
+            .store(pack_start.elapsed().as_millis() as u64, Ordering::Relaxed);
 
         let mut report = run_tier3_book_audit(
             &job.job_id,
@@ -1025,11 +1389,35 @@ impl PipelineEngine {
         );
         let final_disclosures = collect_page_disclosures(&ordered_drafts);
         apply_report_disclosures(&mut report, &final_disclosures);
-        let telemetry = build_convert_telemetry(
+        report.caveats.extend(book_editor_caveats);
+        let fusion_pages_applied = job.fusion_pages_applied.load(Ordering::Relaxed);
+        let fusion_pages_rejected_untrusted =
+            job.fusion_pages_rejected_untrusted.load(Ordering::Relaxed);
+        let fusion_char_edits = job.fusion_char_edits.load(Ordering::Relaxed);
+        let cascade_dpi300_retries = job.cascade_dpi300_retries.load(Ordering::Relaxed);
+        let cascade_spark_escalations = job.cascade_spark_escalations.load(Ordering::Relaxed);
+        let cascade_wonder_escalations = job.cascade_wonder_escalations.load(Ordering::Relaxed);
+        let cascade_accepted = job.cascade_accepted.load(Ordering::Relaxed);
+        report.fusion_pages_applied = fusion_pages_applied;
+        report.fusion_pages_rejected_untrusted = fusion_pages_rejected_untrusted;
+        report.fusion_char_edits = fusion_char_edits;
+        report.cascade_dpi300_retries = cascade_dpi300_retries;
+        report.cascade_spark_escalations = cascade_spark_escalations;
+        report.cascade_wonder_escalations = cascade_wonder_escalations;
+        report.cascade_accepted = cascade_accepted;
+        let mut telemetry = build_convert_telemetry(
             &ordered_drafts,
             &ledger_snap,
             job_start.elapsed().as_millis() as u64,
         );
+        telemetry.book_editor = book_editor_telemetry;
+        telemetry.fusion_pages_applied = fusion_pages_applied;
+        telemetry.fusion_pages_rejected_untrusted = fusion_pages_rejected_untrusted;
+        telemetry.fusion_char_edits = fusion_char_edits;
+        telemetry.cascade_dpi300_retries = cascade_dpi300_retries;
+        telemetry.cascade_spark_escalations = cascade_spark_escalations;
+        telemetry.cascade_wonder_escalations = cascade_wonder_escalations;
+        telemetry.cascade_accepted = cascade_accepted;
         if let Ok(mut report_val) = serde_json::to_value(&report)
             && let Some(obj) = report_val.as_object_mut()
             && let Ok(tel_val) = serde_json::to_value(&telemetry)
@@ -1040,7 +1428,6 @@ impl PipelineEngine {
             }
         }
 
-        let epub_size_bytes = epub_bytes.len() as u64;
         let chapter_count = ir.chapters.len();
         let asset_count = ir.assets.len();
 
@@ -1048,7 +1435,7 @@ impl PipelineEngine {
         // so any client polling completion can immediately submit a follow-up job without racing.
         self.guard.finish_active_job(&job.job_id).await;
 
-        {
+        let terminal_status = {
             let mut inner = job.inner.lock().await;
             inner.ir = Some(ir);
             inner.report = Some(report.clone());
@@ -1060,21 +1447,22 @@ impl PipelineEngine {
             let draft_vec: Vec<PageDraft> = inner.drafts.values().cloned().collect();
             let disclosures = collect_page_disclosures(&draft_vec);
             apply_page_disclosures(&mut inner.snapshot, &disclosures);
+            let non_blocking_hitl =
+                matches!(cfg.hitl_mode, HitlMode::Auto | HitlMode::ReviewLater);
             inner.snapshot.status =
-                if inner.snapshot.pending_reviews > 0 && cfg.hitl_mode != HitlMode::Auto {
+                if inner.snapshot.pending_reviews > 0 && !non_blocking_hitl {
                     JobStatus::WaitingReview
                 } else {
                     JobStatus::Completed
                 };
-            // Evict heavy binary buffers once persisted to disk; reads load lazily from disk.
-            if inner.snapshot.status == JobStatus::Completed {
-                inner.epub_bytes = None;
-                inner.asset_bytes.clear();
-            } else {
-                inner.epub_bytes = Some(epub_bytes);
-            }
             inner.snapshot.updated_at_ms = now_ms();
             persist_snapshot_raw(&job.job_dir, &inner.snapshot);
+            inner.snapshot.status
+        };
+
+        if let Some(tel_status) = TelemetryJobStatus::from_job_status(terminal_status) {
+            self.emit_terminal_telemetry_once(&job, tel_status, None, None)
+                .await;
         }
 
         self.emit(
@@ -1127,19 +1515,44 @@ impl PipelineEngine {
         if let Ok(bytes) = tokio::fs::read(&path).await {
             return Ok((bytes, "image/png"));
         }
+        let cached_transform = {
+            let inner = job.inner.lock().await;
+            inner
+                .signals
+                .iter()
+                .find(|s| s.page_num == page_num)
+                .map(|s| s.transform.clone())
+        };
+        let _render_permit = self
+            .render_sem
+            .acquire()
+            .await
+            .map_err(|e| AppError::Other(format!("render semaphore closed: {e}")))?;
+        // Re-check disk after acquiring permit in case a sibling task rendered it.
+        if let Ok(bytes) = tokio::fs::read(&path).await {
+            return Ok((bytes, "image/png"));
+        }
         let renderer = Arc::clone(&self.renderer);
         let pdf_path = job.input_pdf_path.clone();
+        let out_path = path.clone();
         let purpose = if hd {
             RenderPurpose::VlmHd
         } else {
             RenderPurpose::Preview
         };
-        let bytes = tokio::task::spawn_blocking(move || {
-            renderer.render_page_png(&pdf_path, page_num, purpose)
+        tokio::task::spawn_blocking(move || {
+            render_page_png_to_path_with_transform(
+                &pdf_path,
+                page_num,
+                cached_transform.as_ref(),
+                purpose,
+                &out_path,
+                renderer.as_ref(),
+            )
         })
         .await
         .map_err(|e| AppError::Other(format!("render task failed: {e}")))??;
-        let _ = atomic_write_bytes(&path, &bytes);
+        let bytes = tokio::fs::read(&path).await?;
         Ok((bytes, "image/png"))
     }
 
@@ -1149,16 +1562,14 @@ impl PipelineEngine {
         changed_page: u32,
     ) -> Result<Option<String>, AppError> {
         let cfg = job.config.clone();
-        let (ir, mut asset_bytes, asset_paths, summaries, degraded, tier_costs) = {
+        let (ir, summaries, degraded, tier_costs) = {
             let inner = job.inner.lock().await;
             let drafts: Vec<PageDraft> = inner.drafts.values().cloned().collect();
             let assets: Vec<AssetEntry> = inner.assets.values().cloned().collect();
-            let paths: Vec<(String, String)> = assets
-                .iter()
-                .map(|a| (a.id.clone(), a.storage_path.clone()))
-                .collect();
             let dominant_lang = detect_book_language(&inner.signals);
             let src_map = (!inner.source_to_logical.is_empty()).then_some(&inner.source_to_logical);
+            let seam_overrides_ref =
+                (!inner.seam_overrides.is_empty()).then_some(&inner.seam_overrides);
             let ir = assemble_book_ir_with_map(
                 &job.job_id,
                 &job.filename,
@@ -1168,24 +1579,17 @@ impl PipelineEngine {
                 assets,
                 &cfg,
                 src_map,
+                seam_overrides_ref,
             );
             let degraded_now = collect_degraded_pages(&drafts);
             (
                 ir,
-                inner.asset_bytes.clone(),
-                paths,
                 inner.summaries.values().cloned().collect::<Vec<_>>(),
                 degraded_now,
                 inner.tier_costs.clone(),
             )
         };
-        for (aid, rel_path) in asset_paths {
-            if !asset_bytes.contains_key(&aid)
-                && let Ok(bytes) = tokio::fs::read(job.job_dir.join(rel_path)).await
-            {
-                asset_bytes.insert(aid, bytes);
-            }
-        }
+        let asset_bytes = load_assets_from_disk(&job.job_dir, &ir.assets).await;
 
         let updated_chapter_id = ir
             .chapters
@@ -1200,14 +1604,16 @@ impl PipelineEngine {
             reproducible: true,
         };
         let epub_bytes = pack_epub_bytes(&ir, &asset_bytes, &pack_opts)?;
+        drop(asset_bytes);
         let validation = validate_epub_bytes(&epub_bytes, cfg.epub.reader_profile);
         let epub_filename = epub_output_filename(&job.filename);
-        let _ = atomic_write_bytes(
+        atomic_write_bytes(
             &job.job_dir.join("output").join(&epub_filename),
             &epub_bytes,
-        );
+        )?;
 
         let epub_size_bytes = epub_bytes.len() as u64;
+        drop(epub_bytes);
         let chapter_count = ir.chapters.len();
         let asset_count = ir.assets.len();
 
@@ -1220,6 +1626,15 @@ impl PipelineEngine {
             EpubCheckStatus::SkippedNotInstalled,
             tier_costs,
         );
+        report.fusion_pages_applied = job.fusion_pages_applied.load(Ordering::Relaxed);
+        report.fusion_pages_rejected_untrusted =
+            job.fusion_pages_rejected_untrusted.load(Ordering::Relaxed);
+        report.fusion_char_edits = job.fusion_char_edits.load(Ordering::Relaxed);
+        report.cascade_dpi300_retries = job.cascade_dpi300_retries.load(Ordering::Relaxed);
+        report.cascade_spark_escalations = job.cascade_spark_escalations.load(Ordering::Relaxed);
+        report.cascade_wonder_escalations =
+            job.cascade_wonder_escalations.load(Ordering::Relaxed);
+        report.cascade_accepted = job.cascade_accepted.load(Ordering::Relaxed);
 
         let mut inner = job.inner.lock().await;
         let draft_vec: Vec<PageDraft> = inner.drafts.values().cloned().collect();
@@ -1227,7 +1642,6 @@ impl PipelineEngine {
         apply_report_disclosures(&mut report, &disclosures);
         inner.degraded = degraded;
         inner.ir = Some(ir);
-        inner.epub_bytes = Some(epub_bytes);
         inner.report = Some(report);
         inner.snapshot.epub_ready = true;
         inner.snapshot.pending_reviews = count_pending_reviews(&inner.reviews);
@@ -1763,16 +2177,31 @@ impl EngineHandle for PipelineEngine {
         job.cancelled.store(true, Ordering::SeqCst);
         job.paused.store(false, Ordering::SeqCst);
         job.paused_since_ms.store(0, Ordering::SeqCst);
-        let mut inner = job.inner.lock().await;
-        if !matches!(
-            inner.snapshot.status,
-            JobStatus::Completed | JobStatus::Failed
-        ) {
-            inner.snapshot.status = JobStatus::Cancelled;
-            inner.snapshot.updated_at_ms = now_ms();
-            persist_snapshot_raw(&job.job_dir, &inner.snapshot);
+        let (snap, transitioned_cancelled) = {
+            let mut inner = job.inner.lock().await;
+            let transitioned = if !matches!(
+                inner.snapshot.status,
+                JobStatus::Completed | JobStatus::Failed | JobStatus::Cancelled
+            ) {
+                inner.snapshot.status = JobStatus::Cancelled;
+                inner.snapshot.updated_at_ms = now_ms();
+                persist_snapshot_raw(&job.job_dir, &inner.snapshot);
+                true
+            } else {
+                false
+            };
+            (inner.snapshot.clone(), transitioned)
+        };
+        if transitioned_cancelled {
+            self.emit_terminal_telemetry_once(
+                &job,
+                TelemetryJobStatus::Cancelled,
+                Some(TelemetryErrorCode::Cancelled),
+                None,
+            )
+            .await;
         }
-        Ok(inner.snapshot.clone())
+        Ok(snap)
     }
 
     async fn list_reviews(
@@ -2064,7 +2493,9 @@ impl EngineHandle for PipelineEngine {
         if let Some(m) = patch.vision_model
             && !m.trim().is_empty()
         {
+            let prev_model = cfg.vision.model.clone();
             cfg.vision.model = m.trim().to_string();
+            cfg.vision.sync_default_rates_for_model(&prev_model);
         }
         if let Some(k) = patch.vision_api_key {
             let trimmed = k.trim();
@@ -2087,27 +2518,6 @@ impl EngineHandle for PipelineEngine {
         }
         if let Some(c) = patch.vision_concurrency {
             cfg.vision.concurrency = c.clamp(1, 32);
-        }
-        if let Some(dp) = patch.decisions_provider {
-            cfg.decisions.provider = dp;
-        }
-        if let Some(du) = patch.decisions_base_url
-            && !du.trim().is_empty()
-        {
-            cfg.decisions.base_url = du.trim().to_string();
-        }
-        if let Some(dm) = patch.decisions_model
-            && !dm.trim().is_empty()
-        {
-            cfg.decisions.model = dm.trim().to_string();
-        }
-        if let Some(dk) = patch.decisions_api_key {
-            let trimmed = dk.trim();
-            if trimmed.is_empty() {
-                cfg.decisions.api_key = None;
-            } else {
-                cfg.decisions.api_key = Some(trimmed.to_string());
-            }
         }
         if let Some(rp) = patch.reader_profile {
             cfg.epub.reader_profile = rp;
@@ -2148,23 +2558,10 @@ impl EngineHandle for PipelineEngine {
         };
         let vision_ms = v_start.elapsed().as_millis() as u64;
 
-        let d_start = Instant::now();
-        let decisions = build_decisions_provider(&cfg.decisions, None);
-        let decisions_supports_boxes = decisions.capabilities().boxes;
-        let (decisions_ok, decisions_detail) = match decisions.probe().await {
-            Ok(msg) => (true, msg),
-            Err(e) => (false, e.to_string()),
-        };
-        let decisions_ms = d_start.elapsed().as_millis() as u64;
-
         ConnectionTestResult {
             vision_ok,
             vision_detail,
             vision_ms,
-            decisions_ok,
-            decisions_detail,
-            decisions_ms,
-            decisions_supports_boxes,
         }
     }
 
@@ -2234,24 +2631,15 @@ impl EngineHandle for PipelineEngine {
             .or_else(|| asset_id.strip_suffix(".svg"))
             .or_else(|| asset_id.strip_suffix(".gif"))
             .unwrap_or(asset_id);
-        let (media_type, storage_path, cached_bytes) = {
+        let (media_type, storage_path) = {
             let inner = job.inner.lock().await;
-            let (key, entry) = if let Some(e) = inner.assets.get(asset_id) {
-                (asset_id, e)
-            } else if let Some(e) = inner.assets.get(lookup_stem) {
-                (lookup_stem, e)
-            } else {
-                return Err(AppError::Other(format!("asset not found: {asset_id}")));
-            };
-            (
-                entry.media_type.clone(),
-                entry.storage_path.clone(),
-                inner.asset_bytes.get(key).cloned(),
-            )
+            let entry = inner
+                .assets
+                .get(asset_id)
+                .or_else(|| inner.assets.get(lookup_stem))
+                .ok_or_else(|| AppError::Other(format!("asset not found: {asset_id}")))?;
+            (entry.media_type.clone(), entry.storage_path.clone())
         };
-        if let Some(bytes) = cached_bytes {
-            return Ok((bytes, media_type));
-        }
         let disk_path = job.job_dir.join(storage_path);
         let bytes = tokio::fs::read(&disk_path)
             .await
@@ -2338,13 +2726,7 @@ impl EngineHandle for PipelineEngine {
     async fn get_epub_bytes(&self, job_id: &str) -> Result<(String, Vec<u8>), AppError> {
         let job = self.get_job_arc(job_id).await?;
         let epub_filename = epub_output_filename(&job.filename);
-        let (epub_ready, cached) = {
-            let inner = job.inner.lock().await;
-            (inner.snapshot.epub_ready, inner.epub_bytes.clone())
-        };
-        if let Some(bytes) = cached {
-            return Ok((epub_filename, bytes));
-        }
+        let epub_ready = job.inner.lock().await.snapshot.epub_ready;
         if epub_ready {
             let epub_path = job.job_dir.join("output").join(&epub_filename);
             if let Ok(bytes) = tokio::fs::read(&epub_path).await {
@@ -2409,7 +2791,6 @@ impl PipelineEngine {
 enum CostBucket {
     Planning,
     Transcription,
-    Verification,
     Escalation,
 }
 
@@ -2424,13 +2805,22 @@ struct RunPageCtx {
     repeated_hf: Arc<HashSet<String>>,
     metadata_title: Option<String>,
     metadata_author: Option<String>,
-    decisions_provider: Arc<dyn DecisionsProvider>,
-    decisions_limiter: Arc<AimdLimiter>,
     vlm_provider: Option<Arc<dyn VlmProvider>>,
     vlm_limiter: Arc<AimdLimiter>,
     supervisor_provider: Option<Arc<dyn VlmProvider>>,
     tier_cost_acc: Arc<Mutex<TierCostBreakdown>>,
     completed_pages: AtomicU32,
+    cascade_mode: CascadeMode,
+    cascade_tier2_used: AtomicU32,
+    cascade_tier2_cap: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PageSeamGeometry {
+    head_fill_ratio: f32,
+    head_has_indent: bool,
+    tail_fill_ratio: f32,
+    tail_has_indent: bool,
 }
 
 struct ProcessedLogicalPage {
@@ -2442,6 +2832,7 @@ struct ProcessedLogicalPage {
     source_pdf_page: u32,
     spread_idx: u8,
     emitted_fig_count: usize,
+    seam_geom: Option<PageSeamGeometry>,
 }
 
 struct ProcessedPhysicalPage {
@@ -2627,68 +3018,6 @@ fn has_bottom_footnote_hint(sig: &PageSignals) -> bool {
     })
 }
 
-fn should_use_local_fast_path(
-    sig: &PageSignals,
-    preset: Preset,
-    is_replay: bool,
-    clean_prose_idx: usize,
-) -> bool {
-    if is_replay || !matches!(preset, Preset::Fast | Preset::Balanced) {
-        return false;
-    }
-    if !is_spotless_digital_prose(sig) {
-        return false;
-    }
-    // In Balanced mode, send every 5th clean prose page to Decisions for chapter-break spot-checks.
-    if preset == Preset::Balanced && (clean_prose_idx + 1).is_multiple_of(5) {
-        return false;
-    }
-    true
-}
-
-fn clamp_unit_fail_closed(value: f32, fallback_on_nan: f32) -> f32 {
-    if value.is_finite() {
-        value.clamp(0.0, 1.0)
-    } else {
-        fallback_on_nan
-    }
-}
-
-fn crop_halo_to_checks(slot_id: &str, crop_j: &CropHaloJudgment) -> Vec<VerifyCheck> {
-    let clips = clamp_unit_fail_closed(crop_j.crop_clips_content, 1.0);
-    let deco = clamp_unit_fail_closed(crop_j.crop_is_decorative, 1.0);
-    let leak = clamp_unit_fail_closed(crop_j.crop_includes_body_or_caption, 1.0);
-    let mut out = vec![
-        VerifyCheck {
-            name: format!("crop_clips_content:{slot_id}"),
-            tier: 1,
-            passed: clips <= 0.25,
-            score: Some(1.0 - clips),
-            threshold: Some(0.75),
-            detail: format!("slot={slot_id}; p_clips={clips:.3}"),
-        },
-        VerifyCheck {
-            name: format!("crop_is_decorative:{slot_id}"),
-            tier: 1,
-            passed: deco <= 0.70,
-            score: Some(1.0 - deco),
-            threshold: Some(0.30),
-            detail: format!("slot={slot_id}; p_decorative={deco:.3}"),
-        },
-    ];
-    if leak > 0.30 {
-        out.push(VerifyCheck {
-            name: format!("crop_includes_body_or_caption:{slot_id}"),
-            tier: 1,
-            passed: false,
-            score: Some(1.0 - leak),
-            threshold: Some(0.70),
-            detail: format!("slot={slot_id}; p_body_or_caption={leak:.3}"),
-        });
-    }
-    out
-}
-
 fn build_convert_telemetry(
     drafts: &[PageDraft],
     ledger: &CostLedger,
@@ -2749,14 +3078,13 @@ fn remap_block_source_page(blk: &mut Block, new_page: u32) {
 async fn process_physical_page(
     ctx: Arc<RunPageCtx>,
     sig: PageSignals,
-    spotless_idx: Option<usize>,
     prev_tail_hint: Option<String>,
+    prev_continuation_risk: bool,
+    initial_context_hint: Option<PageContextHint>,
 ) -> Result<ProcessedPhysicalPage, AppError> {
     wait_while_paused_or_cancelled(&ctx.job).await?;
     let page_start = Instant::now();
     let page_num = sig.page_num;
-    let planner = PagePlanner::new();
-    let retry_policy = RetryPolicy::default();
 
     {
         let mut inner = ctx.job.inner.lock().await;
@@ -2766,49 +3094,88 @@ async fn process_physical_page(
         inner.snapshot.updated_at_ms = now_ms();
     }
 
-    // 2a. Render preview (150 DPI) and planning image (skipped on local fast-triage/replay/blank).
-    let renderer = Arc::clone(&ctx.engine.renderer);
-    let pdf_for_render = ctx.job.input_pdf_path.clone();
-    let preview_img = tokio::task::spawn_blocking(move || {
-        renderer.render_page_image(&pdf_for_render, page_num, RenderPurpose::Preview)
-    })
-    .await
-    .map_err(|e| AppError::Other(format!("preview render task failed: {e}")))??;
-
-    let preview_bytes = encode_png(&preview_img)?;
+    // 2a. Single-render preview (150 DPI) via cached `sig.transform` under bounded `render_sem`
+    // (0 per-page `pdfinfo` forks, 0 Rust PNG re-encodes); drop `DynamicImage` buffers BEFORE `.await`.
     let preview_path = ctx
         .job
         .job_dir
         .join("pages")
         .join(format!("p{page_num:04}_preview.png"));
-    atomic_write_bytes(&preview_path, &preview_bytes)?;
+    let suspect_blank = sig.is_blank && sig.text_health.char_count == 0 && sig.images.is_empty();
+    let vlm_first_blank_candidate = sig.text_health.char_count == 0
+        && sig.sanitized_text.trim().is_empty()
+        && sig.vectors.is_empty()
+        && (sig.images.is_empty() || sig.images.iter().all(|im| is_full_page_scan_box(im.bbox)));
+    let landscape_scan_candidate = should_probe_two_up_spread(
+        sig.transform.width_pt.round().max(1.0) as u32,
+        sig.transform.height_pt.round().max(1.0) as u32,
+        sig.text_health.char_count,
+    );
 
-    let visually_blank = is_image_visually_blank(&preview_img);
-    let use_local_fast_path = spotless_idx
-        .is_some_and(|idx| should_use_local_fast_path(&sig, ctx.cfg.preset, ctx.is_replay, idx));
-    let skip_planning_img = use_local_fast_path
-        || ctx.is_replay
-        || ctx.decisions_provider.id() == "heuristic"
-        || (visually_blank
-            && sig.is_blank
-            && sig.text_health.char_count == 0
-            && sig.images.is_empty());
-
-    let planning_jpeg = if skip_planning_img {
-        Vec::new()
-    } else {
+    let scan_page_candidate = is_scanned_or_image_page(&sig)
+        || sig.text_health.char_count < 80
+        || matches!(
+            sig.text_health.verdict,
+            Some(unspine_core::CmapVerdict::InvisibleOcr)
+        );
+    let (
+        preview_w,
+        preview_h,
+        preview_spread_split,
+        preview_visually_blank,
+        preview_aged_scan_metrics,
+    ) = {
+        let _render_permit = ctx
+            .engine
+            .render_sem
+            .acquire()
+            .await
+            .map_err(|e| AppError::Other(format!("render semaphore closed: {e}")))?;
+        let render_start = Instant::now();
         let renderer = Arc::clone(&ctx.engine.renderer);
-        let pdf_for_plan = ctx.job.input_pdf_path.clone();
-        tokio::task::spawn_blocking(move || {
-            renderer.render_page_jpeg(
-                &pdf_for_plan,
+        let pdf_for_render = ctx.job.input_pdf_path.clone();
+        let preview_out = preview_path.clone();
+        let transform = sig.transform.clone();
+        let need_decode = suspect_blank
+            || vlm_first_blank_candidate
+            || landscape_scan_candidate
+            || scan_page_candidate;
+        let res = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
+            let (w, h) = render_page_png_to_path_with_transform(
+                &pdf_for_render,
                 page_num,
-                RenderPurpose::Planning,
-                DEFAULT_MAX_API_IMAGE_BYTES,
-            )
+                Some(&transform),
+                RenderPurpose::Preview,
+                &preview_out,
+                renderer.as_ref(),
+            )?;
+            if !need_decode {
+                return Ok((w, h, None, None, None));
+            }
+            let img = image::open(&preview_out)
+                .map_err(|e| AppError::InvalidPdf(format!("decode preview PNG failed: {e}")))?;
+            let visually_blank = is_image_visually_blank(&img);
+            let aged_metrics = if scan_page_candidate && !visually_blank {
+                Some(detect_aged_scan_low_contrast(&img))
+            } else {
+                None
+            };
+            let spread = if landscape_scan_candidate
+                && should_probe_two_up_spread(img.width(), img.height(), 0)
+            {
+                detect_two_up_spread(&img)
+            } else {
+                None
+            };
+            // `img` (`DynamicImage`) drops here before returning across `.await`!
+            Ok((w, h, spread, Some(visually_blank), aged_metrics))
         })
         .await
-        .map_err(|e| AppError::Other(format!("planning render task failed: {e}")))??
+        .map_err(|e| AppError::Other(format!("preview render task failed: {e}")))??;
+        ctx.job
+            .stage_render_ms
+            .fetch_add(render_start.elapsed().as_millis() as u64, Ordering::Relaxed);
+        res
     };
 
     ctx.engine
@@ -2818,8 +3185,8 @@ async fn process_physical_page(
             1,
             JobEventKind::PageRendered {
                 page_num,
-                width_px: preview_img.width(),
-                height_px: preview_img.height(),
+                width_px: preview_w,
+                height_px: preview_h,
                 preview_url: format!("/api/jobs/{}/pages/{page_num}/image", ctx.job.job_id),
             },
         )
@@ -2832,136 +3199,44 @@ async fn process_physical_page(
             JobEventKind::PageScanProgress {
                 page_num,
                 progress_pct: 20,
-                stage: if use_local_fast_path {
-                    "local_fast_triage".into()
-                } else {
-                    "planning".into()
-                },
+                stage: "vlm_first_triage".into(),
             },
         )
         .await;
 
-    // 2b. Zero-API local fast-triage OR Stage 1 Decisions planning (with AIMD + retry).
+    // 2b. Deterministic VLM-First routing (zero external planning calls).
     wait_while_paused_or_cancelled(&ctx.job).await?;
-    let (mut plan, plan_cost) = if use_local_fast_path {
-        (
-            PagePlan {
-                page_num,
-                route: PageRoute::NativeFastPath,
-                anchor_trust: AnchorTrust::High,
-                writing_direction: sig.writing_direction,
-                column_layout: unspine_core::ColumnLayout::Single,
-                is_chapter_break: false,
-                chapter_title_hint: None,
-                printed_folio: None,
-                has_figures: false,
-                has_tables: false,
-                has_math: false,
-                has_footnotes: false,
-                needs_human_review: false,
-                review_reason: Some("local_fast_triage:spotless_prose".into()),
-                confidence: 0.99,
-                regions: Vec::new(),
-                seam_hint: unspine_core::SeamHint::default(),
-            },
-            CostEntry::default(),
-        )
-    } else if ctx.is_replay {
-        planner
-            .plan_page(
-                ctx.decisions_provider.as_ref(),
-                &sig,
-                &[],
-                ctx.cfg.preset,
-                prev_tail_hint.as_deref(),
-            )
-            .await?
-    } else {
-        let dp = Arc::clone(&ctx.decisions_provider);
-        let sig_c = sig.clone();
-        let img_c = planning_jpeg.clone();
-        let prev_c = prev_tail_hint.clone();
-        let preset = ctx.cfg.preset;
-        match with_retry(&ctx.decisions_limiter, &retry_policy, |_| {
-            let dp = Arc::clone(&dp);
-            let sig_c = sig_c.clone();
-            let img_c = img_c.clone();
-            let prev_c = prev_c.clone();
-            async move {
-                let p = PagePlanner::new();
-                p.plan_page(dp.as_ref(), &sig_c, &img_c, preset, prev_c.as_deref())
-                    .await
-            }
-        })
-        .await
-        {
-            Ok(res) => res,
-            Err(err) => {
-                if matches!(
-                    err,
-                    AppError::NonRetryable {
-                        status: 401 | 403,
-                        ..
-                    }
-                ) {
-                    ctx.job.decisions_auth_failed.store(true, Ordering::SeqCst);
-                }
-                tracing::warn!(
-                    page_num,
-                    error = %err,
-                    "decisions provider failed; falling back to heuristic planner"
-                );
-                let mut hcfg = ctx.cfg.decisions.clone();
-                hcfg.provider = DecisionsProviderKind::None;
-                let heuristic = build_decisions_provider(&hcfg, None);
-                planner
-                    .plan_page(
-                        heuristic.as_ref(),
-                        &sig,
-                        &[],
-                        ctx.cfg.preset,
-                        prev_tail_hint.as_deref(),
-                    )
-                    .await?
-            }
-        }
-    };
+    let visually_blank = preview_visually_blank.unwrap_or(false);
+    let mut plan = route_page_vlm_first(
+        &sig,
+        ctx.cfg.preset,
+        visually_blank,
+        prev_continuation_risk,
+        ctx.vlm_provider.is_some(),
+    );
+    let plan_cost = CostEntry::default();
 
-    // In replay mode without boxes, surface any detected native embedded image objects as visual
-    // regions (skipping full-page scan rasters on scanned / image-only pages).
-    if ctx.is_replay && plan.regions.is_empty() && !sig.images.is_empty() {
-        let suppress_full_page =
-            is_scanned_or_image_page(&sig) || plan.route == PageRoute::VlmImageOnly;
-        let mut fig_idx = 0usize;
-        for img_hint in &sig.images {
-            if fig_idx >= 4 {
-                break;
-            }
-            let area = img_hint.bbox.area();
-            if area < 0.0005
-                || (area >= 0.88 && sig.text_health.char_count >= 30)
-                || (suppress_full_page && is_full_page_scan_box(img_hint.bbox))
-            {
-                continue;
-            }
-            fig_idx += 1;
-            plan.regions.push(RegionBox {
-                id: format!("p{page_num:04}_fig_{fig_idx:02}"),
-                kind: RegionKind::Figure,
-                raw_bbox: Some(img_hint.bbox),
-                snapped_bbox: img_hint.bbox,
-                caption_bbox: None,
-                precision: unspine_core::BboxPrecision::Snapped,
-                reading_order: fig_idx as u16,
-                confidence: 0.91,
-                source: unspine_core::BoxSource::NativeObject,
-                anomalies: Vec::new(),
-            });
-        }
-        plan.has_figures = !plan.regions.is_empty();
-    }
+    // Guard against silent `FixedLayoutRaster` routing on legible scans / digital tables
+    // before attempting VLM transcription (M0-AUDIT C25/C26).
+    guard_silent_fixed_layout_raster(&mut plan, &sig, ctx.vlm_provider.is_some());
     prune_full_page_scan_figures(&mut plan, &sig);
-    enforce_blank_page_ink_guard(&mut plan, visually_blank);
+    if plan.route == PageRoute::SkipBlank {
+        let visually_blank = match preview_visually_blank {
+            Some(vb) => vb,
+            None => {
+                let p = preview_path.clone();
+                tokio::task::spawn_blocking(move || -> Result<bool, AppError> {
+                    let img = image::open(&p).map_err(|e| {
+                        AppError::InvalidPdf(format!("decode preview PNG failed: {e}"))
+                    })?;
+                    Ok(is_image_visually_blank(&img))
+                })
+                .await
+                .map_err(|e| AppError::Other(format!("blank check task failed: {e}")))??
+            }
+        };
+        enforce_blank_page_ink_guard(&mut plan, visually_blank);
+    }
 
     if plan_cost.calls > 0 || plan_cost.estimated_usd > 0.0 {
         record_cost(
@@ -2973,54 +3248,62 @@ async fn process_physical_page(
         .await;
     }
 
-    // Ensure HD image is rendered only when needed (crops, VLM, fixed layout, or spread check).
-    let landscape_scan_candidate = should_probe_two_up_spread(
-        sig.transform.width_pt.round().max(1.0) as u32,
-        sig.transform.height_pt.round().max(1.0) as u32,
-        sig.text_health.char_count,
-    );
-    let needs_hd = (!ctx.is_replay
-        && !use_local_fast_path
-        && (!plan.regions.is_empty()
-            || matches!(
-                plan.route,
-                PageRoute::VlmAnchored
-                    | PageRoute::VlmImageOnly
-                    | PageRoute::NativePlusVlmRegion
-                    | PageRoute::FixedLayoutRaster
-            )))
-        || landscape_scan_candidate;
-    let hd_img = if needs_hd {
+    // Lazily render HD (capped 2048px) ONLY when this page actually has Figure/Chart/Diagram/Table
+    // crops (non-replay) OR a detected 2-up spread. Otherwise reuse the single 150 DPI render!
+    let spread_split = if matches!(plan.route, PageRoute::SkipBlank) {
+        None
+    } else {
+        preview_spread_split
+    };
+    let has_visual_crops = plan.regions.iter().any(|r| {
+        matches!(
+            r.kind,
+            RegionKind::Figure | RegionKind::Chart | RegionKind::Diagram | RegionKind::Table
+        )
+    });
+    let needs_lazy_hd = !ctx.is_replay && has_visual_crops && spread_split.is_none();
+
+    let (crop_source_path, page_w_for_unit, page_h_for_unit) = if needs_lazy_hd {
+        let hd_path = ctx
+            .job
+            .job_dir
+            .join("pages")
+            .join(format!("p{page_num:04}_hd.png"));
+        let _render_permit = ctx
+            .engine
+            .render_sem
+            .acquire()
+            .await
+            .map_err(|e| AppError::Other(format!("render semaphore closed: {e}")))?;
+        let render_start = Instant::now();
         let renderer = Arc::clone(&ctx.engine.renderer);
         let pdf_for_hd = ctx.job.input_pdf_path.clone();
-        let img = tokio::task::spawn_blocking(move || {
-            renderer.render_page_image(&pdf_for_hd, page_num, RenderPurpose::VlmHd)
+        let hd_out = hd_path.clone();
+        let transform = sig.transform.clone();
+        let (hd_w, hd_h) = tokio::task::spawn_blocking(move || {
+            render_page_png_to_path_with_transform(
+                &pdf_for_hd,
+                page_num,
+                Some(&transform),
+                RenderPurpose::VlmHd,
+                &hd_out,
+                renderer.as_ref(),
+            )
         })
         .await
         .map_err(|e| AppError::Other(format!("HD render task failed: {e}")))??;
-        let hd_bytes = encode_png(&img)?;
-        atomic_write_bytes(
-            &ctx.job
-                .job_dir
-                .join("pages")
-                .join(format!("p{page_num:04}_hd.png")),
-            &hd_bytes,
-        )?;
-        img
+        ctx.job
+            .stage_render_ms
+            .fetch_add(render_start.elapsed().as_millis() as u64, Ordering::Relaxed);
+        (hd_path, hd_w, hd_h)
     } else {
-        preview_img.clone()
-    };
-
-    // Detect 2-up double-page scans on landscape pages with negligible embedded text.
-    let spread_split = if !matches!(plan.route, PageRoute::SkipBlank)
-        && should_probe_two_up_spread(hd_img.width(), hd_img.height(), sig.text_health.char_count)
-    {
-        detect_two_up_spread(&hd_img)
-    } else {
-        None
+        (preview_path.clone(), preview_w, preview_h)
     };
 
     // Build 1 logical unit for normal pages, or 2 sequential units for detected 2-up spreads.
+    // 2-up spreads serialize render + sequential single-half crop + drop inside `spawn_blocking`
+    // under `high_dpi_render_sem` so `pdftoppm` and uncompressed spread buffers never overlap
+    // across workers (keeping peak `unspine + pdftoppm` tree RSS well below 250 MiB).
     let logical_units: Vec<(LogicalPageUnit, u8)> = if let Some(split) = spread_split {
         let rtl = is_rtl_spread(plan.writing_direction, &sig);
         tracing::info!(
@@ -3030,19 +3313,107 @@ async fn process_physical_page(
             rtl,
             "detected 2-up spread; splitting into two sequential VlmImageOnly logical pages"
         );
-        let halves = split_spread_halves(&hd_img, split.split_x_norm, rtl);
-        let mut units = Vec::with_capacity(2);
-        for (spread_idx, (half_img, side)) in halves.into_iter().enumerate() {
-            let spread_idx = spread_idx as u8;
-            let half_bytes = encode_png(&half_img)?;
-            atomic_write_bytes(
-                &ctx.job
-                    .job_dir
-                    .join("pages")
-                    .join(format!("p{page_num:04}_half{spread_idx}_hd.png")),
-                &half_bytes,
-            )?;
+        let pages_dir = ctx.job.job_dir.join("pages");
+        let split_x = split.split_x_norm;
+        let half_meta = {
+            let _high_dpi_permit = ctx
+                .engine
+                .high_dpi_render_sem
+                .acquire()
+                .await
+                .map_err(|e| AppError::Other(format!("high-DPI render semaphore closed: {e}")))?;
+            // Hold all render permits during 2-up spread half rendering so no concurrent
+            // preview `pdftoppm` stacks onto the spread's RSS footprint.
+            let _render_permit = ctx
+                .engine
+                .render_sem
+                .acquire_many(ctx.engine.render_permits)
+                .await
+                .map_err(|e| AppError::Other(format!("render semaphore closed: {e}")))?;
+            let render_start = Instant::now();
+            let renderer = Arc::clone(&ctx.engine.renderer);
+            let pdf_for_hd = ctx.job.input_pdf_path.clone();
+            let transform = sig.transform.clone();
+            let hd_path = pages_dir.join(format!("p{page_num:04}_hd.png"));
+            let res = tokio::task::spawn_blocking(
+                move || -> Result<Vec<SpreadHalfArtifact>, AppError> {
+                    let spread_purpose = RenderPurpose::Custom {
+                        dpi: 260.0,
+                        min_long_px: 2400,
+                        max_long_px: 3200,
+                        align_32: false,
+                    };
+                    // Fast zero-Rust-RAM path: let `pdftoppm -x -y -W -H` crop each half
+                    // pixel-identically directly to disk without ever decoding a full 3200px
+                    // spread or re-encoding PNGs in Rust heap!
+                    if let Some(direct_halves) = render_spread_halves_direct_pdftoppm(
+                        &pdf_for_hd,
+                        page_num,
+                        &transform,
+                        spread_purpose,
+                        split_x,
+                        rtl,
+                        &pages_dir,
+                    )? {
+                        return Ok(direct_halves);
+                    }
 
+                    // Fallback for rotated pages or malformed JPX streams: render once and
+                    // crop sequentially one half at a time, dropping immediately.
+                    let _ = render_page_png_to_path_with_transform(
+                        &pdf_for_hd,
+                        page_num,
+                        Some(&transform),
+                        spread_purpose,
+                        &hd_path,
+                        renderer.as_ref(),
+                    )?;
+                    let hd_img = image::open(&hd_path).map_err(|e| {
+                        let _ = std::fs::remove_file(&hd_path);
+                        AppError::InvalidPdf(format!("decode spread image failed: {e}"))
+                    })?;
+                    let _ = std::fs::remove_file(&hd_path);
+                    let mut out = Vec::with_capacity(2);
+                    for spread_idx in 0u8..2 {
+                        let (half_img, side) =
+                            crop_single_spread_half(&hd_img, split_x, rtl, spread_idx);
+                        let hw = half_img.width();
+                        let hh = half_img.height();
+                        let half_path =
+                            pages_dir.join(format!("p{page_num:04}_half{spread_idx}_hd.png"));
+                        let half_bytes = encode_png(&half_img)?;
+                        drop(half_img);
+                        atomic_write_bytes(&half_path, &half_bytes)?;
+                        drop(half_bytes);
+                        out.push(SpreadHalfArtifact {
+                            spread_idx,
+                            side,
+                            path: half_path,
+                            width_px: hw,
+                            height_px: hh,
+                        });
+                    }
+                    drop(hd_img);
+                    Ok(out)
+                },
+            )
+            .await
+            .map_err(|e| AppError::Other(format!("spread split task failed: {e}")))??;
+            ctx.job
+                .stage_render_ms
+                .fetch_add(render_start.elapsed().as_millis() as u64, Ordering::Relaxed);
+            res
+        };
+
+        let mut units = Vec::with_capacity(2);
+        for SpreadHalfArtifact {
+            spread_idx,
+            side,
+            path: half_path,
+            width_px: hw,
+            height_px: hh,
+        } in half_meta
+        {
             let mut half_plan = plan.clone();
             half_plan.page_num = page_num;
             half_plan.route = PageRoute::VlmImageOnly;
@@ -3084,8 +3455,9 @@ async fn process_physical_page(
                     page_num,
                     plan: half_plan,
                     signals: half_sig,
-                    image: half_img,
-                    halo_crops: Vec::new(),
+                    image_path: half_path,
+                    width_px: hw,
+                    height_px: hh,
                     asset_map: HashMap::new(),
                     is_spread_half: true,
                 },
@@ -3094,92 +3466,125 @@ async fn process_physical_page(
         }
         units
     } else {
-        // 2c. Crop detected Figure/Chart/Diagram/Table regions and deduplicate via SHA-256.
+        // 2c. Crop detected Figure/Chart/Diagram/Table regions lazily (only decode if crops exist),
+        // register to disk, and drop the source `DynamicImage` BEFORE any `.await`!
         let mut asset_map: HashMap<String, String> = HashMap::new();
-        let mut halo_crops: Vec<(String, Vec<u8>)> = Vec::new();
-        let hard_walls: Vec<NormBox> = sig
-            .spans
-            .iter()
-            .filter(|s| s.trust == SpanTrust::Clean && s.text.trim().chars().count() > 16)
-            .map(|s| s.bbox)
-            .chain(
-                plan.regions
-                    .iter()
-                    .filter(|r| {
-                        matches!(
-                            r.kind,
-                            RegionKind::Caption | RegionKind::Header | RegionKind::Footer
-                        )
-                    })
-                    .map(|r| r.snapped_bbox),
-            )
-            .collect();
-
         let suppress_full_page_fig =
             is_scanned_or_image_page(&sig) || plan.route == PageRoute::VlmImageOnly;
         let mut dropped_full_page_ids: HashSet<String> = HashSet::new();
-        for region in &mut plan.regions {
-            if !matches!(
-                region.kind,
-                RegionKind::Figure | RegionKind::Chart | RegionKind::Diagram | RegionKind::Table
-            ) {
-                continue;
-            }
-            match crop_region(
-                &hd_img,
-                region.snapped_bbox,
-                &hard_walls,
-                region.kind,
-                ctx.cfg.epub.photo_codec,
-            ) {
-                Ok(cropped) => {
-                    if suppress_full_page_fig
-                        && region.kind == RegionKind::Figure
-                        && is_full_page_scan_box(cropped.snapped_bbox)
-                    {
-                        tracing::debug!(
-                            page_num,
-                            region_id = %region.id,
-                            area = cropped.snapped_bbox.area(),
-                            "suppressing full-page scan raster snapped figure slot"
-                        );
-                        dropped_full_page_ids.insert(region.id.clone());
-                        continue;
-                    }
-                    region.snapped_bbox = cropped.snapped_bbox;
-                    region.anomalies = cropped.anomalies.clone();
-                    region.precision = unspine_core::BboxPrecision::Snapped;
-                    let asset_id = register_asset(
-                        &ctx.job,
-                        page_num,
-                        &region.id,
-                        cropped.bytes,
-                        cropped.media_type,
-                        cropped.extension,
-                        cropped.width_px,
-                        cropped.height_px,
-                        cropped.sha256_hex,
-                        cropped.dark_mode_hint,
-                        Some(cropped.snapped_bbox),
+        if has_visual_crops {
+            let hard_walls: Vec<NormBox> = sig
+                .spans
+                .iter()
+                .filter(|s| s.trust == SpanTrust::Clean && s.text.trim().chars().count() > 16)
+                .map(|s| s.bbox)
+                .chain(
+                    plan.regions
+                        .iter()
+                        .filter(|r| {
+                            matches!(
+                                r.kind,
+                                RegionKind::Caption | RegionKind::Header | RegionKind::Footer
+                            )
+                        })
+                        .map(|r| r.snapped_bbox),
+                )
+                .collect();
+            let crop_specs: Vec<(usize, String, NormBox, RegionKind)> = plan
+                .regions
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| {
+                    matches!(
+                        r.kind,
+                        RegionKind::Figure
+                            | RegionKind::Chart
+                            | RegionKind::Diagram
+                            | RegionKind::Table
                     )
-                    .await?;
-                    asset_map.insert(region.id.clone(), asset_id);
-
-                    if matches!(
-                        region.kind,
-                        RegionKind::Figure | RegionKind::Chart | RegionKind::Diagram
-                    ) && let Ok(halo_png) = render_halo_crop(&hd_img, region.snapped_bbox, 24)
-                    {
-                        halo_crops.push((region.id.clone(), halo_png));
+                })
+                .map(|(i, r)| (i, r.id.clone(), r.snapped_bbox, r.kind))
+                .collect();
+            let photo_codec = ctx.cfg.epub.photo_codec;
+            let src_path = crop_source_path.clone();
+            let cropped_batch = {
+                let _render_permit = ctx
+                    .engine
+                    .render_sem
+                    .acquire()
+                    .await
+                    .map_err(|e| AppError::Other(format!("render semaphore closed: {e}")))?;
+                let render_start = Instant::now();
+                let res = tokio::task::spawn_blocking(move || -> Result<Vec<_>, AppError> {
+                    let src_img = image::open(&src_path).map_err(|e| {
+                        AppError::InvalidPdf(format!("decode crop source failed: {e}"))
+                    })?;
+                    let mut out = Vec::with_capacity(crop_specs.len());
+                    for (idx, rid, bbox, kind) in crop_specs {
+                        match crop_region(&src_img, bbox, &hard_walls, kind, photo_codec) {
+                            Ok(cropped) => {
+                                if suppress_full_page_fig
+                                    && kind == RegionKind::Figure
+                                    && is_full_page_scan_box(cropped.snapped_bbox)
+                                {
+                                    tracing::debug!(
+                                        page_num,
+                                        region_id = %rid,
+                                        area = cropped.snapped_bbox.area(),
+                                        "suppressing full-page scan raster snapped figure slot"
+                                    );
+                                    out.push(Ok((idx, rid, None)));
+                                    continue;
+                                }
+                                out.push(Ok((idx, rid, Some(cropped))));
+                            }
+                            Err(err) => out.push(Err((rid, classify_app_error(&err)))),
+                        }
                     }
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        page_num,
-                        region_id = %region.id,
-                        error = %err,
-                        "crop_region failed"
-                    );
+                    // `src_img` (`DynamicImage`) drops here before returning across `.await`!
+                    Ok(out)
+                })
+                .await
+                .map_err(|e| AppError::Other(format!("crop batch task failed: {e}")))??;
+                ctx.job
+                    .stage_render_ms
+                    .fetch_add(render_start.elapsed().as_millis() as u64, Ordering::Relaxed);
+                res
+            };
+
+            for item in cropped_batch {
+                match item {
+                    Ok((_, rid, None)) => {
+                        dropped_full_page_ids.insert(rid);
+                    }
+                    Ok((idx, rid, Some(cropped))) => {
+                        plan.regions[idx].snapped_bbox = cropped.snapped_bbox;
+                        plan.regions[idx].anomalies = cropped.anomalies.clone();
+                        plan.regions[idx].precision = unspine_core::BboxPrecision::Snapped;
+                        let asset_id = register_asset(
+                            &ctx.job,
+                            page_num,
+                            &rid,
+                            cropped.bytes,
+                            cropped.media_type,
+                            cropped.extension,
+                            cropped.width_px,
+                            cropped.height_px,
+                            cropped.sha256_hex,
+                            cropped.dark_mode_hint,
+                            Some(cropped.snapped_bbox),
+                        )
+                        .await?;
+                        asset_map.insert(rid, asset_id);
+                    }
+                    Err((rid, err_code)) => {
+                        tracing::warn!(
+                            page_num,
+                            region_id = %rid,
+                            error_code = err_code.as_str(),
+                            "crop_region failed"
+                        );
+                    }
                 }
             }
         }
@@ -3203,8 +3608,9 @@ async fn process_physical_page(
                 page_num,
                 plan: lp_plan,
                 signals: lp_sig,
-                image: hd_img,
-                halo_crops,
+                image_path: preview_path.clone(),
+                width_px: page_w_for_unit,
+                height_px: page_h_for_unit,
                 asset_map,
                 is_spread_half: false,
             },
@@ -3267,60 +3673,57 @@ async fn process_physical_page(
         .await;
 
     let mut processed_logical: Vec<ProcessedLogicalPage> = Vec::with_capacity(logical_units.len());
+    let mut active_context_hint = initial_context_hint;
+    let mut spread_rolling_state = active_context_hint.as_ref().map(|h| RollingState {
+        prev_tail_excerpt: h.prev_tail_excerpt.clone(),
+        last_heading_stack: h.last_heading_stack.clone(),
+        open_table_headers: h.open_table_headers.clone(),
+        prev_continues_next: h.prev_continues_next,
+    });
 
     // 2d-2g. Transcribe and verify each logical page (1 normal or 2 spread halves).
     for (
         LogicalPageUnit {
             page_num: lp,
-            plan: lp_plan,
+            plan: mut lp_plan,
             signals: lp_sig,
-            image: lp_img,
-            halo_crops: lp_halos,
+            image_path: lp_image_path,
+            width_px: lp_w,
+            height_px: lp_h,
             asset_map: lp_asset_map,
             is_spread_half,
         },
         spread_idx,
     ) in logical_units
     {
+        let seam_geom = compute_page_seam_geometry(&lp_sig);
         let spent_usd = ctx.job.inner.lock().await.ledger.total_usd;
-        let full_page_raster_asset = if matches!(
-            lp_plan.route,
-            PageRoute::FixedLayoutRaster | PageRoute::VlmImageOnly | PageRoute::VlmAnchored
-        ) || ctx.vlm_provider.is_none()
-        {
-            if matches!(
-                lp_plan.route,
-                PageRoute::NativeFastPath | PageRoute::SkipBlank
-            ) {
-                None
-            } else {
-                let full_bytes = encode_png(&lp_img)?;
-                let sha = DiskCache::compute_key(&[&full_bytes]);
-                let slot_tag = if is_spread_half {
-                    format!("raster_p{page_num:04}_h{spread_idx}")
-                } else {
-                    format!("raster_p{page_num:04}")
-                };
-                Some(
-                    register_asset(
-                        &ctx.job,
-                        page_num,
-                        &slot_tag,
-                        full_bytes,
-                        "image/png",
-                        "png",
-                        lp_img.width(),
-                        lp_img.height(),
-                        sha,
-                        DarkModeHint::NaturalPhoto,
-                        Some(NormBox::from([0.0, 1.0, 0.0, 1.0])),
-                    )
-                    .await?,
+        let mut vlm_failed_unrecovered = false;
+        let mut repetition_loop_fallback = false;
+        let mut primary_rung_used: Option<RecoveryRung> = None;
+        let is_zero_char_scan = !preview_visually_blank.unwrap_or(false)
+            && (lp_sig.text_health.char_count == 0
+                || matches!(
+                    lp_sig.text_health.verdict,
+                    Some(unspine_core::CmapVerdict::InvisibleOcr)
                 )
-            }
+                || (lp_plan.route == PageRoute::VlmImageOnly && lp_sig.text_health.char_count < 80));
+        let aged_scan_low_contrast = is_zero_char_scan
+            && preview_aged_scan_metrics.is_some_and(|m| m.is_aged_scan_low_contrast);
+        let spread_crop = if is_spread_half {
+            spread_split.map(|sp| (sp.split_x_norm, is_rtl_spread(plan.writing_direction, &sig), spread_idx))
         } else {
             None
         };
+        let mut dpi300_attempted = false;
+        let mut dpi300_still_illegible = false;
+        let effective_prev_tail = active_context_hint
+            .as_ref()
+            .and_then(|c| c.prev_tail_excerpt.clone())
+            .or_else(|| prev_tail_hint.clone());
+        let effective_open_thead = active_context_hint
+            .as_ref()
+            .and_then(|c| c.open_table_headers.clone());
 
         let mut draft = if ctx.is_replay
             && !is_spread_half
@@ -3354,10 +3757,27 @@ async fn process_physical_page(
                     slot_accounting: Vec::new(),
                     dropped_elements: Vec::new(),
                     anchor_discrepancies: Vec::new(),
+                    uncertainty_flags: Vec::new(),
                     degraded: None,
                 },
                 PageRoute::FixedLayoutRaster => {
-                    build_fixed_raster_draft(lp, &lp_plan, full_page_raster_asset.clone(), None)
+                    let raster_id = register_lazy_full_page_raster(
+                        &ctx.job,
+                        page_num,
+                        is_spread_half,
+                        spread_idx,
+                        &lp_image_path,
+                        lp_w,
+                        lp_h,
+                    )
+                    .await?;
+                    ctx.job.esc_raster_fallbacks.fetch_add(1, Ordering::Relaxed);
+                    let degraded = if ctx.vlm_provider.is_none() {
+                        Some(DegradedReason::ProviderUnavailable)
+                    } else {
+                        Some(DegradedReason::RasterFallback)
+                    };
+                    build_fixed_raster_draft(lp, &lp_plan, Some(raster_id), degraded)
                 }
                 PageRoute::NativeFastPath => build_native_fast_draft(
                     lp,
@@ -3395,6 +3815,7 @@ async fn process_physical_page(
                         if lp_plan.anchor_trust == AnchorTrust::High
                             && !lp_sig.sanitized_text.trim().is_empty()
                         {
+                            ctx.job.esc_native_fallbacks.fetch_add(1, Ordering::Relaxed);
                             let mut nat = build_native_fast_draft(
                                 lp,
                                 &lp_plan,
@@ -3406,15 +3827,78 @@ async fn process_physical_page(
                             nat.verify_state = PageVerifyState::Degraded;
                             nat
                         } else {
+                            let raster_id = register_lazy_full_page_raster(
+                                &ctx.job,
+                                page_num,
+                                is_spread_half,
+                                spread_idx,
+                                &lp_image_path,
+                                lp_w,
+                                lp_h,
+                            )
+                            .await?;
+                            ctx.job.esc_raster_fallbacks.fetch_add(1, Ordering::Relaxed);
                             build_fixed_raster_draft(
                                 lp,
                                 &lp_plan,
-                                full_page_raster_asset.clone(),
+                                Some(raster_id),
                                 Some(DegradedReason::BudgetCapFallback),
                             )
                         }
                     } else if let Some(ref vlm) = ctx.vlm_provider {
-                        let route_label = format!("{:?}", lp_plan.route);
+                        // In `--cascade aged-scan-300`, pre-route `R4b`-flagged 0-char scans directly
+                        // in 1 pass to `ember-1.1 @ 300 DPI` (`max_long_edge = 3200`) instead of
+                        // burning a wasted 150 DPI call first! Encode JPEG synchronously inside
+                        // `spawn_blocking` and drop `DynamicImage` BEFORE any `.await` to keep Peak RSS low.
+                        let preroute_aged_300 = ctx.cascade_mode == CascadeMode::AgedScan300
+                            && !ctx.is_replay
+                            && aged_scan_low_contrast;
+                        let (vlm_jpeg, primary_max_long_edge, route_label) = if preroute_aged_300 {
+                            match render_cascade_page_jpeg(
+                                &ctx,
+                                page_num,
+                                &sig.transform,
+                                300.0,
+                                1800,
+                                CASCADE_DPI300_MAX_LONG_EDGE,
+                                spread_crop,
+                            )
+                            .await
+                            {
+                                Ok(jpeg_300) => {
+                                    dpi300_attempted = true;
+                                    ctx.job.cascade_dpi300_retries.fetch_add(1, Ordering::Relaxed);
+                                    (
+                                        jpeg_300,
+                                        Some(CASCADE_DPI300_MAX_LONG_EDGE),
+                                        format!("{:?}:aged_scan_300", lp_plan.route),
+                                    )
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        page_num = lp,
+                                        error_code = classify_app_error(&err).as_str(),
+                                        "aged-scan-300 1-pass pre-render failed; falling back to 150 DPI"
+                                    );
+                                    let jpeg_150 = encode_vlm_jpeg_from_path(
+                                        &lp_image_path,
+                                        DEFAULT_VLM_MAX_LONG_EDGE,
+                                        &ctx.engine.high_dpi_render_sem,
+                                    )
+                                    .await?;
+                                    (jpeg_150, None, format!("{:?}", lp_plan.route))
+                                }
+                            }
+                        } else {
+                            let jpeg_150 = encode_vlm_jpeg_from_path(
+                                &lp_image_path,
+                                DEFAULT_VLM_MAX_LONG_EDGE,
+                                &ctx.engine.high_dpi_render_sem,
+                            )
+                            .await?;
+                            (jpeg_150, None, format!("{:?}", lp_plan.route))
+                        };
+
                         let wrapped_primary: Arc<dyn VlmProvider> =
                             Arc::new(RetryingCachedVlmProvider {
                                 inner: Arc::clone(vlm),
@@ -3442,6 +3926,8 @@ async fn process_physical_page(
                                     is_replay: ctx.is_replay,
                                 }) as Arc<dyn VlmProvider>
                             });
+
+                        let vlm_start = Instant::now();
                         let rec = transcribe_with_recovery(
                             RecoveryContext {
                                 primary: wrapped_primary.as_ref(),
@@ -3453,22 +3939,73 @@ async fn process_physical_page(
                             },
                             RecoveryInput {
                                 page_num: lp,
-                                page_img: &lp_img,
+                                page_img: None,
+                                preencoded_jpeg: Some(vlm_jpeg),
+                                lazy_image_path: Some(lp_image_path.clone()),
                                 plan: &lp_plan,
                                 signals: &lp_sig,
                                 asset_map: &lp_asset_map,
-                                prev_tail: prev_tail_hint.clone(),
-                                open_thead_hint: None,
-                                full_page_raster_asset_id: full_page_raster_asset.clone(),
+                                prev_tail: effective_prev_tail.clone(),
+                                open_thead_hint: effective_open_thead.clone(),
+                                context_hint: active_context_hint.clone(),
+                                // Never eagerly encode/pin full-page raster PNGs; register lazily only if Rung 4 fires!
+                                full_page_raster_asset_id: None,
+                                max_long_edge_override: primary_max_long_edge,
                             },
                         )
                         .await;
+                        ctx.job
+                            .stage_vlm_ms
+                            .fetch_add(vlm_start.elapsed().as_millis() as u64, Ordering::Relaxed);
                         if let Some(resv) = reservation {
                             resv.release().await;
                         }
 
                         match rec {
-                            Ok(out) => {
+                            Ok(mut out) => {
+                                if dpi300_attempted && out.draft.degraded.is_none() {
+                                    ctx.job.cascade_accepted.fetch_add(1, Ordering::Relaxed);
+                                }
+                                primary_rung_used = Some(out.rung_used);
+                                match out.rung_used {
+                                    RecoveryRung::Attempt0Primary => {}
+                                    RecoveryRung::Rung1BudgetOrFlip => {
+                                        ctx.job.esc_budget_or_flip.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    RecoveryRung::Rung2SplitStitch => {
+                                        ctx.job.esc_tile_splits.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    RecoveryRung::Rung3Supervisor => {
+                                        ctx.job.esc_supervisor.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    RecoveryRung::Rung3NativeFallback => {
+                                        ctx.job
+                                            .esc_native_fallbacks
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        if out.failure_codes.contains(&"repetition_loop") {
+                                            repetition_loop_fallback = true;
+                                        }
+                                        if out.failure_codes.iter().any(|&c| {
+                                            matches!(
+                                                c,
+                                                "invalid_json"
+                                                    | "repetition_loop"
+                                                    | "token_budget_exhausted"
+                                            )
+                                        }) {
+                                            vlm_failed_unrecovered = true;
+                                        }
+                                    }
+                                    RecoveryRung::Rung4RasterFallback => {
+                                        ctx.job
+                                            .esc_raster_fallbacks
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        if out.failure_codes.contains(&"repetition_loop") {
+                                            repetition_loop_fallback = true;
+                                        }
+                                        vlm_failed_unrecovered = true;
+                                    }
+                                }
                                 if matches!(
                                     out.rung_used,
                                     RecoveryRung::Rung1BudgetOrFlip
@@ -3510,11 +4047,26 @@ async fn process_physical_page(
                                     nat.degraded = degraded;
                                     nat.verify_state = PageVerifyState::Degraded;
                                     nat
+                                } else if out.rung_used == RecoveryRung::Rung4RasterFallback {
+                                    // Lazily register full-page raster PNG on disk only now that Rung 4 fired!
+                                    let raster_id = register_lazy_full_page_raster(
+                                        &ctx.job,
+                                        page_num,
+                                        is_spread_half,
+                                        spread_idx,
+                                        &lp_image_path,
+                                        lp_w,
+                                        lp_h,
+                                    )
+                                    .await?;
+                                    patch_raster_fallback_asset_id(&mut out.draft, &raster_id);
+                                    out.draft
                                 } else {
                                     out.draft
                                 }
                             }
                             Err(mut err) => {
+                                vlm_failed_unrecovered = true;
                                 if let Some(billed) = err.take_billed_cost() {
                                     record_cost(
                                         &ctx.job,
@@ -3526,7 +4078,7 @@ async fn process_physical_page(
                                 }
                                 tracing::warn!(
                                     page_num = lp,
-                                    error = %err,
+                                    error_code = classify_app_error(&err).as_str(),
                                     "VLM transcription failed; applying lossless fallback"
                                 );
                                 let healthy_native =
@@ -3546,6 +4098,7 @@ async fn process_physical_page(
                                 if (lp_plan.anchor_trust == AnchorTrust::High || healthy_native)
                                     && !lp_sig.sanitized_text.trim().is_empty()
                                 {
+                                    ctx.job.esc_native_fallbacks.fetch_add(1, Ordering::Relaxed);
                                     let mut nat = build_native_fast_draft(
                                         lp,
                                         &lp_plan,
@@ -3557,10 +4110,21 @@ async fn process_physical_page(
                                     nat.verify_state = PageVerifyState::Degraded;
                                     nat
                                 } else {
+                                    let raster_id = register_lazy_full_page_raster(
+                                        &ctx.job,
+                                        page_num,
+                                        is_spread_half,
+                                        spread_idx,
+                                        &lp_image_path,
+                                        lp_w,
+                                        lp_h,
+                                    )
+                                    .await?;
+                                    ctx.job.esc_raster_fallbacks.fetch_add(1, Ordering::Relaxed);
                                     build_fixed_raster_draft(
                                         lp,
                                         &lp_plan,
-                                        full_page_raster_asset.clone(),
+                                        Some(raster_id),
                                         Some(DegradedReason::ProviderUnavailable),
                                     )
                                 }
@@ -3569,6 +4133,7 @@ async fn process_physical_page(
                     } else if lp_plan.anchor_trust == AnchorTrust::High
                         && !lp_sig.sanitized_text.trim().is_empty()
                     {
+                        ctx.job.esc_native_fallbacks.fetch_add(1, Ordering::Relaxed);
                         let mut nat = build_native_fast_draft(
                             lp,
                             &lp_plan,
@@ -3580,10 +4145,21 @@ async fn process_physical_page(
                         nat.verify_state = PageVerifyState::Degraded;
                         nat
                     } else {
+                        let raster_id = register_lazy_full_page_raster(
+                            &ctx.job,
+                            page_num,
+                            is_spread_half,
+                            spread_idx,
+                            &lp_image_path,
+                            lp_w,
+                            lp_h,
+                        )
+                        .await?;
+                        ctx.job.esc_raster_fallbacks.fetch_add(1, Ordering::Relaxed);
                         build_fixed_raster_draft(
                             lp,
                             &lp_plan,
-                            full_page_raster_asset.clone(),
+                            Some(raster_id),
                             Some(DegradedReason::ProviderUnavailable),
                         )
                     }
@@ -3591,8 +4167,332 @@ async fn process_physical_page(
             }
         };
 
+        // Tier-1 Retry: Zero-model-switch 300 DPI retry (explicit `max_long_edge = 3200`, bypassing 1600px cap).
+        // Skipped when `--cascade aged-scan-300` already pre-routed Attempt 0 directly at 300 DPI.
+        if !dpi300_attempted
+            && ctx.cascade_mode.is_enabled()
+            && !ctx.is_replay
+            && let Some(ref primary_vlm) = ctx.vlm_provider
+            && should_trigger_dpi300_retry(
+                ctx.cascade_mode,
+                &lp_sig,
+                &draft,
+                aged_scan_low_contrast,
+            )
+        {
+            wait_while_paused_or_cancelled(&ctx.job).await?;
+            match render_cascade_page_jpeg(
+                &ctx,
+                page_num,
+                &sig.transform,
+                300.0,
+                1800,
+                CASCADE_DPI300_MAX_LONG_EDGE,
+                spread_crop,
+            )
+            .await
+            {
+                Ok(jpeg_300) => {
+                    let cache_tag = format!("{:?}:dpi300_retry", lp_plan.route);
+                    let res = run_cascade_single_vlm_call(
+                        &ctx,
+                        Arc::clone(primary_vlm),
+                        &ctx.cfg.vision,
+                        &cache_tag,
+                        "vlm_dpi300_retry",
+                        jpeg_300,
+                        lp,
+                        &lp_plan,
+                        &lp_sig,
+                        &lp_asset_map,
+                        false,
+                        effective_prev_tail.clone(),
+                        effective_open_thead.clone(),
+                        active_context_hint.clone(),
+                        0.0020,
+                    )
+                    .await;
+                    if let Ok(CascadeCallResult::Attempted(opt_retry)) = res {
+                        ctx.job.cascade_dpi300_retries.fetch_add(1, Ordering::Relaxed);
+                        dpi300_attempted = true;
+                        if let Some(retry_draft) = opt_retry
+                            && should_accept_dpi300_retry(&draft, &retry_draft)
+                        {
+                            dpi300_still_illegible =
+                                has_aged_scan_flag(&retry_draft.uncertainty_flags);
+                            draft = retry_draft;
+                            vlm_failed_unrecovered = false;
+                            repetition_loop_fallback = false;
+                            ctx.job.cascade_accepted.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            dpi300_still_illegible = true;
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        page_num = lp,
+                        error_code = classify_app_error(&err).as_str(),
+                        "E5 300 DPI re-render failed; keeping 150 DPI draft"
+                    );
+                }
+            }
+        }
+
+        // Speculative E4 digital fusion before Tier-2 trigger evaluation so clean digital pages
+        // fixed at $0 do not spuriously escalate to `spark-1.3`. Counters are committed ONCE below.
+        let mut pending_fusion = if ctx.cfg.pipeline.digital_fusion
+            && !is_spread_half
+            && draft.degraded.is_none()
+            && matches!(
+                draft.route,
+                PageRoute::VlmAnchored | PageRoute::VlmImageOnly | PageRoute::NativePlusVlmRegion
+            )
+        {
+            Some(fuse_vlm_draft_with_digital_spans(&mut draft, &lp_sig))
+        } else {
+            None
+        };
+
+        // Tier-2 Targeted Model Escalation (`muse-spark-1.3` in auto/archival; `muse-wonder-1.0 @ 200 DPI` in archival).
+        if ctx.cascade_mode.is_enabled()
+            && !ctx.is_replay
+            && ctx.vlm_provider.is_some()
+            && ctx
+                .cfg
+                .vision
+                .api_key
+                .as_deref()
+                .is_some_and(|k| !k.trim().is_empty())
+        {
+            let pre_tier0_checks = run_tier0_checks(&draft, &lp_sig, &lp_plan.regions);
+            let target = select_tier2_escalation(&Tier2TriggerInput {
+                mode: ctx.cascade_mode,
+                sig: &lp_sig,
+                rung_used: primary_rung_used,
+                draft: &draft,
+                tier0_checks: &pre_tier0_checks,
+                dpi300_attempted,
+                dpi300_still_illegible,
+                aged_scan_low_contrast,
+                visually_blank: preview_visually_blank.unwrap_or(false),
+            });
+            let esc_cfg_opt = match target {
+                Tier2EscalationTarget::Spark150 => resolve_spark_escalation_config(&ctx.cfg.vision),
+                Tier2EscalationTarget::Wonder200 => {
+                    resolve_wonder_escalation_config(&ctx.cfg.vision)
+                }
+                Tier2EscalationTarget::None => None,
+            };
+            if let Some(esc_cfg) = esc_cfg_opt
+                && try_reserve_tier2_escalation_slot(&ctx.cascade_tier2_used, ctx.cascade_tier2_cap)
+            {
+                wait_while_paused_or_cancelled(&ctx.job).await?;
+                let is_archival_wonder = target == Tier2EscalationTarget::Wonder200;
+                match OpenAiVlmClient::new(esc_cfg.clone()) {
+                    Ok(esc_client) => {
+                        let esc_provider: Arc<dyn VlmProvider> = Arc::new(esc_client);
+                        let (jpeg_res, cache_tag, cost_stage, est_usd, allow_anchor) =
+                            if is_archival_wonder {
+                                (
+                                    render_cascade_page_jpeg(
+                                        &ctx,
+                                        page_num,
+                                        &sig.transform,
+                                        200.0,
+                                        1200,
+                                        CASCADE_DPI200_MAX_LONG_EDGE,
+                                        spread_crop,
+                                    )
+                                    .await,
+                                    format!("{:?}:cascade_wonder_dpi200", lp_plan.route),
+                                    "vlm_cascade_wonder",
+                                    0.0200,
+                                    false,
+                                )
+                            } else {
+                                let load_res = encode_vlm_jpeg_from_path(
+                                    &lp_image_path,
+                                    DEFAULT_VLM_MAX_LONG_EDGE,
+                                    &ctx.engine.high_dpi_render_sem,
+                                )
+                                .await;
+                                let orig_hit_recovery = matches!(
+                                    primary_rung_used,
+                                    Some(
+                                        RecoveryRung::Rung1BudgetOrFlip
+                                            | RecoveryRung::Rung2SplitStitch
+                                            | RecoveryRung::Rung3Supervisor
+                                            | RecoveryRung::Rung3NativeFallback
+                                            | RecoveryRung::Rung4RasterFallback
+                                    )
+                                );
+                                (
+                                    load_res,
+                                    format!("{:?}:cascade_spark", lp_plan.route),
+                                    "vlm_cascade_spark",
+                                    0.0050,
+                                    !orig_hit_recovery,
+                                )
+                            };
+
+                        match jpeg_res {
+                            Ok(esc_jpeg) => {
+                                let call_res = run_cascade_single_vlm_call(
+                                    &ctx,
+                                    esc_provider,
+                                    &esc_cfg,
+                                    &cache_tag,
+                                    cost_stage,
+                                    esc_jpeg,
+                                    lp,
+                                    &lp_plan,
+                                    &lp_sig,
+                                    &lp_asset_map,
+                                    allow_anchor,
+                                    effective_prev_tail.clone(),
+                                    effective_open_thead.clone(),
+                                    active_context_hint.clone(),
+                                    est_usd,
+                                )
+                                .await;
+                                match call_res {
+                                    Ok(CascadeCallResult::SkippedBudget) => {
+                                        release_tier2_escalation_slot(&ctx.cascade_tier2_used);
+                                    }
+                                    Ok(CascadeCallResult::Attempted(opt_cand)) => {
+                                        if is_archival_wonder {
+                                            ctx.job
+                                                .cascade_wonder_escalations
+                                                .fetch_add(1, Ordering::Relaxed);
+                                        } else {
+                                            ctx.job
+                                                .cascade_spark_escalations
+                                                .fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        if let Some(mut cand_draft) = opt_cand {
+                                            let cand_fusion = if ctx.cfg.pipeline.digital_fusion
+                                                && !is_spread_half
+                                                && cand_draft.degraded.is_none()
+                                                && matches!(
+                                                    cand_draft.route,
+                                                    PageRoute::VlmAnchored
+                                                        | PageRoute::VlmImageOnly
+                                                        | PageRoute::NativePlusVlmRegion
+                                                ) {
+                                                Some(fuse_vlm_draft_with_digital_spans(
+                                                    &mut cand_draft,
+                                                    &lp_sig,
+                                                ))
+                                            } else {
+                                                None
+                                            };
+                                            let cand_checks = run_tier0_checks(
+                                                &cand_draft,
+                                                &lp_sig,
+                                                &lp_plan.regions,
+                                            );
+                                            let orig_hit_recovery = matches!(
+                                                primary_rung_used,
+                                                Some(
+                                                    RecoveryRung::Rung1BudgetOrFlip
+                                                        | RecoveryRung::Rung2SplitStitch
+                                                        | RecoveryRung::Rung3Supervisor
+                                                        | RecoveryRung::Rung3NativeFallback
+                                                        | RecoveryRung::Rung4RasterFallback
+                                                )
+                                            );
+                                            if should_accept_tier2_escalation(
+                                                &draft,
+                                                &pre_tier0_checks,
+                                                &cand_draft,
+                                                &cand_checks,
+                                                orig_hit_recovery,
+                                                is_archival_wonder,
+                                            ) {
+                                                draft = cand_draft;
+                                                pending_fusion = cand_fusion;
+                                                vlm_failed_unrecovered = false;
+                                                repetition_loop_fallback = false;
+                                                ctx.job
+                                                    .cascade_accepted
+                                                    .fetch_add(1, Ordering::Relaxed);
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        release_tier2_escalation_slot(&ctx.cascade_tier2_used);
+                                        tracing::warn!(
+                                            page_num = lp,
+                                            error_code = classify_app_error(&err).as_str(),
+                                            "E5 Tier-2 cascade encode/prep failed; keeping primary draft"
+                                        );
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                release_tier2_escalation_slot(&ctx.cascade_tier2_used);
+                                tracing::warn!(
+                                    page_num = lp,
+                                    error_code = classify_app_error(&err).as_str(),
+                                    "E5 Tier-2 cascade image load failed; keeping primary draft"
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        release_tier2_escalation_slot(&ctx.cascade_tier2_used);
+                        tracing::warn!(
+                            page_num = lp,
+                            error_code = classify_app_error(&err).as_str(),
+                            "E5 Tier-2 cascade client init failed; keeping primary draft"
+                        );
+                    }
+                }
+            }
+        }
+
+        let snapped_regions = snap_and_hygiene_vlm_figures(&mut draft, &lp_sig);
+        materialize_pending_vlm_figure_assets(
+            &ctx,
+            page_num,
+            is_spread_half,
+            &lp_image_path,
+            &lp_sig,
+            &mut draft,
+            snapped_regions,
+            &mut lp_plan.regions,
+        )
+        .await?;
+        lp_plan.has_figures = !lp_plan.regions.is_empty();
         dedup_page_figures(&mut draft);
 
+        // Commit finalized E4 digital fusion telemetry ONCE on the settled page draft.
+        if let Some(fusion_out) = pending_fusion {
+            if fusion_out.applied {
+                ctx.job.fusion_pages_applied.fetch_add(1, Ordering::Relaxed);
+                ctx.job
+                    .fusion_char_edits
+                    .fetch_add(fusion_out.char_edits, Ordering::Relaxed);
+            } else if fusion_out.rejected_untrusted {
+                ctx.job
+                    .fusion_pages_rejected_untrusted
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        // Update spread-local rolling context for the second half of a 2-up spread.
+        if let Some(ref mut cur_hint) = active_context_hint {
+            let mut tmp_state = RollingState {
+                last_heading_stack: cur_hint.last_heading_stack.clone(),
+                prev_tail_excerpt: cur_hint.prev_tail_excerpt.clone(),
+                prev_continues_next: cur_hint.prev_continues_next,
+                open_table_headers: cur_hint.open_table_headers.clone(),
+            };
+            tmp_state.update_from_draft(&draft);
+            *cur_hint =
+                PageContextHint::from_seed_and_state(cur_hint.book_seed.clone(), &tmp_state);
+        }
         // 2e. Live HTML preview fragment via single-renderer `unspine_epub::render`.
         let preview_assets = {
             let inner = ctx.job.inner.lock().await;
@@ -3660,118 +4560,50 @@ async fn process_physical_page(
             )
             .await;
 
-        // 2f. Tier 0 deterministic checks + optional Tier 1 Decisions audit (halo checks in parallel!).
+        // 2f. Tier 0 deterministic verification checks.
         wait_while_paused_or_cancelled(&ctx.job).await?;
-        let mut checks = run_tier0_checks(&draft, &lp_sig, &lp_plan.regions);
-        let mut tiers_run = vec![0u8];
-        let run_tier1 = !ctx.is_replay
-            && ctx.decisions_provider.id() != "heuristic"
-            && !ctx.job.decisions_auth_failed.load(Ordering::SeqCst)
-            && match ctx.cfg.preset {
-                Preset::Fast => false,
-                Preset::Balanced => !matches!(
-                    draft.route,
-                    PageRoute::NativeFastPath | PageRoute::SkipBlank
-                ),
-                Preset::MaxAccuracy => draft.route != PageRoute::SkipBlank,
-            };
-        if run_tier1 {
-            let judge = DecisionsTier1Judge {
-                provider: Arc::clone(&ctx.decisions_provider),
-                job: Arc::clone(&ctx.job),
-                tier_costs: Arc::clone(&ctx.tier_cost_acc),
-            };
-            let t1_img = if !is_spread_half && !planning_jpeg.is_empty() {
-                planning_jpeg.clone()
-            } else {
-                encode_jpeg_under_limit(&lp_img, DEFAULT_MAX_API_IMAGE_BYTES)?
-            };
-            let halo_futs = lp_halos.iter().map(|(slot_id, halo_png)| {
-                let j = &judge;
-                async move {
-                    let res = j.judge_crop_halo(halo_png, slot_id).await;
-                    (slot_id.as_str(), res)
-                }
-            });
-            let (page_res, halo_results) = tokio::join!(
-                run_tier1_verify(&judge, &draft, &lp_sig, &t1_img, &[]),
-                futures::future::join_all(halo_futs),
-            );
-            match page_res {
-                Ok(t1_checks) => {
-                    checks.extend(t1_checks);
-                    tiers_run.push(1);
-                }
-                Err(err) => {
-                    if matches!(
-                        err,
-                        AppError::NonRetryable {
-                            status: 401 | 403,
-                            ..
-                        }
-                    ) {
-                        ctx.job.decisions_auth_failed.store(true, Ordering::SeqCst);
-                    }
-                    tracing::warn!(page_num = lp, error = %err, "Tier 1 verify failed");
-                }
-            }
-            for (slot_id, res) in halo_results {
-                match res {
-                    Ok(crop_j) => checks.extend(crop_halo_to_checks(slot_id, &crop_j)),
-                    Err(err) => {
-                        if matches!(
-                            err,
-                            AppError::NonRetryable {
-                                status: 401 | 403,
-                                ..
-                            }
-                        ) {
-                            ctx.job.decisions_auth_failed.store(true, Ordering::SeqCst);
-                        }
-                        tracing::warn!(
-                            page_num = lp,
-                            slot_id,
-                            error = %err,
-                            "Tier 1 crop-halo verify failed"
-                        );
-                    }
-                }
-            }
-        }
+        let checks = run_tier0_checks(&draft, &lp_sig, &lp_plan.regions);
+        let tiers_run = vec![0u8];
 
         let proxy_score = compute_proxy_score(&checks);
-        let all_passed = checks.iter().all(|c| c.passed);
-        draft.verify_state = if draft.degraded == Some(DegradedReason::RasterFallback)
-            || (draft.route == PageRoute::FixedLayoutRaster && draft.degraded.is_some())
-        {
-            PageVerifyState::FallbackRaster
-        } else if draft.degraded.is_some() {
-            PageVerifyState::Degraded
-        } else if all_passed {
-            PageVerifyState::Verified
-        } else {
-            PageVerifyState::PendingReview
-        };
-
         let char_basis = if draft.anchor_trust == AnchorTrust::None {
             "scan_unverified".to_string()
         } else {
             "native_match".to_string()
         };
 
-        // 2g. Build ReviewItems (non-blocking park-and-release HITL queue).
-        let new_reviews = build_review_items_for_spread(
+        // 2g. Build minimal deterministic hard-failure-only review items (<2 rev/100p).
+        let new_reviews = build_vlm_first_review_items(
             &ctx.job.job_id,
             &draft,
             &checks,
-            &lp_plan.regions,
-            ctx.cfg.hitl_mode,
+            preview_visually_blank,
+            vlm_failed_unrecovered,
             lp_sig.transform.spread_half,
         );
-        if !new_reviews.is_empty() {
-            draft.verify_state = PageVerifyState::PendingReview;
-        }
+        draft.verify_state = if !new_reviews.is_empty() {
+            PageVerifyState::PendingReview
+        } else if draft.degraded == Some(DegradedReason::RasterFallback)
+            || (draft.route == PageRoute::FixedLayoutRaster && draft.degraded.is_some())
+        {
+            PageVerifyState::FallbackRaster
+        } else if draft.degraded.is_some() {
+            PageVerifyState::Degraded
+        } else {
+            PageVerifyState::Verified
+        };
 
+        // Prevent standalone or inline-prepended academic journal submission strips
+        // (`Received ... Revised ... Accepted ...`, `투고일 ... 수정일 ... 게재확정일 ...`)
+        // from splicing mid-word into body prose; relocate cleanly to end-of-page metadata.
+        let page_lang = detect_assembled_language(&draft_plain_text(&draft), ctx.dominant_lang);
+        relocate_journal_submission_strips(&mut draft, page_lang);
+
+        let tc_sc_mixed_warning = draft.route != PageRoute::SkipBlank
+            && unspine_core::cjk::has_tc_sc_mixed_warning(&draft_plain_text(&draft));
+        let low_text_coverage = compute_low_text_coverage(&draft, &lp_sig);
+        let mid_word_splice_warning = draft.route != PageRoute::SkipBlank
+            && detect_mid_word_splice_warning(&draft.blocks).is_some();
         let summary = PageVerifySummary {
             page_num: lp,
             revision: draft.revision,
@@ -3781,6 +4613,12 @@ async fn process_physical_page(
             char_check_basis: char_basis.clone(),
             attempts: 1,
             checks,
+            aged_scan_low_contrast: aged_scan_low_contrast && draft.route != PageRoute::SkipBlank,
+            tc_sc_mixed_warning,
+            repetition_loop_fallback: repetition_loop_fallback
+                || matches!(draft.degraded, Some(DegradedReason::VlmRepetitionLoop)),
+            low_text_coverage,
+            mid_word_splice_warning,
         };
 
         ctx.engine
@@ -3813,6 +4651,17 @@ async fn process_physical_page(
             }
         }
 
+        // When splitting a 2-up physical spread into left/right halves, advance rolling state
+        // after half 0 so half 1 receives accurate `prev_tail_excerpt` / `last_heading_stack`
+        // from half 0 rather than stale context from the previous spread!
+        if is_spread_half
+            && let (Some(rs), Some(hint)) =
+                (spread_rolling_state.as_mut(), active_context_hint.as_mut())
+        {
+            rs.update_from_draft(&draft);
+            *hint = PageContextHint::from_seed_and_state(hint.book_seed.clone(), rs);
+        }
+
         processed_logical.push(ProcessedLogicalPage {
             plan: lp_plan,
             draft,
@@ -3822,6 +4671,7 @@ async fn process_physical_page(
             source_pdf_page: page_num,
             spread_idx,
             emitted_fig_count: fig_count,
+            seam_geom,
         });
     }
 
@@ -3879,7 +4729,6 @@ async fn record_cost(
     match bucket {
         CostBucket::Planning => tc.planning_usd += usd,
         CostBucket::Transcription => tc.transcription_usd += usd,
-        CostBucket::Verification => tc.verification_usd += usd,
         CostBucket::Escalation => tc.escalation_usd += usd,
     }
     tc.total_usd = tc.planning_usd + tc.transcription_usd + tc.verification_usd + tc.escalation_usd;
@@ -3887,212 +4736,725 @@ async fn record_cost(
     job.guard.record_spend(usd).await;
 }
 
-struct DecisionsTier1Judge {
-    provider: Arc<dyn DecisionsProvider>,
-    job: Arc<JobState>,
-    tier_costs: Arc<Mutex<TierCostBreakdown>>,
-}
-
-#[async_trait]
-impl Tier1Judge for DecisionsTier1Judge {
-    async fn judge_page(
-        &self,
-        page_img_jpeg: &[u8],
-        summary_json: serde_json::Value,
-    ) -> Result<Tier1Judgment, AppError> {
-        let mut questions = BTreeMap::new();
-        questions.insert(
-            "transcription_complete".into(),
-            Question::Noul {
-                instructions: "Is all visible main body text faithfully present in summary.text_excerpt without dropped paragraphs or truncation?".into(),
-            },
-        );
-        questions.insert(
-            "reading_order_correct".into(),
-            Question::Noul {
-                instructions: "Does the excerpt follow the natural visual reading order across columns, sidebars, and writing direction?".into(),
-            },
-        );
-        questions.insert(
-            "header_footer_leaked".into(),
-            Question::Noul {
-                instructions: "Did running headers, footers, or page numbers leak into body prose?"
-                    .into(),
-            },
-        );
-        questions.insert(
-            "any_unboxed_visual".into(),
-            Question::Noul {
-                instructions: "Is there any substantive photo, chart, diagram, or table visible on the page that is missing from slot_accounting?".into(),
-            },
-        );
-        questions.insert(
-            "overall_fidelity".into(),
-            Question::Score {
-                instructions: "Rate overall conversion fidelity from 0 (broken/truncated) to 4 (faithful publication-ready).".into(),
-                criteria: vec![
-                    "0: Unusable or severely truncated".into(),
-                    "1: Major omission or reading-order break".into(),
-                    "2: Minor defect (leak, clipped figure, or table issue)".into(),
-                    "3: Clean and readable with negligible cosmetic issues".into(),
-                    "4: Faithful, clean conversion".into(),
-                ],
-            },
-        );
-        questions.insert(
-            "needs_human_review".into(),
-            Question::Noul {
-                instructions: "Should a human review this page before final EPUB export?".into(),
-            },
-        );
-        questions.insert(
-            "review_reason".into(),
-            Question::Choice {
-                instructions: "Select the primary review reason if review is warranted.".into(),
-                criteria: BTreeMap::from([
-                    ("none".into(), "No issue".into()),
-                    (
-                        "figure_crop_ambiguous".into(),
-                        "Figure crop or legend may be clipped".into(),
-                    ),
-                    (
-                        "reading_order_ambiguous".into(),
-                        "Column or sidebar flow uncertain".into(),
-                    ),
-                    (
-                        "missing_or_garbled_text".into(),
-                        "Missing, garbled, or suspicious characters".into(),
-                    ),
-                    (
-                        "table_or_math_complex".into(),
-                        "Complex table or math equation".into(),
-                    ),
-                    ("damaged_scan".into(), "Blurry or damaged scan".into()),
-                ]),
-            },
-        );
-
-        let req = DecisionRequest::new(
-            Some(summary_json),
-            vec![DecisionImage::from_bytes(page_img_jpeg.to_vec())],
-            questions,
-        )
-        .with_stage("tier1_verify");
-        let resp = self.provider.decide(req).await?;
-        record_cost(
-            &self.job,
-            &self.tier_costs,
-            CostBucket::Verification,
-            resp.cost,
-        )
-        .await;
-
-        Ok(Tier1Judgment {
-            transcription_complete: answer_noul(&resp.answers, "transcription_complete", 0.0),
-            reading_order_correct: answer_noul(&resp.answers, "reading_order_correct", 0.0),
-            header_footer_leaked: answer_noul(&resp.answers, "header_footer_leaked", 1.0),
-            any_unboxed_visual: answer_noul(&resp.answers, "any_unboxed_visual", 1.0),
-            overall_fidelity: answer_score(&resp.answers, "overall_fidelity", 0.0),
-            needs_human_review: answer_noul(&resp.answers, "needs_human_review", 1.0),
-            review_reason: answer_choice(&resp.answers, "review_reason"),
-        })
-    }
-
-    async fn judge_crop_halo(
-        &self,
-        halo_png: &[u8],
-        slot_id: &str,
-    ) -> Result<CropHaloJudgment, AppError> {
-        let mut questions = BTreeMap::new();
-        questions.insert(
-            "crop_clips_content".into(),
-            Question::Noul {
-                instructions: "Does any figure content (axes, ticks, labels, legend, subject) cross outside the drawn crop cut-line into the dimmed outer halo?".into(),
-            },
-        );
-        questions.insert(
-            "crop_is_decorative".into(),
-            Question::Noul {
-                instructions: "Is this region purely decorative (rule, border, ornament, logo) and safe to discard?".into(),
-            },
-        );
-        questions.insert(
-            "crop_includes_body_or_caption".into(),
-            Question::Noul {
-                instructions: "Does surrounding body prose or an external prose caption sit inside the crop cut-line?".into(),
-            },
-        );
-
-        let req = DecisionRequest::new(
-            Some(json!({ "slot_id": slot_id })),
-            vec![DecisionImage::from_bytes(halo_png.to_vec())],
-            questions,
-        )
-        .with_stage("tier1_crop_halo");
-        let resp = self.provider.decide(req).await?;
-        record_cost(
-            &self.job,
-            &self.tier_costs,
-            CostBucket::Verification,
-            resp.cost,
-        )
-        .await;
-
-        Ok(CropHaloJudgment {
-            crop_clips_content: answer_noul(&resp.answers, "crop_clips_content", 1.0),
-            crop_is_decorative: answer_noul(&resp.answers, "crop_is_decorative", 0.0),
-            crop_includes_body_or_caption: answer_noul(
-                &resp.answers,
-                "crop_includes_body_or_caption",
-                1.0,
-            ),
-        })
-    }
-}
-
-fn answer_noul(answers: &BTreeMap<String, Answer>, key: &str, default_fail_closed: f32) -> f32 {
-    match answers.get(key) {
-        Some(Answer::Noul { probability }) => *probability,
-        _ => default_fail_closed,
-    }
-}
-
-fn answer_score(answers: &BTreeMap<String, Answer>, key: &str, default_fail_closed: f32) -> f32 {
-    match answers.get(key) {
-        Some(Answer::Score { score, .. }) => *score,
-        _ => default_fail_closed,
-    }
-}
-
-fn answer_choice(answers: &BTreeMap<String, Answer>, key: &str) -> Option<String> {
-    match answers.get(key) {
-        Some(Answer::Choice { choice, .. }) if choice != "none" => Some(choice.clone()),
-        _ => None,
-    }
-}
-
 fn spawn_backoff_forwarders(
     engine: Arc<PipelineEngine>,
     job: Arc<JobState>,
-    mut rx_dec: broadcast::Receiver<unspine_ai::ratelimit::BackoffNotice>,
     mut rx_vlm: broadcast::Receiver<unspine_ai::ratelimit::BackoffNotice>,
 ) -> Vec<tokio::task::JoinHandle<()>> {
-    let e1 = Arc::clone(&engine);
-    let j1 = Arc::clone(&job);
-    let h1 = tokio::spawn(async move {
-        while let Ok(notice) = rx_dec.recv().await {
-            e1.emit(&j1, None, 0, notice.into_event_kind()).await;
-        }
-    });
-    let h2 = tokio::spawn(async move {
+    let h = tokio::spawn(async move {
         while let Ok(notice) = rx_vlm.recv().await {
             engine.emit(&job, None, 0, notice.into_event_kind()).await;
         }
     });
-    vec![h1, h2]
+    vec![h]
+}
+
+struct AbortOnDrop(Vec<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        for h in &self.0 {
+            h.abort();
+        }
+    }
+}
+
+fn check_job_wall_deadline(job: &JobState) -> Result<(), AppError> {
+    let limit = job.config.max_job_wall_secs;
+    if limit > 0 && job.started_at.elapsed() >= Duration::from_secs(limit) {
+        return Err(AppError::Other(format!(
+            "job wall-clock timeout ({limit}s) exceeded"
+        )));
+    }
+    Ok(())
+}
+
+/// Choose dynamic chunk size (`1..=8`) so chunk-parallel rolling state preserves full worker
+/// concurrency on short/medium books while capping chunks at 8 pages on long books.
+fn compute_vlm_first_chunk_size(total_pages: usize, concurrency: usize) -> usize {
+    if total_pages <= 1 {
+        return 1;
+    }
+    total_pages.div_ceil(concurrency.max(1)).clamp(1, 8)
+}
+
+/// Extract representative running header/footer texts appearing in top/bottom margin bands
+/// on `>= 2` pages, for Wave-0 `BookContextSeed` prompt guidance.
+fn collect_repeated_margin_texts(signals: &[PageSignals]) -> Vec<String> {
+    if signals.len() < 2 {
+        return Vec::new();
+    }
+    let mut by_key: HashMap<String, (HashSet<u32>, String)> = HashMap::new();
+    for sig in signals {
+        let margin_spans: Vec<&unspine_core::RawTextSpan> = sig
+            .spans
+            .iter()
+            .filter(|s| {
+                !s.text.trim().is_empty()
+                    && (s.bbox.top < HEADER_BAND_MAX_TOP || s.bbox.bottom > FOOTER_BAND_MIN_BOTTOM)
+            })
+            .collect();
+        if margin_spans.is_empty() {
+            continue;
+        }
+        let lines = group_spans_into_lines(margin_spans, sig.detected_lang);
+        for line in lines {
+            if line.top < HEADER_BAND_MAX_TOP || line.bottom > FOOTER_BAND_MIN_BOTTOM {
+                let raw = line.text.trim();
+                let key = normalize_hf_key(raw);
+                if !key.is_empty() && key.chars().count() <= 100 && !is_page_number_line(raw) {
+                    let entry = by_key
+                        .entry(key)
+                        .or_insert_with(|| (HashSet::new(), raw.to_string()));
+                    entry.0.insert(sig.page_num);
+                }
+            }
+        }
+    }
+    let mut out: Vec<String> = by_key
+        .into_values()
+        .filter_map(|(pages, rep)| (pages.len() >= 2).then_some(rep))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// 100% deterministic VLM-First page router (zero external planning calls).
+///
+/// - Blank page guard: routes to `SkipBlank` ONLY when deterministic visual ink inspection confirms
+///   blankness AND there is 0 native text, 0 vectors, and no sub-page embedded images (never skips
+///   pages with real ink, text, vectors, or icons; zero model calls for blankness).
+/// - Clean digital 1-col prose (`is_spotless_digital_prose` with no continuation risk): routes to
+///   `NativeFastPath` ONLY under `--preset fast`.
+/// - All other content pages route directly to VLM (`VlmAnchored` when digital text is strictly
+///   trusted, otherwise `VlmImageOnly`), or `FixedLayoutRaster` only if no VLM is configured and
+///   text is untrusted.
+fn route_page_vlm_first(
+    sig: &PageSignals,
+    preset: Preset,
+    visually_blank: bool,
+    prev_continuation_risk: bool,
+    vlm_available: bool,
+) -> PagePlan {
+    let page_num = sig.page_num;
+    let col_layout = if sig.likely_two_column {
+        unspine_core::ColumnLayout::TwoColumn
+    } else {
+        unspine_core::ColumnLayout::Single
+    };
+    let has_tables =
+        sig.vectors.iter().any(|v| v.looks_like_table_grid) || looks_like_borderless_table(sig);
+    let has_math = has_display_math_symbols(&sig.sanitized_text);
+    let has_footnotes =
+        has_bottom_footnote_hint(sig) || has_unresolved_footnote_hint(&sig.sanitized_text);
+
+    // 1. Strict deterministic blank-page guard (zero model calls, never skips visible ink).
+    let no_subpage_images =
+        sig.images.is_empty() || sig.images.iter().all(|im| is_full_page_scan_box(im.bbox));
+    if visually_blank
+        && sig.text_health.char_count == 0
+        && sig.sanitized_text.trim().is_empty()
+        && sig.vectors.is_empty()
+        && no_subpage_images
+    {
+        return PagePlan {
+            page_num,
+            route: PageRoute::SkipBlank,
+            anchor_trust: AnchorTrust::None,
+            writing_direction: sig.writing_direction,
+            column_layout: col_layout,
+            is_chapter_break: false,
+            chapter_title_hint: None,
+            printed_folio: None,
+            has_figures: false,
+            has_tables: false,
+            has_math: false,
+            has_footnotes: false,
+            needs_human_review: false,
+            review_reason: Some("vlm_first:deterministic_blank".into()),
+            confidence: 1.0,
+            regions: Vec::new(),
+            seam_hint: unspine_core::SeamHint::default(),
+        };
+    }
+
+    // 2. Spotless digital 1-col prose bypass ONLY under `--preset fast`.
+    if preset == Preset::Fast && !prev_continuation_risk && is_spotless_digital_prose(sig) {
+        return PagePlan {
+            page_num,
+            route: PageRoute::NativeFastPath,
+            anchor_trust: AnchorTrust::High,
+            writing_direction: sig.writing_direction,
+            column_layout: unspine_core::ColumnLayout::Single,
+            is_chapter_break: false,
+            chapter_title_hint: None,
+            printed_folio: None,
+            has_figures: false,
+            has_tables: false,
+            has_math: false,
+            has_footnotes: false,
+            needs_human_review: false,
+            review_reason: Some("vlm_first:fast_spotless_prose".into()),
+            confidence: 0.99,
+            regions: Vec::new(),
+            seam_hint: unspine_core::SeamHint::default(),
+        };
+    }
+
+    // 3. Default VLM-first path: determine anchor trust deterministically from CMap/Tr3 health.
+    let h = &sig.text_health;
+    let is_scan = is_scanned_or_image_page(sig);
+    let anchor_trust = if is_scan
+        || sig.writing_direction == WritingDirection::VerticalRl
+        || sig.sanitized_text.trim().is_empty()
+        || matches!(
+            h.verdict,
+            Some(unspine_core::CmapVerdict::BrokenCMap | unspine_core::CmapVerdict::InvisibleOcr)
+                | None
+        )
+        || h.tr3_invisible_ratio > 0.05
+        || h.tainted_span_ratio > 0.25
+        || h.fffd_ratio > 0.01
+        || h.char_count < 30
+    {
+        AnchorTrust::None
+    } else if h.verdict == Some(unspine_core::CmapVerdict::PartialTaint)
+        || h.tainted_span_ratio > 0.0
+        || h.tr3_invisible_ratio > 0.0
+    {
+        AnchorTrust::Partial
+    } else {
+        AnchorTrust::High
+    };
+
+    let (route, reason) = if !vlm_available && anchor_trust == AnchorTrust::None {
+        (
+            PageRoute::FixedLayoutRaster,
+            "vlm_first:no_vlm_raster_fallback",
+        )
+    } else if anchor_trust != AnchorTrust::None {
+        (PageRoute::VlmAnchored, "vlm_first:anchored")
+    } else {
+        (PageRoute::VlmImageOnly, "vlm_first:image_only")
+    };
+
+    PagePlan {
+        page_num,
+        route,
+        anchor_trust,
+        writing_direction: sig.writing_direction,
+        column_layout: col_layout,
+        is_chapter_break: false,
+        chapter_title_hint: None,
+        printed_folio: None,
+        has_figures: !sig.images.is_empty(),
+        has_tables,
+        has_math,
+        has_footnotes,
+        needs_human_review: false,
+        review_reason: Some(reason.into()),
+        confidence: 0.95,
+        regions: Vec::new(),
+        seam_hint: unspine_core::SeamHint::default(),
+    }
+}
+
+/// Post-VLM deterministic figure snapping & false-figure hygiene (`--vlm-first`):
+/// 1. Rejects full-page text-only false figures (`area >= 0.85` when the page already has
+///    substantial transcribed prose, or full-page scan boxes on scanned prose pages).
+/// 2. Snaps VLM-emitted `Figure` bboxes to native PDF embedded image rects (`sig.images`)
+///    whenever `IoU >= 0.45` or safe containment `>= 0.45`.
+/// 3. Keeps `draft.slot_accounting` strictly synchronized with retained figures.
+fn snap_and_hygiene_vlm_figures(draft: &mut PageDraft, sig: &PageSignals) -> Vec<RegionBox> {
+    if draft.route == PageRoute::FixedLayoutRaster
+        || draft.verify_state == PageVerifyState::FallbackRaster
+        || matches!(draft.degraded, Some(DegradedReason::RasterFallback))
+    {
+        return Vec::new();
+    }
+
+    let prose_chars: usize = draft
+        .blocks
+        .iter()
+        .filter(|b| {
+            !matches!(
+                b,
+                Block::Figure { .. } | Block::PageBreak { .. } | Block::ThematicBreak { .. }
+            )
+        })
+        .map(|b| {
+            b.plain_text()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .count()
+        })
+        .sum();
+    let substantial_prose = prose_chars >= 30;
+    let is_scan_route = is_scanned_or_image_page(sig) || draft.route == PageRoute::VlmImageOnly;
+
+    let mut snapped_regions = Vec::new();
+    let mut dropped_slots: HashSet<String> = HashSet::new();
+    let mut retained_blocks = Vec::with_capacity(draft.blocks.len());
+    let mut order = 0u16;
+
+    for mut blk in draft.blocks.drain(..) {
+        if let Block::Figure {
+            ref slot_id,
+            ref mut original_bbox,
+            ..
+        } = blk
+        {
+            let Some(vlm_bbox) = *original_bbox else {
+                dropped_slots.insert(slot_id.clone());
+                continue;
+            };
+            let area = vlm_bbox.area();
+            if area < 0.0005
+                || (substantial_prose && area >= 0.85)
+                || (substantial_prose && is_scan_route && is_full_page_scan_box(vlm_bbox))
+            {
+                dropped_slots.insert(slot_id.clone());
+                continue;
+            }
+
+            // Snap to best matching native PDF embedded image rect when IoU/containment >= 0.45.
+            let mut best_match: Option<(f32, f32, NormBox)> = None;
+            for img in &sig.images {
+                if substantial_prose && (img.bbox.area() >= 0.85 || is_full_page_scan_box(img.bbox))
+                {
+                    continue;
+                }
+                let iou = vlm_bbox.iou(&img.bbox);
+                let c_vlm_in_nat = containment_ratio(&vlm_bbox, &img.bbox);
+                let c_nat_in_vlm = containment_ratio(&img.bbox, &vlm_bbox);
+                let min_a = vlm_bbox.area().min(img.bbox.area());
+                let max_a = vlm_bbox.area().max(img.bbox.area()).max(1e-6);
+                let area_ratio = min_a / max_a;
+
+                let matched = iou >= 0.45
+                    || (c_vlm_in_nat >= 0.45 && area_ratio >= 0.30)
+                    || (c_nat_in_vlm >= 0.45 && area_ratio >= 0.35);
+                if matched {
+                    let contain = c_vlm_in_nat.max(c_nat_in_vlm);
+                    let better = match best_match {
+                        None => true,
+                        Some((best_iou, best_c, _)) => {
+                            iou > best_iou + 1e-4
+                                || ((iou - best_iou).abs() <= 1e-4 && contain > best_c)
+                        }
+                    };
+                    if better {
+                        best_match = Some((iou, contain, img.bbox));
+                    }
+                }
+            }
+
+            order = order.saturating_add(1);
+            let (final_bbox, precision, source) = if let Some((_, _, native_bbox)) = best_match {
+                *original_bbox = Some(native_bbox);
+                (
+                    native_bbox,
+                    unspine_core::BboxPrecision::Exact,
+                    unspine_core::BoxSource::NativeObject,
+                )
+            } else {
+                (
+                    vlm_bbox,
+                    unspine_core::BboxPrecision::Coarse,
+                    unspine_core::BoxSource::VlmFallback,
+                )
+            };
+
+            snapped_regions.push(RegionBox {
+                id: slot_id.clone(),
+                kind: RegionKind::Figure,
+                raw_bbox: Some(vlm_bbox),
+                snapped_bbox: final_bbox,
+                caption_bbox: None,
+                precision,
+                reading_order: order,
+                confidence: 0.90,
+                source,
+                anomalies: Vec::new(),
+            });
+        }
+        retained_blocks.push(blk);
+    }
+
+    draft.blocks = retained_blocks;
+    if !dropped_slots.is_empty() {
+        draft.slot_accounting.retain(|s| {
+            !dropped_slots.contains(&s.slot_id) && !dropped_slots.contains(&s.region_id)
+        });
+    }
+    snapped_regions
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn materialize_pending_vlm_figure_assets(
+    ctx: &Arc<RunPageCtx>,
+    source_pdf_page: u32,
+    is_spread_half: bool,
+    lp_image_path: &Path,
+    lp_sig: &PageSignals,
+    draft: &mut PageDraft,
+    mut snapped_regions: Vec<RegionBox>,
+    plan_regions_out: &mut Vec<RegionBox>,
+) -> Result<(), AppError> {
+    let pending_specs: Vec<(String, NormBox)> = draft
+        .blocks
+        .iter()
+        .filter_map(|blk| match blk {
+            Block::Figure {
+                slot_id,
+                asset_id,
+                original_bbox: Some(bbox),
+                ..
+            } if asset_id.starts_with(PENDING_VLM_ASSET_PREFIX) => Some((slot_id.clone(), *bbox)),
+            _ => None,
+        })
+        .collect();
+
+    if pending_specs.is_empty() {
+        // Still purge any unmaterialized `pending_vlm_asset:*` slots lacking a valid bbox so
+        // no dangling internal URI can ever survive to EPUB assembly or Tier-A validation.
+        let mut dropped_bboxless: HashSet<String> = HashSet::new();
+        strip_unresolved_pending_vlm_assets_in_blocks(&mut draft.blocks, Some(&mut dropped_bboxless));
+        if !dropped_bboxless.is_empty() {
+            tracing::warn!(
+                page_num = draft.page_num,
+                dropped = dropped_bboxless.len(),
+                "dropped unresolved pending_vlm_asset figure(s) lacking valid crop bbox"
+            );
+            draft.slot_accounting.retain(|s| {
+                !dropped_bboxless.contains(&s.slot_id) && !dropped_bboxless.contains(&s.region_id)
+            });
+            snapped_regions.retain(|r| !dropped_bboxless.contains(&r.id));
+        }
+        *plan_regions_out = snapped_regions;
+        return Ok(());
+    }
+
+    let prose_chars: usize = draft
+        .blocks
+        .iter()
+        .filter(|b| {
+            !matches!(
+                b,
+                Block::Figure { .. } | Block::PageBreak { .. } | Block::ThematicBreak { .. }
+            )
+        })
+        .map(|b| {
+            b.plain_text()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .count()
+        })
+        .sum();
+    let substantial_prose = prose_chars >= 30;
+
+    // Lazily render HD source image only when non-replay non-spread page emitted surviving figures.
+    let crop_src_path = if !ctx.is_replay && !is_spread_half {
+        let hd_path = ctx
+            .job
+            .job_dir
+            .join("pages")
+            .join(format!("p{source_pdf_page:04}_hd.png"));
+        if hd_path.exists() {
+            hd_path
+        } else {
+            let _render_permit = ctx
+                .engine
+                .render_sem
+                .acquire()
+                .await
+                .map_err(|e| AppError::Other(format!("render semaphore closed: {e}")))?;
+            let render_start = Instant::now();
+            let renderer = Arc::clone(&ctx.engine.renderer);
+            let pdf_for_hd = ctx.job.input_pdf_path.clone();
+            let hd_out = hd_path.clone();
+            let transform = lp_sig.transform.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                render_page_png_to_path_with_transform(
+                    &pdf_for_hd,
+                    source_pdf_page,
+                    Some(&transform),
+                    RenderPurpose::VlmHd,
+                    &hd_out,
+                    renderer.as_ref(),
+                )
+            })
+            .await
+            .map_err(|e| AppError::Other(format!("HD render task failed: {e}")))??;
+            ctx.job
+                .stage_render_ms
+                .fetch_add(render_start.elapsed().as_millis() as u64, Ordering::Relaxed);
+            hd_path
+        }
+    } else {
+        lp_image_path.to_path_buf()
+    };
+
+    let hard_walls: Vec<NormBox> = lp_sig
+        .spans
+        .iter()
+        .filter(|s| s.trust == SpanTrust::Clean && s.text.trim().chars().count() > 16)
+        .map(|s| s.bbox)
+        .collect();
+    let photo_codec = ctx.cfg.epub.photo_codec;
+    let cropped_batch = {
+        let _render_permit = ctx
+            .engine
+            .render_sem
+            .acquire()
+            .await
+            .map_err(|e| AppError::Other(format!("render semaphore closed: {e}")))?;
+        let render_start = Instant::now();
+        let src_path = crop_src_path.clone();
+        let res = tokio::task::spawn_blocking(move || -> Result<Vec<_>, AppError> {
+            let src_img = image::open(&src_path)
+                .map_err(|e| AppError::InvalidPdf(format!("decode crop source failed: {e}")))?;
+            let mut out = Vec::with_capacity(pending_specs.len());
+            for (slot_id, bbox) in pending_specs {
+                match crop_region(&src_img, bbox, &hard_walls, RegionKind::Figure, photo_codec) {
+                    Ok(cropped) => out.push(Ok((slot_id, cropped))),
+                    Err(err) => out.push(Err((slot_id, classify_app_error(&err)))),
+                }
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| AppError::Other(format!("vlm-first crop batch failed: {e}")))??;
+        ctx.job
+            .stage_render_ms
+            .fetch_add(render_start.elapsed().as_millis() as u64, Ordering::Relaxed);
+        res
+    };
+
+    let mut resolved_assets: HashMap<String, (String, NormBox)> = HashMap::new();
+    let mut dropped_slots: HashSet<String> = HashSet::new();
+
+    for item in cropped_batch {
+        match item {
+            Ok((slot_id, cropped)) => {
+                if substantial_prose && cropped.snapped_bbox.area() >= 0.85 {
+                    dropped_slots.insert(slot_id);
+                    continue;
+                }
+                let asset_id = register_asset(
+                    &ctx.job,
+                    draft.page_num,
+                    &slot_id,
+                    cropped.bytes,
+                    cropped.media_type,
+                    cropped.extension,
+                    cropped.width_px,
+                    cropped.height_px,
+                    cropped.sha256_hex,
+                    cropped.dark_mode_hint,
+                    Some(cropped.snapped_bbox),
+                )
+                .await?;
+                resolved_assets.insert(slot_id, (asset_id, cropped.snapped_bbox));
+            }
+            Err((slot_id, err_code)) => {
+                tracing::warn!(
+                    page_num = draft.page_num,
+                    slot_id = %slot_id,
+                    error_code = err_code.as_str(),
+                    "vlm-first figure crop failed; dropping unmaterialized figure"
+                );
+                dropped_slots.insert(slot_id);
+            }
+        }
+    }
+
+    draft.blocks.retain_mut(|blk| {
+        if let Block::Figure {
+            slot_id,
+            asset_id,
+            original_bbox,
+            ..
+        } = blk
+            && asset_id.starts_with(PENDING_VLM_ASSET_PREFIX)
+        {
+            if let Some((real_id, snapped)) = resolved_assets.get(slot_id) {
+                *asset_id = real_id.clone();
+                *original_bbox = Some(*snapped);
+                return true;
+            }
+            dropped_slots.insert(slot_id.clone());
+            return false;
+        }
+        true
+    });
+
+    if !dropped_slots.is_empty() {
+        draft.slot_accounting.retain(|s| {
+            !dropped_slots.contains(&s.slot_id) && !dropped_slots.contains(&s.region_id)
+        });
+    }
+
+    snapped_regions.retain(|r| !dropped_slots.contains(&r.id));
+    for r in &mut snapped_regions {
+        if let Some((_, snapped)) = resolved_assets.get(&r.id) {
+            r.snapped_bbox = *snapped;
+            r.precision = unspine_core::BboxPrecision::Snapped;
+        }
+    }
+    *plan_regions_out = snapped_regions;
+    Ok(())
+}
+
+/// Minimal deterministic HITL review gating for `--vlm-first` (`E2-NODEC`).
+///
+/// Emits a Critical review ONLY for genuine hard failures:
+/// 1. `FixedLayoutRaster` degraded fallback
+/// 2. Severe truncation (`DegradedReason::VlmLengthExhausted`)
+/// 3. Empty transcription on a non-blank page with visible ink/content (`non_empty_content` failed)
+/// 4. Severe repetition loop or refusal (`repetition_and_refusal` failed)
+/// 5. Unrecovered VLM JSON/output failure leaving a degraded page
+///
+/// Never emits noisy Decisions triggers or soft formatting/token-diff reviews.
+fn build_vlm_first_review_items(
+    job_id: &str,
+    draft: &PageDraft,
+    checks: &[VerifyCheck],
+    visually_blank: Option<bool>,
+    vlm_failed_unrecovered: bool,
+    spread_half: Option<SpreadHalf>,
+) -> Vec<ReviewItem> {
+    if draft.route == PageRoute::SkipBlank {
+        return Vec::new();
+    }
+
+    let mut evidence: Vec<VerifyCheck> = Vec::new();
+    let mut primary_kind: Option<ReviewKind> = None;
+    let mut primary_rule_key: Option<&'static str> = None;
+    let mut reasons: Vec<String> = Vec::new();
+
+    let is_raster_fallback = draft.route == PageRoute::FixedLayoutRaster
+        || draft.verify_state == PageVerifyState::FallbackRaster
+        || matches!(draft.degraded, Some(DegradedReason::RasterFallback));
+    if is_raster_fallback {
+        primary_kind.get_or_insert(ReviewKind::DamagedScan);
+        primary_rule_key.get_or_insert("vlm_first:raster_fallback");
+        reasons.push("Page fell back to FixedLayoutRaster image".into());
+        evidence.push(VerifyCheck {
+            name: "fixed_layout_raster_fallback".into(),
+            tier: 0,
+            passed: false,
+            score: Some(0.0),
+            threshold: Some(1.0),
+            detail: format!("route={:?} degraded={:?}", draft.route, draft.degraded),
+        });
+    }
+
+    if matches!(draft.degraded, Some(DegradedReason::VlmLengthExhausted)) {
+        primary_kind.get_or_insert(ReviewKind::LengthExhausted);
+        primary_rule_key.get_or_insert("vlm_first:length_exhausted");
+        reasons.push("VLM exhausted token budget before completing page".into());
+        evidence.push(VerifyCheck {
+            name: "vlm_length_exhausted".into(),
+            tier: 0,
+            passed: false,
+            score: Some(0.0),
+            threshold: Some(1.0),
+            detail: "finish_reason=length exhausted recovery ladder".into(),
+        });
+    } else if matches!(draft.degraded, Some(DegradedReason::VlmRepetitionLoop)) {
+        primary_kind.get_or_insert(ReviewKind::RepetitionLoop);
+        primary_rule_key.get_or_insert("vlm_first:repetition_loop_fallback");
+        reasons.push("VLM hit repetition loop before completing page".into());
+        evidence.push(VerifyCheck {
+            name: "repetition_loop_fallback".into(),
+            tier: 0,
+            passed: false,
+            score: Some(0.0),
+            threshold: Some(1.0),
+            detail: "repetition_loop triggered recovery fallback".into(),
+        });
+    }
+
+    if visually_blank != Some(true)
+        && let Some(empty_chk) = checks
+            .iter()
+            .find(|c| c.name == "non_empty_content" && !c.passed)
+    {
+        primary_kind.get_or_insert(ReviewKind::LengthExhausted);
+        primary_rule_key.get_or_insert("vlm_first:empty_non_blank");
+        reasons.push("Empty transcription on non-blank page".into());
+        evidence.push(empty_chk.clone());
+    }
+
+    if let Some(rep_chk) = checks
+        .iter()
+        .find(|c| c.name == "repetition_and_refusal" && !c.passed)
+    {
+        primary_kind.get_or_insert(ReviewKind::Tier0Mismatch);
+        primary_rule_key.get_or_insert("vlm_first:repetition_or_refusal");
+        reasons.push(format!("Severe output defect: {}", rep_chk.detail));
+        evidence.push(rep_chk.clone());
+    }
+
+    if vlm_failed_unrecovered && evidence.is_empty() && draft.degraded.is_some() {
+        primary_kind = Some(ReviewKind::Tier0Mismatch);
+        primary_rule_key = Some("vlm_first:unrecovered_vlm_defect");
+        reasons.push("Unrecovered VLM output failure degraded page".into());
+        evidence.push(VerifyCheck {
+            name: "vlm_unrecovered_failure".into(),
+            tier: 0,
+            passed: false,
+            score: Some(0.0),
+            threshold: Some(1.0),
+            detail: format!("degraded={:?}", draft.degraded),
+        });
+    }
+
+    let (Some(kind), Some(rule_key)) = (primary_kind, primary_rule_key) else {
+        return Vec::new();
+    };
+
+    let half_suffix = match spread_half {
+        Some(SpreadHalf::Left) => "_L",
+        Some(SpreadHalf::Right) => "_R",
+        None => "",
+    };
+    let review_id = format!("rev_p{:04}{half_suffix}_01_vlm_first_hard", draft.page_num);
+
+    vec![ReviewItem {
+        review_id,
+        job_id: job_id.to_string(),
+        phase: ReviewPhase::Page,
+        page_num: draft.page_num,
+        affected_pages: vec![draft.page_num],
+        region_id: None,
+        expected_revision: draft.revision,
+        kind,
+        severity: ReviewSeverity::Critical,
+        auto_rule_key: rule_key.to_string(),
+        confidence: Some(0.0),
+        reason_short: reasons.join("; "),
+        bbox: None,
+        context_bbox: None,
+        proposed_text: None,
+        diff_before: None,
+        diff_after: None,
+        recommended_action: ReviewActionKind::KeepAsImage,
+        allowed_actions: vec![
+            ReviewActionKind::KeepAsImage,
+            ReviewActionKind::EditText,
+            ReviewActionKind::Approve,
+            ReviewActionKind::SkipRegion,
+        ],
+        tier_evidence: evidence,
+        status: ReviewStatus::Pending,
+    }]
 }
 
 async fn wait_while_paused_or_cancelled(job: &Arc<JobState>) -> Result<(), AppError> {
+    check_job_wall_deadline(job)?;
     let max_pause = std::time::Duration::from_secs(job.config.server.max_pause_secs.max(1));
     wait_while_paused_or_cancelled_with_limit(job, max_pause).await
 }
@@ -4103,6 +5465,7 @@ async fn wait_while_paused_or_cancelled_with_limit(
 ) -> Result<(), AppError> {
     let max_pause_ms = max_pause.as_millis().min(i64::MAX as u128) as i64;
     loop {
+        check_job_wall_deadline(job)?;
         if job.cancelled.load(Ordering::SeqCst) {
             return Err(AppError::Other("job cancelled by user".into()));
         }
@@ -4201,6 +5564,58 @@ fn collect_page_disclosures(drafts: &[PageDraft]) -> PageDisclosures {
     out
 }
 
+/// Zero-cost digital text coverage diagnostic: on trusted born-digital VLM-transcribed pages
+/// with `>= 100` visible native body chars, flags when `vlm_chars / native_visible_chars` falls
+/// outside `[0.85, 1.25]`. Advisory only — never blocks `HitlMode::Auto` or `ReviewLater`.
+fn compute_low_text_coverage(draft: &PageDraft, sig: &PageSignals) -> bool {
+    if !matches!(
+        draft.route,
+        PageRoute::VlmAnchored | PageRoute::VlmImageOnly | PageRoute::NativePlusVlmRegion
+    ) {
+        return false;
+    }
+    if draft.anchor_trust != AnchorTrust::High || is_scanned_or_image_page(sig) {
+        return false;
+    }
+    if !matches!(
+        sig.text_health.verdict,
+        Some(unspine_core::CmapVerdict::Clean | unspine_core::CmapVerdict::RecoverableNfd)
+    ) || sig.text_health.tainted_span_ratio >= 0.05
+        || sig.text_health.tr3_invisible_ratio >= 0.05
+        || sig.text_health.fffd_ratio >= 0.01
+    {
+        return false;
+    }
+
+    let native_visible_chars: usize = if !sig.spans.is_empty() {
+        sig.spans
+            .iter()
+            .filter(|s| {
+                s.tr_mode != 3
+                    && !s.is_occluded
+                    && !matches!(
+                        s.trust,
+                        SpanTrust::LegacyOcrTr3 | SpanTrust::Occluded | SpanTrust::TaintedCMap
+                    )
+                    && s.bbox.top >= 0.06
+                    && s.bbox.bottom <= 0.94
+            })
+            .map(|s| s.text.chars().filter(|c| !c.is_whitespace()).count())
+            .sum()
+    } else {
+        sig.sanitized_text
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .count()
+    };
+    if native_visible_chars < 100 {
+        return false;
+    }
+    let vlm_chars = draft_non_ws_chars(draft);
+    let ratio = (vlm_chars as f32) / (native_visible_chars as f32);
+    !(0.85..=1.25).contains(&ratio)
+}
+
 fn collect_degraded_pages(drafts: &[PageDraft]) -> Vec<DegradedPage> {
     let mut out: Vec<DegradedPage> = drafts
         .iter()
@@ -4255,7 +5670,6 @@ async fn register_asset(
     atomic_write_bytes(&full_path, &bytes)?;
 
     inner.asset_sha_to_id.insert(sha256.clone(), id.clone());
-    inner.asset_bytes.insert(id.clone(), bytes);
     inner.assets.insert(
         id.clone(),
         AssetEntry {
@@ -4658,6 +6072,7 @@ fn build_native_fast_draft(
         slot_accounting,
         dropped_elements,
         anchor_discrepancies: Vec::new(),
+        uncertainty_flags: Vec::new(),
         degraded: None,
     }
 }
@@ -4915,21 +6330,20 @@ fn order_lines_two_column(spans: &[&unspine_core::RawTextSpan], lang: LangTag) -
     out
 }
 
-fn collect_repeated_margin_lines(signals: &[PageSignals]) -> HashSet<String> {
-    if signals.len() < 2 {
-        return HashSet::new();
+fn collect_margin_keys_for_page(sig: &PageSignals, seen_pages: &mut HashMap<String, HashSet<u32>>) {
+    let margin_spans: Vec<&unspine_core::RawTextSpan> = sig
+        .spans
+        .iter()
+        .filter(|s| {
+            !s.text.trim().is_empty()
+                && (s.bbox.top < HEADER_BAND_MAX_TOP || s.bbox.bottom > FOOTER_BAND_MIN_BOTTOM)
+        })
+        .collect();
+    if margin_spans.is_empty() {
+        return;
     }
-    let mut seen_pages: HashMap<String, HashSet<u32>> = HashMap::new();
-    for sig in signals {
-        let margin_spans: Vec<&unspine_core::RawTextSpan> = sig
-            .spans
-            .iter()
-            .filter(|s| {
-                !s.text.trim().is_empty()
-                    && (s.bbox.top < HEADER_BAND_MAX_TOP || s.bbox.bottom > FOOTER_BAND_MIN_BOTTOM)
-            })
-            .collect();
-        for line in group_spans_into_lines(margin_spans, sig.detected_lang) {
+    let mut record = |lines: Vec<VisualLine>| {
+        for line in lines {
             if line.top < HEADER_BAND_MAX_TOP || line.bottom > FOOTER_BAND_MIN_BOTTOM {
                 let key = normalize_hf_key(&line.text);
                 if !key.is_empty() && key.chars().count() <= 100 {
@@ -4937,6 +6351,20 @@ fn collect_repeated_margin_lines(signals: &[PageSignals]) -> HashSet<String> {
                 }
             }
         }
+    };
+    if sig.likely_two_column {
+        record(order_lines_two_column(&margin_spans, sig.detected_lang));
+    }
+    record(group_spans_into_lines(margin_spans, sig.detected_lang));
+}
+
+fn collect_repeated_margin_lines(signals: &[PageSignals]) -> HashSet<String> {
+    if signals.len() < 2 {
+        return HashSet::new();
+    }
+    let mut seen_pages: HashMap<String, HashSet<u32>> = HashMap::new();
+    for sig in signals {
+        collect_margin_keys_for_page(sig, &mut seen_pages);
     }
     seen_pages
         .into_iter()
@@ -4955,22 +6383,7 @@ fn collect_frequent_book_hf(signals: &[PageSignals], drafts: &[PageDraft]) -> Ha
     let mut seen_pages: HashMap<String, HashSet<u32>> = HashMap::new();
 
     for sig in signals {
-        let margin_spans: Vec<&unspine_core::RawTextSpan> = sig
-            .spans
-            .iter()
-            .filter(|s| {
-                !s.text.trim().is_empty()
-                    && (s.bbox.top < HEADER_BAND_MAX_TOP || s.bbox.bottom > FOOTER_BAND_MIN_BOTTOM)
-            })
-            .collect();
-        for line in group_spans_into_lines(margin_spans, sig.detected_lang) {
-            if line.top < HEADER_BAND_MAX_TOP || line.bottom > FOOTER_BAND_MIN_BOTTOM {
-                let key = normalize_hf_key(&line.text);
-                if !key.is_empty() && key.chars().count() <= 100 {
-                    seen_pages.entry(key).or_default().insert(sig.page_num);
-                }
-            }
-        }
+        collect_margin_keys_for_page(sig, &mut seen_pages);
     }
 
     for draft in drafts {
@@ -5024,7 +6437,7 @@ fn strip_repeated_book_hf(draft: &mut PageDraft, frequent_hf: &HashSet<String>) 
                 && !trimmed.contains('\n')
                 && !ends_with_terminal_punct(trimmed)
             {
-                let key = normalize_hf_key(trimmed);
+                let key = normalize_hf_key_with_context(trimmed, false);
                 if !key.is_empty() {
                     *intra_page_counts.entry(key).or_insert(0) += 1;
                 }
@@ -5042,7 +6455,7 @@ fn strip_repeated_book_hf(draft: &mut PageDraft, frequent_hf: &HashSet<String>) 
             let is_banner = match blk {
                 Block::Paragraph { content, .. } => {
                     let txt = content.iter().map(Inline::plain_text).collect::<String>();
-                    let key = normalize_hf_key(txt.trim());
+                    let key = normalize_hf_key_with_context(txt.trim(), false);
                     !key.is_empty() && repeated_banner_keys.contains(&key)
                 }
                 _ => false,
@@ -5110,29 +6523,124 @@ fn strip_repeated_book_hf(draft: &mut PageDraft, frequent_hf: &HashSet<String>) 
     }
 }
 
+fn has_journal_citation_marker(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("issn")
+        || lower.contains("doi:")
+        || lower.contains("doi.org")
+        || lower.contains("www.")
+        || lower.contains("http://")
+        || lower.contains("https://")
+        || lower.contains("j-stage")
+        || lower.contains("journal")
+        || lower.contains("weekly report")
+        || lower.contains("proceedings")
+        || lower.contains("transactions")
+    {
+        return true;
+    }
+    // Korean / Japanese / Chinese journal volume/issue markers (e.g., 제19권 제45호, 第31巻 第2号).
+    if trimmed.contains('권')
+        || trimmed.contains('호')
+        || trimmed.contains('巻')
+        || trimmed.contains('卷')
+        || trimmed.contains('号')
+        || trimmed.contains('號')
+    {
+        let has_digit = trimmed.chars().any(|c| c.is_ascii_digit());
+        if has_digit {
+            return true;
+        }
+    }
+    lower.split_whitespace().any(|tok| {
+        let clean =
+            tok.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']'));
+        matches!(
+            clean,
+            "vol" | "vol." | "no" | "no." | "issue" | "pp" | "pp." | "p."
+        ) || clean.starts_with("vol.")
+            || clean.starts_with("no.")
+            || clean.starts_with("pp.")
+    })
+}
+
+fn has_wide_tabular_gaps(trimmed: &str) -> bool {
+    if trimmed.contains('\t') || trimmed.contains('|') {
+        return true;
+    }
+    let mut wide_runs = 0usize;
+    let mut space_run = 0usize;
+    for ch in trimmed.chars() {
+        if ch == ' ' {
+            space_run += 1;
+        } else {
+            if space_run >= 3 {
+                wide_runs += 1;
+                if wide_runs >= 2 {
+                    return true;
+                }
+            }
+            space_run = 0;
+        }
+    }
+    false
+}
+
 fn normalize_hf_key(text: &str) -> String {
+    normalize_hf_key_with_context(text, true)
+}
+
+fn normalize_hf_key_with_context(text: &str, in_margin_band: bool) -> String {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    // Protect financial / table continuation rows containing currency symbols or >= 3 numeric tokens.
+    // Always protect financial / currency / percentage rows from H/F normalization.
     if trimmed
         .chars()
-        .any(|c| matches!(c, '₩' | '$' | '¥' | '€' | '£'))
+        .any(|c| matches!(c, '₩' | '$' | '¥' | '€' | '£' | '%'))
     {
         return String::new();
     }
-    let numeric_tokens = trimmed
-        .split_whitespace()
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let numeric_tokens = tokens
+        .iter()
         .filter(|tok| {
             tok.chars().any(|c| c.is_ascii_digit())
                 && tok.chars().all(|c| {
-                    c.is_ascii_digit() || matches!(c, ',' | '.' | '%' | '+' | '-' | '(' | ')' | '/')
+                    c.is_ascii_digit()
+                        || matches!(c, ',' | '.' | '%' | '+' | '-' | '(' | ')' | '/' | ':')
                 })
         })
         .count();
+    let word_tokens = tokens
+        .iter()
+        .filter(|tok| {
+            tok.chars().any(|c| {
+                c.is_alphabetic()
+                    || ('\u{3040}'..='\u{9FFF}').contains(&c)
+                    || ('\u{AC00}'..='\u{D7AF}').contains(&c)
+            })
+        })
+        .count();
     if numeric_tokens >= 3 {
-        return String::new();
+        let is_journal = has_journal_citation_marker(trimmed);
+        // Always protect wide tabular rows and purely-numeric rows (zero words).
+        if has_wide_tabular_gaps(trimmed) && !is_journal {
+            return String::new();
+        }
+        if word_tokens == 0 {
+            return String::new();
+        }
+        // In body band (intra-page banners), protect numeric rows unless clearly a journal citation.
+        if !in_margin_band && !is_journal {
+            return String::new();
+        }
+        // In margin band, protect single-label tabular rows like "Total 100 200 300"
+        // while allowing journal headers like "Vol 18, No 1, 2025" or "Public Health Weekly Report 2026 Vol. 19 No. 45".
+        if !is_journal && word_tokens < 2 && numeric_tokens * 2 >= tokens.len() {
+            return String::new();
+        }
     }
     let mut out = String::with_capacity(trimmed.len());
     let mut prev_digit = false;
@@ -5285,23 +6793,400 @@ fn classify_heading_level(line: &VisualLine, body_pt: f32, line_fill: f32) -> Op
 }
 
 fn ends_with_terminal_punct(text: &str) -> bool {
-    text.trim_end().ends_with([
-        '.', '!', '?', '。', '！', '？', '”', '"', '’', '\'', '」', '』',
-    ])
+    unspine_core::cjk::ends_with_terminal_punct(text)
+}
+
+fn is_cjk_no_space_stitch_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2EE5F
+            | 0x3040..=0x30FF
+            | 0x31F0..=0x31FF
+    ) || matches!(
+        ch,
+        '（' | '「'
+            | '『'
+            | '【'
+            | '《'
+            | '〈'
+            | '［'
+            | '。'
+            | '，'
+            | '、'
+            | '；'
+            | '：'
+            | '！'
+            | '？'
+            | '）'
+            | '」'
+            | '』'
+            | '】'
+            | '》'
+            | '〉'
+            | '］'
+    )
+}
+
+fn should_insert_stitch_space(prev_trim: &str, next_trim: &str, dominant_lang: LangTag) -> bool {
+    let (Some(prev_last), Some(next_first)) =
+        (prev_trim.chars().next_back(), next_trim.chars().next())
+    else {
+        return false;
+    };
+    if is_cjk_no_space_stitch_char(prev_last) || is_cjk_no_space_stitch_char(next_first) {
+        return false;
+    }
+    if matches!(
+        dominant_lang,
+        LangTag::Ja | LangTag::ZhHans | LangTag::ZhHant
+    ) {
+        return prev_last.is_ascii_alphanumeric() && next_first.is_ascii_alphanumeric();
+    }
+    if dominant_lang == LangTag::Ko
+        && unspine_core::cjk::is_ko_attached_continuation_pair(prev_trim, next_trim)
+    {
+        return false;
+    }
+    true
 }
 
 fn looks_like_caption_label(text: &str) -> bool {
+    unspine_core::cjk::is_caption_label_text(text)
+}
+
+/// Detect the dominant book language from actual transcribed `PageDraft`s (falling back to
+/// preflight `signals` language), ensuring 0-char scanned PDFs never stay `LangTag::Und` during
+/// `BookEditor` or cross-page Hangul/CJK seam stitching.
+fn detect_drafts_language(drafts: &[PageDraft], fallback: LangTag) -> LangTag {
+    let mut buf = String::new();
+    for d in drafts {
+        for blk in &d.blocks {
+            let txt = blk.plain_text();
+            if !txt.trim().is_empty() {
+                buf.push_str(&txt);
+                buf.push('\n');
+                if buf.len() >= 16_384 {
+                    break;
+                }
+            }
+        }
+        if buf.len() >= 16_384 {
+            break;
+        }
+    }
+    detect_assembled_language(&buf, fallback)
+}
+
+/// Collapse single-character wide-tracked CJK/Hangul letter-spaced headings (`>= 3` single-char
+/// Hangul or Han tokens separated by single spaces), e.g.:
+/// - `연 구 방 법` -> `연구방법`
+/// - `漢 字 簡 化 方 案` -> `漢字簡化方案`
+/// - `國 务 院` -> `國务院`
+///
+/// Preserves 2-char headings (`서 론`, `방 법`, `결 과`), normal multi-syllable Korean (`연구 설계`),
+/// and non-CJK headings untouched.
+fn collapse_letter_spaced_cjk_heading(text: &str) -> String {
+    let trimmed = text.trim();
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if tokens.len() < 3 {
+        return trimmed.to_string();
+    }
+    let is_single_cjk_or_hangul = |tok: &str| {
+        let mut it = tok.chars();
+        let Some(c) = it.next() else {
+            return false;
+        };
+        if it.next().is_some() {
+            return false;
+        }
+        matches!(
+            c as u32,
+            0xAC00..=0xD7A3 | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF
+        )
+    };
+    if tokens.iter().all(|tok| is_single_cjk_or_hangul(tok)) {
+        tokens.concat()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Returns true if a heading starts with a top-level numbered section marker (`1. `, `2. `,
+/// `I. `, `II. `, `제1장`, `第1章`, `Chapter 1`, `Section 1`, `Part 1`, etc.), excluding
+/// multi-level subsection markers like `1.1 ` or `2.3.1 `.
+fn is_numbered_top_level_section_heading(text: &str) -> bool {
     let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
     let lower = t.to_ascii_lowercase();
-    lower.starts_with("fig.")
-        || lower.starts_with("fig ")
-        || lower.starts_with("figure ")
-        || lower.starts_with("table ")
-        || t.starts_with("그림 ")
-        || t.starts_with("표 ")
-        || t.starts_with("図")
-        || t.starts_with("表")
-        || t.starts_with("图")
+    if lower.starts_with("chapter ")
+        || lower.starts_with("section ")
+        || lower.starts_with("part ")
+        || t.starts_with('제') && t.chars().skip(1).take(4).any(|c| c.is_ascii_digit())
+            && (t.contains('장') || t.contains('절') || t.contains('부'))
+        || t.starts_with('第') && (t.contains('章') || t.contains('节') || t.contains('節'))
+    {
+        return true;
+    }
+    // Arabic `1. Title` / `2. Title` (strictly NOT `1.1 Title`).
+    let bytes = t.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if (1..=2).contains(&i) && i < bytes.len() && bytes[i] == b'.' {
+        let after = &t[i + 1..];
+        if after.starts_with(' ') && !after.trim_start().is_empty() {
+            return true;
+        }
+    }
+    // Roman `I. Title` / `II. Title` / `III. Title` / `IV. Title`.
+    let mut r = 0usize;
+    while r < bytes.len() && matches!(bytes[r], b'I' | b'V' | b'X') {
+        r += 1;
+    }
+    if (1..=4).contains(&r) && r < bytes.len() && bytes[r] == b'.' {
+        let after = &t[r + 1..];
+        if after.starts_with(' ') && !after.trim_start().is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Deterministic heading hierarchy stabilizer: when a multi-page document without a PDF outline
+fn is_canonical_imrad_section_heading(text: &str) -> bool {
+    let collapsed: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    matches!(
+        collapsed.as_str(),
+        "초록"
+            | "요약"
+            | "서론"
+            | "배경"
+            | "방법"
+            | "연구방법"
+            | "대상및방법"
+            | "결과"
+            | "고찰"
+            | "논의"
+            | "결론"
+            | "참고문헌"
+            | "감사의글"
+            | "abstract"
+            | "introduction"
+            | "background"
+            | "methods"
+            | "method"
+            | "materialsandmethods"
+            | "results"
+            | "discussion"
+            | "conclusion"
+            | "conclusions"
+            | "references"
+            | "declarations"
+            | "supplementarymaterials"
+            | "acknowledgments"
+            | "acknowledgements"
+    )
+}
+
+/// Stabilize paper/article heading hierarchies when a document (with no PDF outline) has ONLY
+/// 1 paper title `<h1>` on its first content page — or 2 article titles `<h1>` in a bilingual
+/// 2-part IMRaD paper (e.g., KO + EN editions in the same PDF) — and its actual top-level
+/// sections were emitted as `<h2>` (with subsections as `<h3>`), promoting `<h2> -> <h1>` and
+/// `<h3> -> <h2>` so VLM/BookEditor heading-level sampling variance collapses deterministically.
+fn stabilize_single_title_h1_hierarchy(drafts: &mut [PageDraft], source_stem: &str) {
+    let Some(first_content_page) = drafts
+        .iter()
+        .find(|d| d.route != PageRoute::SkipBlank && !d.blocks.is_empty())
+        .map(|d| d.page_num)
+    else {
+        return;
+    };
+    let mut h1_pages: Vec<u32> = Vec::new();
+    let mut h2_count = 0usize;
+    let mut h2_pages: HashSet<u32> = HashSet::new();
+    let mut h2_numbered_top = 0usize;
+    let mut h2_imrad_count = 0usize;
+    for d in drafts.iter() {
+        for blk in &d.blocks {
+            if let Block::Heading { level, content, .. } = blk {
+                let raw: String = content.iter().map(Inline::plain_text).collect();
+                let (cleaned, had_dots) = strip_heading_dot_leaders(&raw);
+                if cleaned.is_empty() || had_dots || is_junk_heading(&cleaned, source_stem) {
+                    continue;
+                }
+                match *level {
+                    1 => h1_pages.push(d.page_num),
+                    2 => {
+                        h2_count += 1;
+                        h2_pages.insert(d.page_num);
+                        if is_numbered_top_level_section_heading(&cleaned) {
+                            h2_numbered_top += 1;
+                        }
+                        if is_canonical_imrad_section_heading(&cleaned) {
+                            h2_imrad_count += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let single_title_article = h1_pages.len() == 1
+        && h1_pages[0] == first_content_page
+        && (h2_numbered_top >= 2 || (h2_count >= 3 && h2_pages.len() >= 2));
+    let bilingual_two_title_imrad = h1_pages.len() == 2
+        && h1_pages[0] == first_content_page
+        && h2_imrad_count >= 4
+        && h2_pages.len() >= 2;
+    if single_title_article || bilingual_two_title_imrad {
+        for d in drafts.iter_mut() {
+            for blk in &mut d.blocks {
+                if let Block::Heading { level, .. } = blk
+                    && (*level == 2 || *level == 3)
+                {
+                    *level -= 1;
+                }
+            }
+        }
+    }
+}
+
+/// Prevent standalone or inline-prepended academic journal submission date strips
+/// (`Received ... Revised ... Accepted ...`, `투고일 ... 수정일 ... 게재확정일 ...`)
+/// from splicing mid-word into body prose. Moves extracted submission strips cleanly to the end
+/// of the page's block list (lossless, floating metadata) and heals any mid-word break they split.
+fn relocate_journal_submission_strips(draft: &mut PageDraft, lang: LangTag) {
+    if draft.human_locked || draft.blocks.is_empty() {
+        return;
+    }
+    let mut out: Vec<Block> = Vec::with_capacity(draft.blocks.len());
+    let mut relocated_meta: Vec<Block> = Vec::new();
+    let mut stitched_prev_after_standalone = false;
+
+    for blk in draft.blocks.drain(..) {
+        if let Block::Paragraph {
+            ref id,
+            ref content,
+            source_page,
+            origin,
+            human_locked,
+        } = blk
+            && !human_locked
+        {
+            let raw: String = content.iter().map(Inline::plain_text).collect();
+            let trimmed = raw.trim();
+            if let Some((strip, rem)) =
+                unspine_core::cjk::split_leading_journal_submission_strip(trimmed)
+            {
+                if rem.trim().is_empty() {
+                    // Standalone submission strip: relocate to page end; remember so an immediately
+                    // following continuation paragraph can stitch onto the preceding open paragraph.
+                    relocated_meta.push(blk);
+                    stitched_prev_after_standalone = true;
+                    continue;
+                }
+                // Inline-prepended strip (e.g. `Received ... Accepted ... 아, 뎅기열...`):
+                // peel the strip off into an end-of-page metadata paragraph and keep the prose tail!
+                let rem_start_byte = trimmed.len().saturating_sub(rem.len());
+                let leading_ws = raw.len().saturating_sub(raw.trim_start().len());
+                let drop_chars = raw[..leading_ws + rem_start_byte].chars().count();
+                let mut prose_inlines = content.clone();
+                trim_leading_inline_chars(&mut prose_inlines, drop_chars);
+                let prose_txt: String = prose_inlines.iter().map(Inline::plain_text).collect();
+                let prose_trim = prose_txt.trim_start();
+
+                relocated_meta.push(Block::Paragraph {
+                    id: format!("{id}_meta"),
+                    content: vec![Inline::Text {
+                        text: strip.to_string(),
+                    }],
+                    source_page,
+                    origin,
+                    human_locked: false,
+                });
+
+                if !prose_trim.is_empty() {
+                    if try_stitch_same_page_broken_prose(&mut out, &prose_inlines, prose_trim, lang)
+                    {
+                        stitched_prev_after_standalone = false;
+                        continue;
+                    }
+                    out.push(Block::Paragraph {
+                        id: id.clone(),
+                        content: prose_inlines,
+                        source_page,
+                        origin,
+                        human_locked: false,
+                    });
+                }
+                stitched_prev_after_standalone = false;
+                continue;
+            }
+            if stitched_prev_after_standalone {
+                stitched_prev_after_standalone = false;
+                if try_stitch_same_page_broken_prose(&mut out, content, trimmed, lang) {
+                    continue;
+                }
+            }
+        } else {
+            stitched_prev_after_standalone = false;
+        }
+        out.push(blk);
+    }
+
+    out.extend(relocated_meta);
+    draft.blocks = out;
+}
+
+fn try_stitch_same_page_broken_prose(
+    out: &mut [Block],
+    next_content: &[Inline],
+    next_trim: &str,
+    lang: LangTag,
+) -> bool {
+    let Some(Block::Paragraph {
+        content: prev_content,
+        human_locked,
+        ..
+    }) = out.last_mut()
+    else {
+        return false;
+    };
+    if *human_locked || unspine_core::cjk::inlines_end_with_terminal_punct(prev_content) {
+        return false;
+    }
+    let prev_txt: String = prev_content.iter().map(Inline::plain_text).collect();
+    let prev_trim = prev_txt.trim_end();
+    if prev_trim.chars().count() < 15
+        || prev_trim.ends_with([':', '：', ';', '；', '…'])
+        || unspine_core::cjk::is_explicit_float_note_text(prev_trim)
+        || unspine_core::cjk::is_explicit_float_note_text(next_trim)
+    {
+        return false;
+    }
+    if prev_trim.ends_with(['-', '\u{00AD}', '\u{2010}'])
+        && let Some(Inline::Text { text }) = prev_content.last_mut()
+    {
+        *text = text
+            .trim_end_matches(['-', '\u{00AD}', '\u{2010}'])
+            .to_string();
+    } else if should_insert_stitch_space(prev_trim, next_trim, lang) {
+        prev_content.push(Inline::Text {
+            text: " ".to_string(),
+        });
+    }
+    prev_content.extend(next_content.iter().cloned());
+    true
 }
 
 fn build_fixed_raster_draft(
@@ -5360,6 +7245,7 @@ fn build_fixed_raster_draft(
         slot_accounting,
         dropped_elements: Vec::new(),
         anchor_discrepancies: Vec::new(),
+        uncertainty_flags: Vec::new(),
         degraded,
     }
 }
@@ -5383,6 +7269,7 @@ fn assemble_book_ir(
         assets,
         cfg,
         None,
+        None,
     )
 }
 
@@ -5396,6 +7283,7 @@ fn assemble_book_ir_with_map(
     assets: Vec<AssetEntry>,
     cfg: &AppConfig,
     source_to_logical: Option<&HashMap<u32, u32>>,
+    seam_overrides: Option<&HashMap<(u32, u32), SeamAction>>,
 ) -> BookIr {
     let draft_pages: HashSet<u32> = drafts.iter().map(|d| d.page_num).collect();
     let collect_outline_level = |max_level: u8| -> HashMap<u32, String> {
@@ -5433,8 +7321,8 @@ fn assemble_book_ir_with_map(
     let mut outline_all_by_page: HashMap<u32, Vec<(u8, String)>> = HashMap::new();
     if use_pdf_outline {
         for o in &meta.outline {
-            let title = o.title.trim();
-            if title.is_empty() || o.level > 2 {
+            let (cleaned, _) = strip_heading_dot_leaders(o.title.trim());
+            if cleaned.is_empty() || o.level > 3 {
                 continue;
             }
             let mapped = source_to_logical
@@ -5444,10 +7332,27 @@ fn assemble_book_ir_with_map(
                 outline_all_by_page
                     .entry(mapped)
                     .or_default()
-                    .push((o.level.clamp(1, 2), title.to_string()));
+                    .push((o.level.clamp(1, 3), cleaned));
             }
         }
     }
+
+    let source_stem = Path::new(filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+
+    // Refresh dominant language from actual drafts so 0-char scans (dominant_lang == Und)
+    // still activate Hangul/CJK seam-spacing rules inside this assembly pass.
+    let stitch_lang = detect_drafts_language(drafts, dominant_lang);
+
+    // Stabilize single-title H1 + multi-section H2 papers/articles (when PDF outline is absent)
+    // on a local working copy so VLM heading-level sampling variance cannot collapse TOC H1 F1.
+    let mut stabilized_drafts: Vec<PageDraft> = drafts.to_vec();
+    if !use_pdf_outline {
+        stabilize_single_title_h1_hierarchy(&mut stabilized_drafts, source_stem);
+    }
+    let drafts: &[PageDraft] = &stabilized_drafts;
 
     let has_primary_breaks = drafts.iter().any(|d| {
         d.is_chapter_break
@@ -5478,6 +7383,14 @@ fn assemble_book_ir_with_map(
                 .to_string()
         });
 
+    let initial_chapter_title = if meta.title.as_deref().is_some_and(|t| !t.trim().is_empty())
+        || !is_junk_heading(&default_title, source_stem)
+    {
+        default_title.clone()
+    } else {
+        "Section 1".to_string()
+    };
+
     let global_dir = drafts
         .iter()
         .find(|d| d.writing_direction == WritingDirection::VerticalRl)
@@ -5488,7 +7401,7 @@ fn assemble_book_ir_with_map(
     let mut chapters: Vec<Chapter> = Vec::new();
     let mut cur_blocks: Vec<Block> = Vec::new();
     let mut cur_footnotes: Vec<Block> = Vec::new();
-    let mut cur_title = default_title.clone();
+    let mut cur_title = initial_chapter_title;
     let mut cur_start = 1u32;
     let mut cur_end = 1u32;
     let mut cur_dir: Option<WritingDirection> = None;
@@ -5513,58 +7426,38 @@ fn assemble_book_ir_with_map(
             end_page: end,
             blocks: std::mem::take(blocks),
             footnotes: std::mem::take(footnotes),
+            is_titlepage: false,
         });
     };
 
+    let target_level: u8 = if fallback_to_h2 { 2 } else { 1 };
+    let mut prev_draft_page: Option<u32> = None;
     for draft in drafts {
         let outline_title = if use_pdf_outline {
             outline_starts.get(&draft.page_num).cloned()
         } else {
             None
         };
-        let heading_title = if !use_pdf_outline {
-            let target_level = if fallback_to_h2 { 2 } else { 1 };
-            draft.blocks.iter().find_map(|b| match b {
+        let page_has_target_heading = !use_pdf_outline
+            && draft.blocks.iter().any(|b| match b {
                 Block::Heading { level, content, .. } if *level == target_level => {
-                    Some(content.iter().map(Inline::plain_text).collect::<String>())
+                    let raw: String = content.iter().map(Inline::plain_text).collect();
+                    let (cleaned, had_dots) = strip_heading_dot_leaders(&raw);
+                    !cleaned.is_empty() && !had_dots && !is_junk_heading(&cleaned, source_stem)
                 }
-                _ => None,
-            })
-        } else {
-            None
-        };
-        let prev_ended_mid_sentence = cur_blocks
-            .iter()
-            .rev()
-            .find(|b| {
-                !matches!(
-                    b,
-                    Block::PageBreak { .. } | Block::Figure { .. } | Block::Table { .. }
-                )
-            })
-            .is_some_and(|b| {
-                if let Block::Paragraph { .. } = b {
-                    let t = b.plain_text();
-                    let tr = t.trim_end();
-                    !tr.is_empty() && !ends_with_terminal_punct(tr)
-                } else {
-                    false
-                }
+                _ => false,
             });
-        let next_starts_with_prose = draft
-            .blocks
-            .iter()
-            .find(|b| !matches!(b, Block::Figure { .. } | Block::Table { .. }))
-            .is_some_and(|b| matches!(b, Block::Paragraph { .. }));
-        let should_split = (!cur_blocks.is_empty() || !cur_footnotes.is_empty())
+        let should_split_page_boundary = (!cur_blocks.is_empty() || !cur_footnotes.is_empty())
             && if use_pdf_outline {
                 outline_title.is_some()
             } else {
-                !(prev_ended_mid_sentence && next_starts_with_prose)
-                    && (draft.is_chapter_break || heading_title.is_some())
+                // When a page carries an explicit `target_level` heading, block-level splitting
+                // handles the exact mid-page or top-of-page boundary; split at page boundary here
+                // only for headingless explicit chapter breaks.
+                draft.is_chapter_break && !page_has_target_heading
             };
 
-        if should_split {
+        if should_split_page_boundary {
             flush_chapter(
                 &mut chapters,
                 &mut cur_blocks,
@@ -5580,7 +7473,6 @@ fn assemble_book_ir_with_map(
                 cfg.epub.horizontalize_vertical,
             ));
             cur_title = outline_title
-                .or(heading_title)
                 .unwrap_or_else(|| format!("Section {}", chapters.len() + 1));
         } else if cur_blocks.is_empty() && cur_footnotes.is_empty() {
             cur_start = draft.page_num;
@@ -5588,13 +7480,18 @@ fn assemble_book_ir_with_map(
                 draft.writing_direction,
                 cfg.epub.horizontalize_vertical,
             ));
-            if let Some(t) = outline_title.or(heading_title) {
+            if let Some(t) = outline_title {
                 cur_title = t;
             }
         }
         cur_end = draft.page_num;
 
+        // Snapshot index before adding this page's PageBreak / leading floats so cross-page
+        // prose stitching always inspects the previous page's trailing prose block.
+        let mut cur_len_before_page = cur_blocks.len();
+
         // Add EPUB page-list break marker for multi-page chapters.
+        let mut pushed_page_break_this_page = false;
         if cfg.epub.emit_page_list && !cur_blocks.is_empty() {
             let label = draft
                 .printed_folio
@@ -5605,6 +7502,7 @@ fn assemble_book_ir_with_map(
                 original_page: draft.page_num,
                 label,
             });
+            pushed_page_break_this_page = true;
         }
 
         // Preserve additional PDF outline entries (multiple sections on the same page or level-2
@@ -5655,46 +7553,208 @@ fn assemble_book_ir_with_map(
             }
         }
 
-        // Cross-page table & paragraph stitching (also tolerating leading floating figures/tables).
+        // Float-aware cross-page table & paragraph stitching + block-level `<h1>` chapter splitting.
+        let draft_float_mask = unspine_core::cjk::classify_floating_seam_blocks(&draft.blocks);
         let mut stitched_this_page = false;
         let mut saw_non_float = false;
-        for blk in draft.blocks.iter().cloned() {
+        let mut added_content_this_page = false;
+        for (blk_idx, blk) in draft.blocks.iter().cloned().enumerate() {
             if matches!(blk, Block::FootnoteDef { .. }) {
                 cur_footnotes.push(blk);
                 continue;
             }
-            if !saw_non_float && let Block::Table { .. } = &blk {
-                if try_merge_continuation_table(&mut cur_blocks, &blk) {
+
+            // Block-level `<h1>` (or fallback `<h2>`) chapter splitting when PDF outline is absent:
+            // never suppressed by `prev_ended_mid_sentence`, and cleanly splits mid-page AFTER any
+            // leading continuation prose from the prior section has already been stitched above.
+            if !use_pdf_outline
+                && let Block::Heading { level, content, .. } = &blk
+                && *level == target_level
+            {
+                let raw: String = content.iter().map(Inline::plain_text).collect();
+                let (cleaned_raw, had_dots) = strip_heading_dot_leaders(&raw);
+                let cleaned = collapse_letter_spaced_cjk_heading(&cleaned_raw);
+                if !cleaned.is_empty() && !had_dots && !is_junk_heading(&cleaned, source_stem) {
+                    let norm_h = norm_toc_heading_key(&cleaned);
+                    let has_substantive = cur_blocks
+                        .iter()
+                        .any(|b| !matches!(b, Block::PageBreak { .. }))
+                        || !cur_footnotes.is_empty();
+                    let is_only_dup_heading = has_substantive
+                        && cur_footnotes.is_empty()
+                        && !norm_h.is_empty()
+                        && cur_blocks.iter().all(|b| match b {
+                            Block::PageBreak { .. } => true,
+                            Block::Heading { content: hc, .. } => {
+                                norm_toc_heading_key(
+                                    &collapse_letter_spaced_cjk_heading(
+                                        &hc.iter().map(Inline::plain_text).collect::<String>(),
+                                    ),
+                                ) == norm_h
+                            }
+                            _ => false,
+                        });
+                    // Guard 1: On the book's very first page before any `target_level` heading,
+                    // do NOT split a short pre-title kicker/issuer line (e.g. `中華人民共和國國務院公布`
+                    // above `<h1>漢字簡化方案</h1>`) into a spurious metadata-titled `ch-001`!
+                    let non_pb_blocks: Vec<&Block> = cur_blocks
+                        .iter()
+                        .filter(|b| !matches!(b, Block::PageBreak { .. }))
+                        .collect();
+                    let non_pb_non_ws_chars: usize = non_pb_blocks
+                        .iter()
+                        .map(|b| {
+                            b.plain_text()
+                                .chars()
+                                .filter(|c| !c.is_whitespace())
+                                .count()
+                        })
+                        .sum();
+                    let is_pre_title_kicker_on_page1 = chapters.is_empty()
+                        && cur_start == draft.page_num
+                        && cur_footnotes.is_empty()
+                        && !non_pb_blocks.is_empty()
+                        && non_pb_blocks.len() <= 2
+                        && non_pb_non_ws_chars <= 80
+                        && non_pb_blocks.iter().all(|b| match b {
+                            Block::Paragraph { .. } => true,
+                            Block::Heading { level: hl, .. } => *hl != target_level,
+                            _ => false,
+                        });
+                    // Guard 2: On the same page, do NOT flush an empty 1-heading issuer/letterhead
+                    // chapter with ZERO body content (e.g. `<h1>國务院</h1>` immediately followed
+                    // by `<h1>关于公布漢字簡化方案的決議</h1>`) into an empty TOC entry!
+                    let is_same_page_empty_letterhead = !is_only_dup_heading
+                        && cur_start == draft.page_num
+                        && cur_footnotes.is_empty()
+                        && non_pb_blocks.len() == 1
+                        && non_pb_non_ws_chars <= 12
+                        && matches!(non_pb_blocks[0], Block::Heading { .. });
+                    if !has_substantive || is_pre_title_kicker_on_page1 {
+                        cur_title = cleaned;
+                        cur_start = draft.page_num;
+                        cur_end = draft.page_num;
+                        cur_dir = Some(effective_writing_dir(
+                            draft.writing_direction,
+                            cfg.epub.horizontalize_vertical,
+                        ));
+                    } else if is_same_page_empty_letterhead {
+                        // Demote the preceding empty letterhead heading to paragraph so the
+                        // real document/resolution title becomes this chapter's sole H1!
+                        for b in &mut cur_blocks {
+                            if let Block::Heading {
+                                id,
+                                content: hc,
+                                source_page,
+                                origin,
+                                ..
+                            } = b
+                            {
+                                *b = Block::Paragraph {
+                                    id: id.clone(),
+                                    content: hc.clone(),
+                                    source_page: *source_page,
+                                    origin: *origin,
+                                    human_locked: false,
+                                };
+                            }
+                        }
+                        cur_title = cleaned;
+                        cur_end = draft.page_num;
+                    } else if !is_only_dup_heading {
+                        // If this heading is the very first block of the page (no continuation
+                        // content added yet), pop the leading page-break so it does not trail the
+                        // previous chapter and keep the previous chapter's `end_page` accurate.
+                        let flush_end = if !added_content_this_page {
+                            if pushed_page_break_this_page
+                                && matches!(
+                                    cur_blocks.last(),
+                                    Some(Block::PageBreak { original_page, .. })
+                                        if *original_page == draft.page_num
+                                )
+                            {
+                                cur_blocks.pop();
+                            }
+                            prev_draft_page.unwrap_or(cur_end)
+                        } else {
+                            draft.page_num
+                        };
+                        flush_chapter(
+                            &mut chapters,
+                            &mut cur_blocks,
+                            &mut cur_footnotes,
+                            &cur_title,
+                            cur_start,
+                            flush_end,
+                            cur_dir,
+                        );
+                        cur_title = cleaned;
+                        cur_start = draft.page_num;
+                        cur_end = draft.page_num;
+                        cur_dir = Some(effective_writing_dir(
+                            draft.writing_direction,
+                            cfg.epub.horizontalize_vertical,
+                        ));
+                        cur_len_before_page = 0;
+                        pushed_page_break_this_page = false;
+                        stitched_this_page = true;
+                        saw_non_float = true;
+                        added_content_this_page = true;
+                        cur_blocks.push(blk);
+                        continue;
+                    }
+                }
+            }
+
+            if !saw_non_float && draft_float_mask[blk_idx] {
+                if let Block::Table { .. } = &blk
+                    && try_merge_continuation_table(&mut cur_blocks, &blk)
+                {
+                    added_content_this_page = true;
                     continue;
                 }
+                added_content_this_page = true;
                 cur_blocks.push(blk);
                 continue;
             }
-            if matches!(blk, Block::Figure { .. }) && !saw_non_float {
-                cur_blocks.push(blk);
-                continue;
-            }
+
             let is_first_prose = !saw_non_float;
             saw_non_float = true;
             if is_first_prose
                 && !stitched_this_page
+                && cur_len_before_page > 0
                 && let Block::Paragraph {
                     content: next_content,
                     ..
                 } = &blk
-                && let Some(prev_para_idx) = cur_blocks.iter().rposition(|b| {
-                    !matches!(
-                        b,
-                        Block::PageBreak { .. } | Block::Figure { .. } | Block::Table { .. }
-                    )
-                })
-                && let Block::Paragraph {
+                && let Some(prev_para_idx) =
+                    unspine_core::cjk::find_last_seam_prose_idx(&cur_blocks[..cur_len_before_page])
+            {
+                let prev_src_page =
+                    prev_draft_page.unwrap_or_else(|| cur_blocks[prev_para_idx].source_page());
+                let seam_override =
+                    seam_overrides.and_then(|m| m.get(&(prev_src_page, draft.page_num)).copied());
+                if seam_override == Some(SeamAction::KeepSeparate) {
+                    added_content_this_page = true;
+                    cur_blocks.push(blk);
+                    continue;
+                }
+                let force_merge = seam_override == Some(SeamAction::Merge);
+                let Block::Paragraph {
                     content: prev_content,
                     human_locked,
                     ..
                 } = &mut cur_blocks[prev_para_idx]
-                && !*human_locked
-            {
+                else {
+                    added_content_this_page = true;
+                    cur_blocks.push(blk);
+                    continue;
+                };
+                if *human_locked {
+                    added_content_this_page = true;
+                    cur_blocks.push(blk);
+                    continue;
+                }
                 let prev_txt = prev_content
                     .iter()
                     .map(Inline::plain_text)
@@ -5705,6 +7765,8 @@ fn assemble_book_ir_with_map(
                     .collect::<String>();
                 let prev_trim = prev_txt.trim_end();
                 let next_trim = next_txt.trim_start();
+                let prev_ends_terminal =
+                    unspine_core::cjk::inlines_end_with_terminal_punct(prev_content);
 
                 // Deduplicate identical or >=40-char overlapping boundary text across page seams.
                 match find_seam_duplicate_prefix_chars(prev_trim, next_trim) {
@@ -5723,13 +7785,14 @@ fn assemble_book_ir_with_map(
                             stitched_this_page = true;
                             continue;
                         }
-                        if !ends_with_terminal_punct(prev_trim) {
+                        if !prev_ends_terminal {
                             prev_content.extend(trimmed_content);
                         } else {
                             let mut new_blk = blk.clone();
                             if let Block::Paragraph { content, .. } = &mut new_blk {
                                 *content = trimmed_content;
                             }
+                            added_content_this_page = true;
                             cur_blocks.push(new_blk);
                         }
                         stitched_this_page = true;
@@ -5738,11 +7801,11 @@ fn assemble_book_ir_with_map(
                     SeamDupAction::Keep => {}
                 }
 
-                // NEVER stitch across pages after terminal sentence punctuation (even if
-                // `draft.continues_prev_page` was noisy!).
-                let can_stitch = !prev_trim.is_empty()
-                    && !next_trim.is_empty()
-                    && !ends_with_terminal_punct(prev_trim);
+                // HARD terminal-punctuation guard: NEVER stitch across a paragraph ending with
+                // sentence-terminal punctuation (including `U+FF0E` `．`, `U+FF61` `｡`, and trailing
+                // `Inline::NoteRef` / superscript digits), even under `SeamAction::Merge`!
+                let can_stitch =
+                    !prev_trim.is_empty() && !next_trim.is_empty() && !prev_ends_terminal;
                 let deterministic_stitch = can_stitch
                     && prev_trim.chars().count() >= 20
                     && !prev_trim.ends_with([':', '：', '…'])
@@ -5756,7 +7819,8 @@ fn assemble_book_ir_with_map(
                                         '「' | '『' | '（' | '(' | '[' | '【' | '•' | '·' | '※'
                                     ))
                         }));
-                if can_stitch && (draft.continues_prev_page || deterministic_stitch) {
+                if can_stitch && (force_merge || draft.continues_prev_page || deterministic_stitch)
+                {
                     if prev_trim.ends_with(['-', '\u{00AD}', '\u{2010}'])
                         && let Some(Inline::Text { text }) = prev_content.last_mut()
                     {
@@ -5764,21 +7828,21 @@ fn assemble_book_ir_with_map(
                             .trim_end_matches(['-', '\u{00AD}', '\u{2010}'])
                             .to_string();
                         *text = trimmed;
-                    } else if !matches!(
-                        dominant_lang,
-                        LangTag::Ja | LangTag::ZhHans | LangTag::ZhHant
-                    ) {
+                    } else if should_insert_stitch_space(prev_trim, next_trim, stitch_lang) {
                         prev_content.push(Inline::Text {
                             text: " ".to_string(),
                         });
                     }
                     prev_content.extend(next_content.clone());
                     stitched_this_page = true;
+                    added_content_this_page = true;
                     continue;
                 }
             }
+            added_content_this_page = true;
             cur_blocks.push(blk);
         }
+        prev_draft_page = Some(draft.page_num);
     }
 
     flush_chapter(
@@ -5791,9 +7855,33 @@ fn assemble_book_ir_with_map(
         cur_dir,
     );
 
-    // Deduplicate back-to-back identical headings and clamp H1 -> H3 jumps within each chapter.
+    // Normalize headings for TOC recall & hygiene:
+    // - Strip dot leaders & trailing page numbers; downgrade junk/filename/fragment headings to prose.
+    // - Deduplicate headings (incl. numbered vs unnumbered duplicates) within each chapter.
+    // - Preserve `<h1>` level without silent demotion and preserve genuine `<h3>` depth for
+    //   3-level nested `<ol>` TOC emission in `pack.rs`.
     for ch in &mut chapters {
-        normalize_chapter_headings(&mut ch.blocks);
+        normalize_chapter_headings(&mut ch.blocks, source_stem);
+        let mut purged_blocks = 0usize;
+        purged_blocks += strip_unresolved_pending_vlm_assets_in_blocks(&mut ch.blocks, None);
+        purged_blocks += strip_unresolved_pending_vlm_assets_in_blocks(&mut ch.footnotes, None);
+        if purged_blocks > 0 {
+            tracing::warn!(
+                chapter_id = %ch.id,
+                purged_blocks,
+                "cleared unresolved pending_vlm_asset placeholder(s) before EPUB assembly"
+            );
+        }
+    }
+
+    // Opt-in EPUB 3.3 `titlepage` landmark separation (`--titlepage-landmark`, default `false`):
+    // emit a standalone cover/titlepage chapter 0 as `epub:type="titlepage"` in landmarks and
+    // omit it from `<nav epub:type="toc">`.
+    if cfg.pipeline.titlepage_landmark
+        && chapters.len() >= 2
+        && is_standalone_titlepage_chapter(&chapters[0], &chapters[1], &default_title)
+    {
+        chapters[0].is_titlepage = true;
     }
 
     if chapters.is_empty() {
@@ -5806,6 +7894,7 @@ fn assemble_book_ir_with_map(
             end_page: meta.page_count.max(1),
             blocks: Vec::new(),
             footnotes: Vec::new(),
+            is_titlepage: false,
         });
     }
 
@@ -5814,7 +7903,11 @@ fn assemble_book_ir_with_map(
         .filter(|d| d.route == PageRoute::FixedLayoutRaster)
         .and_then(|d| {
             d.blocks.iter().find_map(|b| match b {
-                Block::Figure { asset_id, .. } => Some(asset_id.clone()),
+                Block::Figure { asset_id, .. }
+                    if !asset_id.starts_with(PENDING_VLM_ASSET_PREFIX) =>
+                {
+                    Some(asset_id.clone())
+                }
                 _ => None,
             })
         });
@@ -5967,6 +8060,129 @@ fn detect_assembled_language(assembled_text: &str, fallback: LangTag) -> LangTag
     detected
 }
 
+fn strip_unresolved_pending_vlm_assets_in_inlines(inlines: &mut Vec<Inline>) -> usize {
+    let mut removed = 0usize;
+    inlines.retain_mut(|inl| match inl {
+        Inline::InlineFigure { asset_id, .. }
+            if asset_id.starts_with(PENDING_VLM_ASSET_PREFIX) =>
+        {
+            removed += 1;
+            false
+        }
+        Inline::InlineMath {
+            fallback_asset_id, ..
+        } => {
+            if fallback_asset_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with(PENDING_VLM_ASSET_PREFIX))
+            {
+                *fallback_asset_id = None;
+                removed += 1;
+            }
+            true
+        }
+        Inline::Strong { children }
+        | Inline::Emphasis { children }
+        | Inline::Underline { children }
+        | Inline::Strike { children }
+        | Inline::Sup { children }
+        | Inline::Sub { children }
+        | Inline::SmallCaps { children }
+        | Inline::Bidi { children, .. }
+        | Inline::Lang { children, .. } => {
+            removed += strip_unresolved_pending_vlm_assets_in_inlines(children);
+            true
+        }
+        _ => true,
+    });
+    removed
+}
+
+fn strip_unresolved_pending_vlm_assets_in_blocks(
+    blocks: &mut Vec<Block>,
+    mut dropped_slots: Option<&mut HashSet<String>>,
+) -> usize {
+    let mut removed = 0usize;
+    blocks.retain_mut(|blk| match blk {
+        Block::Figure {
+            slot_id, asset_id, ..
+        } if asset_id.starts_with(PENDING_VLM_ASSET_PREFIX) => {
+            if let Some(slots) = dropped_slots.as_deref_mut() {
+                slots.insert(slot_id.clone());
+            }
+            removed += 1;
+            false
+        }
+        Block::Figure { caption, .. } => {
+            if let Some(cap) = caption {
+                removed += strip_unresolved_pending_vlm_assets_in_inlines(cap);
+            }
+            true
+        }
+        Block::Heading { content, .. }
+        | Block::Paragraph { content, .. }
+        | Block::FootnoteDef { content, .. } => {
+            removed += strip_unresolved_pending_vlm_assets_in_inlines(content);
+            true
+        }
+        Block::List { items, .. } => {
+            for item in items {
+                removed += strip_unresolved_pending_vlm_assets_in_inlines(item);
+            }
+            true
+        }
+        Block::Blockquote { blocks, .. } | Block::Callout { blocks, .. } => {
+            removed += strip_unresolved_pending_vlm_assets_in_blocks(
+                blocks,
+                dropped_slots.as_deref_mut(),
+            );
+            true
+        }
+        Block::Table {
+            caption,
+            headers,
+            rows,
+            render_mode,
+            fallback_asset_id,
+            ..
+        } => {
+            if fallback_asset_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with(PENDING_VLM_ASSET_PREFIX))
+            {
+                *fallback_asset_id = None;
+                if *render_mode == TableRenderMode::ImageWithAccessibleFallback {
+                    *render_mode = TableRenderMode::NativeHtml;
+                }
+                removed += 1;
+            }
+            if let Some(cap) = caption {
+                removed += strip_unresolved_pending_vlm_assets_in_inlines(cap);
+            }
+            for row in headers.iter_mut().chain(rows.iter_mut()) {
+                for cell in &mut row.cells {
+                    removed += strip_unresolved_pending_vlm_assets_in_inlines(&mut cell.content);
+                }
+            }
+            true
+        }
+        Block::Equation {
+            fallback_asset_id, ..
+        } => {
+            if fallback_asset_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with(PENDING_VLM_ASSET_PREFIX))
+            {
+                *fallback_asset_id = None;
+                removed += 1;
+            }
+            true
+        }
+        Block::CodeBlock { .. } | Block::ThematicBreak { .. } | Block::PageBreak { .. } => true,
+    });
+    removed
+}
+
 fn collect_block_asset_refs(block: &Block, out: &mut HashSet<String>) {
     match block {
         Block::Heading { content, .. }
@@ -6075,14 +8291,955 @@ fn should_probe_two_up_spread(width: u32, height: u32, char_count: usize) -> boo
     height > 0 && (width as f32 / height as f32) >= 1.18 && char_count < 30
 }
 
+struct SpreadHalfArtifact {
+    spread_idx: u8,
+    side: &'static str,
+    path: PathBuf,
+    width_px: u32,
+    height_px: u32,
+}
+
 struct LogicalPageUnit {
     page_num: u32,
     plan: PagePlan,
     signals: PageSignals,
-    image: image::DynamicImage,
-    halo_crops: Vec<(String, Vec<u8>)>,
+    image_path: PathBuf,
+    width_px: u32,
+    height_px: u32,
     asset_map: HashMap<String, String>,
     is_spread_half: bool,
+}
+
+async fn load_assets_from_disk(job_dir: &Path, assets: &[AssetEntry]) -> HashMap<String, Vec<u8>> {
+    let mut out = HashMap::with_capacity(assets.len());
+    for asset in assets {
+        if let Ok(bytes) = tokio::fs::read(job_dir.join(&asset.storage_path)).await {
+            out.insert(asset.id.clone(), bytes);
+        }
+    }
+    out
+}
+
+fn render_purpose_params(purpose: RenderPurpose) -> (f32, u32, u32, bool) {
+    match purpose {
+        RenderPurpose::Planning => (150.0, 1024, 1440, true),
+        RenderPurpose::Preview => (150.0, 900, 1800, false),
+        // ARM64 2-GiB cap: 220 DPI / 2048px keeps figure crops crisp while cutting RAM ~27%.
+        RenderPurpose::VlmHd => (220.0, 1536, 2048, false),
+        RenderPurpose::CropSource => (300.0, 1800, 4800, false),
+        RenderPurpose::Custom {
+            dpi,
+            min_long_px,
+            max_long_px,
+            align_32,
+        } => (
+            dpi.max(36.0),
+            min_long_px.max(32),
+            max_long_px.max(32),
+            align_32,
+        ),
+    }
+}
+
+fn png_dimensions_from_bytes(bytes: &[u8]) -> Option<(u32, u32)> {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 24 || &bytes[..8] != PNG_SIG || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+fn png_dimensions_from_file(path: &Path) -> Option<(u32, u32)> {
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut hdr = [0u8; 24];
+    f.read_exact(&mut hdr).ok()?;
+    png_dimensions_from_bytes(&hdr)
+}
+
+fn render_timeout_for_dpi(dpi: u32) -> Duration {
+    let base = std::env::var("UNSPINE_RENDER_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(60)
+        .clamp(10, 600);
+    let secs = if dpi >= 240 {
+        ((base as f64) * 1.5).round() as u64
+    } else {
+        base
+    };
+    Duration::from_secs(secs)
+}
+
+/// Render a PDF page directly to `out_path` as PNG using cached `PageTransform` dimensions & rotation
+/// Render both halves of an unrotated 2-up spread directly via `pdftoppm -x -y -W -H`,
+/// producing pixel-identical half PNGs on disk with zero full-spread Rust image decode or
+/// Rust PNG re-encoding (dramatically cutting Peak RSS on 2-up spreads).
+fn render_spread_halves_direct_pdftoppm(
+    pdf_path: &Path,
+    page_num: u32,
+    tf: &unspine_core::PageTransform,
+    purpose: RenderPurpose,
+    split_x_norm: f32,
+    rtl: bool,
+    pages_dir: &Path,
+) -> Result<Option<Vec<SpreadHalfArtifact>>, AppError> {
+    if page_num == 0
+        || (tf.rotation_deg as i32).rem_euclid(180) != 0
+        || !tf.width_pt.is_finite()
+        || !tf.height_pt.is_finite()
+        || tf.width_pt <= 1.0
+        || tf.height_pt <= 1.0
+    {
+        return Ok(None);
+    }
+    let (dpi, min_long, max_long, align_32) = render_purpose_params(purpose);
+    let (target_w, target_h) =
+        quantize_dimensions(tf.width_pt, tf.height_pt, dpi, min_long, max_long, align_32);
+    if target_w < 2 || target_h < 1 {
+        return Ok(None);
+    }
+    let split_x = ((target_w as f32 * split_x_norm).round() as u32).clamp(1, target_w - 1);
+    let timeout = render_timeout_for_dpi(dpi.round() as u32);
+    std::fs::create_dir_all(pages_dir)?;
+
+    let mut out = Vec::with_capacity(2);
+    for spread_idx in 0u8..2 {
+        let want_right = (rtl && spread_idx == 0) || (!rtl && spread_idx != 0);
+        let (x, rw, side) = if want_right {
+            (split_x, target_w - split_x, "right")
+        } else {
+            (0, split_x, "left")
+        };
+        let half_path = pages_dir.join(format!("p{page_num:04}_half{spread_idx}_hd.png"));
+        let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_prefix = pages_dir.join(format!(
+            ".p{page_num:04}_h{spread_idx}.{}.{seq}",
+            std::process::id()
+        ));
+        let tmp_png = pages_dir.join(format!(
+            ".p{page_num:04}_h{spread_idx}.{}.{seq}.png",
+            std::process::id()
+        ));
+
+        let mut cmd = Command::new("pdftoppm");
+        cmd.args([
+            "-cropbox",
+            "-png",
+            "-singlefile",
+            "-f",
+            &page_num.to_string(),
+            "-l",
+            &page_num.to_string(),
+            "-scale-to-x",
+            &target_w.to_string(),
+            "-scale-to-y",
+            &target_h.to_string(),
+            "-x",
+            &x.to_string(),
+            "-y",
+            "0",
+            "-W",
+            &rw.to_string(),
+            "-H",
+            &target_h.to_string(),
+        ])
+        .arg(pdf_path)
+        .arg(&tmp_prefix)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+        let Ok(mut child) = cmd.spawn() else {
+            return Ok(None);
+        };
+        let start = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) => {
+                    if start.elapsed() >= timeout {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = std::fs::remove_file(&tmp_png);
+                        return Err(AppError::InvalidPdf(format!(
+                            "pdftoppm timed out after {}s on page {page_num}",
+                            timeout.as_secs()
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+        if status.is_some_and(|st| st.success())
+            && let Some((hw, hh)) = png_dimensions_from_file(&tmp_png)
+            && hw == rw
+            && hh == target_h
+            && std::fs::rename(&tmp_png, &half_path).is_ok()
+        {
+            out.push(SpreadHalfArtifact {
+                spread_idx,
+                side,
+                path: half_path,
+                width_px: hw,
+                height_px: hh,
+            });
+        } else {
+            let _ = std::fs::remove_file(&tmp_png);
+            return Ok(None);
+        }
+    }
+    Ok(Some(out))
+}
+
+/// (zero per-page `pdfinfo` subprocesses and zero Rust PNG re-encoding).
+/// Falls back to `PopplerRenderer::render_page_png` if transform dims are unavailable or `pdftoppm` fails.
+fn render_page_png_to_path_with_transform(
+    pdf_path: &Path,
+    page_num: u32,
+    transform: Option<&unspine_core::PageTransform>,
+    purpose: RenderPurpose,
+    out_path: &Path,
+    fallback_renderer: &PopplerRenderer,
+) -> Result<(u32, u32), AppError> {
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    if let Some(tf) = transform
+        && page_num >= 1
+        && tf.width_pt.is_finite()
+        && tf.height_pt.is_finite()
+        && tf.width_pt > 1.0
+        && tf.height_pt > 1.0
+    {
+        let (dpi, min_long, max_long, align_32) = render_purpose_params(purpose);
+        let (target_w, target_h) =
+            quantize_dimensions(tf.width_pt, tf.height_pt, dpi, min_long, max_long, align_32);
+        let (scale_x, scale_y) = if (tf.rotation_deg as i32).rem_euclid(180) == 90 {
+            (target_h, target_w)
+        } else {
+            (target_w, target_h)
+        };
+        let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stem = out_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("page");
+        let tmp_prefix = out_path.with_file_name(format!(".{stem}.{}.{seq}", std::process::id()));
+        let tmp_png = out_path.with_file_name(format!(".{stem}.{}.{seq}.png", std::process::id()));
+        let timeout = render_timeout_for_dpi(dpi.round() as u32);
+
+        let mut cmd = Command::new("pdftoppm");
+        cmd.args([
+            "-cropbox",
+            "-png",
+            "-singlefile",
+            "-f",
+            &page_num.to_string(),
+            "-l",
+            &page_num.to_string(),
+            "-scale-to-x",
+            &scale_x.to_string(),
+            "-scale-to-y",
+            &scale_y.to_string(),
+        ])
+        .arg(pdf_path)
+        .arg(&tmp_prefix)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+        if let Ok(mut child) = cmd.spawn() {
+            let start = Instant::now();
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(st)) => break Some(st),
+                    Ok(None) => {
+                        if start.elapsed() >= timeout {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            let _ = std::fs::remove_file(&tmp_png);
+                            return Err(AppError::InvalidPdf(format!(
+                                "pdftoppm timed out after {}s on page {page_num}",
+                                timeout.as_secs()
+                            )));
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                }
+            };
+            if status.is_some_and(|st| st.success())
+                && let Some((w, h)) = png_dimensions_from_file(&tmp_png)
+                && std::fs::rename(&tmp_png, out_path).is_ok()
+            {
+                return Ok((w, h));
+            }
+            let _ = std::fs::remove_file(&tmp_png);
+        }
+    }
+
+    // Fallback (malformed JPX streams or unknown transform dims): use PopplerRenderer.
+    let bytes = fallback_renderer.render_page_png(pdf_path, page_num, purpose)?;
+    let dims = png_dimensions_from_bytes(&bytes).unwrap_or((1, 1));
+    atomic_write_bytes(out_path, &bytes)?;
+    Ok(dims)
+}
+
+/// Lazily register a full-page raster PNG from disk ONLY when a page actually falls back to raster.
+async fn register_lazy_full_page_raster(
+    job: &Arc<JobState>,
+    page_num: u32,
+    is_spread_half: bool,
+    spread_idx: u8,
+    image_path: &Path,
+    width_px: u32,
+    height_px: u32,
+) -> Result<String, AppError> {
+    let full_bytes = tokio::fs::read(image_path).await?;
+    let (w, h) = png_dimensions_from_bytes(&full_bytes).unwrap_or((width_px, height_px));
+    let sha = DiskCache::compute_key(&[&full_bytes]);
+    let slot_tag = if is_spread_half {
+        format!("raster_p{page_num:04}_h{spread_idx}")
+    } else {
+        format!("raster_p{page_num:04}")
+    };
+    register_asset(
+        job,
+        page_num,
+        &slot_tag,
+        full_bytes,
+        "image/png",
+        "png",
+        w,
+        h,
+        sha,
+        DarkModeHint::NaturalPhoto,
+        Some(NormBox::from([0.0, 1.0, 0.0, 1.0])),
+    )
+    .await
+}
+
+enum CascadeCallResult {
+    SkippedBudget,
+    Attempted(Option<PageDraft>),
+}
+
+/// Open a rendered page PNG synchronously inside `spawn_blocking`, encode directly to VLM JPEG
+/// (`<= max_long_edge`, crisp `Lanczos3` downscale via `image_encode.rs`), and drop the `DynamicImage`
+/// BEFORE returning so zero uncompressed pixel buffers are held across `.await`.
+/// Guarded by `encode_sem` (`high_dpi_render_sem`) so concurrent workers never overlap two
+/// `Lanczos3` resize buffers in RAM.
+async fn encode_vlm_jpeg_from_path(
+    image_path: &Path,
+    max_long_edge: u32,
+    encode_sem: &Semaphore,
+) -> Result<Vec<u8>, AppError> {
+    let _permit = encode_sem
+        .acquire()
+        .await
+        .map_err(|e| AppError::Other(format!("encode semaphore closed: {e}")))?;
+    let path = image_path.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<Vec<u8>, AppError> {
+        let img = image::open(&path)
+            .map_err(|e| AppError::InvalidPdf(format!("decode VLM image failed: {e}")))?;
+        let jpeg = encode_clean_page_jpeg(&img, max_long_edge, MAX_VLM_JPEG_BYTES)?;
+        drop(img);
+        Ok(jpeg)
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("VLM JPEG encode task failed: {e}")))?
+}
+
+/// Re-render a single source PDF page at an explicit target DPI & long-edge ceiling (`3200px` for
+/// 300 DPI aged-scan retry; `2400px` for 200 DPI archival escalation) under `render_sem` (and
+/// serialized 1-at-a-time under `high_dpi_render_sem` for `dpi >= 250.0` to bound Peak RSS),
+/// crop the spread half if needed, encode JPEG synchronously, drop all `DynamicImage` buffers
+/// immediately inside `spawn_blocking`, and clean up the temporary PNG from disk.
+#[allow(clippy::too_many_arguments)]
+async fn render_cascade_page_jpeg(
+    ctx: &RunPageCtx,
+    source_pdf_page: u32,
+    transform: &unspine_core::PageTransform,
+    dpi: f32,
+    min_long_px: u32,
+    max_long_px: u32,
+    spread_crop: Option<(f32, bool, u8)>,
+) -> Result<Vec<u8>, AppError> {
+    let _high_dpi_permit = if dpi >= 250.0 {
+        Some(
+            ctx.engine
+                .high_dpi_render_sem
+                .acquire()
+                .await
+                .map_err(|e| AppError::Other(format!("high-DPI render semaphore closed: {e}")))?,
+        )
+    } else {
+        None
+    };
+    let _render_permit = ctx
+        .engine
+        .render_sem
+        .acquire()
+        .await
+        .map_err(|e| AppError::Other(format!("render semaphore closed: {e}")))?;
+    let render_start = Instant::now();
+    let renderer = Arc::clone(&ctx.engine.renderer);
+    let pdf_path = ctx.job.input_pdf_path.clone();
+    let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_png = ctx.job.job_dir.join("pages").join(format!(
+        ".p{source_pdf_page:04}_cascade_{}_{seq}.png",
+        dpi.round() as u32
+    ));
+    let tf = transform.clone();
+    let render_max_long = if spread_crop.is_some() {
+        max_long_px.max(4096)
+    } else {
+        max_long_px
+    };
+
+    let jpeg = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, AppError> {
+        let _ = render_page_png_to_path_with_transform(
+            &pdf_path,
+            source_pdf_page,
+            Some(&tf),
+            RenderPurpose::Custom {
+                dpi,
+                min_long_px,
+                max_long_px: render_max_long,
+                align_32: false,
+            },
+            &tmp_png,
+            renderer.as_ref(),
+        )?;
+        let opened = image::open(&tmp_png).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_png);
+            AppError::InvalidPdf(format!("decode cascade PNG failed: {e}"))
+        })?;
+        let _ = std::fs::remove_file(&tmp_png);
+
+        let cropped = if let Some((split_x_norm, rtl, spread_idx)) = spread_crop {
+            let (half, _) = crop_single_spread_half(&opened, split_x_norm, rtl, spread_idx);
+            drop(opened);
+            half
+        } else {
+            opened
+        };
+
+        let bytes = encode_clean_page_jpeg(&cropped, max_long_px, MAX_VLM_JPEG_BYTES)?;
+        drop(cropped);
+        Ok(bytes)
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("cascade render task failed: {e}")))??;
+
+    ctx.job
+        .stage_render_ms
+        .fetch_add(render_start.elapsed().as_millis() as u64, Ordering::Relaxed);
+    Ok(jpeg)
+}
+
+/// Execute one cache-isolated, budget-guarded E5 cascade VLM call using pre-encoded JPEG bytes
+/// (zero `DynamicImage` held across `.await`) and record exact billed cost into both the job and
+/// daily ledgers on BOTH success and failure.
+#[allow(clippy::too_many_arguments)]
+async fn run_cascade_single_vlm_call(
+    ctx: &RunPageCtx,
+    provider: Arc<dyn VlmProvider>,
+    model_cfg: &unspine_core::VisionConfig,
+    cache_route_tag: &str,
+    cost_stage: &str,
+    image_jpeg: Vec<u8>,
+    lp: u32,
+    lp_plan: &PagePlan,
+    lp_sig: &PageSignals,
+    lp_asset_map: &HashMap<String, String>,
+    allow_anchor: bool,
+    prev_tail: Option<String>,
+    open_thead_hint: Option<Vec<Vec<String>>>,
+    context_hint: Option<PageContextHint>,
+    est_cost_usd: f64,
+) -> Result<CascadeCallResult, AppError> {
+    let mut reserve_usd = est_cost_usd;
+    if ctx.cfg.max_cost_usd > 0.0 {
+        reserve_usd = reserve_usd.min(ctx.cfg.max_cost_usd);
+    }
+    if ctx.cfg.server.daily_budget_usd > 0.0 {
+        reserve_usd = reserve_usd.min(ctx.cfg.server.daily_budget_usd);
+    }
+    let Some(resv) = PageBudgetReservation::try_acquire(
+        &ctx.job,
+        ctx.cfg.max_cost_usd,
+        ctx.cfg.server.daily_budget_usd,
+        reserve_usd,
+    )
+    .await
+    else {
+        return Ok(CascadeCallResult::SkippedBudget);
+    };
+
+    let allow_deferred_figures = context_hint
+        .as_ref()
+        .is_some_and(|c| c.direct_figure_bboxes)
+        && lp_plan.regions.is_empty();
+    let anchor_available = allow_anchor
+        && lp_plan.anchor_trust != AnchorTrust::None
+        && !lp_sig.sanitized_text.trim().is_empty();
+    let anchor_trust = if anchor_available {
+        lp_plan.anchor_trust
+    } else {
+        AnchorTrust::None
+    };
+    let effective_route = if anchor_available {
+        PageRoute::VlmAnchored
+    } else {
+        PageRoute::VlmImageOnly
+    };
+    let ceiling = model_cfg
+        .max_tokens_ceiling
+        .max(model_cfg.max_tokens)
+        .max(16_384);
+    let max_tokens = adaptive_attempt0_max_tokens(model_cfg, lp_plan, lp_sig)
+        .max(16_384)
+        .min(ceiling);
+    let wrapped = RetryingCachedVlmProvider {
+        inner: provider,
+        limiter: Arc::clone(&ctx.vlm_limiter),
+        retry_policy: vlm_retry_policy(),
+        cache: (!ctx.is_replay).then(|| ctx.cache.clone()),
+        base_url: model_cfg.base_url.clone(),
+        model: model_cfg.model.clone(),
+        route_label: cache_route_tag.to_string(),
+        is_replay: ctx.is_replay,
+    };
+    let req = VlmPageRequest {
+        page_num: lp,
+        image_jpeg,
+        anchor_text: if anchor_available {
+            Some(lp_sig.sanitized_text.clone())
+        } else {
+            None
+        },
+        anchor_trust,
+        expected_slots: lp_plan.regions.clone(),
+        lang_hint: Some(lp_sig.detected_lang),
+        writing_dir: lp_plan.writing_direction,
+        prev_tail,
+        open_thead_hint,
+        context_hint,
+        max_tokens,
+        reasoning_effort: model_cfg
+            .reasoning_effort
+            .clone()
+            .or_else(|| Some("low".into())),
+        temperature: 0.0,
+        tile_label: None,
+        is_supervisor: false,
+    };
+
+    let vlm_start = Instant::now();
+    let res = wrapped.transcribe_page(req).await;
+    ctx.job
+        .stage_vlm_ms
+        .fetch_add(vlm_start.elapsed().as_millis() as u64, Ordering::Relaxed);
+    resv.release().await;
+
+    match res {
+        Ok(mut outcome) => {
+            outcome.cost.stage = cost_stage.to_string();
+            record_cost(
+                &ctx.job,
+                &ctx.tier_cost_acc,
+                CostBucket::Escalation,
+                outcome.cost,
+            )
+            .await;
+            match lower_to_page_draft_with_options(
+                outcome.transcription,
+                lp,
+                effective_route,
+                anchor_trust,
+                OriginTier::VlmRepaired,
+                lp_plan.writing_direction,
+                &lp_plan.regions,
+                lp_asset_map,
+                allow_deferred_figures,
+            ) {
+                Ok(mut draft) => {
+                    if anchor_available {
+                        reconcile_special_cjk_from_anchor(&mut draft, &lp_sig.sanitized_text);
+                    }
+                    Ok(CascadeCallResult::Attempted(Some(draft)))
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        page_num = lp,
+                        stage = cost_stage,
+                        error_code = classify_app_error(&err).as_str(),
+                        "E5 cascade output failed lowering; keeping prior draft"
+                    );
+                    Ok(CascadeCallResult::Attempted(None))
+                }
+            }
+        }
+        Err(mut err) => {
+            if let Some(mut billed) = err.take_billed_cost() {
+                billed.stage = cost_stage.to_string();
+                record_cost(&ctx.job, &ctx.tier_cost_acc, CostBucket::Escalation, billed).await;
+            }
+            tracing::warn!(
+                page_num = lp,
+                stage = cost_stage,
+                error_code = classify_app_error(&err).as_str(),
+                "E5 cascade VLM call failed; keeping prior draft"
+            );
+            Ok(CascadeCallResult::Attempted(None))
+        }
+    }
+}
+
+/// Patch placeholder raster fallback `asset_id` emitted by `transcribe_with_recovery` Rung 4
+/// with the lazily registered real asset ID.
+fn patch_raster_fallback_asset_id(draft: &mut PageDraft, real_asset_id: &str) {
+    for blk in &mut draft.blocks {
+        if let Block::Figure {
+            slot_id, asset_id, ..
+        } = blk
+            && slot_id.starts_with("raster_p")
+        {
+            *asset_id = real_asset_id.to_string();
+        }
+    }
+}
+
+/// Guard against silent `FixedLayoutRaster` routing on legible scans and digital tables (M0-AUDIT C25/C26).
+/// A page must NEVER silently drop to textless `FixedLayoutRaster` before attempting VLM transcription
+/// unless no VLM provider is configured (in which case it is explicitly marked degraded).
+fn guard_silent_fixed_layout_raster(plan: &mut PagePlan, sig: &PageSignals, vlm_available: bool) {
+    if plan.route != PageRoute::FixedLayoutRaster {
+        return;
+    }
+    let h = &sig.text_health;
+    let usable_digital_text = h.char_count >= 15
+        && !matches!(
+            h.verdict,
+            Some(unspine_core::CmapVerdict::BrokenCMap | unspine_core::CmapVerdict::InvisibleOcr)
+        )
+        && h.tr3_invisible_ratio <= 0.10
+        && h.tainted_span_ratio <= 0.30
+        && !sig.sanitized_text.trim().is_empty();
+    let has_digital_table = (sig.vectors.iter().any(|v| v.looks_like_table_grid)
+        || looks_like_borderless_table(sig)
+        || plan.has_tables)
+        && usable_digital_text;
+
+    if usable_digital_text || has_digital_table {
+        plan.route = PageRoute::VlmAnchored;
+        plan.anchor_trust = if h.tainted_span_ratio > 0.0
+            || h.tr3_invisible_ratio > 0.0
+            || h.verdict == Some(unspine_core::CmapVerdict::PartialTaint)
+        {
+            AnchorTrust::Partial
+        } else {
+            AnchorTrust::High
+        };
+    } else if vlm_available {
+        plan.route = PageRoute::VlmImageOnly;
+        plan.anchor_trust = AnchorTrust::None;
+    }
+}
+
+fn span_center_inside_box(span: NormBox, container: NormBox, pad: f32) -> bool {
+    let cx = (span.left + span.right) * 0.5;
+    let cy = (span.top + span.bottom) * 0.5;
+    cx >= (container.left - pad)
+        && cx <= (container.right + pad)
+        && cy >= (container.top - pad)
+        && cy <= (container.bottom + pad)
+}
+
+fn looks_like_source_or_caption_line(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if looks_like_caption_label(t) || has_figure_or_table_caption(t) {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    t.starts_with("출처:")
+        || t.starts_with("출처 :")
+        || t.starts_with("출처 ")
+        || t.starts_with("자료:")
+        || t.starts_with("자료 :")
+        || t.starts_with("주:")
+        || t.starts_with("주)")
+        || t.starts_with("※")
+        || lower.starts_with("source:")
+        || lower.starts_with("note:")
+}
+
+/// Compute real first/last non-floating prose body-line `fill_ratio` and `has_indent` from actual
+/// PDF span geometry, ignoring headers/footers, table cells, figure labels, captions, footnotes,
+/// and detached single-word page-bottom noise.
+fn compute_page_seam_geometry(sig: &PageSignals) -> Option<PageSeamGeometry> {
+    if sig.text_health.used_plain_fallback {
+        return None;
+    }
+    let table_boxes: Vec<NormBox> = sig
+        .vectors
+        .iter()
+        .filter(|v| v.looks_like_table_grid)
+        .map(|v| v.bbox)
+        .collect();
+    let fig_boxes: Vec<NormBox> = sig
+        .images
+        .iter()
+        .filter(|im| !is_full_page_scan_box(im.bbox))
+        .map(|im| im.bbox)
+        .collect();
+
+    let clean_spans: Vec<&unspine_core::RawTextSpan> = sig
+        .spans
+        .iter()
+        .filter(|s| {
+            !s.text.trim().is_empty()
+                && s.tr_mode != 3
+                && !s.is_occluded
+                && !matches!(
+                    s.trust,
+                    SpanTrust::LegacyOcrTr3 | SpanTrust::Occluded | SpanTrust::TaintedCMap
+                )
+                && s.bbox.top >= HEADER_BAND_MAX_TOP
+                && s.bbox.bottom <= FOOTER_BAND_MIN_BOTTOM
+                && !table_boxes
+                    .iter()
+                    .any(|tb| span_center_inside_box(s.bbox, *tb, 0.005))
+                && !fig_boxes
+                    .iter()
+                    .any(|fb| span_center_inside_box(s.bbox, *fb, 0.004))
+        })
+        .collect();
+    if clean_spans.is_empty() {
+        return None;
+    }
+    let all_lines = if sig.likely_two_column {
+        order_lines_two_column(&clean_spans, sig.detected_lang)
+    } else {
+        group_spans_into_lines(clean_spans, sig.detected_lang)
+    };
+    if all_lines.is_empty() {
+        return None;
+    }
+
+    let body_pt = char_weighted_body_pt(
+        all_lines
+            .iter()
+            .map(|l| (l.dominant_pt, l.text.trim().chars().count())),
+    );
+    let mut prose_lines: Vec<&VisualLine> = all_lines
+        .iter()
+        .filter(|l| {
+            let t = l.text.trim();
+            if t.is_empty() || is_page_number_line(t) {
+                return false;
+            }
+            if l.wide_gap_count >= 2 {
+                return false;
+            }
+            if looks_like_source_or_caption_line(t) {
+                return false;
+            }
+            if let Some(bpt) = body_pt
+                && l.top > 0.78
+                && l.dominant_pt > 0.5
+                && l.dominant_pt < bpt * 0.86
+            {
+                return false;
+            }
+            true
+        })
+        .collect();
+    if prose_lines.is_empty() {
+        return None;
+    }
+
+    let col_bounds = |lines: &[&VisualLine], col_group: u8| -> (f32, f32) {
+        let mut col_lefts: Vec<f32> = lines
+            .iter()
+            .filter(|l| l.col_group == col_group)
+            .map(|l| l.left)
+            .collect();
+        if col_lefts.is_empty() {
+            col_lefts = lines.iter().map(|l| l.left).collect();
+        }
+        col_lefts.sort_by(|a, b| a.total_cmp(b));
+        let col_left = col_lefts[col_lefts.len() / 10];
+        let col_right = lines
+            .iter()
+            .filter(|l| l.col_group == col_group)
+            .map(|l| l.right)
+            .fold(0.0f32, f32::max);
+        let fallback_w = if sig.likely_two_column { 0.25 } else { 0.35 };
+        let col_width = (col_right - col_left).max(fallback_w);
+        (col_left, col_width)
+    };
+
+    // Strip trailing single-word page-bottom noise (e.g. stray stamps, detached markers) so they
+    // never poison `tail_fill_ratio` downward while preserving genuine finished short lines.
+    while prose_lines.len() >= 2 {
+        let last = prose_lines[prose_lines.len() - 1];
+        let t = last.text.trim();
+        let (_, t_width) = col_bounds(&prose_lines, last.col_group);
+        let fill = ((last.right - last.left) / t_width).clamp(0.0, 1.0);
+        let word_count = t.split_whitespace().count();
+        let non_ws_chars = t.chars().filter(|c| !c.is_whitespace()).count();
+        let is_bottom_single_word_noise = last.top > 0.80
+            && word_count <= 1
+            && non_ws_chars <= 8
+            && fill < 0.25
+            && !unspine_core::cjk::ends_with_terminal_punct(t);
+        if is_bottom_single_word_noise {
+            prose_lines.pop();
+        } else {
+            break;
+        }
+    }
+
+    let head = prose_lines.first()?;
+    let tail = prose_lines.last()?;
+    let (h_left, h_width) = col_bounds(&prose_lines, head.col_group);
+    let (t_left, t_width) = col_bounds(&prose_lines, tail.col_group);
+
+    Some(PageSeamGeometry {
+        head_fill_ratio: ((head.right - head.left) / h_width).clamp(0.0, 1.0),
+        head_has_indent: (head.left - h_left) > 0.018,
+        tail_fill_ratio: ((tail.right - tail.left) / t_width).clamp(0.0, 1.0),
+        tail_has_indent: (tail.left - t_left) > 0.018,
+    })
+}
+
+fn is_floating_block(b: &Block) -> bool {
+    matches!(
+        b,
+        Block::Figure { .. }
+            | Block::Table { .. }
+            | Block::PageBreak { .. }
+            | Block::FootnoteDef { .. }
+    )
+}
+
+fn build_cross_page_boundaries(
+    prev_draft: &PageDraft,
+    next_draft: &PageDraft,
+    prev_geom: Option<PageSeamGeometry>,
+    next_geom: Option<PageSeamGeometry>,
+) -> Option<(LineBoundary, LineBoundary, bool)> {
+    let prev_blk = prev_draft
+        .blocks
+        .iter()
+        .rev()
+        .find(|b| !is_floating_block(b))?;
+    let next_blk = next_draft.blocks.iter().find(|b| !is_floating_block(b))?;
+    let prev_text = prev_blk.plain_text();
+    let next_text = next_blk.plain_text();
+    if prev_text.trim().is_empty() || next_text.trim().is_empty() {
+        return None;
+    }
+
+    let tail_is_hl = matches!(prev_blk, Block::Heading { .. } | Block::List { .. });
+    let head_is_hl = matches!(next_blk, Block::Heading { .. } | Block::List { .. });
+    // Use `0.0` (unknown) when span geometry is absent (scans) instead of fabricating `0.90`!
+    let (tail_fill, tail_indent) = prev_geom
+        .map(|g| (g.tail_fill_ratio, g.tail_has_indent))
+        .unwrap_or((0.0, false));
+    let (head_fill, head_indent) = next_geom
+        .map(|g| (g.head_fill_ratio, g.head_has_indent && !head_is_hl))
+        .unwrap_or_else(|| {
+            let text_indent =
+                !head_is_hl && (next_text.starts_with('\u{3000}') || next_text.starts_with("  "));
+            (0.0, text_indent)
+        });
+
+    let tail_b = LineBoundary {
+        text: prev_text,
+        fill_ratio: tail_fill,
+        has_indent: tail_indent,
+        is_heading_or_list: tail_is_hl,
+    };
+    let head_b = LineBoundary {
+        text: next_text,
+        fill_ratio: head_fill,
+        has_indent: head_indent,
+        is_heading_or_list: head_is_hl,
+    };
+    Some((tail_b, head_b, prev_geom.is_some() && next_geom.is_some()))
+}
+
+fn is_short_title_like_tail(tail_b: &LineBoundary) -> bool {
+    let t = tail_b.text.trim();
+    if looks_like_source_or_caption_line(t) {
+        return true;
+    }
+    t.chars().count() < 20 && tail_b.fill_ratio > 0.0 && tail_b.fill_ratio < 0.50
+}
+
+/// Resolve cross-page continuation combining real geometry-backed `score_cross_page`
+/// with VLM visual `continues_prev_page` so mid-sentence seams (`Uncertain(s >= 0.55)`)
+/// join cleanly when span geometry is absent or slightly `< 0.70`, while all hard negative
+/// structural guards stay strictly `Split`.
+fn resolve_cross_page_continuation(
+    tail_b: &LineBoundary,
+    head_b: &LineBoundary,
+    score: StitchScore,
+    has_full_geom: bool,
+    is_vlm_route: bool,
+    vlm_continues: bool,
+) -> bool {
+    let tail_trim = tail_b.text.trim_end();
+    let head_trim = head_b.text.trim_start();
+    // Hard negative structural guards: never merge across headings/lists, indented new paragraphs,
+    // scene breaks, terminal sentence punctuation, or short title/caption tails.
+    if tail_b.is_heading_or_list
+        || head_b.is_heading_or_list
+        || head_b.has_indent
+        || tail_trim.is_empty()
+        || head_trim.is_empty()
+        || unspine_core::cjk::ends_with_terminal_punct(tail_trim)
+        || unspine_core::cjk::is_scene_break(tail_trim)
+        || unspine_core::cjk::is_scene_break(head_trim)
+        || is_short_title_like_tail(tail_b)
+    {
+        return false;
+    }
+    match score {
+        StitchScore::Join => true,
+        StitchScore::Split => {
+            if has_full_geom {
+                false
+            } else {
+                is_vlm_route && vlm_continues
+            }
+        }
+        StitchScore::Uncertain(s) => {
+            if is_vlm_route && vlm_continues {
+                true
+            } else {
+                s >= 0.55
+            }
+        }
+    }
 }
 
 fn is_rtl_spread(plan_dir: WritingDirection, signals: &PageSignals) -> bool {
@@ -6091,21 +9248,35 @@ fn is_rtl_spread(plan_dir: WritingDirection, signals: &PageSignals) -> bool {
         || matches!(signals.detected_lang, LangTag::Ja | LangTag::ZhHant)
 }
 
+/// Crop only the single requested spread half (`spread_idx` 0 or 1 in reading order) so the
+/// caller never holds both left and right half pixel buffers simultaneously alongside `img`.
+fn crop_single_spread_half(
+    img: &image::DynamicImage,
+    split_x_norm: f32,
+    rtl: bool,
+    spread_idx: u8,
+) -> (image::DynamicImage, &'static str) {
+    let w = img.width().max(2);
+    let h = img.height().max(1);
+    let split_x = ((w as f32 * split_x_norm).round() as u32).clamp(1, w - 1);
+    let want_right = (rtl && spread_idx == 0) || (!rtl && spread_idx != 0);
+    if want_right {
+        (img.crop_imm(split_x, 0, w - split_x, h), "right")
+    } else {
+        (img.crop_imm(0, 0, split_x, h), "left")
+    }
+}
+
+#[cfg(test)]
 fn split_spread_halves(
     img: &image::DynamicImage,
     split_x_norm: f32,
     rtl: bool,
 ) -> [(image::DynamicImage, &'static str); 2] {
-    let w = img.width().max(2);
-    let h = img.height().max(1);
-    let split_x = ((w as f32 * split_x_norm).round() as u32).clamp(1, w - 1);
-    let left = img.crop_imm(0, 0, split_x, h);
-    let right = img.crop_imm(split_x, 0, w - split_x, h);
-    if rtl {
-        [(right, "right"), (left, "left")]
-    } else {
-        [(left, "left"), (right, "right")]
-    }
+    [
+        crop_single_spread_half(img, split_x_norm, rtl, 0),
+        crop_single_spread_half(img, split_x_norm, rtl, 1),
+    ]
 }
 
 fn deterministic_uuid(seed: &str) -> Uuid {
@@ -6616,38 +9787,349 @@ fn trim_leading_inline_chars(inlines: &mut Vec<Inline>, mut drop_chars: usize) {
     }
 }
 
-fn normalize_chapter_headings(blocks: &mut Vec<Block>) {
+/// Strip TOC dot-leader runs (`……`, `····`, `....`) and trailing page numbers from heading text.
+/// Returns `(cleaned_text, had_dot_leader_folio)` where `had_dot_leader_folio` is `true` when the
+/// line was a printed TOC entry (dot leader + trailing page number) that should not be promoted
+/// into `nav.xhtml` as a body chapter heading.
+fn strip_heading_dot_leaders(raw: &str) -> (String, bool) {
+    let s = raw.trim();
+    if s.is_empty() {
+        return (String::new(), false);
+    }
+    let chars: Vec<(usize, char)> = s.char_indices().collect();
+    let mut cut_at: Option<usize> = None;
+    let mut had_folio = false;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let (byte_idx, ch) = chars[i];
+        if matches!(ch, '…' | '⋯' | '·' | '・' | '.') {
+            let mut j = i;
+            let mut dot_count = 0usize;
+            while j < chars.len()
+                && (matches!(chars[j].1, '…' | '⋯' | '·' | '・' | '.') || chars[j].1 == ' ')
+            {
+                if matches!(chars[j].1, '…' | '⋯' | '·' | '・' | '.') {
+                    dot_count += 1;
+                }
+                j += 1;
+            }
+            let min_dots = if matches!(ch, '…' | '⋯') { 2 } else { 4 };
+            let trailing = s[chars.get(j).map(|&(b, _)| b).unwrap_or(s.len())..].trim();
+            let trailing_is_folio = trailing.is_empty()
+                || trailing.chars().all(|c| {
+                    c.is_ascii_digit()
+                        || matches!(c, '-' | '–' | '—' | 'p' | 'P' | '.' | '頁' | '쪽' | '页')
+                });
+            if dot_count >= min_dots && trailing_is_folio {
+                cut_at = Some(byte_idx);
+                had_folio = trailing.chars().any(|c| c.is_ascii_digit());
+                break;
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    let base = match cut_at {
+        Some(idx) => s[..idx].trim(),
+        None => s,
+    };
+    (
+        base.trim_end_matches(['…', '⋯', '·', '・'])
+            .trim()
+            .to_string(),
+        had_folio,
+    )
+}
+
+/// Normalize a heading for TOC duplicate detection, stripping leading section prefixes
+/// (e.g. `"1 "`, `"2.1 "`, `"B "`) so `"Cost Estimates"` and `"B Cost Estimates"` match.
+fn norm_toc_heading_key(s: &str) -> String {
+    let trimmed = s.trim();
+    let without_num = trimmed
+        .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ')' || c == ' ')
+        .trim();
+    // Also strip single uppercase appendix letter prefix like "A " / "B. ".
+    let without_appendix = {
+        let mut chars = without_num.chars();
+        match (chars.next(), chars.next()) {
+            (Some(c), Some(' ')) if c.is_ascii_uppercase() => chars.as_str().trim(),
+            (Some(c), Some('.')) if c.is_ascii_uppercase() => chars.as_str().trim(),
+            _ => without_num,
+        }
+    };
+    let base = if without_appendix.is_empty() {
+        trimmed
+    } else {
+        without_appendix
+    };
+    base.chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn is_junk_heading(cleaned: &str, source_stem: &str) -> bool {
+    if cleaned.is_empty() {
+        return true;
+    }
+    let char_len = cleaned.chars().count();
+    if char_len > 120 {
+        return true;
+    }
+    // Must contain at least one non-digit alphanumeric / CJK letter.
+    if !cleaned
+        .chars()
+        .any(|c| c.is_alphanumeric() && !c.is_ascii_digit())
+    {
+        return true;
+    }
+    // Reject table-header pipe/tab rows.
+    if cleaned.contains(" | ") || cleaned.chars().filter(|&c| c == '|' || c == '\t').count() >= 2 {
+        return true;
+    }
+    // Reject prose sentences / clause fragments.
+    if cleaned.ends_with(['.', '。', ',', ';', '，', '；'])
+        || (char_len > 24 && cleaned.ends_with(['?', '!', '？', '！']))
+    {
+        return true;
+    }
+    // Reject mid-sentence English fragments starting with a lowercase word (e.g. "lenge is deciding...").
+    if cleaned
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase())
+        && cleaned.split_whitespace().count() >= 3
+    {
+        return true;
+    }
+    // Reject raw source filename slugs leaked as headings (e.g. "c_zht_bureaucracy_scan").
+    let stem = source_stem.trim();
+    if stem.len() >= 6
+        && (stem.contains('_') || stem.contains(".pdf") || stem.contains(".png"))
+        && cleaned.eq_ignore_ascii_case(stem)
+    {
+        return true;
+    }
+    false
+}
+
+fn starts_with_chapter_or_section_marker(title: &str) -> bool {
+    let t = title.trim();
+    if t.is_empty() {
+        return false;
+    }
+    // Leading Arabic or fullwidth digit followed by `.`, `)`, space, `、`, `．`, or another digit.
+    let mut chars = t.chars();
+    if let Some(first) = chars.next()
+        && (first.is_ascii_digit() || ('０'..='９').contains(&first))
+        && chars.next().is_some_and(|c| {
+            c.is_whitespace()
+                || c.is_ascii_digit()
+                || ('０'..='９').contains(&c)
+                || matches!(c, '.' | ')' | '、' | '．' | ':' | '：')
+        })
+    {
+        return true;
+    }
+    // Leading Roman numeral section prefix (`I.`, `I `, `II.`, `III.`, `IV.`, `V.`).
+    for roman in ["I.", "I ", "II.", "II ", "III.", "III ", "IV.", "V."] {
+        if t.starts_with(roman) {
+            return true;
+        }
+    }
+    let lower = t.to_ascii_lowercase();
+    for kw in [
+        "chapter ",
+        "part ",
+        "section ",
+        "introduction",
+        "abstract",
+        "preface",
+        "foreword",
+        "prologue",
+        "contents",
+        "table of contents",
+        "appendix",
+        "references",
+        "bibliography",
+        "methods",
+        "results",
+        "discussion",
+        "conclusion",
+    ] {
+        if lower == kw.trim() || lower.starts_with(kw) {
+            return true;
+        }
+    }
+    // CJK/Korean chapter or top-level section markers.
+    if t.starts_with('第')
+        || t.starts_with("제1")
+        || t.starts_with("제 1")
+        || t.starts_with("제2")
+        || t.starts_with("제 2")
+        || t.starts_with("壹")
+        || t.starts_with("貳")
+        || t.starts_with("參")
+        || t.starts_with("一、")
+        || t.starts_with("二、")
+    {
+        return true;
+    }
+    let compact: String = t.chars().filter(|c| !c.is_whitespace()).collect();
+    matches!(
+        compact.as_str(),
+        "서론"
+            | "초록"
+            | "개요"
+            | "요약"
+            | "목차"
+            | "방법"
+            | "결과"
+            | "논의"
+            | "결론"
+            | "부록"
+            | "참고문헌"
+            | "はじめに"
+            | "序論"
+            | "前言"
+            | "緒言"
+            | "引言"
+            | "結論"
+            | "方法"
+            | "結果"
+            | "考察"
+    )
+}
+
+/// Returns `true` when `ch0` is a standalone page-1 cover/titlepage (or academic title/frontmatter
+/// header without H2/H3 body subheadings) preceding the first body chapter `ch1`.
+fn is_standalone_titlepage_chapter(ch0: &Chapter, ch1: &Chapter, book_title: &str) -> bool {
+    if starts_with_chapter_or_section_marker(&ch0.title) {
+        return false;
+    }
+    if ch0.start_page != 1 || ch0.end_page > 2 {
+        return false;
+    }
+    // Never omit ch0 from TOC if it owns H2/H3 subheadings that belong in nav.xhtml.
+    if ch0
+        .blocks
+        .iter()
+        .any(|b| matches!(b, Block::Heading { level: 2 | 3, .. }))
+    {
+        return false;
+    }
+
+    let mut non_heading_chars = 0usize;
+    let mut max_para_chars = 0usize;
+    let mut has_cover_figure = false;
+    for blk in &ch0.blocks {
+        match blk {
+            Block::Heading { .. } | Block::PageBreak { .. } | Block::ThematicBreak { .. } => {}
+            Block::Figure { .. } => has_cover_figure = true,
+            Block::Paragraph { .. } => {
+                let len = blk.plain_text().trim().chars().count();
+                non_heading_chars += len;
+                max_para_chars = max_para_chars.max(len);
+            }
+            _ => {
+                non_heading_chars += blk.plain_text().trim().chars().count();
+            }
+        }
+    }
+
+    let nk_ch0 = norm_toc_heading_key(&ch0.title);
+    let nk_book = norm_toc_heading_key(book_title);
+    let book_title_meaningful = !nk_book.is_empty()
+        && !book_title.eq_ignore_ascii_case("Untitled")
+        && !book_title.eq_ignore_ascii_case("Section 1");
+    let title_matches_book = book_title_meaningful
+        && !nk_ch0.is_empty()
+        && (nk_ch0 == nk_book || nk_ch0.contains(&nk_book) || nk_book.contains(&nk_ch0));
+    let ch1_starts_body_section = starts_with_chapter_or_section_marker(&ch1.title);
+
+    // 1. Pure cover / title page (only title, cover image, or short frontmatter metadata).
+    if non_heading_chars <= 300 && max_para_chars <= 180 {
+        return true;
+    }
+    // 2. Academic/report page-1 title + author/abstract frontmatter directly before numbered Section 1.
+    if ch0.end_page == 1 && ch1_starts_body_section && non_heading_chars <= 1800 {
+        return true;
+    }
+    // 3. Title page whose heading matches book metadata with minimal frontmatter / cover figure.
+    title_matches_book && ch0.end_page == 1 && (non_heading_chars <= 400 || has_cover_figure)
+}
+
+fn normalize_chapter_headings(blocks: &mut Vec<Block>, source_stem: &str) {
     let mut out = Vec::with_capacity(blocks.len());
     let mut prev_heading_norm: Option<String> = None;
+    let mut seen_headings: HashSet<String> = HashSet::new();
     let mut last_level: Option<u8> = None;
     let mut seen_h2 = false;
 
     for mut blk in blocks.drain(..) {
         match &mut blk {
-            Block::Heading { level, content, .. } => {
-                let norm: String = content
-                    .iter()
-                    .map(Inline::plain_text)
-                    .collect::<String>()
-                    .chars()
-                    .filter(|c| !c.is_whitespace())
-                    .flat_map(char::to_lowercase)
-                    .collect();
-                if !norm.is_empty() && prev_heading_norm.as_deref() == Some(norm.as_str()) {
+            Block::Heading {
+                id,
+                level,
+                content,
+                source_page,
+                origin,
+            } => {
+                let raw_text: String = content.iter().map(Inline::plain_text).collect();
+                let (cleaned_raw, had_dot_leader_folio) = strip_heading_dot_leaders(&raw_text);
+                let cleaned = collapse_letter_spaced_cjk_heading(&cleaned_raw);
+                if cleaned.is_empty() {
                     continue;
                 }
-                if *level == 3 && !seen_h2 && last_level == Some(1) {
-                    *level = 2;
-                } else if let Some(pl) = last_level
+                if had_dot_leader_folio || is_junk_heading(&cleaned, source_stem) {
+                    // Downgrade printed-TOC dot-leader / junk heading to paragraph (lossless prose, clean nav.xhtml!).
+                    out.push(Block::Paragraph {
+                        id: id.clone(),
+                        content: vec![Inline::Text { text: cleaned }],
+                        source_page: *source_page,
+                        origin: *origin,
+                        human_locked: false,
+                    });
+                    prev_heading_norm = None;
+                    continue;
+                }
+                if cleaned != raw_text.trim() {
+                    *content = vec![Inline::Text {
+                        text: cleaned.clone(),
+                    }];
+                }
+
+                let norm = norm_toc_heading_key(&cleaned);
+                if !norm.is_empty()
+                    && (prev_heading_norm.as_deref() == Some(norm.as_str())
+                        || seen_headings.contains(&norm))
+                {
+                    continue;
+                }
+
+                // Preserve genuine `<h1>` levels (no silent H1->H2 demotion) and genuine `<h3>`
+                // depth under an existing `<h2>` (for 3-level nested `<ol>` TOC). Clamp only true
+                // skipped-level jumps (e.g., orphan H3 directly under H1 with no H2 in between).
+                if *level == 3 {
+                    if !seen_h2 && last_level == Some(1) {
+                        *level = 2;
+                    }
+                } else if *level > 1
+                    && let Some(pl) = last_level
                     && *level > pl + 1
                 {
                     *level = pl + 1;
                 }
+
                 if *level == 2 {
                     seen_h2 = true;
                 }
                 last_level = Some(*level);
-                prev_heading_norm = Some(norm);
+                if !norm.is_empty() {
+                    seen_headings.insert(norm.clone());
+                    prev_heading_norm = Some(norm);
+                }
             }
             Block::PageBreak { .. } => {}
             _ => {
@@ -6771,28 +10253,55 @@ impl RetryingCachedVlmProvider {
         let anchor_trust = format!("{:?}", req.anchor_trust);
         let page_bytes = req.page_num.to_be_bytes();
         let temp_bytes = req.temperature.to_bits().to_be_bytes();
-        DiskCache::compute_key(&[
-            b"vlm_v1",
-            self.base_url.as_bytes(),
-            self.model.as_bytes(),
-            self.route_label.as_bytes(),
-            req.tile_label.as_deref().unwrap_or("").as_bytes(),
-            img_sha.as_bytes(),
-            anchor_sha.as_bytes(),
-            max_tok_str.as_bytes(),
-            req.reasoning_effort.as_deref().unwrap_or("").as_bytes(),
-            writing_dir.as_bytes(),
-            anchor_trust.as_bytes(),
-            &slots_json,
-            &page_bytes,
-            req.lang_hint
-                .map(LangTag::as_bcp47)
-                .unwrap_or("")
-                .as_bytes(),
-            &temp_bytes,
-            req.prev_tail.as_deref().unwrap_or("").as_bytes(),
-            &thead_json,
-        ])
+        if let Some(ctx) = req.context_hint.as_ref() {
+            let ctx_hash = ctx.context_hash();
+            DiskCache::compute_key(&[
+                b"vlm_first_v1",
+                self.base_url.as_bytes(),
+                self.model.as_bytes(),
+                self.route_label.as_bytes(),
+                req.tile_label.as_deref().unwrap_or("").as_bytes(),
+                img_sha.as_bytes(),
+                anchor_sha.as_bytes(),
+                max_tok_str.as_bytes(),
+                req.reasoning_effort.as_deref().unwrap_or("").as_bytes(),
+                writing_dir.as_bytes(),
+                anchor_trust.as_bytes(),
+                &slots_json,
+                &page_bytes,
+                req.lang_hint
+                    .map(LangTag::as_bcp47)
+                    .unwrap_or("")
+                    .as_bytes(),
+                &temp_bytes,
+                req.prev_tail.as_deref().unwrap_or("").as_bytes(),
+                &thead_json,
+                ctx_hash.as_bytes(),
+            ])
+        } else {
+            DiskCache::compute_key(&[
+                b"vlm_v1",
+                self.base_url.as_bytes(),
+                self.model.as_bytes(),
+                self.route_label.as_bytes(),
+                req.tile_label.as_deref().unwrap_or("").as_bytes(),
+                img_sha.as_bytes(),
+                anchor_sha.as_bytes(),
+                max_tok_str.as_bytes(),
+                req.reasoning_effort.as_deref().unwrap_or("").as_bytes(),
+                writing_dir.as_bytes(),
+                anchor_trust.as_bytes(),
+                &slots_json,
+                &page_bytes,
+                req.lang_hint
+                    .map(LangTag::as_bcp47)
+                    .unwrap_or("")
+                    .as_bytes(),
+                &temp_bytes,
+                req.prev_tail.as_deref().unwrap_or("").as_bytes(),
+                &thead_json,
+            ])
+        }
     }
 }
 
@@ -6853,7 +10362,10 @@ impl VlmProvider for RetryingCachedVlmProvider {
                 reasoning_tokens: outcome.cost.reasoning_tokens,
             };
             if let Err(err) = cache.put(key, &entry) {
-                tracing::warn!(error = %err, "failed to persist VLM cache entry");
+                tracing::warn!(
+                    error_code = classify_app_error(&err).as_str(),
+                    "failed to persist VLM cache entry"
+                );
             }
         }
         Ok(outcome)
@@ -6945,7 +10457,6 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
         cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
-        cfg.decisions.provider = DecisionsProviderKind::None;
 
         let report = convert_pdf_to_epub(&pdf_path, &out_epub, &cfg, true)
             .await
@@ -6964,7 +10475,6 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
         cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
-        cfg.decisions.provider = DecisionsProviderKind::None;
 
         let engine = PipelineEngine::new(cfg).expect("engine");
         let samples = engine.list_samples().await;
@@ -7025,10 +10535,6 @@ mod tests {
                 vision_reasoning_effort: None,
                 vision_max_tokens: None,
                 vision_concurrency: None,
-                decisions_provider: None,
-                decisions_base_url: None,
-                decisions_model: None,
-                decisions_api_key: None,
                 reader_profile: None,
                 horizontalize_vertical: None,
             })
@@ -7037,36 +10543,6 @@ mod tests {
         let serialized = serde_json::to_string(&patched).expect("json");
         assert!(!serialized.contains("SUPER_SECRET_TEST_KEY_9876"));
         assert!(serialized.contains("…9876"));
-    }
-
-    #[tokio::test]
-    async fn engine_config_rejects_deprecated_liquid_model() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let mut cfg = AppConfig::default();
-        cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
-        cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
-        let engine = PipelineEngine::new(cfg).expect("engine");
-        let err = engine
-            .update_config(ConfigPatch {
-                preset: None,
-                hitl_mode: None,
-                max_cost_usd: None,
-                vision_base_url: None,
-                vision_model: None,
-                vision_api_key: None,
-                vision_reasoning_effort: None,
-                vision_max_tokens: None,
-                vision_concurrency: None,
-                decisions_provider: Some(DecisionsProviderKind::Liquid),
-                decisions_base_url: None,
-                decisions_model: Some("d1".into()),
-                decisions_api_key: None,
-                reader_profile: None,
-                horizontalize_vertical: None,
-            })
-            .await
-            .expect_err("deprecated model must fail");
-        assert!(matches!(err, AppError::Config(_)));
     }
 
     fn make_span(
@@ -7207,6 +10683,7 @@ mod tests {
                 slot_accounting: Vec::new(),
                 dropped_elements: Vec::new(),
                 anchor_discrepancies: Vec::new(),
+                uncertainty_flags: Vec::new(),
                 degraded: None,
             };
             let ir = assemble_book_ir(
@@ -7295,6 +10772,7 @@ mod tests {
             slot_accounting: Vec::new(),
             dropped_elements: Vec::new(),
             anchor_discrepancies: Vec::new(),
+            uncertainty_flags: Vec::new(),
             degraded: None,
         };
         let assets = vec![
@@ -7502,6 +10980,7 @@ mod tests {
             slot_accounting: Vec::new(),
             dropped_elements: Vec::new(),
             anchor_discrepancies: Vec::new(),
+            uncertainty_flags: Vec::new(),
             degraded: None,
         };
         let cfg = AppConfig::default();
@@ -7534,7 +11013,6 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
         cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
-        cfg.decisions.provider = DecisionsProviderKind::None;
 
         let engine = PipelineEngine::new(cfg).expect("engine");
         let snap = engine
@@ -7576,30 +11054,14 @@ mod tests {
     }
 
     #[test]
-    fn local_fast_triage_routes_spotless_and_spot_checks_every_fifth() {
+    fn spotless_digital_prose_classifier_guards_vectors_tables_and_taint() {
         let mut sig = make_test_signals(1, LangTag::En, Vec::new());
         sig.text_health.verdict = Some(unspine_core::CmapVerdict::Clean);
         sig.text_health.char_count = 420;
 
         assert!(is_spotless_digital_prose(&sig));
-        assert!(should_use_local_fast_path(&sig, Preset::Fast, false, 4));
-        assert!(should_use_local_fast_path(&sig, Preset::Balanced, false, 0));
-        assert!(should_use_local_fast_path(&sig, Preset::Balanced, false, 3));
-        assert!(!should_use_local_fast_path(
-            &sig,
-            Preset::Balanced,
-            false,
-            4
-        ));
-        assert!(!should_use_local_fast_path(
-            &sig,
-            Preset::MaxAccuracy,
-            false,
-            0
-        ));
-        assert!(!should_use_local_fast_path(&sig, Preset::Fast, true, 0));
 
-        // Adding a non-trivial vector (>15 ops) or table grid disqualifies local fast path.
+        // Adding a non-trivial vector (>15 ops) or table grid disqualifies fast prose path.
         sig.vectors.push(unspine_core::VectorRegionHint {
             id: "v1".into(),
             bbox: NormBox::from([0.2, 0.5, 0.1, 0.9]),
@@ -7669,6 +11131,7 @@ mod tests {
                 slot_accounting: Vec::new(),
                 dropped_elements: Vec::new(),
                 anchor_discrepancies: Vec::new(),
+                uncertainty_flags: Vec::new(),
                 degraded: None,
             }
         };
@@ -7746,6 +11209,7 @@ mod tests {
                 slot_accounting: Vec::new(),
                 dropped_elements: Vec::new(),
                 anchor_discrepancies: Vec::new(),
+                uncertainty_flags: Vec::new(),
                 degraded: None,
             }
         };
@@ -7810,7 +11274,6 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
         cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
-        cfg.decisions.provider = DecisionsProviderKind::None;
         cfg.vision.concurrency = 4;
 
         let engine = PipelineEngine::new(cfg).expect("engine");
@@ -7871,8 +11334,6 @@ mod tests {
         cfg.vision.base_url = "https://private-gateway.example.internal/v1".into();
         cfg.vision.model = "acct9/muse-ember-1.1".into();
         cfg.vision.api_key = Some("sk-secret-key-9999".into());
-        cfg.decisions.base_url = "https://private-decisions.example.internal/v1".into();
-        cfg.decisions.api_key = Some("lq-secret-key-8888".into());
 
         let engine = PipelineEngine::new(cfg).expect("engine");
 
@@ -7882,8 +11343,6 @@ mod tests {
         assert_eq!(view.vision.model, "muse-ember-1.1");
         assert!(view.vision.key_configured);
         assert!(view.vision.key_hint.is_none());
-        assert!(!view.decisions.base_url.contains("example.internal"));
-        assert!(view.decisions.key_hint.is_none());
 
         // PUT /api/config in public mode rejects ALL global mutations with 403.
         let err = engine
@@ -7897,10 +11356,6 @@ mod tests {
                 vision_reasoning_effort: None,
                 vision_max_tokens: None,
                 vision_concurrency: None,
-                decisions_provider: None,
-                decisions_base_url: None,
-                decisions_model: None,
-                decisions_api_key: None,
                 reader_profile: None,
                 horizontalize_vertical: None,
             })
@@ -7926,10 +11381,6 @@ mod tests {
                 vision_reasoning_effort: None,
                 vision_max_tokens: None,
                 vision_concurrency: None,
-                decisions_provider: None,
-                decisions_base_url: None,
-                decisions_model: None,
-                decisions_api_key: None,
                 reader_profile: None,
                 horizontalize_vertical: None,
             })
@@ -7944,7 +11395,6 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
         cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
-        cfg.decisions.provider = DecisionsProviderKind::None;
 
         let engine = PipelineEngine::new(cfg).expect("engine");
         let snap = engine
@@ -8046,7 +11496,6 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
         cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
-        cfg.decisions.provider = DecisionsProviderKind::None;
 
         let engine = PipelineEngine::new(cfg).expect("engine");
         let snap = engine
@@ -8158,6 +11607,7 @@ mod tests {
             slot_accounting: Vec::new(),
             dropped_elements: Vec::new(),
             anchor_discrepancies: Vec::new(),
+            uncertainty_flags: Vec::new(),
             degraded: None,
         };
         strip_repeated_book_hf(&mut draft_h1, &HashSet::new());
@@ -8264,6 +11714,7 @@ mod tests {
             slot_accounting: Vec::new(),
             dropped_elements: Vec::new(),
             anchor_discrepancies: Vec::new(),
+            uncertainty_flags: Vec::new(),
             degraded: None,
         };
         dedup_page_figures(&mut draft);
@@ -8351,6 +11802,7 @@ mod tests {
             writing_dir: WritingDirection::LtrHorizontal,
             prev_tail: None,
             open_thead_hint: None,
+            context_hint: None,
             max_tokens: 4096,
             reasoning_effort: None,
             temperature: 0.0,
@@ -8553,6 +12005,7 @@ mod tests {
             slot_accounting: Vec::new(),
             dropped_elements: Vec::new(),
             anchor_discrepancies: Vec::new(),
+            uncertainty_flags: Vec::new(),
             degraded: None,
         };
 
@@ -8725,6 +12178,7 @@ mod tests {
             slot_accounting: Vec::new(),
             dropped_elements: Vec::new(),
             anchor_discrepancies: Vec::new(),
+            uncertainty_flags: Vec::new(),
             degraded: None,
         };
         // Even with noisy `continues_prev_page: true`, must NOT merge after period!
@@ -8873,114 +12327,9 @@ mod tests {
         assert!(!is_spotless_digital_prose(&tbl_sig));
     }
 
-    #[tokio::test]
-    async fn text_only_png_jpeg_and_scanned_pdf_produce_zero_figure_slots_and_zero_reviews() {
+    #[test]
+    fn text_only_png_jpeg_and_scanned_pdf_prune_full_page_figures_while_keeping_subfigures() {
         use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
-        use unspine_ai::decisions::{
-            DecisionResponse, DecisionsProvider, ProviderCapabilities, RawDetectedBox,
-        };
-
-        struct FullPageBoxMockDecisions {
-            boxes: Vec<RawDetectedBox>,
-        }
-
-        #[async_trait]
-        impl DecisionsProvider for FullPageBoxMockDecisions {
-            fn id(&self) -> &'static str {
-                "mock_liquid"
-            }
-
-            fn model(&self) -> &str {
-                "mock-d1.3"
-            }
-
-            fn capabilities(&self) -> ProviderCapabilities {
-                ProviderCapabilities {
-                    boxes: true,
-                    multi_label: false,
-                    multi_image: true,
-                    calibrated: true,
-                    max_questions: 32,
-                    max_body_bytes: 16_000_000,
-                    max_images_with_boxes: 1,
-                }
-            }
-
-            async fn probe(&self) -> Result<String, AppError> {
-                Ok("ok".into())
-            }
-
-            async fn decide(&self, _req: DecisionRequest) -> Result<DecisionResponse, AppError> {
-                let mut answers = BTreeMap::new();
-                answers.insert(
-                    "layout_type".into(),
-                    Answer::Choice {
-                        choice: "text_only".into(),
-                        probabilities: BTreeMap::from([("text_only".into(), 0.94)]),
-                        confidence: 0.94,
-                    },
-                );
-                answers.insert(
-                    "column_layout".into(),
-                    Answer::Choice {
-                        choice: "single".into(),
-                        probabilities: BTreeMap::from([("single".into(), 0.98)]),
-                        confidence: 0.98,
-                    },
-                );
-                answers.insert(
-                    "writing_direction".into(),
-                    Answer::Choice {
-                        choice: "ltr_horizontal".into(),
-                        probabilities: BTreeMap::from([("ltr_horizontal".into(), 0.99)]),
-                        confidence: 0.99,
-                    },
-                );
-                answers.insert(
-                    "has_readable_text".into(),
-                    Answer::Noul { probability: 0.99 },
-                );
-                answers.insert("has_figures".into(), Answer::Noul { probability: 0.05 });
-                answers.insert("has_tables".into(), Answer::Noul { probability: 0.01 });
-                answers.insert("has_math".into(), Answer::Noul { probability: 0.01 });
-                answers.insert("has_footnotes".into(), Answer::Noul { probability: 0.02 });
-                answers.insert(
-                    "is_chapter_break".into(),
-                    Answer::Noul { probability: 0.05 },
-                );
-                answers.insert(
-                    "continues_prev_page".into(),
-                    Answer::Noul { probability: 0.02 },
-                );
-                answers.insert(
-                    "native_text_trust".into(),
-                    Answer::Score {
-                        score: 0.0,
-                        confidence: 0.95,
-                    },
-                );
-                answers.insert(
-                    "human_review_risk".into(),
-                    Answer::Score {
-                        score: 0.4,
-                        confidence: 0.95,
-                    },
-                );
-                answers.insert(
-                    "figure_boxes".into(),
-                    Answer::Boxes {
-                        boxes: self.boxes.clone(),
-                        at_least: false,
-                    },
-                );
-                Ok(DecisionResponse {
-                    provider: "mock_liquid".into(),
-                    model: "mock-d1.3".into(),
-                    answers,
-                    cost: CostEntry::default(),
-                })
-            }
-        }
 
         let encode_page_img = |fmt: ImageFormat| -> Vec<u8> {
             let img =
@@ -8990,22 +12339,14 @@ mod tests {
             cur.into_inner()
         };
 
-        let planner = PagePlanner::new();
-        let mock_full_box = FullPageBoxMockDecisions {
-            boxes: vec![RawDetectedBox {
-                bbox: NormBox::from([0.06, 0.97, 0.09, 0.91]),
-                found: 0.95,
-                confidence: 0.92,
-            }],
-        };
+        let sub_fig = NormBox::from([0.25, 0.55, 0.15, 0.85]);
 
-        // 1. Text-only PNG and JPEG uploads: full-page raster + full-page Figure box -> 0 Figure slots & 0 HITL reviews.
         for (name, fmt) in [
             ("text_page.png", ImageFormat::Png),
             ("text_page.jpg", ImageFormat::Jpeg),
         ] {
             let img_bytes = encode_page_img(fmt);
-            let pdf_bytes = pack_images_to_pdf(&[(name.into(), img_bytes.clone())]).expect("pack");
+            let pdf_bytes = pack_images_to_pdf(&[(name.into(), img_bytes)]).expect("pack");
             let tmp = tempfile::NamedTempFile::new().expect("tempfile");
             std::fs::write(tmp.path(), &pdf_bytes).expect("write pdf");
             let (_, signals) = inspect_pdf(tmp.path()).expect("inspect packed image pdf");
@@ -9014,22 +12355,9 @@ mod tests {
             assert_eq!(sig.text_health.char_count, 0);
             assert_eq!(sig.images.len(), 1);
 
-            let (mut plan, _) = planner
-                .plan_page(&mock_full_box, sig, &img_bytes, Preset::Balanced, None)
-                .await
-                .expect("plan");
-            prune_full_page_scan_figures(&mut plan, sig);
-
+            let mut plan = route_page_vlm_first(sig, Preset::Balanced, false, false, true);
             assert_eq!(plan.route, PageRoute::VlmImageOnly, "for {name}");
-            let fig_slots: Vec<_> = plan
-                .regions
-                .iter()
-                .filter(|r| r.kind == RegionKind::Figure)
-                .collect();
-            assert!(
-                fig_slots.is_empty(),
-                "{name} must produce 0 Figure slots, got {fig_slots:?}"
-            );
+            assert!(plan.regions.is_empty());
 
             // Simulate accurate VLM Korean transcription with 0 figures -> Tier 0 + HITL = 0 reviews!
             let draft = PageDraft {
@@ -9056,13 +12384,11 @@ mod tests {
                 slot_accounting: Vec::new(),
                 dropped_elements: Vec::new(),
                 anchor_discrepancies: Vec::new(),
+                uncertainty_flags: Vec::new(),
                 degraded: None,
             };
             let checks = run_tier0_checks(&draft, sig, &plan.regions);
-            assert!(
-                checks.iter().all(|c| c.passed),
-                "{name} Tier 0 checks must all pass: {checks:?}"
-            );
+            assert!(checks.iter().all(|c| c.passed));
             let reviews = build_review_items(
                 "job_test",
                 &draft,
@@ -9070,65 +12396,10 @@ mod tests {
                 &plan.regions,
                 HitlMode::AskOnUncertain,
             );
-            assert!(
-                reviews.is_empty(),
-                "{name} must produce 0 HITL reviews, got {reviews:?}"
-            );
-        }
+            assert!(reviews.is_empty());
 
-        // 2. Scanned page with a genuine embedded sub-figure (0.25..0.55 x 0.15..0.85, area 0.21)
-        //    preserves that Figure slot while still suppressing any full-page scan box!
-        let sub_fig = NormBox::from([0.25, 0.55, 0.15, 0.85]);
-        let mock_mixed = FullPageBoxMockDecisions {
-            boxes: vec![
-                RawDetectedBox {
-                    bbox: NormBox::from([0.06, 0.97, 0.09, 0.91]),
-                    found: 0.90,
-                    confidence: 0.88,
-                },
-                RawDetectedBox {
-                    bbox: sub_fig,
-                    found: 0.94,
-                    confidence: 0.92,
-                },
-            ],
-        };
-        let png_bytes = encode_page_img(ImageFormat::Png);
-        let pdf_bytes =
-            pack_images_to_pdf(&[("scan_with_fig.png".into(), png_bytes.clone())]).expect("pack");
-        let tmp = tempfile::NamedTempFile::new().expect("tempfile");
-        std::fs::write(tmp.path(), &pdf_bytes).expect("write pdf");
-        let (_, signals) = inspect_pdf(tmp.path()).expect("inspect");
-        let sig = &signals[0];
-
-        let (mut plan_sub, _) = planner
-            .plan_page(&mock_mixed, sig, &png_bytes, Preset::Balanced, None)
-            .await
-            .expect("plan sub");
-        prune_full_page_scan_figures(&mut plan_sub, sig);
-        assert_eq!(plan_sub.regions.len(), 1);
-        assert_eq!(plan_sub.regions[0].kind, RegionKind::Figure);
-        assert_eq!(plan_sub.regions[0].snapped_bbox, sub_fig);
-
-        // 3. Direct pipeline defense-in-depth: prune_full_page_scan_figures strips a full-page
-        //    Figure region on a scanned/VlmImageOnly plan while keeping genuine sub-figures.
-        let mut raw_plan = PagePlan {
-            page_num: 1,
-            route: PageRoute::VlmImageOnly,
-            anchor_trust: AnchorTrust::None,
-            writing_direction: WritingDirection::LtrHorizontal,
-            column_layout: unspine_core::ColumnLayout::Single,
-            is_chapter_break: false,
-            chapter_title_hint: None,
-            printed_folio: None,
-            has_figures: true,
-            has_tables: false,
-            has_math: false,
-            has_footnotes: false,
-            needs_human_review: false,
-            review_reason: None,
-            confidence: 0.95,
-            regions: vec![
+            // Defense-in-depth: prune_full_page_scan_figures strips full-page Figure boxes while preserving sub-figures.
+            plan.regions = vec![
                 RegionBox {
                     id: "p0001_fig_01".into(),
                     kind: RegionKind::Figure,
@@ -9138,7 +12409,7 @@ mod tests {
                     precision: unspine_core::BboxPrecision::Snapped,
                     reading_order: 0,
                     confidence: 0.9,
-                    source: unspine_core::BoxSource::LiquidBox,
+                    source: unspine_core::BoxSource::VlmFallback,
                     anomalies: Vec::new(),
                 },
                 RegionBox {
@@ -9150,16 +12421,16 @@ mod tests {
                     precision: unspine_core::BboxPrecision::Snapped,
                     reading_order: 1,
                     confidence: 0.9,
-                    source: unspine_core::BoxSource::LiquidBox,
+                    source: unspine_core::BoxSource::VlmFallback,
                     anomalies: Vec::new(),
                 },
-            ],
-            seam_hint: unspine_core::SeamHint::default(),
-        };
-        prune_full_page_scan_figures(&mut raw_plan, sig);
-        assert_eq!(raw_plan.regions.len(), 1);
-        assert_eq!(raw_plan.regions[0].id, "p0001_fig_02");
-        assert!(raw_plan.has_figures);
+            ];
+            plan.has_figures = true;
+            prune_full_page_scan_figures(&mut plan, sig);
+            assert_eq!(plan.regions.len(), 1);
+            assert_eq!(plan.regions[0].id, "p0001_fig_02");
+            assert!(plan.has_figures);
+        }
     }
 
     fn collect_files_recursive(root: &Path) -> Vec<PathBuf> {
@@ -9198,141 +12469,46 @@ mod tests {
         use axum::{Json, Router};
 
         const VLM_SECRET: &str = "VISITOR_SECRET_TRANSCRIPT_999";
-        const DECISIONS_SECRET: &str = "DECISIONS_SECRET_888";
 
         let vlm_calls = Arc::new(AtomicU32::new(0));
-        let dec_calls = Arc::new(AtomicU32::new(0));
         let vlm_calls_srv = Arc::clone(&vlm_calls);
-        let dec_calls_srv = Arc::clone(&dec_calls);
 
-        let mock_app = Router::new()
-            .route(
-                "/v1/decisions",
-                post(move |Json(req): Json<serde_json::Value>| {
-                    let dec_calls = Arc::clone(&dec_calls_srv);
-                    async move {
-                        dec_calls.fetch_add(1, Ordering::SeqCst);
-                        let mut answers = Vec::new();
-                        if let Some(qs) = req.get("questions").and_then(|v| v.as_array()) {
-                            for q in qs {
-                                let name = q.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                                let qtype = q.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                                let ans = match (qtype, name) {
-                                    ("choice", "layout_type") => json!({
-                                        "name": name,
-                                        "type": "choice",
-                                        "choice": "text_only",
-                                        "probabilities": {"text_only": 0.96},
-                                        "confidence": 0.96
-                                    }),
-                                    ("choice", "column_layout") => json!({
-                                        "name": name,
-                                        "type": "choice",
-                                        "choice": "single",
-                                        "probabilities": {"single": 0.96},
-                                        "confidence": 0.96
-                                    }),
-                                    ("choice", "writing_direction") => json!({
-                                        "name": name,
-                                        "type": "choice",
-                                        "choice": "ltr_horizontal",
-                                        "probabilities": {"ltr_horizontal": 0.98},
-                                        "confidence": 0.98
-                                    }),
-                                    ("choice", _) => {
-                                        let first = q
-                                            .get("choices")
-                                            .and_then(|c| c.as_array())
-                                            .and_then(|arr| arr.first())
-                                            .and_then(|c| c.get("value"))
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or("other");
-                                        json!({
-                                            "name": name,
-                                            "type": "choice",
-                                            "choice": first,
-                                            "probabilities": {first: 0.9},
-                                            "confidence": 0.9
-                                        })
-                                    }
-                                    ("score", _) => json!({
-                                        "name": name,
-                                        "type": "score",
-                                        "score": 0.0,
-                                        "confidence": 0.95
-                                    }),
-                                    ("predicate", "has_readable_text") => json!({
-                                        "name": name,
-                                        "type": "predicate",
-                                        "probability": 0.98
-                                    }),
-                                    ("predicate", _) => json!({
-                                        "name": name,
-                                        "type": "predicate",
-                                        "probability": 0.02
-                                    }),
-                                    _ => json!({
-                                        "name": name,
-                                        "type": "predicate",
-                                        "probability": 0.05
-                                    }),
-                                };
-                                answers.push(ans);
+        let mock_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let vlm_calls = Arc::clone(&vlm_calls_srv);
+                async move {
+                    vlm_calls.fetch_add(1, Ordering::SeqCst);
+                    let content = json!({
+                        "schema_version": "1.0",
+                        "blocks": [
+                            {
+                                "type": "paragraph",
+                                "content": [VLM_SECRET]
                             }
+                        ],
+                        "continues_prev": false,
+                        "continues_next": false
+                    })
+                    .to_string();
+                    Json(json!({
+                        "model": "mock-vlm",
+                        "choices": [{
+                            "index": 0,
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": content
+                            }
+                        }],
+                        "usage": {
+                            "prompt_tokens": 120,
+                            "completion_tokens": 40
                         }
-                        answers.push(json!({
-                            "name": "sentinel_note",
-                            "type": "refusal",
-                            "reason": DECISIONS_SECRET
-                        }));
-                        Json(json!({
-                            "model": DECISIONS_SECRET,
-                            "answers": answers,
-                            "usage": {
-                                "input_tokens": 200,
-                                "cached_tokens": 0,
-                                "output_tokens": 0
-                            }
-                        }))
-                    }
-                }),
-            )
-            .route(
-                "/v1/chat/completions",
-                post(move || {
-                    let vlm_calls = Arc::clone(&vlm_calls_srv);
-                    async move {
-                        vlm_calls.fetch_add(1, Ordering::SeqCst);
-                        let content = json!({
-                            "schema_version": "1.0",
-                            "blocks": [
-                                {
-                                    "type": "paragraph",
-                                    "content": [VLM_SECRET]
-                                }
-                            ],
-                            "continues_prev": false,
-                            "continues_next": false
-                        })
-                        .to_string();
-                        Json(json!({
-                            "model": "mock-vlm",
-                            "choices": [{
-                                "index": 0,
-                                "finish_reason": "stop",
-                                "message": {
-                                    "role": "assistant",
-                                    "content": content
-                                }
-                            }],
-                            "usage": {
-                                "prompt_tokens": 120,
-                                "completion_tokens": 40
-                            }
-                        }))
-                    }
-                }),
-            );
+                    }))
+                }
+            }),
+        );
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -9343,12 +12519,16 @@ mod tests {
         });
         let base_url = format!("http://{addr}/v1");
 
-        // Build a tiny 1-page image-only PDF so it ALWAYS invokes BOTH Decisions planning AND VLM.
-        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
-            420,
-            600,
-            image::Rgb([245, 245, 242]),
-        ));
+        // Build a tiny 1-page inked image PDF so it ALWAYS invokes VLM (never blank-skipped).
+        let mut img_rgb = image::RgbImage::from_pixel(420, 600, image::Rgb([245, 245, 242]));
+        for y in 120..240 {
+            for x in 60..360 {
+                if (x / 4) % 2 == 0 && (y / 8) % 2 == 0 {
+                    img_rgb.put_pixel(x, y, image::Rgb([20, 20, 20]));
+                }
+            }
+        }
+        let img = image::DynamicImage::ImageRgb8(img_rgb);
         let mut png_cur = Cursor::new(Vec::new());
         img.write_to(&mut png_cur, image::ImageFormat::Png)
             .expect("encode test png");
@@ -9361,6 +12541,8 @@ mod tests {
         let pub_cache_dir = tmp_pub.path().join("cache");
 
         let mut pub_cfg = AppConfig::default();
+        pub_cfg.pipeline.book_editor = None;
+        pub_cfg.pipeline.cascade_mode = None;
         pub_cfg.server.public_mode = true;
         pub_cfg.server.job_ttl_secs = 1;
         pub_cfg.server.data_dir = pub_data_dir.to_string_lossy().into_owned();
@@ -9369,10 +12551,6 @@ mod tests {
         pub_cfg.vision.base_url = base_url.clone();
         pub_cfg.vision.model = "mock-vlm".into();
         pub_cfg.vision.api_key.replace("mock-vlm-token".into());
-        pub_cfg.decisions.provider = DecisionsProviderKind::OpenAi;
-        pub_cfg.decisions.base_url = base_url.clone();
-        pub_cfg.decisions.model = "mock-decisions".into();
-        pub_cfg.decisions.api_key.replace("mock-dec-token".into());
 
         let pub_engine = PipelineEngine::new(pub_cfg).expect("pub engine");
         let batch = pub_engine
@@ -9413,23 +12591,14 @@ mod tests {
             vlm_calls.load(Ordering::SeqCst) >= 1,
             "mock VLM must have been called"
         );
-        assert!(
-            dec_calls.load(Ordering::SeqCst) >= 1,
-            "mock Decisions must have been called"
-        );
 
         // While job is active/completed, secrets MUST live only inside `<job_dir>/cache`
         // and NEVER anywhere inside the global `cache_dir`.
         let job_cache_dir = pub_data_dir.join(&job_id).join("cache");
-        let job_cache_hits = find_sentinel_hits(&job_cache_dir, &[VLM_SECRET, DECISIONS_SECRET]);
+        let job_cache_hits = find_sentinel_hits(&job_cache_dir, &[VLM_SECRET]);
         assert!(
             job_cache_hits.iter().any(|(_, s)| s == VLM_SECRET),
             "expected VLM sentinel in job-scoped cache dir {}",
-            job_cache_dir.display()
-        );
-        assert!(
-            job_cache_hits.iter().any(|(_, s)| s == DECISIONS_SECRET),
-            "expected Decisions sentinel in job-scoped cache dir {}",
             job_cache_dir.display()
         );
 
@@ -9439,7 +12608,7 @@ mod tests {
             "global cache_dir must remain completely empty in public_mode, found: {global_cache_files_active:?}"
         );
         assert!(
-            find_sentinel_hits(&pub_cache_dir, &[VLM_SECRET, DECISIONS_SECRET]).is_empty(),
+            find_sentinel_hits(&pub_cache_dir, &[VLM_SECRET]).is_empty(),
             "sentinel leaked into global cache_dir while job was active"
         );
 
@@ -9454,8 +12623,8 @@ mod tests {
         assert_eq!(removed, 1, "expired public job must be reaped");
 
         // Scan EVERY file recursively under BOTH data_dir and cache_dir: 0 files / 0 bytes may contain sentinels.
-        let data_hits_after = find_sentinel_hits(&pub_data_dir, &[VLM_SECRET, DECISIONS_SECRET]);
-        let cache_hits_after = find_sentinel_hits(&pub_cache_dir, &[VLM_SECRET, DECISIONS_SECRET]);
+        let data_hits_after = find_sentinel_hits(&pub_data_dir, &[VLM_SECRET]);
+        let cache_hits_after = find_sentinel_hits(&pub_cache_dir, &[VLM_SECRET]);
         assert!(
             data_hits_after.is_empty(),
             "visitor sentinel survived under data_dir after TTL cleanup: {data_hits_after:?}"
@@ -9479,17 +12648,15 @@ mod tests {
         let local_cache_dir = tmp_local.path().join("cache");
 
         let mut local_cfg = AppConfig::default();
+        local_cfg.pipeline.book_editor = None;
+        local_cfg.pipeline.cascade_mode = None;
         local_cfg.server.public_mode = false;
         local_cfg.server.data_dir = local_data_dir.to_string_lossy().into_owned();
         local_cfg.cache_dir = local_cache_dir.to_string_lossy().into_owned();
         local_cfg.hitl_mode = HitlMode::Auto;
-        local_cfg.vision.base_url = base_url.clone();
+        local_cfg.vision.base_url = base_url;
         local_cfg.vision.model = "mock-vlm".into();
         local_cfg.vision.api_key.replace("mock-vlm-token".into());
-        local_cfg.decisions.provider = DecisionsProviderKind::OpenAi;
-        local_cfg.decisions.base_url = base_url;
-        local_cfg.decisions.model = "mock-decisions".into();
-        local_cfg.decisions.api_key.replace("mock-dec-token".into());
 
         let local_engine = PipelineEngine::new(local_cfg).expect("local engine");
         let local_batch = local_engine
@@ -9520,15 +12687,10 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
 
-        let local_global_hits =
-            find_sentinel_hits(&local_cache_dir, &[VLM_SECRET, DECISIONS_SECRET]);
+        let local_global_hits = find_sentinel_hits(&local_cache_dir, &[VLM_SECRET]);
         assert!(
             local_global_hits.iter().any(|(_, s)| s == VLM_SECRET),
             "local mode must still persist VLM cache in global cache_dir"
-        );
-        assert!(
-            local_global_hits.iter().any(|(_, s)| s == DECISIONS_SECRET),
-            "local mode must still persist Decisions cache in global cache_dir"
         );
 
         // Local mode cleanup_expired_jobs must NOT evict global cache_dir (preserves CLI/dev cache).
@@ -9556,7 +12718,7 @@ mod tests {
         let data_dir = tmp.path().join("jobs");
         let cache_dir = tmp.path().join("cache");
 
-        // Pre-populate legacy VLM and Decisions cache files in global cache_dir BEFORE engine startup.
+        // Pre-populate legacy cache files in global cache_dir BEFORE engine startup.
         let legacy_vlm_key = DiskCache::compute_key(&[b"legacy-vlm-visitor"]);
         let legacy_vlm_path = cache_dir
             .join(&legacy_vlm_key[..2])
@@ -9568,20 +12730,20 @@ mod tests {
         )
         .expect("write legacy vlm");
 
-        let legacy_dec_key = DiskCache::compute_key(&[b"legacy-decisions-visitor"]);
-        let legacy_dec_path = cache_dir
-            .join("decisions")
-            .join(&legacy_dec_key[..2])
-            .join(format!("{legacy_dec_key}.json"));
-        std::fs::create_dir_all(legacy_dec_path.parent().expect("dec parent")).expect("mkdir dec");
-        std::fs::write(&legacy_dec_path, br#"{"model":"LEGACY_DECISIONS_222"}"#)
-            .expect("write legacy dec");
+        let legacy_sub_key = DiskCache::compute_key(&[b"legacy-nested-visitor"]);
+        let legacy_sub_path = cache_dir
+            .join("nested")
+            .join(&legacy_sub_key[..2])
+            .join(format!("{legacy_sub_key}.json"));
+        std::fs::create_dir_all(legacy_sub_path.parent().expect("nested parent"))
+            .expect("mkdir nested");
+        std::fs::write(&legacy_sub_path, br#"{"model":"LEGACY_NESTED_222"}"#)
+            .expect("write legacy nested");
 
         let mut cfg = AppConfig::default();
         cfg.server.public_mode = true;
         cfg.server.data_dir = data_dir.to_string_lossy().into_owned();
         cfg.cache_dir = cache_dir.to_string_lossy().into_owned();
-        cfg.decisions.provider = DecisionsProviderKind::None;
 
         // Startup in public_mode immediately purges all pre-existing legacy global cache files.
         let engine = PipelineEngine::new(cfg).expect("engine");
@@ -9590,8 +12752,8 @@ mod tests {
             "startup must purge pre-existing legacy VLM cache file"
         );
         assert!(
-            !legacy_dec_path.exists(),
-            "startup must purge pre-existing legacy Decisions cache file"
+            !legacy_sub_path.exists(),
+            "startup must purge pre-existing nested legacy cache file"
         );
         assert!(
             collect_files_recursive(&cache_dir).is_empty(),
@@ -9618,6 +12780,506 @@ mod tests {
             !late_path.exists(),
             "cleanup_expired_jobs must sweep stale global cache entries in public_mode"
         );
+    }
+
+    #[test]
+    fn seam_geometry_computes_real_fill_ratio_and_indent_and_preserves_vlm_continues() {
+        use unspine_core::RawTextSpan;
+
+        let mk_span = |txt: &str, top: f32, left: f32, right: f32| RawTextSpan {
+            text: txt.into(),
+            bbox: NormBox::from([top, top + 0.015, left, right]),
+            font_name: "Helvetica".into(),
+            size_pt: 11.0,
+            weight_est: 400,
+            is_italic: false,
+            is_mono: false,
+            angle_deg: 0.0,
+            tr_mode: 0,
+            fill_alpha: 1.0,
+            is_occluded: false,
+            trust: SpanTrust::Clean,
+        };
+        let make_sig = |page: u32, spans: Vec<RawTextSpan>, two_col: bool| PageSignals {
+            page_num: page,
+            transform: unspine_core::PageTransform {
+                page_index: page - 1,
+                source_pdf_page: page,
+                spread_half: None,
+                width_pt: 595.0,
+                height_pt: 842.0,
+                rotation_deg: 0,
+                deskew_deg: 0.0,
+            },
+            spans,
+            sanitized_text: String::new(),
+            text_health: PageTextHealth::default(),
+            images: Vec::new(),
+            vectors: Vec::new(),
+            image_coverage_pct: 0.0,
+            detected_lang: LangTag::En,
+            writing_direction: WritingDirection::LtrHorizontal,
+            likely_two_column: two_col,
+            is_blank: false,
+        };
+
+        // Page 1: body width = 0.80 (0.10..0.90), tail line is short (0.10..0.46 -> fill_ratio = 0.45)
+        let sig1 = make_sig(
+            1,
+            vec![
+                mk_span(
+                    "Full first body line spanning the page width",
+                    0.15,
+                    0.10,
+                    0.90,
+                ),
+                mk_span("Short ending tail", 0.80, 0.10, 0.46),
+            ],
+            false,
+        );
+        let g1 = compute_page_seam_geometry(&sig1).expect("geom 1");
+        assert!(
+            (g1.tail_fill_ratio - 0.45).abs() < 0.02,
+            "expected ~0.45 tail fill_ratio, got {}",
+            g1.tail_fill_ratio
+        );
+        assert!(!g1.tail_has_indent);
+
+        // Page 2: head line indented by 0.04 (0.14 vs body_left 0.10 -> has_indent = true)
+        let sig2 = make_sig(
+            2,
+            vec![
+                mk_span("Indented new paragraph opening line", 0.15, 0.14, 0.90),
+                mk_span("Second unindented line flush left", 0.18, 0.10, 0.90),
+                mk_span("Third unindented line flush left", 0.21, 0.10, 0.90),
+                mk_span("Fourth unindented line flush left", 0.24, 0.10, 0.90),
+            ],
+            false,
+        );
+        let g2 = compute_page_seam_geometry(&sig2).expect("geom 2");
+        assert!(g2.head_has_indent, "expected indented head line");
+
+        // 2-column layout: right-column tail fill_ratio must normalize by column width, not full page!
+        let sig_2col = make_sig(
+            3,
+            vec![
+                mk_span("Left col line one", 0.15, 0.08, 0.46),
+                mk_span("Left col line two", 0.18, 0.08, 0.46),
+                mk_span("Right col line one", 0.15, 0.54, 0.92),
+                mk_span("Right col full tail line", 0.80, 0.54, 0.92),
+            ],
+            true,
+        );
+        let g3 = compute_page_seam_geometry(&sig_2col).expect("2col geom");
+        assert!(
+            g3.tail_fill_ratio >= 0.95,
+            "2-col full column tail should have fill_ratio ~1.0, got {}",
+            g3.tail_fill_ratio
+        );
+
+        // Scanned VLM page (`seam_geom = None`): must NOT blindly overwrite VLM `continues_prev_page = true`!
+        let mk_vlm_draft = |page: u32, text: &str, continues: bool| PageDraft {
+            page_num: page,
+            revision: 1,
+            route: PageRoute::VlmImageOnly,
+            anchor_trust: AnchorTrust::None,
+            verify_state: PageVerifyState::Verified,
+            human_locked: false,
+            writing_direction: WritingDirection::LtrHorizontal,
+            printed_folio: None,
+            is_chapter_break: false,
+            continues_prev_page: continues,
+            continues_next_page: false,
+            blocks: vec![Block::Paragraph {
+                id: format!("p{page}"),
+                content: vec![Inline::Text { text: text.into() }],
+                source_page: page,
+                origin: OriginTier::VlmPrimary,
+                human_locked: false,
+            }],
+            slot_accounting: Vec::new(),
+            dropped_elements: Vec::new(),
+            anchor_discrepancies: Vec::new(),
+            uncertainty_flags: Vec::new(),
+            degraded: None,
+        };
+        let d_prev = mk_vlm_draft(
+            1,
+            "Mid-sentence Korean text without period ending here",
+            false,
+        );
+        let d_next = mk_vlm_draft(2, "Continued on the next page cleanly.", true);
+        let (tb, hb, has_geom) =
+            build_cross_page_boundaries(&d_prev, &d_next, None, None).expect("boundaries");
+        assert_eq!(
+            tb.fill_ratio, 0.0,
+            "unknown geometry must not fabricate 0.90"
+        );
+        assert!(!has_geom);
+        let sc = score_cross_page(&tb, &hb);
+        assert!(
+            resolve_cross_page_continuation(&tb, &hb, sc, has_geom, true, true),
+            "VLM visual continues_prev_page=true must be preserved on non-terminal scan seams"
+        );
+
+        // Even with VLM continues_prev_page=true, terminal period MUST split!
+        let d_prev_term = mk_vlm_draft(1, "Complete sentence ending with a period.", false);
+        let (tb_t, hb_t, _) =
+            build_cross_page_boundaries(&d_prev_term, &d_next, None, None).expect("boundaries");
+        let sc_t = score_cross_page(&tb_t, &hb_t);
+        assert!(
+            !resolve_cross_page_continuation(&tb_t, &hb_t, sc_t, false, true, true),
+            "terminal punctuation must always prevent cross-page merge"
+        );
+    }
+
+    #[test]
+    fn normalize_hf_key_strips_journal_headers_while_protecting_financial_and_tabular_rows() {
+        // Journal headers with >= 3 numeric tokens MUST normalize (K3 PHWR / J-STAGE fix).
+        let phwr_en = normalize_hf_key("Public Health Weekly Report 2026 Vol. 19 No. 45");
+        assert_eq!(phwr_en, "Public Health Weekly Report # Vol. # No. #");
+
+        let phwr_footer = normalize_hf_key("Vol 18, No 1, 2025");
+        assert_eq!(phwr_footer, "Vol #, No #, #");
+
+        let phwr_ko = normalize_hf_key("주간 건강과 질병 제19권 제45호 (2026) 1502");
+        assert_eq!(phwr_ko, "주간 건강과 질병 제#권 제#호 (#) #");
+
+        let jstage =
+            normalize_hf_key("Journal of Natural Language Processing Vol. 31 No. 2 (2024)");
+        assert_eq!(
+            jstage,
+            "Journal of Natural Language Processing Vol. # No. # (#)"
+        );
+
+        // Financial / currency / percentage / wide-tabular rows MUST remain protected ("").
+        assert_eq!(normalize_hf_key("매출액 ₩1,234,000 전년비 +12%"), "");
+        assert_eq!(normalize_hf_key("Revenue $500 $600"), "");
+        assert_eq!(normalize_hf_key("Profit €1,200 ¥3,400"), "");
+        assert_eq!(normalize_hf_key("Growth 12.5% 14.1% 18.0%"), "");
+        assert_eq!(normalize_hf_key("2024 1,230 14.5 99.1"), "");
+        assert_eq!(normalize_hf_key("Total   1,230   4,560   7,890"), "");
+        assert_eq!(normalize_hf_key("Total | 100 | 200 | 300"), "");
+        assert_eq!(
+            normalize_hf_key_with_context("Sales 100 200 300", false),
+            ""
+        );
+
+        // End-to-end stripping on 3 pages carrying PHWR journal headers/footers.
+        let mk_page = |p: u32| PageDraft {
+            page_num: p,
+            revision: 1,
+            route: PageRoute::VlmAnchored,
+            anchor_trust: AnchorTrust::High,
+            verify_state: PageVerifyState::Verified,
+            human_locked: false,
+            writing_direction: WritingDirection::LtrHorizontal,
+            printed_folio: None,
+            is_chapter_break: false,
+            continues_prev_page: false,
+            continues_next_page: false,
+            blocks: vec![
+                Block::Paragraph {
+                    id: format!("h{p}"),
+                    content: vec![Inline::Text {
+                        text: format!("Public Health Weekly Report 2026 Vol. 19 No. 45 p. {p}"),
+                    }],
+                    source_page: p,
+                    origin: OriginTier::VlmPrimary,
+                    human_locked: false,
+                },
+                Block::Paragraph {
+                    id: format!("b{p}"),
+                    content: vec![Inline::Text {
+                        text: format!("Real body prose on page {p}."),
+                    }],
+                    source_page: p,
+                    origin: OriginTier::VlmPrimary,
+                    human_locked: false,
+                },
+                Block::Paragraph {
+                    id: format!("f{p}"),
+                    content: vec![Inline::Text {
+                        text: "Vol 18, No 1, 2025".into(),
+                    }],
+                    source_page: p,
+                    origin: OriginTier::VlmPrimary,
+                    human_locked: false,
+                },
+            ],
+            slot_accounting: Vec::new(),
+            dropped_elements: Vec::new(),
+            anchor_discrepancies: Vec::new(),
+            uncertainty_flags: Vec::new(),
+            degraded: None,
+        };
+        let mut drafts = vec![mk_page(1), mk_page(2), mk_page(3)];
+        let frequent = collect_frequent_book_hf(&[], &drafts);
+        for d in &mut drafts {
+            strip_repeated_book_hf(d, &frequent);
+            assert_eq!(
+                d.blocks.len(),
+                1,
+                "journal header & footer must be stripped on page {}: {:?}",
+                d.page_num,
+                d.blocks
+            );
+            assert!(d.blocks[0].plain_text().contains("Real body prose"));
+        }
+    }
+
+    #[test]
+    fn silent_fixed_layout_raster_guard_promotes_legible_scans_and_digital_tables() {
+        use unspine_core::{CmapVerdict, VectorRegionHint};
+
+        let base_plan = PagePlan {
+            page_num: 1,
+            route: PageRoute::FixedLayoutRaster,
+            anchor_trust: AnchorTrust::None,
+            writing_direction: WritingDirection::LtrHorizontal,
+            column_layout: unspine_core::ColumnLayout::Single,
+            is_chapter_break: false,
+            chapter_title_hint: None,
+            printed_folio: None,
+            has_figures: false,
+            has_tables: false,
+            has_math: false,
+            has_footnotes: false,
+            needs_human_review: false,
+            review_reason: None,
+            confidence: 0.4,
+            regions: Vec::new(),
+            seam_hint: unspine_core::SeamHint::default(),
+        };
+
+        // Case C25: legible 0-char scan with VLM available -> MUST promote to VlmImageOnly (never silent raster).
+        let scan_sig = PageSignals {
+            page_num: 1,
+            transform: unspine_core::PageTransform {
+                page_index: 0,
+                source_pdf_page: 1,
+                spread_half: None,
+                width_pt: 595.0,
+                height_pt: 842.0,
+                rotation_deg: 0,
+                deskew_deg: 0.0,
+            },
+            spans: Vec::new(),
+            sanitized_text: String::new(),
+            text_health: PageTextHealth::default(),
+            images: Vec::new(),
+            vectors: Vec::new(),
+            image_coverage_pct: 95.0,
+            detected_lang: LangTag::En,
+            writing_direction: WritingDirection::LtrHorizontal,
+            likely_two_column: false,
+            is_blank: false,
+        };
+        let mut plan_c25 = base_plan.clone();
+        guard_silent_fixed_layout_raster(&mut plan_c25, &scan_sig, true);
+        assert_eq!(plan_c25.route, PageRoute::VlmImageOnly);
+        assert_eq!(plan_c25.anchor_trust, AnchorTrust::None);
+
+        // Case C26: crisp born-digital financial table -> MUST promote to VlmAnchored with High trust!
+        let mut tbl_sig = scan_sig.clone();
+        tbl_sig.sanitized_text = "Bank Financial Statement 2012 Total Assets 1,234,567".into();
+        tbl_sig.text_health.char_count = 52;
+        tbl_sig.text_health.verdict = Some(CmapVerdict::Clean);
+        tbl_sig.vectors.push(VectorRegionHint {
+            id: "grid1".into(),
+            bbox: NormBox::from([0.1, 0.9, 0.05, 0.95]),
+            op_count: 80,
+            looks_like_table_grid: true,
+            looks_like_callout: false,
+        });
+        let mut plan_c26 = base_plan.clone();
+        plan_c26.has_tables = true;
+        guard_silent_fixed_layout_raster(&mut plan_c26, &tbl_sig, true);
+        assert_eq!(plan_c26.route, PageRoute::VlmAnchored);
+        assert_eq!(plan_c26.anchor_trust, AnchorTrust::High);
+
+        // Even with VLM unavailable, digital text page still promotes so it degrades to NativeFast (not textless raster).
+        let mut plan_no_vlm_digital = base_plan;
+        guard_silent_fixed_layout_raster(&mut plan_no_vlm_digital, &tbl_sig, false);
+        assert_eq!(plan_no_vlm_digital.route, PageRoute::VlmAnchored);
+    }
+
+    #[test]
+    fn nav_toc_assembly_includes_secondary_h1_h2_clean_h3_and_filters_junk_and_dot_leaders() {
+        let mk_h = |id: &str, level: u8, title: &str, page: u32| Block::Heading {
+            id: id.into(),
+            level,
+            content: vec![Inline::Text { text: title.into() }],
+            source_page: page,
+            origin: OriginTier::VlmPrimary,
+        };
+        let mk_p = |id: &str, text: &str, page: u32| Block::Paragraph {
+            id: id.into(),
+            content: vec![Inline::Text { text: text.into() }],
+            source_page: page,
+            origin: OriginTier::VlmPrimary,
+            human_locked: false,
+        };
+        let mk_draft = |page: u32, blocks: Vec<Block>| PageDraft {
+            page_num: page,
+            revision: 1,
+            route: PageRoute::VlmAnchored,
+            anchor_trust: AnchorTrust::High,
+            verify_state: PageVerifyState::Verified,
+            human_locked: false,
+            writing_direction: WritingDirection::LtrHorizontal,
+            printed_folio: Some(page.to_string()),
+            is_chapter_break: false,
+            continues_prev_page: false,
+            continues_next_page: false,
+            blocks,
+            slot_accounting: Vec::new(),
+            dropped_elements: Vec::new(),
+            anchor_discrepancies: Vec::new(),
+            uncertainty_flags: Vec::new(),
+            degraded: None,
+        };
+
+        // Page 1 has primary paper title H1 AND secondary H1 (`1 INTRODUCTION`) + junk headings.
+        let p1 = mk_draft(
+            1,
+            vec![
+                mk_h("h_title", 1, "GeoDiffusion Control Paper", 1),
+                mk_p("p_abs", "Abstract text.", 1),
+                mk_h("h_intro", 1, "1 INTRODUCTION", 1),
+                mk_h("h_fn_junk", 2, "c_zht_bureaucracy_scan", 1),
+                mk_h("h_frag_junk", 2, "lenge is deciding how to split pages", 1),
+                mk_h("h_dots", 2, "終章………383", 1),
+            ],
+        );
+        // Page 2+: enough H2s (`>= 8` total H1+H2) to test clean H3 promotion & duplicate collapse.
+        let p2 = mk_draft(
+            2,
+            vec![
+                mk_h("h_meth", 1, "2 Method", 2),
+                mk_h("h_s21", 2, "2.1 Architecture", 2),
+                mk_h("h_s22", 2, "2.2 Data Pipeline", 2),
+                mk_h("h_s23", 2, "2.3 Training Loop", 2),
+                mk_h("h_s24", 2, "2.4 Filtering", 2),
+                mk_h("h_s25", 2, "2.5 Evaluation Setup", 2),
+                mk_h("h_s26", 2, "2.6 Ablations", 2),
+                mk_h("h_h3a", 3, "Crawling PDFs", 2),
+                mk_h("h_h3b", 3, "Model Training", 2),
+                mk_h("h_dup1", 2, "Cost Estimates for Processing", 2),
+                mk_h("h_dup2", 2, "B Cost Estimates for Processing", 2),
+                mk_p("p_body", "Detailed method text.", 2),
+            ],
+        );
+
+        let ir = assemble_book_ir(
+            "toc-test",
+            "c_zht_bureaucracy_scan.pdf",
+            &unspine_core::PdfMetadata::default(),
+            LangTag::En,
+            &[p1, p2],
+            Vec::new(),
+            &AppConfig::default(),
+        );
+        let epub = pack_epub_bytes(
+            &ir,
+            &HashMap::new(),
+            &PackOptions {
+                profile: ReaderProfile::Universal,
+                emit_page_list: true,
+                emit_ncx: true,
+                reproducible: true,
+            },
+        )
+        .expect("pack epub");
+
+        let mut archive = zip::ZipArchive::new(Cursor::new(epub)).expect("open epub zip");
+        let mut nav = String::new();
+        archive
+            .by_name("OEBPS/nav.xhtml")
+            .expect("nav.xhtml")
+            .read_to_string(&mut nav)
+            .expect("read nav.xhtml");
+
+        let toc_start = nav.find("<nav id=\"toc\"").expect("toc nav start");
+        let toc_end = nav[toc_start..].find("</nav>").expect("toc nav end") + toc_start;
+        let toc_nav = &nav[toc_start..toc_end];
+
+        assert!(
+            toc_nav.contains("1 INTRODUCTION"),
+            "secondary H1 must appear in nav.xhtml:\n{toc_nav}"
+        );
+        assert!(
+            toc_nav.contains("Crawling PDFs") && toc_nav.contains("Model Training"),
+            "clean H3 headings must appear in nav.xhtml even when H1+H2 >= 8:\n{toc_nav}"
+        );
+        assert!(
+            !toc_nav.contains("………") && !toc_nav.contains("383"),
+            "printed-TOC dot-leader folio must not leak into nav.xhtml:\n{toc_nav}"
+        );
+        assert!(
+            !toc_nav.contains("c_zht_bureaucracy_scan"),
+            "raw filename slug must not leak into nav.xhtml:\n{toc_nav}"
+        );
+        assert!(
+            !toc_nav.contains("lenge is deciding"),
+            "lowercase body fragment must not leak into nav.xhtml:\n{toc_nav}"
+        );
+        assert_eq!(
+            toc_nav.matches("Cost Estimates for Processing").count(),
+            1,
+            "numbered vs unnumbered duplicate heading must deduplicate:\n{toc_nav}"
+        );
+    }
+
+    #[tokio::test]
+    async fn waiting_review_serves_epub_from_disk_without_pinning_ram_or_eager_rasters() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = AppConfig::default();
+        cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
+        cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
+        cfg.hitl_mode = HitlMode::AskOnUncertain;
+
+        let engine = PipelineEngine::new(cfg).expect("engine");
+        assert!(
+            engine.render_sem.available_permits() >= 1,
+            "render semaphore must be initialized"
+        );
+        let snap = engine
+            .submit_sample("ko-novel-essay", "replay")
+            .await
+            .expect("submit replay");
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let cur = engine.get_job(&snap.job_id).await.expect("get job");
+            if cur.epub_ready {
+                assert_eq!(cur.status, JobStatus::WaitingReview);
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timeout waiting review"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+
+        // Verify EPUB is served cleanly from disk while in WaitingReview AND zero eager raster PNGs were created.
+        let (_, epub_bytes) = engine
+            .get_epub_bytes(&snap.job_id)
+            .await
+            .expect("epub from disk");
+        assert!(epub_bytes.starts_with(b"PK"));
+        let job = engine.get_job_arc(&snap.job_id).await.expect("job arc");
+        let assets_dir = job.job_dir.join("assets");
+        if let Ok(rd) = std::fs::read_dir(&assets_dir) {
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                assert!(
+                    !name.contains("raster_p"),
+                    "eager full-page raster PNG should not be created on non-fallback page: {name}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -9745,8 +13407,12 @@ mod tests {
 
         let call_counter = Arc::new(AtomicU32::new(0));
         let counter_for_route = Arc::clone(&call_counter);
-        let usage_seq: Arc<[(u64, u64); 3]> =
-            Arc::new([(10_000, 4_096), (12_000, 8_192), (8_000, 6_144)]);
+        let usage_seq: Arc<[(u64, u64); 4]> = Arc::new([
+            (10_000, 4_096),
+            (12_000, 8_192),
+            (8_000, 6_144),
+            (7_500, 5_120),
+        ]);
         let seq_for_route = Arc::clone(&usage_seq);
 
         let mock_app = Router::new().route(
@@ -9801,9 +13467,10 @@ mod tests {
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut cfg = AppConfig::default();
+        cfg.pipeline.book_editor = None;
+        cfg.pipeline.cascade_mode = None;
         cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
         cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
-        cfg.decisions.provider = DecisionsProviderKind::None;
         cfg.hitl_mode = HitlMode::Auto;
         cfg.max_cost_usd = 5.0;
         cfg.vision.base_url = format!("http://{addr}/v1");
@@ -9834,8 +13501,8 @@ mod tests {
 
         engine.run_job(Arc::clone(&job)).await.expect("run_job");
 
-        // Attempt 0 + Rung 1 + Rung 2 tile A = strictly 3 billed HTTP 200 `length` calls.
-        assert_eq!(call_counter.load(Ordering::SeqCst), 3);
+        // Attempt 0 + Rung 1 + parallel Rung 2 (tile A + tile B) = strictly 4 billed HTTP 200 `length` calls.
+        assert_eq!(call_counter.load(Ordering::SeqCst), 4);
 
         let expected_usd: f64 = usage_seq
             .iter()
@@ -9949,6 +13616,7 @@ mod tests {
                 slot_accounting: Vec::new(),
                 dropped_elements: Vec::new(),
                 anchor_discrepancies: Vec::new(),
+                uncertainty_flags: Vec::new(),
                 degraded,
             };
         let drafts = vec![
@@ -9994,7 +13662,6 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
         cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
-        cfg.decisions.provider = DecisionsProviderKind::None;
         cfg.preset = Preset::MaxAccuracy;
         cfg.hitl_mode = HitlMode::Auto;
         cfg.vision.api_key.take();
@@ -10039,5 +13706,3706 @@ mod tests {
         );
         assert!(snap.degraded_raster_pages.is_empty());
         assert!(rep.degraded_raster_pages.is_empty());
+    }
+
+    #[test]
+    fn e2_nodec_pipeline_options_serde_default_true_and_chunk_sizing() {
+        let default_opts = PipelineOptions::default();
+        assert!(default_opts.vlm_first);
+
+        let deser_empty: PipelineOptions = serde_json::from_str("{}").expect("serde default");
+        assert!(deser_empty.vlm_first);
+
+        let deser_false: PipelineOptions =
+            serde_json::from_str(r#"{"vlm_first":false}"#).expect("serde false");
+        assert!(!deser_false.vlm_first);
+
+        // Chunk sizing preserves concurrency on short/medium books and caps at 8 on long books.
+        assert_eq!(compute_vlm_first_chunk_size(1, 6), 1);
+        assert_eq!(compute_vlm_first_chunk_size(10, 6), 2);
+        assert_eq!(compute_vlm_first_chunk_size(24, 6), 4);
+        assert_eq!(compute_vlm_first_chunk_size(48, 6), 8);
+        assert_eq!(compute_vlm_first_chunk_size(120, 6), 8);
+        assert_eq!(compute_vlm_first_chunk_size(12, 1), 8);
+    }
+
+    #[test]
+    fn e2_nodec_deterministic_routing_zero_decisions_blank_guard_and_preset_fast() {
+        let make_sig =
+            |page_num: u32, text: &str, verdict: Option<unspine_core::CmapVerdict>| PageSignals {
+                page_num,
+                transform: unspine_core::PageTransform {
+                    page_index: page_num.saturating_sub(1),
+                    source_pdf_page: page_num,
+                    spread_half: None,
+                    width_pt: 595.0,
+                    height_pt: 842.0,
+                    rotation_deg: 0,
+                    deskew_deg: 0.0,
+                },
+                spans: Vec::new(),
+                sanitized_text: text.to_string(),
+                text_health: PageTextHealth {
+                    verdict,
+                    char_count: text.chars().count(),
+                    ..Default::default()
+                },
+                images: Vec::new(),
+                vectors: Vec::new(),
+                image_coverage_pct: 0.0,
+                detected_lang: LangTag::En,
+                writing_direction: WritingDirection::LtrHorizontal,
+                likely_two_column: false,
+                is_blank: text.trim().is_empty(),
+            };
+
+        // 1. Blank page with visually_blank=true, 0 text, 0 vectors, 0 sub-page images -> SkipBlank.
+        let blank_sig = make_sig(1, "", None);
+        let blank_plan = route_page_vlm_first(&blank_sig, Preset::Balanced, true, false, true);
+        assert_eq!(blank_plan.route, PageRoute::SkipBlank);
+
+        // 2. Visually non-blank page (visible ink!) MUST NEVER skip blank even with 0 native text.
+        let inked_scan_plan =
+            route_page_vlm_first(&blank_sig, Preset::Balanced, false, false, true);
+        assert_eq!(inked_scan_plan.route, PageRoute::VlmImageOnly);
+        assert_eq!(inked_scan_plan.anchor_trust, AnchorTrust::None);
+
+        // 3. Even if visually_blank=true, presence of vectors or sub-page images blocks SkipBlank.
+        let mut vec_sig = blank_sig.clone();
+        vec_sig.vectors.push(unspine_core::VectorRegionHint {
+            id: "v1".into(),
+            bbox: NormBox::from([0.2, 0.4, 0.2, 0.8]),
+            op_count: 10,
+            looks_like_table_grid: false,
+            looks_like_callout: false,
+        });
+        assert_eq!(
+            route_page_vlm_first(&vec_sig, Preset::Balanced, true, false, true).route,
+            PageRoute::VlmImageOnly
+        );
+
+        let mut icon_sig = blank_sig;
+        icon_sig.images.push(unspine_core::ImageObjectHint {
+            id: "im1".into(),
+            bbox: NormBox::from([0.4, 0.5, 0.4, 0.5]),
+            pixel_width: 64,
+            pixel_height: 64,
+            has_alpha: false,
+        });
+        assert_eq!(
+            route_page_vlm_first(&icon_sig, Preset::Balanced, true, false, true).route,
+            PageRoute::VlmImageOnly
+        );
+
+        // 4. Clean spotless digital 1-col prose:
+        //    - Preset::Fast (no continuation risk) -> NativeFastPath
+        //    - Preset::Fast (with continuation risk) -> VlmAnchored
+        //    - Preset::Balanced / MaxAccuracy -> VlmAnchored (true VLM-first!)
+        let prose = "This is a completely spotless single-column digital prose paragraph with clean typography and plenty of readable characters for routing tests. ".repeat(3);
+        let spotless = make_sig(2, &prose, Some(unspine_core::CmapVerdict::Clean));
+        assert!(is_spotless_digital_prose(&spotless));
+
+        assert_eq!(
+            route_page_vlm_first(&spotless, Preset::Fast, false, false, true).route,
+            PageRoute::NativeFastPath
+        );
+        assert_eq!(
+            route_page_vlm_first(&spotless, Preset::Fast, false, true, true).route,
+            PageRoute::VlmAnchored
+        );
+        let bal_plan = route_page_vlm_first(&spotless, Preset::Balanced, false, false, true);
+        assert_eq!(bal_plan.route, PageRoute::VlmAnchored);
+        assert_eq!(bal_plan.anchor_trust, AnchorTrust::High);
+        assert!(bal_plan.regions.is_empty());
+
+        let max_plan = route_page_vlm_first(&spotless, Preset::MaxAccuracy, false, false, true);
+        assert_eq!(max_plan.route, PageRoute::VlmAnchored);
+
+        // 5. Broken CMap / Tr=3 routes to VlmImageOnly with AnchorTrust::None (even under Fast!).
+        let broken = make_sig(3, &prose, Some(unspine_core::CmapVerdict::BrokenCMap));
+        let broken_plan = route_page_vlm_first(&broken, Preset::Fast, false, false, true);
+        assert_eq!(broken_plan.route, PageRoute::VlmImageOnly);
+        assert_eq!(broken_plan.anchor_trust, AnchorTrust::None);
+    }
+
+    #[test]
+    fn e2_nodec_cache_key_isolates_vlm_first_from_baseline_and_rolling_states() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cache = DiskCache::new(tmp.path().join("cache"));
+        let limiter = Arc::new(AimdLimiter::new("vlm", 2, 1, 2, 4));
+        let inner: Arc<dyn VlmProvider> = Arc::new(ReplayVlmProvider::new("m"));
+        let wrapper = RetryingCachedVlmProvider {
+            inner,
+            limiter,
+            retry_policy: vlm_retry_policy(),
+            cache: Some(cache),
+            base_url: "https://example.invalid/v1".into(),
+            model: "mock-vlm".into(),
+            route_label: "VlmAnchored".into(),
+            is_replay: false,
+        };
+
+        let seed = BookContextSeed {
+            book_title: Some("Sample Book".into()),
+            toc_hints: vec![(1, "Chapter 1".into())],
+            dominant_lang: LangTag::En,
+            writing_direction: WritingDirection::LtrHorizontal,
+            running_hf_hints: vec!["Sample Book".into()],
+            toc_style_hint: None,
+        };
+        let state_a = RollingState {
+            last_heading_stack: vec![(1, "Chapter 1".into())],
+            prev_tail_excerpt: Some("tail from page 1".into()),
+            prev_continues_next: true,
+            open_table_headers: None,
+        };
+        let state_b = RollingState {
+            last_heading_stack: vec![(1, "Chapter 1".into())],
+            prev_tail_excerpt: Some("different tail from page 1".into()),
+            prev_continues_next: false,
+            open_table_headers: Some(vec![vec!["Col".into()]]),
+        };
+
+        let base_req = VlmPageRequest {
+            page_num: 2,
+            image_jpeg: vec![0xFF, 0xD8, 0xFF, 0xE0],
+            anchor_text: Some("same anchor".into()),
+            anchor_trust: AnchorTrust::High,
+            expected_slots: Vec::new(),
+            lang_hint: Some(LangTag::En),
+            writing_dir: WritingDirection::LtrHorizontal,
+            prev_tail: None,
+            open_thead_hint: None,
+            context_hint: None,
+            max_tokens: 8192,
+            reasoning_effort: Some("low".into()),
+            temperature: 0.0,
+            tile_label: None,
+            is_supervisor: false,
+        };
+        let mut vf_req_a = base_req.clone();
+        vf_req_a.context_hint = Some(PageContextHint::from_seed_and_state(seed.clone(), &state_a));
+        let mut vf_req_b = base_req.clone();
+        vf_req_b.context_hint = Some(PageContextHint::from_seed_and_state(seed, &state_b));
+
+        let k_base = wrapper.cache_key(&base_req);
+        let k_vf_a = wrapper.cache_key(&vf_req_a);
+        let k_vf_b = wrapper.cache_key(&vf_req_b);
+        assert_ne!(
+            k_base, k_vf_a,
+            "vlm-first cache key must never collide with baseline cache key"
+        );
+        assert_ne!(
+            k_vf_a, k_vf_b,
+            "different rolling states must produce distinct cache keys"
+        );
+        assert_eq!(k_vf_a, wrapper.cache_key(&vf_req_a));
+    }
+
+    #[test]
+    fn e2_nodec_post_vlm_figure_snapping_and_false_figure_suppression() {
+        let native_fig_bbox = NormBox::from([0.20, 0.50, 0.12, 0.88]);
+        let sig = PageSignals {
+            page_num: 4,
+            transform: unspine_core::PageTransform {
+                page_index: 3,
+                source_pdf_page: 4,
+                spread_half: None,
+                width_pt: 595.0,
+                height_pt: 842.0,
+                rotation_deg: 0,
+                deskew_deg: 0.0,
+            },
+            spans: Vec::new(),
+            sanitized_text:
+                "Substantial transcribed prose on this digital page with embedded figures.".into(),
+            text_health: PageTextHealth {
+                verdict: Some(unspine_core::CmapVerdict::Clean),
+                char_count: 180,
+                ..Default::default()
+            },
+            images: vec![unspine_core::ImageObjectHint {
+                id: "pdf_img_1".into(),
+                bbox: native_fig_bbox,
+                pixel_width: 600,
+                pixel_height: 400,
+                has_alpha: false,
+            }],
+            vectors: Vec::new(),
+            image_coverage_pct: 22.0,
+            detected_lang: LangTag::En,
+            writing_direction: WritingDirection::LtrHorizontal,
+            likely_two_column: false,
+            is_blank: false,
+        };
+
+        let mut draft = PageDraft {
+            page_num: 4,
+            revision: 1,
+            route: PageRoute::VlmAnchored,
+            anchor_trust: AnchorTrust::High,
+            verify_state: PageVerifyState::Provisional,
+            human_locked: false,
+            writing_direction: WritingDirection::LtrHorizontal,
+            printed_folio: Some("4".into()),
+            is_chapter_break: false,
+            continues_prev_page: false,
+            continues_next_page: false,
+            blocks: vec![
+                Block::Paragraph {
+                    id: "p4_b1".into(),
+                    content: vec![Inline::Text {
+                        text: "Substantial transcribed prose explaining the experimental architecture diagram below.".into(),
+                    }],
+                    source_page: 4,
+                    origin: OriginTier::VlmPrimary,
+                    human_locked: false,
+                },
+                // Slightly offset VLM bbox (IoU > 0.45 with `native_fig_bbox`) -> MUST snap to exact native rect.
+                Block::Figure {
+                    id: "p4_f1".into(),
+                    slot_id: "fig_1".into(),
+                    asset_id: format!("{PENDING_VLM_ASSET_PREFIX}fig_1"),
+                    alt: "Architecture diagram".into(),
+                    caption: None,
+                    placement: FigurePlacement::Block,
+                    original_bbox: Some(NormBox::from([0.18, 0.52, 0.10, 0.90])),
+                    source_page: 4,
+                },
+                // Unmatched diagram drawn in vectors -> preserved with VLM bbox.
+                Block::Figure {
+                    id: "p4_f2".into(),
+                    slot_id: "fig_2".into(),
+                    asset_id: format!("{PENDING_VLM_ASSET_PREFIX}fig_2"),
+                    alt: "Vector flowchart".into(),
+                    caption: None,
+                    placement: FigurePlacement::Block,
+                    original_bbox: Some(NormBox::from([0.60, 0.80, 0.15, 0.85])),
+                    source_page: 4,
+                },
+                // Full-page false figure (area >= 0.85) on a prose page -> MUST be rejected!
+                Block::Figure {
+                    id: "p4_f_false".into(),
+                    slot_id: "fig_false".into(),
+                    asset_id: format!("{PENDING_VLM_ASSET_PREFIX}fig_false"),
+                    alt: "Whole page".into(),
+                    caption: None,
+                    placement: FigurePlacement::FullWidth,
+                    original_bbox: Some(NormBox::from([0.01, 0.98, 0.01, 0.98])),
+                    source_page: 4,
+                },
+            ],
+            slot_accounting: vec![
+                SlotLedgerEntry {
+                    slot_id: "fig_1".into(),
+                    region_id: "fig_1".into(),
+                    disposition: SlotDisposition::Placed,
+                    verified_by: "vlm_schema".into(),
+                },
+                SlotLedgerEntry {
+                    slot_id: "fig_2".into(),
+                    region_id: "fig_2".into(),
+                    disposition: SlotDisposition::Placed,
+                    verified_by: "vlm_schema".into(),
+                },
+                SlotLedgerEntry {
+                    slot_id: "fig_false".into(),
+                    region_id: "fig_false".into(),
+                    disposition: SlotDisposition::Placed,
+                    verified_by: "vlm_schema".into(),
+                },
+            ],
+            dropped_elements: Vec::new(),
+            anchor_discrepancies: Vec::new(),
+            uncertainty_flags: Vec::new(),
+            degraded: None,
+        };
+
+        let regions = snap_and_hygiene_vlm_figures(&mut draft, &sig);
+        assert_eq!(regions.len(), 2, "false full-page figure must be rejected");
+        assert_eq!(regions[0].id, "fig_1");
+        assert_eq!(regions[0].snapped_bbox, native_fig_bbox);
+        assert_eq!(regions[0].source, unspine_core::BoxSource::NativeObject);
+        assert_eq!(regions[0].precision, unspine_core::BboxPrecision::Exact);
+
+        assert_eq!(regions[1].id, "fig_2");
+        assert_eq!(regions[1].source, unspine_core::BoxSource::VlmFallback);
+
+        // Verify draft blocks and slot_accounting both removed `fig_false` and snapped `fig_1`.
+        let fig_blocks: Vec<(&str, Option<NormBox>)> = draft
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Figure {
+                    slot_id,
+                    original_bbox,
+                    ..
+                } => Some((slot_id.as_str(), *original_bbox)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            fig_blocks,
+            vec![
+                ("fig_1", Some(native_fig_bbox)),
+                ("fig_2", Some(NormBox::from([0.60, 0.80, 0.15, 0.85]))),
+            ]
+        );
+        assert!(
+            !draft
+                .slot_accounting
+                .iter()
+                .any(|s| s.slot_id == "fig_false"),
+            "rejected false figure must be removed from slot_accounting"
+        );
+
+        // Genuine FixedLayoutRaster fallback page must NEVER have its facsimile figure stripped!
+        let mut raster_draft = PageDraft {
+            page_num: 5,
+            revision: 1,
+            route: PageRoute::FixedLayoutRaster,
+            anchor_trust: AnchorTrust::None,
+            verify_state: PageVerifyState::FallbackRaster,
+            human_locked: false,
+            writing_direction: WritingDirection::LtrHorizontal,
+            printed_folio: None,
+            is_chapter_break: false,
+            continues_prev_page: false,
+            continues_next_page: false,
+            blocks: vec![Block::Figure {
+                id: "p5_raster".into(),
+                slot_id: "raster_p0005".into(),
+                asset_id: "asset_raster_5".into(),
+                alt: "Facsimile".into(),
+                caption: None,
+                placement: FigurePlacement::FullWidth,
+                original_bbox: Some(NormBox::from([0.0, 1.0, 0.0, 1.0])),
+                source_page: 5,
+            }],
+            slot_accounting: Vec::new(),
+            dropped_elements: Vec::new(),
+            anchor_discrepancies: Vec::new(),
+            uncertainty_flags: Vec::new(),
+            degraded: Some(DegradedReason::RasterFallback),
+        };
+        let _ = snap_and_hygiene_vlm_figures(&mut raster_draft, &sig);
+        assert_eq!(raster_draft.blocks.len(), 1);
+    }
+
+    #[test]
+    fn e2_nodec_minimal_deterministic_review_gating_hard_failures_only() {
+        let base_draft = |route: PageRoute, degraded: Option<DegradedReason>| PageDraft {
+            page_num: 2,
+            revision: 1,
+            route,
+            anchor_trust: AnchorTrust::High,
+            verify_state: PageVerifyState::Verified,
+            human_locked: false,
+            writing_direction: WritingDirection::LtrHorizontal,
+            printed_folio: Some("2".into()),
+            is_chapter_break: false,
+            continues_prev_page: false,
+            continues_next_page: false,
+            blocks: vec![Block::Paragraph {
+                id: "p2_b1".into(),
+                content: vec![Inline::Text {
+                    text: "Healthy transcribed paragraph.".into(),
+                }],
+                source_page: 2,
+                origin: OriginTier::VlmPrimary,
+                human_locked: false,
+            }],
+            slot_accounting: Vec::new(),
+            dropped_elements: Vec::new(),
+            anchor_discrepancies: Vec::new(),
+            uncertainty_flags: Vec::new(),
+            degraded,
+        };
+
+        // 1. Healthy page with soft Tier-0 diffs (crit_tok_f1, footnote_bijection) -> ZERO reviews!
+        let soft_checks = vec![
+            VerifyCheck {
+                name: "crit_tok_f1".into(),
+                tier: 0,
+                passed: false,
+                score: Some(0.85),
+                threshold: Some(0.99),
+                detail: "minor number formatting diff".into(),
+            },
+            VerifyCheck {
+                name: "footnote_bijection".into(),
+                tier: 0,
+                passed: false,
+                score: Some(0.80),
+                threshold: Some(1.0),
+                detail: "deferred endnote".into(),
+            },
+            VerifyCheck {
+                name: "non_empty_content".into(),
+                tier: 0,
+                passed: true,
+                score: Some(1.0),
+                threshold: Some(1.0),
+                detail: "ok".into(),
+            },
+            VerifyCheck {
+                name: "repetition_and_refusal".into(),
+                tier: 0,
+                passed: true,
+                score: Some(1.0),
+                threshold: Some(1.0),
+                detail: "ok".into(),
+            },
+        ];
+        assert!(
+            build_vlm_first_review_items(
+                "job_1",
+                &base_draft(PageRoute::VlmAnchored, None),
+                &soft_checks,
+                Some(false),
+                false,
+                None,
+            )
+            .is_empty(),
+            "soft Tier-0 diffs must not trigger noisy HITL reviews in --vlm-first"
+        );
+
+        // 2. SkipBlank -> ZERO reviews.
+        assert!(
+            build_vlm_first_review_items(
+                "job_1",
+                &base_draft(PageRoute::SkipBlank, None),
+                &[],
+                Some(true),
+                false,
+                None,
+            )
+            .is_empty()
+        );
+
+        // 3. FixedLayoutRaster fallback -> 1 Critical review.
+        let raster_revs = build_vlm_first_review_items(
+            "job_1",
+            &base_draft(
+                PageRoute::FixedLayoutRaster,
+                Some(DegradedReason::RasterFallback),
+            ),
+            &[],
+            Some(false),
+            true,
+            None,
+        );
+        assert_eq!(raster_revs.len(), 1);
+        assert_eq!(raster_revs[0].severity, ReviewSeverity::Critical);
+        assert_eq!(raster_revs[0].auto_rule_key, "vlm_first:raster_fallback");
+
+        // 4. Empty transcription on non-blank high-ink page -> 1 Critical review.
+        let empty_checks = vec![VerifyCheck {
+            name: "non_empty_content".into(),
+            tier: 0,
+            passed: false,
+            score: Some(0.0),
+            threshold: Some(1.0),
+            detail: "empty".into(),
+        }];
+        let empty_revs = build_vlm_first_review_items(
+            "job_1",
+            &base_draft(PageRoute::VlmImageOnly, None),
+            &empty_checks,
+            Some(false),
+            false,
+            Some(SpreadHalf::Right),
+        );
+        assert_eq!(empty_revs.len(), 1);
+        assert_eq!(empty_revs[0].severity, ReviewSeverity::Critical);
+        assert_eq!(empty_revs[0].auto_rule_key, "vlm_first:empty_non_blank");
+        assert!(empty_revs[0].review_id.contains("_R_"));
+
+        // 5. Repetition loop / refusal -> 1 Critical review.
+        let rep_checks = vec![VerifyCheck {
+            name: "repetition_and_refusal".into(),
+            tier: 0,
+            passed: false,
+            score: Some(0.1),
+            threshold: Some(1.0),
+            detail: "repetition loop detected".into(),
+        }];
+        let rep_revs = build_vlm_first_review_items(
+            "job_1",
+            &base_draft(PageRoute::VlmImageOnly, None),
+            &rep_checks,
+            Some(false),
+            false,
+            None,
+        );
+        assert_eq!(rep_revs.len(), 1);
+        assert_eq!(rep_revs[0].auto_rule_key, "vlm_first:repetition_or_refusal");
+
+        // 6. VlmLengthExhausted -> 1 Critical review.
+        let len_revs = build_vlm_first_review_items(
+            "job_1",
+            &base_draft(
+                PageRoute::NativeFastPath,
+                Some(DegradedReason::VlmLengthExhausted),
+            ),
+            &[],
+            Some(false),
+            true,
+            None,
+        );
+        assert_eq!(len_revs.len(), 1);
+        assert_eq!(len_revs[0].auto_rule_key, "vlm_first:length_exhausted");
+    }
+
+    #[tokio::test]
+    async fn e2_nodec_end_to_end_chunk_rolling_state_figure_snap_and_billed_cost() {
+        use axum::Router;
+        use axum::routing::post;
+
+        let vlm_requests: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let vlm_requests_route = Arc::clone(&vlm_requests);
+        let page2_attempts = Arc::new(AtomicU32::new(0));
+        let page2_attempts_route = Arc::clone(&page2_attempts);
+
+        let mock_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let reqs = Arc::clone(&vlm_requests_route);
+                let p2_att = Arc::clone(&page2_attempts_route);
+                async move {
+                    let meta_text = body["messages"][1]["content"]
+                        .as_array()
+                        .and_then(|arr| arr.get(1))
+                        .and_then(|v| v["text"].as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    reqs.lock().await.push(body);
+                    if meta_text.contains(r#""page_num":1"#) {
+                        // Page 1: heading + prose + table + valid subfigure bbox + full-page false figure.
+                        let content = json!({
+                            "schema_version": "1.0",
+                            "blocks": [
+                                {"type": "heading", "level": 1, "content": ["Chapter 1 VLM First"]},
+                                {"type": "paragraph", "content": ["This opening paragraph ends mid-thought so page two continues smoothly"]},
+                                {"type": "figure", "slot": "fig_1", "bbox": [0.22, 0.48, 0.15, 0.85], "alt": "Chart block", "caption": ["Fig 1"], "status": "keep"},
+                                {"type": "figure", "slot": "fig_false_full", "bbox": [0.01, 0.98, 0.01, 0.98], "alt": "Full page text", "status": "keep"},
+                                {"type": "table", "headers": ["Item", "Count"], "rows": [["Alpha", "10"]]}
+                            ],
+                            "slot_accounting": [],
+                            "dropped_elements": [],
+                            "continues_prev_page": false,
+                            "continues_next_page": true,
+                            "printed_folio": "1"
+                        })
+                        .to_string();
+                        axum::Json(json!({
+                            "model": "mock-vlm-first",
+                            "choices": [{"finish_reason": "stop", "message": {"content": content}}],
+                            "usage": {"prompt_tokens": 1000, "completion_tokens": 250}
+                        }))
+                    } else {
+                        // Page 2: first attempt returns malformed JSON (still billed!), Rung 1 succeeds!
+                        let attempt = p2_att.fetch_add(1, Ordering::SeqCst);
+                        if attempt == 0 {
+                            axum::Json(json!({
+                                "model": "mock-vlm-first",
+                                "choices": [{"finish_reason": "stop", "message": {"content": "{not valid json!!!"}}],
+                                "usage": {"prompt_tokens": 1200, "completion_tokens": 180}
+                            }))
+                        } else {
+                            let content = json!({
+                                "schema_version": "1.0",
+                                "blocks": [
+                                    {"type": "paragraph", "content": ["into the second page with full rolling context."]}
+                                ],
+                                "slot_accounting": [],
+                                "dropped_elements": [],
+                                "continues_prev_page": true,
+                                "continues_next_page": false,
+                                "printed_folio": "2"
+                            })
+                            .to_string();
+                            axum::Json(json!({
+                                "model": "mock-vlm-first",
+                                "choices": [{"finish_reason": "stop", "message": {"content": content}}],
+                                "usage": {"prompt_tokens": 1100, "completion_tokens": 150}
+                            }))
+                        }
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let addr = listener.local_addr().expect("local_addr");
+        let mock_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        // Build a 3-page image PDF:
+        //   p1: inked page with a distinct subfigure box
+        //   p2: inked page
+        //   p3: pure white blank page (must be deterministically skipped with 0 VLM calls!)
+        let make_inked_png = || -> Vec<u8> {
+            let mut img = image::RgbImage::from_pixel(420, 600, image::Rgb([252, 252, 250]));
+            for y in 130..280 {
+                for x in 65..355 {
+                    if (x / 4) % 2 == 0 && (y / 8) % 2 == 0 {
+                        img.put_pixel(x, y, image::Rgb([20, 20, 20]));
+                    }
+                }
+            }
+            let mut cur = Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb8(img)
+                .write_to(&mut cur, image::ImageFormat::Png)
+                .expect("encode inked png");
+            cur.into_inner()
+        };
+        let make_blank_png = || -> Vec<u8> {
+            let img = image::RgbImage::from_pixel(420, 600, image::Rgb([255, 255, 255]));
+            let mut cur = Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb8(img)
+                .write_to(&mut cur, image::ImageFormat::Png)
+                .expect("encode blank png");
+            cur.into_inner()
+        };
+        let pdf_bytes = pack_images_to_pdf(&[
+            ("p1.png".into(), make_inked_png()),
+            ("p2.png".into(), make_inked_png()),
+            ("p3_blank.png".into(), make_blank_png()),
+        ])
+        .expect("pack 3p pdf");
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = AppConfig {
+            vlm_first: true,
+            preset: Preset::Balanced,
+            hitl_mode: HitlMode::AskOnUncertain,
+            ..Default::default()
+        };
+        cfg.pipeline.book_editor = None;
+        cfg.pipeline.cascade_mode = None;
+        cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
+        cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
+        cfg.vision.base_url = format!("http://{addr}/v1");
+        cfg.vision.model = "mock-vlm-first".into();
+        cfg.vision.api_key = Some("test-vlm-token".into());
+        cfg.vision.concurrency = 1; // single chunk so p1 -> p2 rolling state is deterministic!
+        cfg.vision.input_usd_per_1m = 1.0;
+        cfg.vision.output_usd_per_1m = 2.0;
+
+        let engine = PipelineEngine::new(cfg.clone()).expect("engine");
+        let job_id = "job_e2_nodec_e2e".to_string();
+        let job = engine
+            .create_job_with_config(
+                job_id.clone(),
+                None,
+                "e2_nodec_book.pdf".into(),
+                pdf_bytes,
+                false,
+                "live".into(),
+                cfg.clone(),
+                None,
+            )
+            .expect("create job");
+        engine
+            .jobs
+            .write()
+            .await
+            .insert(job_id.clone(), Arc::clone(&job));
+
+        engine.run_job(Arc::clone(&job)).await.expect("run_job");
+
+        // Verify rolling state passed from p1 -> p2 and p3 blank was skipped (no VLM call on p3).
+        let captured = vlm_requests.lock().await;
+        assert_eq!(
+            captured.len(),
+            3,
+            "expected 1 call on p1 + 2 calls on p2 (malformed + rung1) + 0 calls on blank p3"
+        );
+        let p1_meta = captured[0]["messages"][1]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(p1_meta.starts_with("Book context:"));
+        let p2_meta = captured[1]["messages"][1]["content"][1]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            p2_meta.contains("Chapter 1 VLM First"),
+            "p2 prompt must include p1 heading stack: {p2_meta}"
+        );
+        assert!(
+            p2_meta.contains("page two continues smoothly"),
+            "p2 prompt must include p1 prev_tail_excerpt: {p2_meta}"
+        );
+        assert!(
+            p2_meta.contains("Item") && p2_meta.contains("Count"),
+            "p2 prompt must include p1 open_table_headers: {p2_meta}"
+        );
+        drop(captured);
+
+        // 3. Verify page drafts, post-VLM figure hygiene/cropping, blank skip, billed cost, and 0 reviews.
+        let (p1_draft, p3_draft, reviews_len, ledger_usd, tier_costs, blank_disclosed) = {
+            let inner = job.inner.lock().await;
+            (
+                inner.drafts.get(&1).cloned().expect("p1 draft"),
+                inner.drafts.get(&3).cloned().expect("p3 draft"),
+                inner.reviews.len(),
+                inner.ledger.total_usd,
+                inner.tier_costs.clone(),
+                inner.snapshot.blank_skipped_pages.clone(),
+            )
+        };
+        assert_eq!(p3_draft.route, PageRoute::SkipBlank);
+        assert_eq!(blank_disclosed, vec![3]);
+        assert_eq!(
+            reviews_len, 0,
+            "healthy vlm-first pages + clean blank skip must emit 0 reviews"
+        );
+        assert_eq!(tier_costs.planning_usd, 0.0);
+        assert_eq!(tier_costs.verification_usd, 0.0);
+
+        // Page 1 must have materialized 1 real figure asset (`fig_1`) and dropped `fig_false_full`!
+        let p1_figs: Vec<(&str, &str)> = p1_draft
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Figure {
+                    slot_id, asset_id, ..
+                } => Some((slot_id.as_str(), asset_id.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(p1_figs.len(), 1);
+        assert_eq!(p1_figs[0].0, "fig_1");
+        assert!(
+            !p1_figs[0].1.starts_with(PENDING_VLM_ASSET_PREFIX),
+            "pending VLM figure must be cropped & registered into a real asset_id"
+        );
+
+        // B3 verification: ALL 3 VLM calls (p1 + p2 malformed JSON + p2 rung1) billed in job & daily ledger!
+        let expected_usd = (1000.0 + 1200.0 + 1100.0) / 1_000_000.0 * 1.0
+            + (250.0 + 180.0 + 150.0) / 1_000_000.0 * 2.0;
+        assert!(
+            (ledger_usd - expected_usd).abs() < 1e-9,
+            "job ledger ({ledger_usd}) must include malformed-JSON attempt cost ({expected_usd})"
+        );
+        let (daily_spent, _) = engine.guard.status_snapshot().await;
+        assert!(
+            (daily_spent - expected_usd).abs() < 1e-9,
+            "daily budget ledger ({daily_spent}) must match total billed cost ({expected_usd})"
+        );
+
+        mock_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn e2_nodec_wall_clock_deadline_aborts_hung_job_and_releases_slot() {
+        use axum::Router;
+        use axum::routing::post;
+
+        let mock_app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                axum::Json(json!({}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind slow vlm");
+        let addr = listener.local_addr().expect("local_addr");
+        let mock_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let mut img = image::RgbImage::from_pixel(300, 400, image::Rgb([250, 250, 250]));
+        for y in 80..180 {
+            for x in 50..250 {
+                if (x / 4) % 2 == 0 {
+                    img.put_pixel(x, y, image::Rgb([20, 20, 20]));
+                }
+            }
+        }
+        let mut cur = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut cur, image::ImageFormat::Png)
+            .expect("encode png");
+        let pdf_bytes =
+            pack_images_to_pdf(&[("slow.png".into(), cur.into_inner())]).expect("pack pdf");
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = AppConfig {
+            vlm_first: true,
+            max_job_wall_secs: 1,
+            ..Default::default()
+        };
+        cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
+        cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
+        cfg.vision.base_url = format!("http://{addr}/v1");
+        cfg.vision.model = "slow-mock".into();
+        cfg.vision.api_key = Some("test-token".into());
+
+        let engine = PipelineEngine::new(cfg.clone()).expect("engine");
+        let job_id = "job_wall_timeout".to_string();
+        engine.guard.register_active_job(&job_id, "127.0.0.1").await;
+        let job = engine
+            .create_job_with_config(
+                job_id.clone(),
+                None,
+                "slow.pdf".into(),
+                pdf_bytes,
+                false,
+                "live".into(),
+                cfg,
+                None,
+            )
+            .expect("create job");
+
+        let start = Instant::now();
+        let err = engine
+            .run_job(Arc::clone(&job))
+            .await
+            .expect_err("hung job must time out");
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "job must abort promptly at wall-clock deadline"
+        );
+        assert!(
+            err.to_string().contains("wall-clock timeout"),
+            "unexpected error: {err}"
+        );
+        let (_, active_jobs) = engine.guard.status_snapshot().await;
+        assert_eq!(
+            active_jobs, 0,
+            "active job slot must be released on wall timeout"
+        );
+
+        mock_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn e2_nodec_chunks_execute_in_parallel_without_crushing_concurrency() {
+        use axum::Router;
+        use axum::routing::post;
+        use tokio::sync::Barrier;
+
+        // 4-page PDF with concurrency=2 -> chunk_size=2 -> 2 chunks (p1-2, p3-4).
+        // The first page of each chunk (p1 and p3) hits a 2-party barrier; sequential execution
+        // would time out, proving chunks truly run concurrently!
+        let barrier = Arc::new(Barrier::new(2));
+        let barrier_route = Arc::clone(&barrier);
+
+        let mock_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let b = Arc::clone(&barrier_route);
+                async move {
+                    let meta = body["messages"][1]["content"]
+                        .as_array()
+                        .and_then(|arr| arr.get(1))
+                        .and_then(|v| v["text"].as_str())
+                        .unwrap_or("");
+                    if meta.contains(r#""page_num":1"#) || meta.contains(r#""page_num":3"#) {
+                        tokio::time::timeout(Duration::from_secs(3), b.wait())
+                            .await
+                            .expect("chunk 0 (p1) and chunk 1 (p3) must execute in parallel");
+                    }
+                    let content = json!({
+                        "schema_version": "1.0",
+                        "blocks": [{"type": "paragraph", "content": ["Parallel chunk page text."]}],
+                        "slot_accounting": [],
+                        "dropped_elements": [],
+                    })
+                    .to_string();
+                    axum::Json(json!({
+                        "model": "mock-parallel",
+                        "choices": [{"finish_reason": "stop", "message": {"content": content}}],
+                        "usage": {"prompt_tokens": 500, "completion_tokens": 60}
+                    }))
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind parallel mock");
+        let addr = listener.local_addr().expect("local_addr");
+        let mock_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let make_png = || -> Vec<u8> {
+            let mut img = image::RgbImage::from_pixel(320, 440, image::Rgb([252, 252, 252]));
+            for y in 90..190 {
+                for x in 50..270 {
+                    if (x / 4) % 2 == 0 {
+                        img.put_pixel(x, y, image::Rgb([20, 20, 20]));
+                    }
+                }
+            }
+            let mut cur = Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb8(img)
+                .write_to(&mut cur, image::ImageFormat::Png)
+                .expect("encode png");
+            cur.into_inner()
+        };
+        let pdf_bytes = pack_images_to_pdf(&[
+            ("p1.png".into(), make_png()),
+            ("p2.png".into(), make_png()),
+            ("p3.png".into(), make_png()),
+            ("p4.png".into(), make_png()),
+        ])
+        .expect("pack 4p pdf");
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = AppConfig {
+            vlm_first: true,
+            preset: Preset::Balanced,
+            ..Default::default()
+        };
+        cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
+        cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
+        cfg.vision.base_url = format!("http://{addr}/v1");
+        cfg.vision.model = "mock-parallel".into();
+        cfg.vision.api_key = Some("test-token".into());
+        cfg.vision.concurrency = 2;
+
+        let engine = PipelineEngine::new(cfg.clone()).expect("engine");
+        let job_id = "job_e2_parallel_chunks".to_string();
+        let job = engine
+            .create_job_with_config(
+                job_id.clone(),
+                None,
+                "parallel_4p.pdf".into(),
+                pdf_bytes,
+                false,
+                "live".into(),
+                cfg,
+                None,
+            )
+            .expect("create job");
+        engine
+            .jobs
+            .write()
+            .await
+            .insert(job_id.clone(), Arc::clone(&job));
+
+        engine
+            .run_job(Arc::clone(&job))
+            .await
+            .expect("parallel chunks must complete cleanly");
+
+        let inner = job.inner.lock().await;
+        assert_eq!(inner.drafts.len(), 4);
+        assert_eq!(inner.reviews.len(), 0);
+        drop(inner);
+        mock_handle.abort();
+    }
+
+    #[test]
+    fn book_editor_seam_overrides_and_default_options_contract() {
+        // Default options enable book_editor ("same") and omit unset telemetry field from JSON.
+        let opts: PipelineOptions = serde_json::from_str("{}").unwrap();
+        assert_eq!(opts.book_editor.as_deref(), Some("same"));
+        let tel_json = serde_json::to_string(&ConvertTelemetry::default()).unwrap();
+        assert!(!tel_json.contains("book_editor"), "{tel_json}");
+
+        let mk_p_draft = |page: u32, text: &str| PageDraft {
+            page_num: page,
+            revision: 1,
+            route: PageRoute::VlmAnchored,
+            anchor_trust: AnchorTrust::High,
+            verify_state: PageVerifyState::Verified,
+            human_locked: false,
+            writing_direction: WritingDirection::LtrHorizontal,
+            printed_folio: Some(page.to_string()),
+            is_chapter_break: false,
+            continues_prev_page: false,
+            continues_next_page: false,
+            blocks: vec![Block::Paragraph {
+                id: format!("p{page}_b1"),
+                content: vec![Inline::Text { text: text.into() }],
+                source_page: page,
+                origin: OriginTier::VlmPrimary,
+                human_locked: false,
+            }],
+            slot_accounting: Vec::new(),
+            dropped_elements: Vec::new(),
+            anchor_discrepancies: Vec::new(),
+            uncertainty_flags: Vec::new(),
+            degraded: None,
+        };
+
+        let drafts = vec![
+            mk_p_draft(1, "Opening clause ending without terminal stop,"),
+            mk_p_draft(2, "Capitalized continuation joined by SeamAction::Merge"),
+            mk_p_draft(3, "should stay separate from page two."),
+            mk_p_draft(4, "Sentence ending with fullwidth stop．"),
+            mk_p_draft(5, "must never merge across fullwidth stop."),
+        ];
+        let meta = unspine_core::PdfMetadata {
+            title: Some("Seam Override Test".into()),
+            page_count: 5,
+            ..Default::default()
+        };
+        let cfg = AppConfig::default();
+
+        // 1->2 Merge succeeds (non-terminal comma); 2->3 KeepSeparate blocks lowercase merge;
+        // 4->5 Merge is blocked by hard terminal-punctuation guard (including U+FF0E `．`)!
+        let mut overrides = HashMap::new();
+        overrides.insert((1, 2), SeamAction::Merge);
+        overrides.insert((2, 3), SeamAction::KeepSeparate);
+        overrides.insert((4, 5), SeamAction::Merge);
+
+        let ir = assemble_book_ir_with_map(
+            "job_seam",
+            "seam.pdf",
+            &meta,
+            LangTag::En,
+            &drafts,
+            Vec::new(),
+            &cfg,
+            None,
+            Some(&overrides),
+        );
+        let paras: Vec<String> = ir.chapters[0]
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Paragraph { .. } => Some(b.plain_text()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            paras.len(),
+            4,
+            "expected 1+2 merged, 3 separate, and 4/5 guarded from merge: {paras:?}"
+        );
+        assert!(paras[0].contains("terminal stop, Capitalized continuation"));
+        assert_eq!(paras[1], "should stay separate from page two.");
+        assert_eq!(paras[2], "Sentence ending with fullwidth stop．");
+        assert_eq!(paras[3], "must never merge across fullwidth stop.");
+    }
+
+    #[tokio::test]
+    async fn e4_digital_fusion_opt_in_telemetry_and_trust_gate_end_to_end() {
+        use axum::{Router, routing::post};
+        use lopdf::content::{Content, Operation};
+        use lopdf::{Document, Object, Stream, dictionary};
+
+        if !unspine_pdf::render::check_poppler_available().available {
+            return;
+        }
+
+        // Mock OpenAI-compatible VLM server returning localized OCR typos on a clean digital page.
+        let vlm_json = json!({
+            "schema_version": "1.0",
+            "writing_direction": "ltr_horizontal",
+            "is_chapter_break": false,
+            "continues_prev_page": false,
+            "continues_next_page": false,
+            "blocks": [
+                {
+                    "type": "paragraph",
+                    "content": [
+                        "Operating revenue in 2O26 reached $1,24O.5O million across PostgrsSQL clusters."
+                    ]
+                }
+            ],
+            "slot_accounting": [],
+            "dropped_elements": [],
+            "anchor_discrepancies": [],
+            "uncertainty_flags": []
+        })
+        .to_string();
+
+        let vlm_payload = Arc::new(vlm_json);
+        let payload_clone = Arc::clone(&vlm_payload);
+        let mock_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let body = Arc::clone(&payload_clone);
+                async move {
+                    axum::Json(json!({
+                        "model": "mock-fusion-vlm",
+                        "choices": [{
+                            "finish_reason": "stop",
+                            "message": { "content": body.as_str() }
+                        }],
+                        "usage": {
+                            "prompt_tokens": 500,
+                            "completion_tokens": 120
+                        }
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock vlm");
+        let addr = listener.local_addr().expect("local_addr");
+        let mock_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        // Helper: clean born-digital PDF matching the VLM text with accurate digits & spelling.
+        let build_clean_pdf = || -> Vec<u8> {
+            let mut doc = Document::with_version("1.5");
+            let pages_id = doc.new_object_id();
+            let f1 = doc.add_object(dictionary! {
+                "Type" => "Font",
+                "Subtype" => "Type1",
+                "BaseFont" => "Helvetica",
+            });
+            let res_id = doc.add_object(dictionary! {
+                "Font" => dictionary! { "F1" => f1 },
+            });
+            let ops = vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec!["F1".into(), 11.into()]),
+                Operation::new("Td", vec![72.into(), 700.into()]),
+                Operation::new(
+                    "Tj",
+                    vec![Object::string_literal(
+                        "Operating revenue in 2026 reached $1,240.50 million across PostgreSQL clusters.",
+                    )],
+                ),
+                Operation::new("ET", vec![]),
+            ];
+            let content_id = doc.add_object(Stream::new(
+                dictionary! {},
+                Content { operations: ops }.encode().unwrap(),
+            ));
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Resources" => res_id,
+                "Contents" => content_id,
+            });
+            doc.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Kids" => vec![page_id.into()],
+                    "Count" => 1i64,
+                }),
+            );
+            let catalog_id = doc.add_object(dictionary! {
+                "Type" => "Catalog",
+                "Pages" => pages_id,
+            });
+            doc.trailer.set("Root", catalog_id);
+            let mut bytes = Vec::new();
+            doc.save_to(&mut bytes).unwrap();
+            bytes
+        };
+
+        // Helper: poisoned `/Subtype /Type3` PDF.
+        let build_type3_pdf = || -> Vec<u8> {
+            let mut doc = Document::with_version("1.5");
+            let pages_id = doc.new_object_id();
+            let char_proc = doc.add_object(Stream::new(dictionary! {}, b"500 0 d0".to_vec()));
+            let mut char_procs = lopdf::Dictionary::new();
+            let mut widths = Vec::new();
+            for b in 32u8..=126 {
+                char_procs.set(format!("g{b}").as_bytes(), char_proc);
+                widths.push(Object::Integer(500));
+            }
+            let f3 = doc.add_object(dictionary! {
+                "Type" => "Font",
+                "Subtype" => "Type3",
+                "FontBBox" => vec![0.into(), 0.into(), 1000.into(), 1000.into()],
+                "FontMatrix" => vec![0.001f32.into(), 0.into(), 0.into(), 0.001f32.into(), 0.into(), 0.into()],
+                "CharProcs" => char_procs,
+                "Encoding" => "WinAnsiEncoding",
+                "FirstChar" => 32i64,
+                "LastChar" => 126i64,
+                "Widths" => widths,
+            });
+            let res_id = doc.add_object(dictionary! {
+                "Font" => dictionary! { "F3" => f3 },
+            });
+            let ops = vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec!["F3".into(), 11.into()]),
+                Operation::new("Td", vec![72.into(), 700.into()]),
+                Operation::new(
+                    "Tj",
+                    vec![Object::string_literal(
+                        "Operating revenue in 9999 reached $9,999.99 million across POISON_T3 clusters.",
+                    )],
+                ),
+                Operation::new("ET", vec![]),
+            ];
+            let content_id = doc.add_object(Stream::new(
+                dictionary! {},
+                Content { operations: ops }.encode().unwrap(),
+            ));
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Resources" => res_id,
+                "Contents" => content_id,
+            });
+            doc.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Kids" => vec![page_id.into()],
+                    "Count" => 1i64,
+                }),
+            );
+            let catalog_id = doc.add_object(dictionary! {
+                "Type" => "Catalog",
+                "Pages" => pages_id,
+            });
+            doc.trailer.set("Root", catalog_id);
+            let mut bytes = Vec::new();
+            doc.save_to(&mut bytes).unwrap();
+            bytes
+        };
+
+        let make_cfg = |tmp: &tempfile::TempDir, digital_fusion: bool| -> AppConfig {
+            let mut cfg = AppConfig {
+                preset: Preset::MaxAccuracy,
+                hitl_mode: HitlMode::Auto,
+                ..Default::default()
+            };
+            cfg.pipeline.digital_fusion = digital_fusion;
+            cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
+            cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
+            cfg.vision.base_url = format!("http://{addr}/v1");
+            cfg.vision.model = "mock-fusion-vlm".into();
+            cfg.vision.api_key = Some("test-local-token".into());
+            cfg
+        };
+
+        // 1. Opt-in OFF (`digital_fusion = false`): existing VLM output stays untouched, 0 fusion counters.
+        let tmp_off = tempfile::tempdir().unwrap();
+        let cfg_off = make_cfg(&tmp_off, false);
+        let engine_off = PipelineEngine::new(cfg_off.clone()).unwrap();
+        let job_off = engine_off
+            .create_job_with_config(
+                "job_fusion_off".into(),
+                None,
+                "clean.pdf".into(),
+                build_clean_pdf(),
+                false,
+                "live".into(),
+                cfg_off,
+                None,
+            )
+            .unwrap();
+        engine_off
+            .jobs
+            .write()
+            .await
+            .insert("job_fusion_off".into(), Arc::clone(&job_off));
+        engine_off.run_job(Arc::clone(&job_off)).await.unwrap();
+        let rep_off = engine_off
+            .get_verify_report("job_fusion_off")
+            .await
+            .unwrap();
+        let tel_off = engine_off.get_telemetry("job_fusion_off").await.unwrap();
+        let txt_off = job_off.inner.lock().await.drafts[&1].blocks[0].plain_text();
+        assert!(
+            txt_off.contains("2O26"),
+            "fusion=false must not edit VLM output: {txt_off}"
+        );
+        assert_eq!(tel_off.fusion_pages_applied, 0);
+        assert_eq!(tel_off.fusion_pages_rejected_untrusted, 0);
+        assert_eq!(tel_off.fusion_char_edits, 0);
+        assert_eq!(rep_off.fusion_pages_applied, 0);
+
+        // 2. Opt-in ON (`digital_fusion = true`) on clean born-digital PDF -> surgically repaired!
+        let tmp_on = tempfile::tempdir().unwrap();
+        let cfg_on = make_cfg(&tmp_on, true);
+        let engine_on = PipelineEngine::new(cfg_on.clone()).unwrap();
+        let job_on = engine_on
+            .create_job_with_config(
+                "job_fusion_on".into(),
+                None,
+                "clean.pdf".into(),
+                build_clean_pdf(),
+                false,
+                "live".into(),
+                cfg_on,
+                None,
+            )
+            .unwrap();
+        engine_on
+            .jobs
+            .write()
+            .await
+            .insert("job_fusion_on".into(), Arc::clone(&job_on));
+        engine_on.run_job(Arc::clone(&job_on)).await.unwrap();
+        let rep_on = engine_on.get_verify_report("job_fusion_on").await.unwrap();
+        let tel_on = engine_on.get_telemetry("job_fusion_on").await.unwrap();
+        let txt_on = job_on.inner.lock().await.drafts[&1].blocks[0].plain_text();
+        assert_eq!(
+            txt_on,
+            "Operating revenue in 2026 reached $1,240.50 million across PostgreSQL clusters."
+        );
+        assert_eq!(tel_on.fusion_pages_applied, 1);
+        assert_eq!(tel_on.fusion_pages_rejected_untrusted, 0);
+        assert_eq!(tel_on.fusion_char_edits, 4);
+        assert_eq!(rep_on.fusion_pages_applied, 1);
+        assert_eq!(rep_on.fusion_char_edits, 4);
+
+        // 3. Opt-in ON (`digital_fusion = true`) on poisoned `/Subtype /Type3` PDF -> rejected cleanly!
+        let tmp_bad = tempfile::tempdir().unwrap();
+        let cfg_bad = make_cfg(&tmp_bad, true);
+        let engine_bad = PipelineEngine::new(cfg_bad.clone()).unwrap();
+        let job_bad = engine_bad
+            .create_job_with_config(
+                "job_fusion_poison".into(),
+                None,
+                "type3.pdf".into(),
+                build_type3_pdf(),
+                false,
+                "live".into(),
+                cfg_bad,
+                None,
+            )
+            .unwrap();
+        engine_bad
+            .jobs
+            .write()
+            .await
+            .insert("job_fusion_poison".into(), Arc::clone(&job_bad));
+        engine_bad.run_job(Arc::clone(&job_bad)).await.unwrap();
+        let rep_bad = engine_bad
+            .get_verify_report("job_fusion_poison")
+            .await
+            .unwrap();
+        let tel_bad = engine_bad.get_telemetry("job_fusion_poison").await.unwrap();
+        let txt_bad = job_bad.inner.lock().await.drafts[&1].blocks[0].plain_text();
+        assert!(
+            !txt_bad.contains("POISON_T3") && !txt_bad.contains("9999"),
+            "Type3 poison leaked into pipeline output: {txt_bad}"
+        );
+        assert_eq!(tel_bad.fusion_pages_applied, 0);
+        assert_eq!(tel_bad.fusion_pages_rejected_untrusted, 1);
+        assert_eq!(tel_bad.fusion_char_edits, 0);
+        assert_eq!(rep_bad.fusion_pages_rejected_untrusted, 1);
+
+        mock_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn m2_candidate_combined_vlm_first_fusion_book_editor_and_default_off() {
+        use axum::{Json, Router, routing::post};
+        use lopdf::content::{Content, Operation};
+        use lopdf::{Document, Object, Stream, dictionary};
+        use std::sync::atomic::AtomicUsize;
+
+        if !unspine_pdf::render::check_poppler_available().available {
+            return;
+        }
+
+        // Verify canonical PipelineOptions defaults ON and cleanly merges explicit overrides.
+        let mut cfg_check = AppConfig::default();
+        assert_eq!(
+            PipelineOptions::from(&cfg_check),
+            PipelineOptions {
+                vlm_first: true,
+                book_editor: Some("same".into()),
+                digital_fusion: true,
+                cascade_mode: Some("aged-scan-300".into()),
+                escalation_budget_pct: unspine_core::DEFAULT_ESCALATION_BUDGET_PCT,
+                titlepage_landmark: true,
+            }
+        );
+        cfg_check.pipeline.cascade_mode = Some("auto".into());
+        cfg_check.pipeline.escalation_budget_pct = 20;
+        let merged = PipelineOptions {
+            vlm_first: true,
+            book_editor: Some("spark".into()),
+            digital_fusion: false,
+            cascade_mode: Some("aged-scan-300".into()),
+            escalation_budget_pct: unspine_core::DEFAULT_ESCALATION_BUDGET_PCT,
+            titlepage_landmark: false,
+        }
+        .merged_with_config(&cfg_check);
+        assert!(merged.vlm_first);
+        assert_eq!(merged.book_editor.as_deref(), Some("spark"));
+        assert!(!merged.digital_fusion);
+        assert_eq!(merged.cascade_mode.as_deref(), Some("auto"));
+        assert_eq!(merged.escalation_budget_pct, 20);
+        assert!(!merged.titlepage_landmark);
+
+        let vlm_calls = Arc::new(AtomicUsize::new(0));
+        let editor_calls = Arc::new(AtomicUsize::new(0));
+        let saw_book_context_seed = Arc::new(AtomicBool::new(false));
+        let vlm_calls_c = Arc::clone(&vlm_calls);
+        let editor_calls_c = Arc::clone(&editor_calls);
+        let saw_seed_c = Arc::clone(&saw_book_context_seed);
+
+        let mock_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(req): Json<serde_json::Value>| {
+                let vc = Arc::clone(&vlm_calls_c);
+                let ec = Arc::clone(&editor_calls_c);
+                let ss = Arc::clone(&saw_seed_c);
+                async move {
+                    let is_text_only_editor = req["messages"]
+                        .as_array()
+                        .and_then(|m| m.get(1))
+                        .and_then(|u| u.get("content"))
+                        .is_some_and(|c| c.is_string());
+                    if is_text_only_editor {
+                        ec.fetch_add(1, Ordering::SeqCst);
+                        // Promote block b1 ("Annual Report Overview") to H1 with zero text mutation.
+                        let dsl = json!({
+                            "schema_version": 1,
+                            "ops": [
+                                { "op": "set_heading", "block_id": "b1", "level": 1 }
+                            ]
+                        })
+                        .to_string();
+                        axum::Json(json!({
+                            "model": "mock-editor-spark",
+                            "choices": [{
+                                "finish_reason": "stop",
+                                "message": { "content": dsl }
+                            }],
+                            "usage": {
+                                "prompt_tokens": 300,
+                                "completion_tokens": 45
+                            }
+                        }))
+                    } else {
+                        vc.fetch_add(1, Ordering::SeqCst);
+                        if req.to_string().contains("Book context:") {
+                            ss.store(true, Ordering::SeqCst);
+                        }
+                        let vlm_json = json!({
+                            "schema_version": "1.0",
+                            "writing_direction": "ltr_horizontal",
+                            "is_chapter_break": false,
+                            "continues_prev_page": false,
+                            "continues_next_page": false,
+                            "blocks": [
+                                {
+                                    "type": "paragraph",
+                                    "content": ["Annual Report Overview"]
+                                },
+                                {
+                                    "type": "paragraph",
+                                    "content": [
+                                        "Operating revenue in 2O26 reached $1,24O.5O million across PostgrsSQL clusters."
+                                    ]
+                                }
+                            ],
+                            "slot_accounting": [],
+                            "dropped_elements": [],
+                            "anchor_discrepancies": [],
+                            "uncertainty_flags": []
+                        })
+                        .to_string();
+                        axum::Json(json!({
+                            "model": "mock-vlm",
+                            "choices": [{
+                                "finish_reason": "stop",
+                                "message": { "content": vlm_json }
+                            }],
+                            "usage": {
+                                "prompt_tokens": 500,
+                                "completion_tokens": 130
+                            }
+                        }))
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind combined mock");
+        let addr = listener.local_addr().expect("local_addr");
+        let mock_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let build_clean_pdf = || -> Vec<u8> {
+            let mut doc = Document::with_version("1.5");
+            let pages_id = doc.new_object_id();
+            let f1 = doc.add_object(dictionary! {
+                "Type" => "Font",
+                "Subtype" => "Type1",
+                "BaseFont" => "Helvetica",
+            });
+            let res_id = doc.add_object(dictionary! {
+                "Font" => dictionary! { "F1" => f1 },
+            });
+            let ops = vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec!["F1".into(), 14.into()]),
+                Operation::new("Td", vec![72.into(), 730.into()]),
+                Operation::new("Tj", vec![Object::string_literal("Annual Report Overview")]),
+                Operation::new("Tf", vec!["F1".into(), 11.into()]),
+                Operation::new("Td", vec![0.into(), (-28).into()]),
+                Operation::new(
+                    "Tj",
+                    vec![Object::string_literal(
+                        "Operating revenue in 2026 reached $1,240.50 million across PostgreSQL clusters.",
+                    )],
+                ),
+                Operation::new("ET", vec![]),
+            ];
+            let stream = Content { operations: ops }.encode().expect("encode");
+            let content_id = doc.add_object(Stream::new(dictionary! {}, stream));
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Resources" => res_id,
+                "Contents" => content_id,
+            });
+            doc.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Kids" => vec![page_id.into()],
+                    "Count" => 1,
+                }),
+            );
+            let catalog_id = doc.add_object(dictionary! {
+                "Type" => "Catalog",
+                "Pages" => pages_id,
+            });
+            doc.trailer.set("Root", catalog_id);
+            let mut bytes = Vec::new();
+            doc.save_to(&mut bytes).expect("save pdf");
+            bytes
+        };
+
+        let make_cfg = |tmp: &tempfile::TempDir| -> AppConfig {
+            let mut cfg = AppConfig {
+                preset: Preset::Balanced,
+                hitl_mode: HitlMode::Auto,
+                cache_dir: tmp.path().join("cache").display().to_string(),
+                ..AppConfig::default()
+            };
+            cfg.server.data_dir = tmp.path().join("data").display().to_string();
+            cfg.vision.base_url = format!("http://{addr}/v1");
+            cfg.vision.api_key = Some("test-key".into());
+            cfg.vision.model = "mock-vlm".into();
+            cfg
+        };
+
+        // 1. Combined ON (`--vlm-first --book-editor same --digital-fusion`) via canonical PipelineOptions:
+        //    VLM-First (BookContextSeed) -> Digital Fusion (surgical typo repair) -> Book Editor DSL (H1 heading).
+        let tmp_all = tempfile::tempdir().unwrap();
+        let cfg_all = make_cfg(&tmp_all);
+        let pdf_path = tmp_all.path().join("annual.pdf");
+        let epub_path = tmp_all.path().join("annual_all.epub");
+        std::fs::write(&pdf_path, build_clean_pdf()).unwrap();
+
+        let combined_opts = PipelineOptions {
+            vlm_first: true,
+            book_editor: Some("same".into()),
+            digital_fusion: true,
+            ..PipelineOptions::default()
+        };
+        let (rep_all, tel_all) = convert_inputs_to_epub_with_options(
+            std::slice::from_ref(&pdf_path),
+            &epub_path,
+            &cfg_all,
+            false,
+            &combined_opts,
+        )
+        .await
+        .expect("combined pipeline run");
+
+        assert!(
+            saw_book_context_seed.load(Ordering::SeqCst),
+            "--vlm-first must inject Wave-0 BookContextSeed into VLM request"
+        );
+        assert_eq!(tel_all.vlm_pages, 1);
+        assert_eq!(tel_all.fusion_pages_applied, 1);
+        assert_eq!(tel_all.fusion_char_edits, 4);
+        assert_eq!(rep_all.fusion_pages_applied, 1);
+        assert_eq!(rep_all.fusion_char_edits, 4);
+        let be = tel_all
+            .book_editor
+            .as_ref()
+            .expect("book_editor telemetry must be recorded when --book-editor is enabled");
+        assert!(!be.rolled_back, "invariance guard must pass: {be:?}");
+        assert_eq!(be.ops_applied, 1);
+        assert!(be.invariance_score >= 0.995);
+        assert_eq!(editor_calls.load(Ordering::SeqCst), 1);
+
+        // Verify the final EPUB contains BOTH the Book-Editor <h1> AND the surgically fused digits/spelling!
+        let epub_bytes = std::fs::read(&epub_path).expect("read epub");
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(epub_bytes)).unwrap();
+        let mut combined_xhtml = String::new();
+        for i in 0..archive.len() {
+            let mut f = archive.by_index(i).unwrap();
+            if f.name().is_ok_and(|n| n.ends_with(".xhtml")) {
+                use std::io::Read;
+                let mut s = String::new();
+                f.read_to_string(&mut s).unwrap();
+                combined_xhtml.push_str(&s);
+            }
+        }
+        assert!(
+            combined_xhtml.contains("<h1") && combined_xhtml.contains("Annual Report Overview"),
+            "Book Editor H1 op missing from EPUB XHTML"
+        );
+        assert!(
+            combined_xhtml.contains("2026")
+                && combined_xhtml.contains("$1,240.50")
+                && combined_xhtml.contains("PostgreSQL"),
+            "Digital Fusion corrections missing from EPUB XHTML"
+        );
+
+        // 2. Explicit opt-out (`book_editor=None, digital_fusion=false, cascade=None`) -> zero fusion, zero book editor (VLM-First stays active)!
+        saw_book_context_seed.store(false, Ordering::SeqCst);
+        editor_calls.store(0, Ordering::SeqCst);
+        let tmp_off = tempfile::tempdir().unwrap();
+        let mut cfg_off = make_cfg(&tmp_off);
+        cfg_off.pipeline = PipelineOptions {
+            vlm_first: true,
+            book_editor: None,
+            digital_fusion: false,
+            cascade_mode: None,
+            escalation_budget_pct: unspine_core::DEFAULT_ESCALATION_BUDGET_PCT,
+            titlepage_landmark: false,
+        };
+        let epub_off = tmp_off.path().join("annual_off.epub");
+        let (rep_off, tel_off) = convert_inputs_to_epub_with_telemetry(
+            std::slice::from_ref(&pdf_path),
+            &epub_off,
+            &cfg_off,
+            false,
+        )
+        .await
+        .expect("opt-out OFF pipeline run");
+
+        assert!(saw_book_context_seed.load(Ordering::SeqCst));
+        assert_eq!(editor_calls.load(Ordering::SeqCst), 0);
+        assert!(tel_off.book_editor.is_none());
+        assert_eq!(tel_off.fusion_pages_applied, 0);
+        assert_eq!(tel_off.fusion_char_edits, 0);
+        assert_eq!(rep_off.fusion_pages_applied, 0);
+        assert!(rep_off.epub_tier_a_passed);
+
+        mock_handle.abort();
+    }
+
+    #[test]
+    fn seam_stitch_fixes_absent_geom_and_mid_sentence_while_preserving_negative_guards() {
+        let mk_draft = |page: u32, block: Block| PageDraft {
+            page_num: page,
+            revision: 1,
+            route: PageRoute::VlmImageOnly,
+            anchor_trust: AnchorTrust::None,
+            verify_state: PageVerifyState::Verified,
+            human_locked: false,
+            writing_direction: WritingDirection::LtrHorizontal,
+            printed_folio: None,
+            is_chapter_break: false,
+            continues_prev_page: false,
+            continues_next_page: false,
+            blocks: vec![block],
+            slot_accounting: Vec::new(),
+            dropped_elements: Vec::new(),
+            anchor_discrepancies: Vec::new(),
+            uncertainty_flags: Vec::new(),
+            degraded: None,
+        };
+        let mk_p = |page: u32, text: &str| Block::Paragraph {
+            id: format!("p{page}_b1"),
+            content: vec![Inline::Text { text: text.into() }],
+            source_page: page,
+            origin: OriginTier::VlmPrimary,
+            human_locked: false,
+        };
+
+        // 1. Korean / CJK / EN mid-sentence scan seams (`prev_geom = None`, `!term`, `!indent`, VLM didn't set flag) -> JOIN!
+        for (prev_txt, next_txt) in [
+            (
+                "알투지우스의 자연법 사상은 근대 국가론의 형성 과정에서",
+                "종교 개혁 이후 세속 권력의 정당성을 뒷받침하였다.",
+            ),
+            (
+                "本研究探討古典文獻在近代印刷技術轉型期間所呈現的",
+                "版面結構與段落連續性特徵。",
+            ),
+            (
+                "The botanical monograph catalogued forty regional specimens across",
+                "Northern highland ridges during early autumn.",
+            ),
+        ] {
+            let d1 = mk_draft(1, mk_p(1, prev_txt));
+            let d2 = mk_draft(2, mk_p(2, next_txt));
+            let (tb, hb, has_geom) =
+                build_cross_page_boundaries(&d1, &d2, None, None).expect("scan boundaries");
+            let sc = score_cross_page(&tb, &hb);
+            assert!(
+                resolve_cross_page_continuation(&tb, &hb, sc, has_geom, true, false),
+                "expected mid-sentence scan seam to JOIN: '{prev_txt}' / '{next_txt}' (score={sc:?})"
+            );
+        }
+
+        // 2. Digital paragraph ending mid-sentence at `fill_ratio = 0.65` (`!term`, `!indent`, `Uncertain(0.65)`) -> JOIN!
+        let d_dig1 = mk_draft(
+            1,
+            mk_p(1, "위원회는 각 지역별 표본 보고서를 종합 검토한 다음 단계"),
+        );
+        let d_dig2 = mk_draft(2, mk_p(2, "추가적인 현장 검증이 필요하다고 결론지었다."));
+        let g_prev_65 = PageSeamGeometry {
+            head_fill_ratio: 0.90,
+            head_has_indent: false,
+            tail_fill_ratio: 0.65,
+            tail_has_indent: false,
+        };
+        let g_next_clean = PageSeamGeometry {
+            head_fill_ratio: 0.90,
+            head_has_indent: false,
+            tail_fill_ratio: 0.85,
+            tail_has_indent: false,
+        };
+        let (tb65, hb65, full65) = build_cross_page_boundaries(
+            &d_dig1,
+            &d_dig2,
+            Some(g_prev_65),
+            Some(g_next_clean),
+        )
+        .expect("dig65 boundaries");
+        let sc65 = score_cross_page(&tb65, &hb65);
+        assert!(
+            matches!(sc65, StitchScore::Uncertain(s) if (s - 0.65).abs() < 0.01),
+            "expected Uncertain(0.65), got {sc65:?}"
+        );
+        assert!(
+            resolve_cross_page_continuation(&tb65, &hb65, sc65, full65, true, false),
+            "mid-sentence digital paragraph at fill_ratio=0.65 must JOIN"
+        );
+
+        // 3. Digital/scan paragraph ending with `.` / `。` / `다.` / `?` / `!` -> strictly SPLIT!
+        for ended in [
+            "This sentence ends with a period.",
+            "この段落は句点で終わる。",
+            "이 문단은 마침표로 끝난다.",
+            "Is this question complete?",
+            "What an emphatic conclusion!",
+        ] {
+            let d1 = mk_draft(1, mk_p(1, ended));
+            let d2 = mk_draft(2, mk_p(2, "Next paragraph begins cleanly."));
+            let (tb, hb, has_geom) =
+                build_cross_page_boundaries(&d1, &d2, None, None).expect("term boundaries");
+            let sc = score_cross_page(&tb, &hb);
+            assert!(
+                !resolve_cross_page_continuation(&tb, &hb, sc, has_geom, true, true),
+                "terminal punctuation must strictly SPLIT: '{ended}'"
+            );
+        }
+
+        // 4. Next page starting with indent / Heading / List / Scene break -> strictly SPLIT!
+        let d_mid = mk_draft(
+            1,
+            mk_p(1, "Mid-sentence prose line that runs without terminal mark"),
+        );
+        let d_next_p = mk_draft(2, mk_p(2, "New indented paragraph begins here."));
+        let g_next_indented = PageSeamGeometry {
+            head_fill_ratio: 0.88,
+            head_has_indent: true,
+            tail_fill_ratio: 0.80,
+            tail_has_indent: false,
+        };
+        let (tb_i, hb_i, full_i) = build_cross_page_boundaries(
+            &d_mid,
+            &d_next_p,
+            Some(g_prev_65),
+            Some(g_next_indented),
+        )
+        .expect("indented boundaries");
+        let sc_i = score_cross_page(&tb_i, &hb_i);
+        assert!(
+            !resolve_cross_page_continuation(&tb_i, &hb_i, sc_i, full_i, true, true),
+            "indented next paragraph must strictly SPLIT"
+        );
+
+        let d_heading = mk_draft(
+            2,
+            Block::Heading {
+                id: "h2".into(),
+                level: 2,
+                content: vec![Inline::Text {
+                    text: "II. Methods".into(),
+                }],
+                source_page: 2,
+                origin: OriginTier::VlmPrimary,
+            },
+        );
+        let (tb_h, hb_h, _) =
+            build_cross_page_boundaries(&d_mid, &d_heading, None, None).expect("heading");
+        assert!(!resolve_cross_page_continuation(
+            &tb_h,
+            &hb_h,
+            score_cross_page(&tb_h, &hb_h),
+            false,
+            true,
+            true,
+        ));
+
+        let d_list = mk_draft(
+            2,
+            Block::List {
+                id: "l2".into(),
+                ordered: false,
+                items: vec![vec![Inline::Text {
+                    text: "First bullet item".into(),
+                }]],
+                source_page: 2,
+                origin: OriginTier::VlmPrimary,
+            },
+        );
+        let (tb_l, hb_l, _) =
+            build_cross_page_boundaries(&d_mid, &d_list, None, None).expect("list");
+        assert!(!resolve_cross_page_continuation(
+            &tb_l,
+            &hb_l,
+            score_cross_page(&tb_l, &hb_l),
+            false,
+            true,
+            true,
+        ));
+
+        let d_scene = mk_draft(2, mk_p(2, "* * *"));
+        let (tb_s, hb_s, _) =
+            build_cross_page_boundaries(&d_mid, &d_scene, None, None).expect("scene");
+        assert!(!resolve_cross_page_continuation(
+            &tb_s,
+            &hb_s,
+            score_cross_page(&tb_s, &hb_s),
+            false,
+            true,
+            true,
+        ));
+
+        // 5. Short unpunctuated title/caption (`"그림 1. 요약"`, `fill_ratio = 0.30`) -> strictly SPLIT!
+        let d_cap = mk_draft(1, mk_p(1, "그림 1. 요약"));
+        let g_cap_30 = PageSeamGeometry {
+            head_fill_ratio: 0.90,
+            head_has_indent: false,
+            tail_fill_ratio: 0.30,
+            tail_has_indent: false,
+        };
+        let (tb_c, hb_c, full_c) = build_cross_page_boundaries(
+            &d_cap,
+            &d_dig2,
+            Some(g_cap_30),
+            Some(g_next_clean),
+        )
+        .expect("caption boundaries");
+        let sc_c = score_cross_page(&tb_c, &hb_c);
+        assert_eq!(sc_c, StitchScore::Split);
+        assert!(
+            !resolve_cross_page_continuation(&tb_c, &hb_c, sc_c, full_c, true, true),
+            "short caption/title tail at fill_ratio=0.30 must strictly SPLIT"
+        );
+
+        // 6. `compute_page_seam_geometry` ignores table cells, captions, footnotes, and single-word bottom noise!
+        let mk_span = |text: &str, top: f32, left: f32, right: f32, size_pt: f32| unspine_core::RawTextSpan {
+            text: text.into(),
+            bbox: NormBox::try_new(top, top + 0.018, left, right).unwrap(),
+            font_name: "Body".into(),
+            size_pt,
+            weight_est: 400,
+            is_italic: false,
+            is_mono: false,
+            angle_deg: 0.0,
+            tr_mode: 0,
+            fill_alpha: 1.0,
+            is_occluded: false,
+            trust: SpanTrust::Clean,
+        };
+        let sig_noisy = PageSignals {
+            page_num: 1,
+            transform: unspine_core::PageTransform {
+                page_index: 0,
+                source_pdf_page: 1,
+                spread_half: None,
+                width_pt: 595.0,
+                height_pt: 842.0,
+                rotation_deg: 0,
+                deskew_deg: 0.0,
+            },
+            spans: vec![
+                mk_span("Running Header Title", 0.04, 0.10, 0.40, 9.0),
+                mk_span("본문 첫 줄은 정상 여백에서 시작하는 긴 문장이다", 0.14, 0.10, 0.90, 11.0),
+                mk_span("본문 마지막 줄도 문장 중간에 끊어지며 끝까지 채워진", 0.56, 0.10, 0.88, 11.0),
+                // Table vector region below prose (must be ignored!)
+                mk_span("구분", 0.65, 0.12, 0.25, 10.0),
+                mk_span("수치", 0.65, 0.40, 0.52, 10.0),
+                mk_span("표 1. 연도별 실적 요약", 0.74, 0.10, 0.34, 10.0),
+                mk_span("1) 각주 설명 텍스트", 0.82, 0.10, 0.38, 8.0),
+                mk_span("SNU", 0.87, 0.10, 0.16, 11.0),
+            ],
+            sanitized_text: String::new(),
+            text_health: PageTextHealth::default(),
+            images: Vec::new(),
+            vectors: vec![unspine_core::VectorRegionHint {
+                id: "tbl_vec_1".into(),
+                bbox: NormBox::try_new(0.62, 0.72, 0.10, 0.90).unwrap(),
+                op_count: 24,
+                looks_like_table_grid: true,
+                looks_like_callout: false,
+            }],
+            image_coverage_pct: 0.0,
+            detected_lang: LangTag::Ko,
+            writing_direction: WritingDirection::LtrHorizontal,
+            likely_two_column: false,
+            is_blank: false,
+        };
+        let geom_clean = compute_page_seam_geometry(&sig_noisy).expect("prose seam geom");
+        assert!(
+            geom_clean.tail_fill_ratio >= 0.95,
+            "table/caption/footnote/noise must be ignored so prose tail fill_ratio stays ~0.975, got {}",
+            geom_clean.tail_fill_ratio
+        );
+    }
+
+    #[tokio::test]
+    async fn e5_cascade_aged_scan_300dpi_spark_budget_and_archival_wonder_end_to_end() {
+        use axum::{Router, routing::post};
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+        use lopdf::content::{Content, Operation};
+        use lopdf::{Document, Object, Stream, dictionary};
+
+        if !unspine_pdf::render::check_poppler_available().available {
+            return;
+        }
+
+        // Helper: build an N-page 0-native-char scanned PDF (612x792 pt with a dark vector rectangle).
+        let build_scan_pdf = |pages: usize| -> Vec<u8> {
+            let mut doc = Document::with_version("1.5");
+            let pages_id = doc.new_object_id();
+            let mut kids = Vec::new();
+            for i in 0..pages {
+                let ops = vec![
+                    Operation::new("q", vec![]),
+                    Operation::new("rg", vec![0.15.into(), 0.15.into(), 0.15.into()]),
+                    Operation::new(
+                        "re",
+                        vec![72.into(), (600 - (i as i64) * 20).into(), 468.into(), 120.into()],
+                    ),
+                    Operation::new("f", vec![]),
+                    Operation::new("Q", vec![]),
+                ];
+                let stream = Content { operations: ops }.encode().expect("encode");
+                let content_id = doc.add_object(Stream::new(dictionary! {}, stream));
+                let page_id = doc.add_object(dictionary! {
+                    "Type" => "Page",
+                    "Parent" => pages_id,
+                    "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                    "Contents" => content_id,
+                });
+                kids.push(page_id.into());
+            }
+            doc.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Kids" => kids,
+                    "Count" => pages as i64,
+                }),
+            );
+            let catalog_id = doc.add_object(dictionary! {
+                "Type" => "Catalog",
+                "Pages" => pages_id,
+            });
+            doc.trailer.set("Root", catalog_id);
+            let mut bytes = Vec::new();
+            doc.save_to(&mut bytes).expect("save pdf");
+            bytes
+        };
+
+        // Decode the uploaded JPEG long edge directly from the OpenAI chat completions JSON body.
+        let decode_uploaded_long_edge = |req: &serde_json::Value| -> u32 {
+            let parts = req["messages"][1]["content"].as_array().unwrap();
+            for p in parts {
+                if let Some(url) = p["image_url"]["url"].as_str()
+                    && let Some(b64) = url.strip_prefix("data:image/jpeg;base64,")
+                    && let Ok(bytes) = BASE64_STANDARD.decode(b64)
+                    && let Ok(img) = image::load_from_memory(&bytes)
+                {
+                    return img.width().max(img.height());
+                }
+            }
+            0
+        };
+
+        // Shared scenario selector & call log `(model, long_edge)`.
+        // Scenario 0: aged scan resolves at 300 DPI (no Spark!)
+        // Scenario 1: 2-page dense_table -> Spark escalation capped at 1 page (15% of 2 = min 1)
+        // Scenario 2: archival aged scan stays illegible at 300 DPI -> escalates to Wonder @ 200 DPI
+        // Scenario 3: failed Spark escalation (`finish_reason="length"`) still records billed cost!
+        let scenario = Arc::new(AtomicU32::new(0));
+        let recorded_calls: Arc<Mutex<Vec<(String, u32)>>> = Arc::new(Mutex::new(Vec::new()));
+        let scenario_c = Arc::clone(&scenario);
+        let calls_c = Arc::clone(&recorded_calls);
+
+        let mock_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |axum::Json(req): axum::Json<serde_json::Value>| {
+                let sc = Arc::clone(&scenario_c);
+                let log = Arc::clone(&calls_c);
+                async move {
+                    let model = req["model"].as_str().unwrap_or("").to_string();
+                    let edge = decode_uploaded_long_edge(&req);
+                    log.lock().await.push((model.clone(), edge));
+                    let mode = sc.load(Ordering::SeqCst);
+
+                    if mode == 3 && model.ends_with("muse-spark-1.3") {
+                        return axum::Json(json!({
+                            "model": model,
+                            "choices": [{
+                                "finish_reason": "length",
+                                "message": { "content": "{\"schema_version\":\"1.0\",\"blocks\":[" }
+                            }],
+                            "usage": { "prompt_tokens": 1200, "completion_tokens": 900 }
+                        }));
+                    }
+
+                    let (text, flags): (&str, Vec<&str>) = match mode {
+                        0 => {
+                            if edge > 1600 {
+                                ("第2卷第1號 한국 나비 선명하게 복원된 본문입니다.", vec![])
+                            } else {
+                                (
+                                    "第5卷第1號 흐릿한 옛 스캔 본문 텍스트입니다.",
+                                    vec!["illegible_scan"],
+                                )
+                            }
+                        }
+                        1 | 3 => {
+                            if model.ends_with("muse-spark-1.3") {
+                                ("정교한 다중 행렬 재무표 Spark 복원 본문입니다.", vec![])
+                            } else {
+                                (
+                                    "복잡한 표 구조가 포함된 원문 페이지입니다.",
+                                    vec!["dense_table"],
+                                )
+                            }
+                        }
+                        2 => {
+                            if model.ends_with("muse-wonder-1.0") {
+                                ("II. 근대 국가론과 법이론의 배경 정본 복원 텍스트.", vec![])
+                            } else if edge > 1600 {
+                                (
+                                    "II. 근대 국가론 흐릿한 300DPI 본문 텍스트.",
+                                    vec!["illegible_scan"],
+                                )
+                            } else {
+                                (
+                                    "11. 국내 국가론 흐릿한 150DPI 본문 텍스트.",
+                                    vec!["illegible_scan"],
+                                )
+                            }
+                        }
+                        _ => ("Default page.", vec![]),
+                    };
+
+                    let payload = json!({
+                        "schema_version": "1.0",
+                        "writing_direction": "ltr_horizontal",
+                        "is_chapter_break": false,
+                        "continues_prev_page": false,
+                        "continues_next_page": false,
+                        "blocks": [{ "type": "paragraph", "content": [text] }],
+                        "slot_accounting": [],
+                        "dropped_elements": [],
+                        "anchor_discrepancies": [],
+                        "uncertainty_flags": flags
+                    })
+                    .to_string();
+
+                    axum::Json(json!({
+                        "model": model,
+                        "choices": [{
+                            "finish_reason": "stop",
+                            "message": { "content": payload }
+                        }],
+                        "usage": { "prompt_tokens": 1000, "completion_tokens": 200 }
+                    }))
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind cascade mock");
+        let addr = listener.local_addr().expect("local_addr");
+        let mock_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let make_cfg = |tmp: &tempfile::TempDir| -> AppConfig {
+            let mut cfg = AppConfig {
+                preset: Preset::Balanced,
+                hitl_mode: HitlMode::Auto,
+                cache_dir: tmp.path().join("cache").display().to_string(),
+                ..AppConfig::default()
+            };
+            cfg.pipeline.book_editor = None;
+            cfg.server.data_dir = tmp.path().join("data").display().to_string();
+            cfg.vision.base_url = format!("http://{addr}/v1");
+            cfg.vision.api_key = Some("test-key".into());
+            cfg.vision.model = "org-a/muse-ember-1.1".into();
+            cfg
+        };
+
+        // --- Scenario 0a: `--cascade off` does zero retries/escalations ---
+        scenario.store(0, Ordering::SeqCst);
+        let tmp0_off = tempfile::tempdir().unwrap();
+        let pdf_1p = tmp0_off.path().join("aged1.pdf");
+        std::fs::write(&pdf_1p, build_scan_pdf(1)).unwrap();
+        let opts_off = PipelineOptions {
+            cascade_mode: None,
+            book_editor: None,
+            ..PipelineOptions::default()
+        };
+        let (rep_off, tel_off) = convert_inputs_to_epub_with_options(
+            std::slice::from_ref(&pdf_1p),
+            &tmp0_off.path().join("out_off.epub"),
+            &make_cfg(&tmp0_off),
+            false,
+            &opts_off,
+        )
+        .await
+        .expect("cascade off run");
+        assert_eq!(tel_off.cascade_dpi300_retries, 0);
+        assert_eq!(tel_off.cascade_spark_escalations, 0);
+        assert_eq!(tel_off.cascade_wonder_escalations, 0);
+        assert_eq!(tel_off.cascade_accepted, 0);
+        assert_eq!(rep_off.cascade_dpi300_retries, 0);
+        assert_eq!(recorded_calls.lock().await.len(), 1);
+
+        // --- Scenario 0b: `--cascade auto` retries aged scan @ 300 DPI (>1600px, <=3200px) & skips Spark! ---
+        recorded_calls.lock().await.clear();
+        let tmp0 = tempfile::tempdir().unwrap();
+        let epub0 = tmp0.path().join("out_auto.epub");
+        let opts_auto = PipelineOptions {
+            vlm_first: true,
+            cascade_mode: Some("auto".into()),
+            ..PipelineOptions::default()
+        };
+        let (rep0, tel0) = convert_inputs_to_epub_with_options(
+            std::slice::from_ref(&pdf_1p),
+            &epub0,
+            &make_cfg(&tmp0),
+            false,
+            &opts_auto,
+        )
+        .await
+        .expect("cascade auto aged scan");
+        let calls0 = recorded_calls.lock().await.clone();
+        assert_eq!(calls0.len(), 2, "expected 150 DPI + 300 DPI retry: {calls0:?}");
+        assert_eq!(calls0[0].0, "org-a/muse-ember-1.1");
+        assert!(calls0[0].1 <= DEFAULT_VLM_MAX_LONG_EDGE, "150 DPI edge={}", calls0[0].1);
+        assert_eq!(calls0[1].0, "org-a/muse-ember-1.1");
+        assert!(
+            calls0[1].1 > DEFAULT_VLM_MAX_LONG_EDGE && calls0[1].1 <= CASCADE_DPI300_MAX_LONG_EDGE,
+            "300 DPI retry MUST bypass 1600px downscale cap! got {}px",
+            calls0[1].1
+        );
+        assert_eq!(tel0.cascade_dpi300_retries, 1);
+        assert_eq!(tel0.cascade_spark_escalations, 0);
+        assert_eq!(tel0.cascade_wonder_escalations, 0);
+        assert_eq!(tel0.cascade_accepted, 1);
+        assert_eq!(rep0.cascade_dpi300_retries, 1);
+        assert_eq!(rep0.cascade_accepted, 1);
+        assert!(rep0.cost_by_tier_usd.escalation_usd > 0.0);
+
+        // Crisp multi-tone scan PDF (`n_unique_lum > 16`, neutral white paper -> R4b == false)
+        // used for Scenarios 1 & 3 testing structural Spark escalation without aged-scan 300 DPI.
+        let build_crisp_gray_pdf = |pages: usize| -> Vec<u8> {
+            use lopdf::{Document, Object, Stream, content::Content, content::Operation, dictionary};
+            let mut doc = Document::with_version("1.4");
+            let pages_id = doc.new_object_id();
+            let mut kids = Vec::new();
+            for i in 0..pages {
+                let mut ops = vec![Operation::new("q", vec![])];
+                for band in 0..24 {
+                    let g = 0.08 + (band as f64) * 0.036;
+                    ops.push(Operation::new("rg", vec![g.into(), g.into(), g.into()]));
+                    ops.push(Operation::new(
+                        "re",
+                        vec![
+                            (72 + band * 18).into(),
+                            (580 - (i as i64) * 20).into(),
+                            16.into(),
+                            120.into(),
+                        ],
+                    ));
+                    ops.push(Operation::new("f", vec![]));
+                }
+                ops.push(Operation::new("Q", vec![]));
+                let stream = Content { operations: ops }.encode().expect("encode");
+                let content_id = doc.add_object(Stream::new(dictionary! {}, stream));
+                let page_id = doc.add_object(dictionary! {
+                    "Type" => "Page",
+                    "Parent" => pages_id,
+                    "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                    "Contents" => content_id,
+                });
+                kids.push(page_id.into());
+            }
+            doc.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Kids" => kids,
+                    "Count" => pages as i64,
+                }),
+            );
+            let catalog_id = doc.add_object(dictionary! {
+                "Type" => "Catalog",
+                "Pages" => pages_id,
+            });
+            doc.trailer.set("Root", catalog_id);
+            let mut bytes = Vec::new();
+            doc.save_to(&mut bytes).expect("save pdf");
+            bytes
+        };
+
+        // --- Scenario 1: `--cascade auto` escalates `dense_table` to `org-a/muse-spark-1.3`, capped at 1/2 pages! ---
+        scenario.store(1, Ordering::SeqCst);
+        recorded_calls.lock().await.clear();
+        let tmp1 = tempfile::tempdir().unwrap();
+        let pdf_2p = tmp1.path().join("tables2.pdf");
+        std::fs::write(&pdf_2p, build_crisp_gray_pdf(2)).unwrap();
+        let (rep1, tel1) = convert_inputs_to_epub_with_options(
+            std::slice::from_ref(&pdf_2p),
+            &tmp1.path().join("out_spark.epub"),
+            &make_cfg(&tmp1),
+            false,
+            &opts_auto,
+        )
+        .await
+        .expect("cascade auto spark");
+        let calls1 = recorded_calls.lock().await.clone();
+        let spark_calls: Vec<_> = calls1
+            .iter()
+            .filter(|(m, _)| m == "org-a/muse-spark-1.3")
+            .collect();
+        assert_eq!(
+            spark_calls.len(),
+            1,
+            "budget cap (15% of 2p = min 1) must cap Spark to 1 page and preserve org-a/ prefix: {calls1:?}"
+        );
+        assert_eq!(tel1.cascade_spark_escalations, 1);
+        assert_eq!(tel1.cascade_accepted, 1);
+        assert_eq!(rep1.cascade_spark_escalations, 1);
+        assert!(rep1.cost_by_tier_usd.escalation_usd > 0.0);
+
+        // --- Scenario 2: `--cascade archival` jumps still-illegible scan to `org-a/muse-wonder-1.0 @ 200 DPI` ---
+        scenario.store(2, Ordering::SeqCst);
+        recorded_calls.lock().await.clear();
+        let tmp2 = tempfile::tempdir().unwrap();
+        let epub2 = tmp2.path().join("out_archival.epub");
+        let opts_archival = PipelineOptions {
+            vlm_first: true,
+            cascade_mode: Some("archival".into()),
+            ..PipelineOptions::default()
+        };
+        let (rep2, tel2) = convert_inputs_to_epub_with_options(
+            std::slice::from_ref(&pdf_1p),
+            &epub2,
+            &make_cfg(&tmp2),
+            false,
+            &opts_archival,
+        )
+        .await
+        .expect("cascade archival wonder");
+        let calls2 = recorded_calls.lock().await.clone();
+        assert_eq!(calls2.len(), 3, "expected 150 + 300 + Wonder 200: {calls2:?}");
+        assert_eq!(calls2[2].0, "org-a/muse-wonder-1.0");
+        assert!(
+            calls2[2].1 > DEFAULT_VLM_MAX_LONG_EDGE && calls2[2].1 <= CASCADE_DPI200_MAX_LONG_EDGE,
+            "Wonder @ 200 DPI must preserve >1600..=2400px, got {}px",
+            calls2[2].1
+        );
+        assert_eq!(tel2.cascade_dpi300_retries, 1);
+        assert_eq!(tel2.cascade_spark_escalations, 0);
+        assert_eq!(tel2.cascade_wonder_escalations, 1);
+        assert_eq!(tel2.cascade_accepted, 2);
+        assert_eq!(rep2.cascade_wonder_escalations, 1);
+
+        // Verify Wonder archival text actually landed in the EPUB XHTML!
+        let epub2_bytes = std::fs::read(&epub2).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(epub2_bytes)).unwrap();
+        let mut combined_xhtml = String::new();
+        for i in 0..archive.len() {
+            let mut f = archive.by_index(i).unwrap();
+            if f.name().is_ok_and(|n| n.ends_with(".xhtml")) {
+                let mut s = String::new();
+                f.read_to_string(&mut s).unwrap();
+                combined_xhtml.push_str(&s);
+            }
+        }
+        assert!(
+            combined_xhtml.contains("II. 근대 국가론과 법이론의 배경"),
+            "Wonder 200 DPI transcription missing from archival EPUB"
+        );
+
+        // --- Scenario 3: failed Spark escalation still records exact billed cost & preserves primary draft ---
+        scenario.store(3, Ordering::SeqCst);
+        recorded_calls.lock().await.clear();
+        let tmp3 = tempfile::tempdir().unwrap();
+        let pdf_crisp_1p = tmp3.path().join("crisp1.pdf");
+        std::fs::write(&pdf_crisp_1p, build_crisp_gray_pdf(1)).unwrap();
+        let (rep3, tel3) = convert_inputs_to_epub_with_options(
+            std::slice::from_ref(&pdf_crisp_1p),
+            &tmp3.path().join("out_spark_fail.epub"),
+            &make_cfg(&tmp3),
+            false,
+            &opts_auto,
+        )
+        .await
+        .expect("cascade spark fail still completes cleanly");
+        assert_eq!(tel3.cascade_spark_escalations, 1);
+        assert_eq!(tel3.cascade_accepted, 0);
+        assert!(
+            rep3.cost_by_tier_usd.escalation_usd > 0.0,
+            "failed escalation MUST still record exact billed CostEntry!"
+        );
+
+        // --- Scenario 4: `--cascade aged-scan-300` pre-routes R4b aged scan in 1 SINGLE pass @ 300 DPI (zero wasted 150 DPI call, zero Spark/Wonder!) ---
+        scenario.store(0, Ordering::SeqCst);
+        recorded_calls.lock().await.clear();
+        let tmp4 = tempfile::tempdir().unwrap();
+        let opts_aged_300 = PipelineOptions {
+            vlm_first: true,
+            cascade_mode: Some("aged-scan-300".into()),
+            ..PipelineOptions::default()
+        };
+        let (rep4, tel4) = convert_inputs_to_epub_with_options(
+            std::slice::from_ref(&pdf_1p),
+            &tmp4.path().join("out_aged300.epub"),
+            &make_cfg(&tmp4),
+            false,
+            &opts_aged_300,
+        )
+        .await
+        .expect("cascade aged-scan-300 1-pass pre-route");
+        let calls4 = recorded_calls.lock().await.clone();
+        assert_eq!(
+            calls4.len(),
+            1,
+            "aged-scan-300 MUST pre-route R4b aged scan in 1 pass without a wasted 150 DPI call: {calls4:?}"
+        );
+        assert_eq!(calls4[0].0, "org-a/muse-ember-1.1");
+        assert!(
+            calls4[0].1 > DEFAULT_VLM_MAX_LONG_EDGE && calls4[0].1 <= CASCADE_DPI300_MAX_LONG_EDGE,
+            "aged-scan-300 1-pass pre-route must render >1600..=3200px, got {}px",
+            calls4[0].1
+        );
+        assert_eq!(tel4.cascade_dpi300_retries, 1);
+        assert_eq!(tel4.cascade_spark_escalations, 0);
+        assert_eq!(tel4.cascade_wonder_escalations, 0);
+        assert_eq!(rep4.aged_scan_low_contrast_pages, vec![1]);
+
+        // --- Scenario 5: `--cascade aged-scan-wonder` escalates R4b aged scan directly to Wonder @ 200 DPI (zero 300 DPI retry, zero Spark!) ---
+        scenario.store(2, Ordering::SeqCst);
+        recorded_calls.lock().await.clear();
+        let tmp5 = tempfile::tempdir().unwrap();
+        let opts_aged_wonder = PipelineOptions {
+            vlm_first: true,
+            cascade_mode: Some("aged-scan-wonder".into()),
+            ..PipelineOptions::default()
+        };
+        let (rep5, tel5) = convert_inputs_to_epub_with_options(
+            std::slice::from_ref(&pdf_1p),
+            &tmp5.path().join("out_aged_wonder.epub"),
+            &make_cfg(&tmp5),
+            false,
+            &opts_aged_wonder,
+        )
+        .await
+        .expect("cascade aged-scan-wonder");
+        let calls5 = recorded_calls.lock().await.clone();
+        assert_eq!(calls5.len(), 2, "expected 150 ember + 200 wonder: {calls5:?}");
+        assert_eq!(calls5[1].0, "org-a/muse-wonder-1.0");
+        assert!(
+            calls5[1].1 > DEFAULT_VLM_MAX_LONG_EDGE && calls5[1].1 <= CASCADE_DPI200_MAX_LONG_EDGE,
+            "aged-scan-wonder must preserve >1600..=2400px, got {}px",
+            calls5[1].1
+        );
+        assert_eq!(tel5.cascade_dpi300_retries, 0);
+        assert_eq!(tel5.cascade_spark_escalations, 0);
+        assert_eq!(tel5.cascade_wonder_escalations, 1);
+        assert_eq!(rep5.aged_scan_low_contrast_pages, vec![1]);
+
+        mock_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn hitl_review_later_completes_immediately_exposes_reviews_and_reexports() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = AppConfig::default();
+        cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
+        cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
+        cfg.hitl_mode = HitlMode::ReviewLater;
+
+        let engine = PipelineEngine::new(cfg).expect("engine");
+        let snap = engine
+            .submit_sample("ko-novel-essay", "replay")
+            .await
+            .expect("submit replay");
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let final_snap = loop {
+            let cur = engine.get_job(&snap.job_id).await.expect("get job");
+            if cur.epub_ready {
+                break cur;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "timeout waiting completion");
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        };
+
+        // ReviewLater MUST complete immediately (NOT WaitingReview!) while exposing pending review cards!
+        assert_eq!(final_snap.status, JobStatus::Completed);
+        assert!(final_snap.epub_ready);
+        assert!(
+            final_snap.pending_reviews >= 1,
+            "ReviewLater must still expose non-fatal review cards in snapshot"
+        );
+
+        // EPUB is immediately downloadable without resolving reviews first.
+        let (_, epub_before) = engine
+            .get_epub_bytes(&snap.job_id)
+            .await
+            .expect("immediate epub download");
+        assert!(epub_before.starts_with(b"PK"));
+
+        // Optional post-download inspection & resolution rebuilds EPUB cleanly.
+        let reviews = engine
+            .list_reviews(&snap.job_id, Some("pending"))
+            .await
+            .expect("list reviews");
+        assert!(!reviews.is_empty());
+        let rid = reviews[0].review_id.clone();
+        engine
+            .resolve_review(&snap.job_id, &rid, ReviewAction::Approve)
+            .await
+            .expect("resolve review post-download");
+
+        let after_snap = engine.get_job(&snap.job_id).await.expect("get job after");
+        assert_eq!(after_snap.status, JobStatus::Completed);
+        assert_eq!(after_snap.pending_reviews, 0);
+        let (_, epub_after) = engine
+            .get_epub_bytes(&snap.job_id)
+            .await
+            .expect("re-exported epub download");
+        assert!(epub_after.starts_with(b"PK"));
+    }
+
+    #[test]
+    fn chinese_mid_sentence_cross_page_stitch_inserts_zero_space_on_scan_and_preserves_footnote_neg_seam() {
+        let meta = unspine_core::PdfMetadata::default();
+        let cfg = AppConfig::default();
+
+        // Simulate a scanned Chinese book (`dominant_lang = LangTag::En` from empty PDF spans!)
+        // with:
+        // - p1->p2: mid-sentence Chinese cross-page stitch (`...上游修建混凝土` + `防渗水库截流影响...`)
+        // - p2->p3: negative seam ending with `。` + superscript footnote `<sup>1</sup>` (`...摄氏四十度以下。1`)
+        //   followed by a new paragraph `实践表明...` (MUST stay separate!).
+        let make_draft = |page: u32,
+                          cont_prev: bool,
+                          cont_next: bool,
+                          blocks: Vec<Block>|
+         -> PageDraft {
+            PageDraft {
+                page_num: page,
+                revision: 1,
+                route: PageRoute::VlmImageOnly,
+                anchor_trust: AnchorTrust::None,
+                verify_state: PageVerifyState::Verified,
+                human_locked: false,
+                writing_direction: WritingDirection::LtrHorizontal,
+                printed_folio: Some(page.to_string()),
+                is_chapter_break: false,
+                continues_prev_page: cont_prev,
+                continues_next_page: cont_next,
+                blocks,
+                slot_accounting: Vec::new(),
+                dropped_elements: Vec::new(),
+                anchor_discrepancies: Vec::new(),
+                uncertainty_flags: Vec::new(),
+                degraded: None,
+            }
+        };
+
+        let drafts = vec![
+            make_draft(
+                1,
+                false,
+                true,
+                vec![Block::Paragraph {
+                    id: "p0001_b001".into(),
+                    content: vec![Inline::Text {
+                        text: "二十世纪中期以来，受机电深井大规模抽采地下水与上游修建混凝土".into(),
+                    }],
+                    source_page: 1,
+                    origin: OriginTier::VlmPrimary,
+                    human_locked: false,
+                }],
+            ),
+            make_draft(
+                2,
+                true,
+                false,
+                vec![
+                    Block::Paragraph {
+                        id: "p0002_b001".into(),
+                        content: vec![Inline::Text {
+                            text: "防渗水库截流影响，吐鲁番盆地地下水位持续下降。".into(),
+                        }],
+                        source_page: 2,
+                        origin: OriginTier::VlmPrimary,
+                        human_locked: false,
+                    },
+                    Block::Paragraph {
+                        id: "p0002_b002".into(),
+                        content: vec![
+                            Inline::Text {
+                                text: "热力管道与给水管道若同舱布置，则必须采取双层气凝胶隔热层将舱内环境温度控制在摄氏四十度以下。".into(),
+                            },
+                            Inline::Sup {
+                                children: vec![Inline::Text { text: "1".into() }],
+                            },
+                        ],
+                        source_page: 2,
+                        origin: OriginTier::VlmPrimary,
+                        human_locked: false,
+                    },
+                ],
+            ),
+            make_draft(
+                3,
+                false,
+                false,
+                vec![Block::Paragraph {
+                    id: "p0003_b001".into(),
+                    content: vec![Inline::Text {
+                        text: "实践表明，综合管廊的规划成败取决于“入廊率”与“预留扩容系数”。".into(),
+                    }],
+                    source_page: 3,
+                    origin: OriginTier::VlmPrimary,
+                    human_locked: false,
+                }],
+            ),
+        ];
+
+        // Even when pre-VLM `dominant_lang` is `LangTag::En` (scan), Chinese stitch MUST NOT insert ASCII space!
+        let ir = assemble_book_ir("zh_seam_test", "zh.pdf", &meta, LangTag::En, &drafts, Vec::new(), &cfg);
+        let paras: Vec<String> = ir
+            .chapters
+            .iter()
+            .flat_map(|c| c.blocks.iter())
+            .filter_map(|b| match b {
+                Block::Paragraph { .. } => Some(b.plain_text()),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(
+            paras.len(),
+            3,
+            "expected 1 stitched p1+p2 para + p2 footnote-ended para + separate p3 para, got: {paras:?}"
+        );
+        assert!(
+            paras[0].contains("上游修建混凝土防渗水库截流影响"),
+            "Chinese scan cross-page stitch must join without spurious ASCII space, got: {:?}",
+            paras[0]
+        );
+        assert!(
+            !paras[0].contains("混凝土 防渗水库"),
+            "spurious ASCII space must never be inserted between Han characters: {:?}",
+            paras[0]
+        );
+        assert!(
+            paras[1].ends_with("摄氏四十度以下。1"),
+            "footnote-terminated paragraph must stay separate: {:?}",
+            paras[1]
+        );
+        assert!(
+            paras[2].starts_with("实践表明"),
+            "next page paragraph after footnote-terminated sentence must stay separate: {:?}",
+            paras[2]
+        );
+    }
+
+    #[test]
+    fn wave_c_fix1_mid_page_h1_splits_chapter_without_mid_sentence_suppression_or_h2_demotion() {
+        let mk_h = |id: &str, level: u8, text: &str, page: u32| Block::Heading {
+            id: id.into(),
+            level,
+            content: vec![Inline::Text { text: text.into() }],
+            source_page: page,
+            origin: OriginTier::VlmPrimary,
+        };
+        let mk_p = |id: &str, text: &str, page: u32| Block::Paragraph {
+            id: id.into(),
+            content: vec![Inline::Text { text: text.into() }],
+            source_page: page,
+            origin: OriginTier::VlmPrimary,
+            human_locked: false,
+        };
+        let mk_d = |page: u32, blocks: Vec<Block>| PageDraft {
+            page_num: page,
+            revision: 1,
+            route: PageRoute::VlmAnchored,
+            anchor_trust: AnchorTrust::High,
+            verify_state: PageVerifyState::Verified,
+            human_locked: false,
+            writing_direction: WritingDirection::LtrHorizontal,
+            printed_folio: Some(page.to_string()),
+            is_chapter_break: false,
+            continues_prev_page: false,
+            continues_next_page: false,
+            blocks,
+            slot_accounting: vec![],
+            dropped_elements: vec![],
+            anchor_discrepancies: vec![],
+            uncertainty_flags: vec![],
+            degraded: None,
+        };
+
+        // Page 1 ends mid-sentence (NO terminal period!), page 2 starts with continuation prose
+        // AND THEN a mid-page `<h1>2. Method</h1>`, followed by `<h2>2.1 Setup</h2>` and a
+        // BookEditor-promoted `<h1>3. Results</h1>`.
+        let mut drafts = vec![
+            mk_d(
+                1,
+                vec![
+                    mk_h("h1", 1, "1. Introduction", 1),
+                    mk_p(
+                        "p1",
+                        "Prior evaluations assumed single-pass processing exceeding effective",
+                        1,
+                    ),
+                ],
+            ),
+            mk_d(
+                2,
+                vec![
+                    mk_p("p2_cont", "capacity on long academic manuscripts.", 2),
+                    mk_h("h2_ch", 1, "2. Method", 2),
+                    mk_h("h2_sub", 2, "2.1 Setup", 2),
+                    mk_p("p2_body", "We evaluate across multilingual documents.", 2),
+                    mk_p("p2_promoted", "3. Results", 2),
+                    mk_p("p2_res", "Accuracy rises sharply.", 2),
+                ],
+            ),
+        ];
+
+        // Simulate BookEditor (E3) promoting `p2_promoted` to H1.
+        let plan = unspine_ai::book_editor::BookEditPlan {
+            schema_version: 1,
+            ops: vec![unspine_ai::book_editor::BookEditOp::SetHeading {
+                block_id: "p2_promoted".into(),
+                level: 1,
+            }],
+        };
+        let out = unspine_ai::book_editor::apply_book_edit_plan(
+            &mut drafts,
+            &plan,
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert!(out.committed && !out.rolled_back);
+
+        let ir = assemble_book_ir(
+            "fix1",
+            "paper.pdf",
+            &unspine_core::PdfMetadata::default(),
+            LangTag::En,
+            &drafts,
+            vec![],
+            &AppConfig::default(),
+        );
+        assert_eq!(
+            ir.chapters.len(),
+            3,
+            "mid-page H1 and BookEditor-promoted H1 must split into 3 chapters: {:?}",
+            ir.chapters.iter().map(|c| &c.title).collect::<Vec<_>>()
+        );
+        assert_eq!(ir.chapters[0].title, "1. Introduction");
+        assert_eq!(ir.chapters[1].title, "2. Method");
+        assert_eq!(ir.chapters[2].title, "3. Results");
+
+        // Continuation prose from top of page 2 MUST have stitched into chapter 1 BEFORE splitting!
+        let ch0_text: String = ir.chapters[0]
+            .blocks
+            .iter()
+            .map(Block::plain_text)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            ch0_text.contains("exceeding effective capacity on long academic manuscripts."),
+            "ch0 must contain stitched continuation prose: {ch0_text}"
+        );
+
+        // Every chapter's primary H1 MUST keep level 1 (no silent H1->H2 demotion!).
+        for ch in &ir.chapters {
+            assert!(
+                ch.blocks
+                    .iter()
+                    .any(|b| matches!(b, Block::Heading { level: 1, .. })),
+                "chapter '{}' lost level-1 heading: {:?}",
+                ch.title,
+                ch.blocks
+            );
+        }
+    }
+
+    #[test]
+    fn wave_c_fix2_titlepage_landmark_opt_in_false_vs_true_valid_epub3() {
+        let mk_h = |id: &str, level: u8, text: &str, page: u32| Block::Heading {
+            id: id.into(),
+            level,
+            content: vec![Inline::Text { text: text.into() }],
+            source_page: page,
+            origin: OriginTier::VlmPrimary,
+        };
+        let mk_p = |id: &str, text: &str, page: u32| Block::Paragraph {
+            id: id.into(),
+            content: vec![Inline::Text { text: text.into() }],
+            source_page: page,
+            origin: OriginTier::VlmPrimary,
+            human_locked: false,
+        };
+        let mk_d = |page: u32, blocks: Vec<Block>| PageDraft {
+            page_num: page,
+            revision: 1,
+            route: PageRoute::VlmAnchored,
+            anchor_trust: AnchorTrust::High,
+            verify_state: PageVerifyState::Verified,
+            human_locked: false,
+            writing_direction: WritingDirection::LtrHorizontal,
+            printed_folio: Some(page.to_string()),
+            is_chapter_break: false,
+            continues_prev_page: false,
+            continues_next_page: false,
+            blocks,
+            slot_accounting: vec![],
+            dropped_elements: vec![],
+            anchor_discrepancies: vec![],
+            uncertainty_flags: vec![],
+            degraded: None,
+        };
+
+        let drafts = vec![
+            mk_d(
+                1,
+                vec![
+                    mk_h("h_tp", 1, "Modern Hydrology Monograph", 1),
+                    mk_p("p_auth", "Dr. A. Researcher · University Press 2026", 1),
+                ],
+            ),
+            mk_d(
+                2,
+                vec![
+                    mk_h("h_c1", 1, "Chapter 1: Watershed Dynamics", 2),
+                    mk_p("p_c1", "Watersheds channel rainfall toward river basins.", 2),
+                ],
+            ),
+            mk_d(
+                3,
+                vec![
+                    mk_h("h_c2", 1, "Chapter 2: Groundwater Recharge", 3),
+                    mk_p("p_c2", "Aquifers store seasonal percolation.", 3),
+                ],
+            ),
+        ];
+        let meta = unspine_core::PdfMetadata {
+            title: Some("Modern Hydrology Monograph".into()),
+            page_count: 3,
+            ..Default::default()
+        };
+
+        // 1. Opt-out `titlepage_landmark == false`: preserves TOC including titlepage (default is true).
+        let mut cfg_off = AppConfig::default();
+        assert!(cfg_off.pipeline.titlepage_landmark);
+        cfg_off.pipeline.titlepage_landmark = false;
+        let ir_off = assemble_book_ir(
+            "tp-off",
+            "hydrology.pdf",
+            &meta,
+            LangTag::En,
+            &drafts,
+            vec![],
+            &cfg_off,
+        );
+        assert!(!ir_off.chapters[0].is_titlepage);
+        let epub_off = pack_epub_bytes(&ir_off, &HashMap::new(), &PackOptions::default()).unwrap();
+        let mut z_off = zip::ZipArchive::new(Cursor::new(&epub_off)).unwrap();
+        let mut nav_off = String::new();
+        z_off
+            .by_name("OEBPS/nav.xhtml")
+            .unwrap()
+            .read_to_string(&mut nav_off)
+            .unwrap();
+        let toc_s = nav_off.find("<nav id=\"toc\"").unwrap();
+        let toc_e = nav_off[toc_s..].find("</nav>").unwrap() + toc_s;
+        assert!(nav_off[toc_s..toc_e].contains("Modern Hydrology Monograph"));
+
+        // 2. Opt-in `titlepage_landmark == true`: ch-001 becomes landmarks titlepage, omitted from toc!
+        let mut cfg_on = AppConfig::default();
+        cfg_on.pipeline.titlepage_landmark = true;
+        let ir_on = assemble_book_ir(
+            "tp-on",
+            "hydrology.pdf",
+            &meta,
+            LangTag::En,
+            &drafts,
+            vec![],
+            &cfg_on,
+        );
+        assert!(ir_on.chapters[0].is_titlepage);
+        assert!(!ir_on.chapters[1].is_titlepage);
+        let epub_on = pack_epub_bytes(&ir_on, &HashMap::new(), &PackOptions::default()).unwrap();
+        let val = validate_epub_bytes(&epub_on, ReaderProfile::Universal);
+        assert!(val.valid, "Tier-A validation failed: {:?}", val.issues);
+
+        let mut z_on = zip::ZipArchive::new(Cursor::new(&epub_on)).unwrap();
+        let mut nav_on = String::new();
+        z_on.by_name("OEBPS/nav.xhtml")
+            .unwrap()
+            .read_to_string(&mut nav_on)
+            .unwrap();
+        let toc_s2 = nav_on.find("<nav id=\"toc\"").unwrap();
+        let toc_e2 = nav_on[toc_s2..].find("</nav>").unwrap() + toc_s2;
+        assert!(!nav_on[toc_s2..toc_e2].contains("Modern Hydrology Monograph"));
+        assert!(nav_on[toc_s2..toc_e2].contains("Chapter 1: Watershed Dynamics"));
+        let lm_s = nav_on.find("epub:type=\"landmarks\"").unwrap();
+        let lm_e = nav_on[lm_s..].find("</nav>").unwrap() + lm_s;
+        assert!(nav_on[lm_s..lm_e].contains("epub:type=\"titlepage\" href=\"text/ch-001.xhtml\""));
+        assert!(nav_on[lm_s..lm_e].contains("epub:type=\"bodymatter\" href=\"text/ch-002.xhtml\""));
+
+        // Run real W3C EPUBCheck CLI when installed (zero errors!).
+        let tmp = tempfile::tempdir().unwrap();
+        let epub_path = tmp.path().join("titlepage_test.epub");
+        std::fs::write(&epub_path, &epub_on).unwrap();
+        match run_epubcheck_cli(&epub_path) {
+            EpubCheckStatus::Passed | EpubCheckStatus::SkippedNotInstalled => {}
+            EpubCheckStatus::Failed { errors, warnings } => {
+                panic!("EPUBCheck failed on titlepage EPUB: errors={errors}, warnings={warnings}");
+            }
+        }
+    }
+
+    #[test]
+    fn wave_c_fix5_floating_table_and_note_between_mid_sentence_prose_stitches_cleanly() {
+        let mk_p = |id: &str, text: &str, page: u32| Block::Paragraph {
+            id: id.into(),
+            content: vec![Inline::Text { text: text.into() }],
+            source_page: page,
+            origin: OriginTier::VlmPrimary,
+            human_locked: false,
+        };
+        let p1 = PageDraft {
+            page_num: 1,
+            revision: 1,
+            route: PageRoute::VlmAnchored,
+            anchor_trust: AnchorTrust::High,
+            verify_state: PageVerifyState::Verified,
+            human_locked: false,
+            writing_direction: WritingDirection::LtrHorizontal,
+            printed_folio: Some("1".into()),
+            is_chapter_break: false,
+            continues_prev_page: false,
+            continues_next_page: true,
+            blocks: vec![
+                mk_p(
+                    "p1_body",
+                    "보건직, 간호직, 기타 인력, 행정직 등의 순이었",
+                    1,
+                ),
+                mk_p("p1_corr", "* Corresponding author: health@example.org", 1),
+            ],
+            slot_accounting: vec![],
+            dropped_elements: vec![],
+            anchor_discrepancies: vec![],
+            uncertainty_flags: vec![],
+            degraded: None,
+        };
+        let p2 = PageDraft {
+            page_num: 2,
+            continues_prev_page: true,
+            continues_next_page: false,
+            blocks: vec![
+                mk_p("p2_cap", "표 1. 감염병 대응 인력 현황", 2),
+                Block::Table {
+                    id: "p2_tbl".into(),
+                    caption: None,
+                    headers: vec![],
+                    rows: vec![],
+                    render_mode: TableRenderMode::NativeHtml,
+                    fallback_asset_id: None,
+                    source_page: 2,
+                },
+                mk_p("p2_note1", "▲=증가, ▽=감소.", 2),
+                mk_p("p2_note2", "최대 인력 수임.", 2),
+                Block::Callout {
+                    id: "p2_box".into(),
+                    callout_kind: unspine_core::CalloutKind::Sidebar,
+                    title: Some("Key messages".into()),
+                    blocks: vec![],
+                    source_page: 2,
+                },
+                mk_p(
+                    "p2_body",
+                    "다. 보건직은 주로 기타 감염병 대응 업무를 수행하였다.",
+                    2,
+                ),
+            ],
+            ..p1.clone()
+        };
+
+        let ir = assemble_book_ir(
+            "fix5",
+            "phwr.pdf",
+            &unspine_core::PdfMetadata::default(),
+            LangTag::Ko,
+            &[p1, p2],
+            vec![],
+            &AppConfig::default(),
+        );
+        let body_para = ir.chapters[0]
+            .blocks
+            .iter()
+            .find(|b| b.id() == "p1_body")
+            .expect("p1_body")
+            .plain_text();
+        assert!(
+            body_para.contains("순이었다. 보건직은 주로 기타 감염병 대응 업무를 수행하였다."),
+            "prose must stitch cleanly across floating table + table-notes + callout + correspondence: {body_para}"
+        );
+        assert!(
+            !ir.chapters[0].blocks.iter().any(|b| b.id() == "p2_body"),
+            "stitched continuation block must not remain duplicated"
+        );
+    }
+
+    #[test]
+    fn wave_c_fix7_three_level_nested_ol_and_short_korean_section_headings_end_to_end() {
+        let mk_h = |id: &str, level: u8, text: &str, page: u32| Block::Heading {
+            id: id.into(),
+            level,
+            content: vec![Inline::Text { text: text.into() }],
+            source_page: page,
+            origin: OriginTier::VlmPrimary,
+        };
+        let mk_p = |id: &str, text: &str, page: u32| Block::Paragraph {
+            id: id.into(),
+            content: vec![Inline::Text { text: text.into() }],
+            source_page: page,
+            origin: OriginTier::VlmPrimary,
+            human_locked: false,
+        };
+        let mk_d = |page: u32, blocks: Vec<Block>| PageDraft {
+            page_num: page,
+            revision: 1,
+            route: PageRoute::VlmAnchored,
+            anchor_trust: AnchorTrust::High,
+            verify_state: PageVerifyState::Verified,
+            human_locked: false,
+            writing_direction: WritingDirection::LtrHorizontal,
+            printed_folio: Some(page.to_string()),
+            is_chapter_break: false,
+            continues_prev_page: false,
+            continues_next_page: false,
+            blocks,
+            slot_accounting: vec![],
+            dropped_elements: vec![],
+            anchor_discrepancies: vec![],
+            uncertainty_flags: vec![],
+            degraded: None,
+        };
+
+        // >= 8 H1+H2 entries to prove `promote_clean_h3` is disabled and H3 stays at true depth 3!
+        let d1 = mk_d(
+            1,
+            vec![
+                mk_h("h1", 1, "제 1 장 연구 배경", 1),
+                mk_h("h2_1", 2, "초 록", 1),
+                mk_h("h2_2", 2, "서 론", 1),
+                mk_h("h2_3", 2, "방 법", 1),
+                mk_h("h3_1", 3, "3.2.1 데이터 수집", 1),
+                mk_h("h3_2", 3, "3.2.2 전처리 절차", 1),
+                mk_h("h2_4", 2, "결 과", 1),
+                mk_h("h2_5", 2, "논 의", 1),
+                mk_h("h2_6", 2, "결 론", 1),
+                mk_h("h2_7", 2, "부 록", 1),
+                mk_h("h2_8", 2, "引言", 1),
+                mk_h("h2_9", 2, "結論", 1),
+                mk_p("p1", "본문 내용입니다.", 1),
+            ],
+        );
+
+        let ir = assemble_book_ir(
+            "fix7",
+            "ko_report.pdf",
+            &unspine_core::PdfMetadata::default(),
+            LangTag::Ko,
+            &[d1],
+            vec![],
+            &AppConfig::default(),
+        );
+        // H3 blocks MUST remain level 3 (not promoted to level 2!).
+        let h3_levels: Vec<u8> = ir.chapters[0]
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Heading { id, level, .. } if id.starts_with("h3_") => Some(*level),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(h3_levels, vec![3, 3], "H3 depth must not be flattened to H2");
+
+        let epub = pack_epub_bytes(&ir, &HashMap::new(), &PackOptions::default()).unwrap();
+        let val = validate_epub_bytes(&epub, ReaderProfile::Universal);
+        assert!(val.valid, "Tier-A validation failed: {:?}", val.issues);
+
+        let mut z = zip::ZipArchive::new(Cursor::new(&epub)).unwrap();
+        let mut nav = String::new();
+        z.by_name("OEBPS/nav.xhtml")
+            .unwrap()
+            .read_to_string(&mut nav)
+            .unwrap();
+        for expected in ["초 록", "서 론", "방 법", "결 과", "논 의", "결 론", "引言", "結論", "3.2.1 데이터 수집", "3.2.2 전처리 절차"] {
+            assert!(nav.contains(expected), "missing `{expected}` in nav.xhtml:\n{nav}");
+        }
+
+        // Run real W3C EPUBCheck CLI when installed.
+        let tmp = tempfile::tempdir().unwrap();
+        let epub_path = tmp.path().join("nested_h3_test.epub");
+        std::fs::write(&epub_path, &epub).unwrap();
+        match run_epubcheck_cli(&epub_path) {
+            EpubCheckStatus::Passed | EpubCheckStatus::SkippedNotInstalled => {}
+            EpubCheckStatus::Failed { errors, warnings } => {
+                panic!("EPUBCheck failed on 3-level nested <ol> EPUB: errors={errors}, warnings={warnings}");
+            }
+        }
+    }
+
+    #[test]
+    fn wave_c_fix8_diagnostic_badges_are_non_blocking_and_repetition_loop_is_distinct() {
+        // 1. Low text coverage on trusted digital page (<0.85 or >1.25 when native >= 100 chars).
+        let native_body = "This is a clean born-digital academic paragraph with sufficient length to exceed one hundred non-whitespace characters comfortably in total.";
+        let sig = PageSignals {
+            page_num: 1,
+            transform: unspine_core::PageTransform {
+                page_index: 0,
+                source_pdf_page: 1,
+                spread_half: None,
+                width_pt: 595.0,
+                height_pt: 842.0,
+                rotation_deg: 0,
+                deskew_deg: 0.0,
+            },
+            spans: vec![],
+            sanitized_text: native_body.into(),
+            text_health: PageTextHealth {
+                verdict: Some(unspine_core::CmapVerdict::Clean),
+                char_count: native_body.chars().count(),
+                ..Default::default()
+            },
+            images: vec![],
+            vectors: vec![],
+            image_coverage_pct: 0.0,
+            detected_lang: LangTag::En,
+            writing_direction: WritingDirection::LtrHorizontal,
+            likely_two_column: false,
+            is_blank: false,
+        };
+        let mk_draft = |text: &str, degraded: Option<DegradedReason>| PageDraft {
+            page_num: 1,
+            revision: 1,
+            route: PageRoute::VlmAnchored,
+            anchor_trust: AnchorTrust::High,
+            verify_state: PageVerifyState::Verified,
+            human_locked: false,
+            writing_direction: WritingDirection::LtrHorizontal,
+            printed_folio: Some("1".into()),
+            is_chapter_break: false,
+            continues_prev_page: false,
+            continues_next_page: false,
+            blocks: vec![Block::Paragraph {
+                id: "p1".into(),
+                content: vec![Inline::Text { text: text.into() }],
+                source_page: 1,
+                origin: OriginTier::VlmPrimary,
+                human_locked: false,
+            }],
+            slot_accounting: vec![],
+            dropped_elements: vec![],
+            anchor_discrepancies: vec![],
+            uncertainty_flags: vec![],
+            degraded,
+        };
+        assert!(!compute_low_text_coverage(&mk_draft(native_body, None), &sig));
+        assert!(compute_low_text_coverage(
+            &mk_draft("Truncated short text.", None),
+            &sig
+        ));
+        assert!(compute_low_text_coverage(
+            &mk_draft(&native_body.repeat(2), None),
+            &sig
+        ));
+
+        // 2. VlmRepetitionLoop emits distinct `ReviewKind::RepetitionLoop` & `repetition_loop_fallback`
+        //    check instead of mislabeling as `length_exhausted`!
+        let rep_draft = mk_draft(native_body, Some(DegradedReason::VlmRepetitionLoop));
+        let rep_revs = build_vlm_first_review_items("job", &rep_draft, &[], Some(false), true, None);
+        assert_eq!(rep_revs.len(), 1);
+        assert_eq!(rep_revs[0].kind, ReviewKind::RepetitionLoop);
+        assert_eq!(rep_revs[0].auto_rule_key, "vlm_first:repetition_loop_fallback");
+        assert!(
+            rep_revs[0]
+                .tier_evidence
+                .iter()
+                .any(|c| c.name == "repetition_loop_fallback"),
+            "must tag repetition_loop_fallback distinctly: {:?}",
+            rep_revs[0].tier_evidence
+        );
+
+        // 3. VerifyReport aggregates all 4 diagnostic flags cleanly and serde defaults stay backward-compatible.
+        let summary_legacy: PageVerifySummary = serde_json::from_str(
+            r#"{"page_num":1,"revision":1,"state":"verified","human_locked":false,"proxy_score":98.0,"char_check_basis":"native_match","attempts":1,"checks":[]}"#,
+        )
+        .expect("legacy PageVerifySummary serde default");
+        assert!(!summary_legacy.aged_scan_low_contrast);
+        assert!(!summary_legacy.tc_sc_mixed_warning);
+        assert!(!summary_legacy.repetition_loop_fallback);
+        assert!(!summary_legacy.low_text_coverage);
+        assert!(!summary_legacy.mid_word_splice_warning);
+    }
+
+    #[test]
+    fn wavec_stabilization_fixes_all_three_regressions_jitter_and_mid_word_splice() {
+        let cfg = AppConfig::default();
+        let meta = unspine_core::PdfMetadata {
+            title: Some("Test Document".into()),
+            page_count: 6,
+            ..Default::default()
+        };
+        let mk_p = |id: &str, page: u32, text: &str| Block::Paragraph {
+            id: id.into(),
+            content: vec![Inline::Text { text: text.into() }],
+            source_page: page,
+            origin: OriginTier::VlmPrimary,
+            human_locked: false,
+        };
+        let mk_h = |id: &str, page: u32, level: u8, text: &str| Block::Heading {
+            id: id.into(),
+            level,
+            content: vec![Inline::Text { text: text.into() }],
+            source_page: page,
+            origin: OriginTier::VlmPrimary,
+        };
+        let mk_draft = |page: u32, blocks: Vec<Block>, cp: bool, cn: bool| PageDraft {
+            page_num: page,
+            revision: 1,
+            route: PageRoute::VlmImageOnly,
+            anchor_trust: AnchorTrust::None,
+            verify_state: PageVerifyState::Verified,
+            human_locked: false,
+            writing_direction: WritingDirection::LtrHorizontal,
+            printed_folio: None,
+            is_chapter_break: false,
+            continues_prev_page: cp,
+            continues_next_page: cn,
+            blocks,
+            slot_accounting: vec![],
+            dropped_elements: vec![],
+            anchor_discrepancies: vec![],
+            uncertainty_flags: vec![],
+            degraded: None,
+        };
+
+        // 1. Regression 1 (v2d_zhs_book_digital): prose starting with `图 2-1 的...` MUST stitch!
+        let d_zhs4 = mk_draft(
+            4,
+            vec![
+                mk_h("p4_h1", 4, 1, "第二章 地下结构防水耐久与抗震构造"),
+                mk_p(
+                    "p4_p1",
+                    4,
+                    "图 2-1 的现场普查结果进一步印证，抓好变形缝橡胶止水带接头热硫",
+                ),
+            ],
+            false,
+            true,
+        );
+        let d_zhs5 = mk_draft(
+            5,
+            vec![mk_p(
+                "p5_p1",
+                5,
+                "化焊接质量与穿墙套管柔性封堵，即可消除近三分之二的运营期渗漏维修工单。",
+            )],
+            true,
+            false,
+        );
+        let ir_zhs = assemble_book_ir(
+            "reg1",
+            "zhs.pdf",
+            &meta,
+            LangTag::ZhHans,
+            &[d_zhs4, d_zhs5],
+            vec![],
+            &cfg,
+        );
+        let joined_zhs = ir_zhs.chapters[0]
+            .blocks
+            .iter()
+            .map(Block::plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined_zhs.contains("热硫化焊接质量"),
+            "prose starting with `图 2-1 的` must stitch cleanly: {joined_zhs}"
+        );
+
+        // 2. Regression 2 (hanzi1956): Page-1 pre-H1 kicker & same-page empty letterhead do NOT spawn spurious chapters!
+        let d_h1 = mk_draft(
+            1,
+            vec![
+                mk_h("p1_b1", 1, 2, "中華人民共和國國務院公布"),
+                mk_h("p1_b2", 1, 1, "漢 字 簡 化 方 案"),
+            ],
+            false,
+            false,
+        );
+        let d_h3 = mk_draft(
+            3,
+            vec![
+                mk_h("p3_b1", 3, 1, "國 务 院"),
+                mk_h("p3_b2", 3, 1, "关于公布漢字簡化方案的決議"),
+                mk_p("p3_b3", 3, "漢字簡化方案已經國務院全体会議通过。"),
+            ],
+            false,
+            false,
+        );
+        let ir_hanzi = assemble_book_ir(
+            "reg2",
+            "hanzi.pdf",
+            &meta,
+            LangTag::En,
+            &[d_h1, d_h3],
+            vec![],
+            &cfg,
+        );
+        assert_eq!(ir_hanzi.chapters.len(), 2);
+        assert_eq!(ir_hanzi.chapters[0].title, "漢字簡化方案");
+        assert_eq!(ir_hanzi.chapters[1].title, "关于公布漢字簡化方案的決議");
+
+        // 3. Regression 3 (twoup / scanned KO): dominant_lang=Und refreshes to Ko so Hangul suffix attaches with ZERO space!
+        let d_ko1 = mk_draft(
+            1,
+            vec![mk_p(
+                "p1_ko",
+                1,
+                "한국 전통 지붕은 건물의 성격과 입지 환경에 따라 선택되",
+            )],
+            false,
+            true,
+        );
+        let d_ko2 = mk_draft(
+            2,
+            vec![mk_p(
+                "p2_ko",
+                2,
+                "었다. 강한 바닷바람이 불어오는 해안가에는 맞배지붕을 썼다.",
+            )],
+            true,
+            false,
+        );
+        let ir_ko = assemble_book_ir(
+            "reg3",
+            "ko_scan.pdf",
+            &meta,
+            LangTag::En,
+            &[d_ko1, d_ko2],
+            vec![],
+            &cfg,
+        );
+        let ko_joined = ir_ko.chapters[0].blocks[0].plain_text();
+        assert!(
+            ko_joined.contains("선택되었다."),
+            "0-char Korean scan must refresh dominant_lang and attach `었다.` without space: {ko_joined}"
+        );
+
+        // 4. Jitter #1 (ko_journal_mixed): single title H1 on p1 + numbered H2s/H3s deterministically promote!
+        let d_j1 = mk_draft(
+            1,
+            vec![
+                mk_h("j_t", 1, 1, "한국어 형태소 중의성 해소 연구"),
+                mk_h("j_1", 1, 2, "1. 서론"),
+                mk_h("j_11", 1, 3, "1.1 연구 배경"),
+                mk_p("j_p1", 1, "본 연구는 한국어 형태소 분석을 다룬다."),
+            ],
+            false,
+            false,
+        );
+        let d_j2 = mk_draft(
+            2,
+            vec![
+                mk_h("j_2", 2, 2, "2. 제안 모델"),
+                mk_h("j_21", 2, 3, "2.1 인코더 구조"),
+                mk_p("j_p2", 2, "하이브리드 격자 인코더를 제안한다."),
+            ],
+            false,
+            false,
+        );
+        let ir_j = assemble_book_ir(
+            "jit1",
+            "journal.pdf",
+            &meta,
+            LangTag::Ko,
+            &[d_j1, d_j2],
+            vec![],
+            &cfg,
+        );
+        assert_eq!(ir_j.chapters.len(), 3);
+        assert_eq!(ir_j.chapters[1].title, "1. 서론");
+        assert_eq!(ir_j.chapters[2].title, "2. 제안 모델");
+        assert!(matches!(ir_j.chapters[1].blocks[1], Block::Heading { level: 2, .. }));
+
+        // 5. Jitter #2 (healing_agri): letter-spaced >=3-char Korean heading collapses while 2-char stays intact!
+        assert_eq!(collapse_letter_spaced_cjk_heading("연 구 방 법"), "연구방법");
+        assert_eq!(collapse_letter_spaced_cjk_heading("서 론"), "서 론");
+        assert_eq!(collapse_letter_spaced_cjk_heading("연구 설계"), "연구 설계");
+
+        // 6. Mid-word splice prevention (travel_scan p1 exact pattern + diagnostic warning cleared!)
+        let mut d_tr = mk_draft(
+            1,
+            vec![
+                mk_p(
+                    "p1_b12",
+                    1,
+                    "이와 같은 해외여행 증가에 따라 감염병 노출 위험도 커진다. 질환으로는 말라리",
+                ),
+                Block::Paragraph {
+                    id: "p1_b13".into(),
+                    content: vec![
+                        Inline::Strong {
+                            children: vec![Inline::Text {
+                                text: "Received ".into(),
+                            }],
+                        },
+                        Inline::Text {
+                            text: "August 11, 2025 ".into(),
+                        },
+                        Inline::Strong {
+                            children: vec![Inline::Text {
+                                text: "Revised ".into(),
+                            }],
+                        },
+                        Inline::Text {
+                            text: "August 22, 2025 ".into(),
+                        },
+                        Inline::Strong {
+                            children: vec![Inline::Text {
+                                text: "Accepted ".into(),
+                            }],
+                        },
+                        Inline::Text {
+                            text: "August 25, 2025 아, 뎅기열, 장티푸스 등이 포함된다.".into(),
+                        },
+                    ],
+                    source_page: 1,
+                    origin: OriginTier::VlmPrimary,
+                    human_locked: false,
+                },
+            ],
+            false,
+            false,
+        );
+        assert!(detect_mid_word_splice_warning(&d_tr.blocks).is_some());
+        relocate_journal_submission_strips(&mut d_tr, LangTag::Ko);
+        assert!(detect_mid_word_splice_warning(&d_tr.blocks).is_none());
+        assert_eq!(d_tr.blocks.len(), 2);
+        assert!(
+            d_tr.blocks[0].plain_text().contains("말라리아, 뎅기열"),
+            "broken word must heal cleanly: {}",
+            d_tr.blocks[0].plain_text()
+        );
+        assert!(d_tr.blocks[1].plain_text().starts_with("Received August 11, 2025"));
+
+        // 7. phwr_walk_scan p1->p2: current-affiliation & Open Access footers skipped so `있` + `다.` stitches!
+        let d_pw1 = mk_draft(
+            1,
+            vec![
+                mk_p("pw1_b8", 1, "전국 시군구 단위의 지역 간 건강 격차를 확인하고 있"),
+                mk_p("pw1_b11", 1, "주효준 현재 소속: 질병관리청 정보통계데이터담당관"),
+                mk_p("pw1_b15", 1, "Copyright © Korea Disease Control and Prevention Agency"),
+                mk_p(
+                    "pw1_b16",
+                    1,
+                    "This is an Open Access article distributed under the terms of the Creative Commons Attribution License",
+                ),
+            ],
+            false,
+            true,
+        );
+        let d_pw2 = mk_draft(
+            2,
+            vec![mk_p(
+                "pw2_b8",
+                2,
+                "다. 지역사회건강조사의 결과에 의하면 지난 10년간 평균적으로 건강 수준이 향상되었다.",
+            )],
+            true,
+            false,
+        );
+        let ir_pw = assemble_book_ir(
+            "pw1",
+            "phwr.pdf",
+            &meta,
+            LangTag::En,
+            &[d_pw1, d_pw2],
+            vec![],
+            &cfg,
+        );
+        let pw_joined = ir_pw.chapters[0].blocks[0].plain_text();
+        assert!(
+            pw_joined.contains("확인하고 있다. 지역사회건강조사의"),
+            "phwr p1->p2 must skip affiliation/copyright/OA footers and stitch `있`+`다.`: {pw_joined}"
+        );
+    }
+
+    #[test]
+    fn rc_polish_bilingual_imrad_hierarchy_pending_vlm_asset_cleanup_and_ko_split_stitch() {
+        let mk_p = |id: &str, page: u32, text: &str| Block::Paragraph {
+            id: id.into(),
+            content: vec![Inline::Text { text: text.into() }],
+            source_page: page,
+            origin: OriginTier::VlmPrimary,
+            human_locked: false,
+        };
+        let mk_h = |id: &str, page: u32, level: u8, text: &str| Block::Heading {
+            id: id.into(),
+            level,
+            content: vec![Inline::Text { text: text.into() }],
+            source_page: page,
+            origin: OriginTier::VlmPrimary,
+        };
+        let mk_draft = |page: u32, blocks: Vec<Block>| PageDraft {
+            page_num: page,
+            revision: 1,
+            route: PageRoute::VlmImageOnly,
+            anchor_trust: AnchorTrust::None,
+            verify_state: PageVerifyState::Verified,
+            human_locked: false,
+            writing_direction: WritingDirection::LtrHorizontal,
+            printed_folio: None,
+            is_chapter_break: false,
+            continues_prev_page: false,
+            continues_next_page: false,
+            blocks,
+            slot_accounting: vec![],
+            dropped_elements: vec![],
+            anchor_discrepancies: vec![],
+            uncertainty_flags: vec![],
+            degraded: None,
+        };
+
+        // 1. Bilingual 2-title IMRaD paper (2 H1 titles + IMRaD H2s) promotes H2->H1 cleanly.
+        let mut bilingual = vec![
+            mk_draft(
+                1,
+                vec![
+                    mk_h("p1_t", 1, 1, "코로나바이러스감염증-19 유행 전후 대응 인력 현황"),
+                    mk_h("p1_h1", 1, 2, "초 록"),
+                    mk_p("p1_b1", 1, "본 연구는 지역 감염병 대응 인력을 분석하였다."),
+                    mk_h("p1_h2", 1, 2, "서 론"),
+                    mk_p("p1_b2", 1, "감염병 대응 조직의 중요성이 커지고 있다."),
+                ],
+            ),
+            mk_draft(
+                2,
+                vec![
+                    mk_h("p2_h1", 2, 2, "방 법"),
+                    mk_h("p2_s1", 2, 3, "1. 조사 개요"),
+                    mk_p("p2_b1", 2, "전국 지방자치단체를 대상으로 조사를 수행하였다."),
+                    mk_h("p2_h2", 2, 2, "결 과"),
+                    mk_h("p2_h3", 2, 2, "논 의"),
+                ],
+            ),
+            mk_draft(
+                3,
+                vec![
+                    mk_h("p3_t", 3, 1, "State of Local Infectious Disease Response Personnel"),
+                    mk_h("p3_h1", 3, 2, "Introduction"),
+                    mk_p("p3_b1", 3, "This study assessed local response teams."),
+                    mk_h("p3_h2", 3, 2, "Methods"),
+                    mk_h("p3_h3", 3, 2, "Results"),
+                    mk_h("p3_h4", 3, 2, "Discussion"),
+                ],
+            ),
+        ];
+        stabilize_single_title_h1_hierarchy(&mut bilingual, "workforce");
+        assert!(matches!(bilingual[0].blocks[1], Block::Heading { level: 1, .. }));
+        assert!(matches!(bilingual[1].blocks[0], Block::Heading { level: 1, .. }));
+        assert!(matches!(bilingual[1].blocks[1], Block::Heading { level: 2, .. }));
+        assert!(matches!(bilingual[2].blocks[1], Block::Heading { level: 1, .. }));
+
+        // Genuine 2-chapter book (2 H1 chapters, non-IMRaD H2s) stays untouched.
+        let mut two_ch = vec![
+            mk_draft(
+                1,
+                vec![
+                    mk_h("c1", 1, 1, "I. 문제의 제기"),
+                    mk_h("c1_1", 1, 2, "1. 연구의 배경"),
+                    mk_p("c1_p", 1, "본문 내용이다."),
+                ],
+            ),
+            mk_draft(
+                2,
+                vec![
+                    mk_h("c2", 2, 1, "II. 근대 국가론과 법이론의 배경"),
+                    mk_h("c2_1", 2, 2, "1. 서구 근대적 국가성 형성"),
+                    mk_p("c2_p", 2, "후속 본문 내용이다."),
+                ],
+            ),
+        ];
+        stabilize_single_title_h1_hierarchy(&mut two_ch, "althusius");
+        assert!(matches!(two_ch[0].blocks[1], Block::Heading { level: 2, .. }));
+        assert!(matches!(two_ch[1].blocks[1], Block::Heading { level: 2, .. }));
+
+        // 2. Unresolved `pending_vlm_asset:*` (including bbox-less figure, nested callout figure,
+        //    and inline figure) is cleanly cleared before EPUB packing & Tier-A audit!
+        let d_pending = mk_draft(
+            1,
+            vec![
+                mk_h("p1_h", 1, 1, "Chapter 1"),
+                mk_p("p1_p", 1, "Body paragraph before unresolved placeholder."),
+                Block::Figure {
+                    id: "p1_fig_bad".into(),
+                    slot_id: "fig_1".into(),
+                    asset_id: format!("{PENDING_VLM_ASSET_PREFIX}fig_1"),
+                    caption: None,
+                    alt: "Unmaterialized diagram".into(),
+                    placement: FigurePlacement::Block,
+                    original_bbox: None,
+                    source_page: 1,
+                },
+                Block::Paragraph {
+                    id: "p1_inl".into(),
+                    content: vec![
+                        Inline::Text {
+                            text: "Inline text ".into(),
+                        },
+                        Inline::InlineFigure {
+                            asset_id: format!("{PENDING_VLM_ASSET_PREFIX}fig_2"),
+                            alt: "missing icon".into(),
+                        },
+                        Inline::Text {
+                            text: "after.".into(),
+                        },
+                    ],
+                    source_page: 1,
+                    origin: OriginTier::VlmPrimary,
+                    human_locked: false,
+                },
+            ],
+        );
+        let mut cfg = AppConfig::default();
+        cfg.pipeline.titlepage_landmark = false;
+        let meta = unspine_core::PdfMetadata {
+            title: Some("Pending Asset Cleanup Test".into()),
+            page_count: 1,
+            ..Default::default()
+        };
+        let ir = assemble_book_ir(
+            "pending_clean",
+            "spec.pdf",
+            &meta,
+            LangTag::En,
+            &[d_pending],
+            vec![],
+            &cfg,
+        );
+        let mut refs = HashSet::new();
+        for ch in &ir.chapters {
+            for b in ch.blocks.iter().chain(ch.footnotes.iter()) {
+                collect_block_asset_refs(b, &mut refs);
+            }
+        }
+        assert!(
+            !refs.iter().any(|r| r.starts_with(PENDING_VLM_ASSET_PREFIX)),
+            "no unresolved pending_vlm_asset URI may reach BookIr: {refs:?}"
+        );
+        let epub_bytes = pack_epub_bytes(&ir, &HashMap::new(), &PackOptions::default())
+            .expect("pack clean EPUB");
+        let val = validate_epub_bytes(&epub_bytes, ReaderProfile::Universal);
+        assert!(val.valid, "Tier-A must pass cleanly: {:?}", val.issues);
+        let report = run_tier3_book_audit(
+            "pending_clean",
+            &ir,
+            &[],
+            vec![],
+            val.valid,
+            EpubCheckStatus::SkippedNotInstalled,
+            TierCostBreakdown::default(),
+        );
+        assert!(report.epub_tier_a_passed);
+        assert!(report.slot_ledger_ok);
+        assert!(
+            !report
+                .caveats
+                .iter()
+                .any(|c| c.contains(PENDING_VLM_ASSET_PREFIX)),
+            "unexpected dangling caveat: {:?}",
+            report.caveats
+        );
+
+        // 3. Korean 1-syllable mid-word split across page break (`귀솟음 기` + `법이` -> `귀솟음 기법이`).
+        let mut d_tw1 = mk_draft(
+            1,
+            vec![mk_p(
+                "tw1",
+                1,
+                "모서리 기둥을 중앙 기둥보다 12센티미터 높게 세우는 귀솟음 기",
+            )],
+        );
+        d_tw1.continues_next_page = true;
+        let mut d_tw2 = mk_draft(
+            2,
+            vec![mk_p(
+                "tw2",
+                2,
+                "법이 더해져, 구조적 안전과 시각적 웅장함이 완벽히 일치한다.",
+            )],
+        );
+        d_tw2.continues_prev_page = true;
+        let ir_tw = assemble_book_ir(
+            "tw_ko",
+            "twoup.pdf",
+            &meta,
+            LangTag::Ko,
+            &[d_tw1, d_tw2],
+            vec![],
+            &cfg,
+        );
+        let tw_joined = ir_tw.chapters[0].blocks[0].plain_text();
+        assert!(
+            tw_joined.contains("귀솟음 기법이 더해져"),
+            "Korean 1-syllable mid-word split must stitch without spurious space: {tw_joined}"
+        );
     }
 }

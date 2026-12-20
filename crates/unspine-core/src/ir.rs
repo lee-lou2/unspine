@@ -322,11 +322,24 @@ impl Block {
                 .map(|it| it.iter().map(Inline::plain_text).collect::<String>())
                 .collect::<Vec<_>>()
                 .join("\n"),
-            Self::Blockquote { blocks, .. } | Self::Callout { blocks, .. } => blocks
+            Self::Blockquote { blocks, .. } => blocks
                 .iter()
                 .map(Self::plain_text)
                 .collect::<Vec<_>>()
                 .join("\n"),
+            Self::Callout { title, blocks, .. } => {
+                let mut parts: Vec<String> = Vec::new();
+                if let Some(t) = title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    parts.push(t.to_string());
+                }
+                for b in blocks {
+                    let txt = b.plain_text();
+                    if !txt.is_empty() {
+                        parts.push(txt);
+                    }
+                }
+                parts.join("\n")
+            }
             Self::CodeBlock { code, .. } => code.clone(),
             Self::Table { headers, rows, .. } => headers
                 .iter()
@@ -397,6 +410,8 @@ pub struct PageDraft {
     pub slot_accounting: Vec<SlotLedgerEntry>,
     pub dropped_elements: Vec<DroppedElement>,
     pub anchor_discrepancies: Vec<AnchorDiscrepancy>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncertainty_flags: Vec<String>,
     pub degraded: Option<DegradedReason>,
 }
 
@@ -410,6 +425,11 @@ pub struct Chapter {
     pub end_page: u32,
     pub blocks: Vec<Block>,
     pub footnotes: Vec<Block>,
+    /// When `true` (opt-in `--titlepage-landmark`), this chapter is emitted as an EPUB 3.3
+    /// frontmatter titlepage spine item linked from `<nav epub:type="landmarks">` and omitted
+    /// from `<nav epub:type="toc">`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_titlepage: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -437,5 +457,59 @@ pub struct BookIr {
 impl BookIr {
     pub fn find_asset(&self, asset_id: &str) -> Option<&AssetEntry> {
         self.assets.iter().find(|a| a.id == asset_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn callout_plain_text_includes_title_and_body() {
+        let with_title = Block::Callout {
+            id: "c1".into(),
+            callout_kind: CalloutKind::Note,
+            title: Some("핵심요약".into()),
+            blocks: vec![Block::Paragraph {
+                id: "p1".into(),
+                content: vec![Inline::Text {
+                    text: "① 해외 유입 감염병 감시 강화".into(),
+                }],
+                source_page: 2,
+                origin: OriginTier::VlmPrimary,
+                human_locked: false,
+            }],
+            source_page: 2,
+        };
+        assert_eq!(
+            with_title.plain_text(),
+            "핵심요약\n① 해외 유입 감염병 감시 강화"
+        );
+
+        let without_title = Block::Callout {
+            id: "c2".into(),
+            callout_kind: CalloutKind::Note,
+            title: None,
+            blocks: vec![Block::Paragraph {
+                id: "p2".into(),
+                content: vec![Inline::Text {
+                    text: "Body only".into(),
+                }],
+                source_page: 2,
+                origin: OriginTier::VlmPrimary,
+                human_locked: false,
+            }],
+            source_page: 2,
+        };
+        assert_eq!(without_title.plain_text(), "Body only");
+
+        let title_only = Block::Callout {
+            id: "c3".into(),
+            callout_kind: CalloutKind::Tip,
+            title: Some("  핵심요약  ".into()),
+            blocks: Vec::new(),
+            source_page: 2,
+        };
+        assert_eq!(title_only.plain_text(), "핵심요약");
     }
 }

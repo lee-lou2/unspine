@@ -17,7 +17,10 @@ use unspine_core::{
     WritingDirection,
 };
 
-use super::schema::{PageTranscriptionV1, parse_transcription_json, system_prompt_v1};
+use super::context::PageContextHint;
+use super::schema::{
+    PageTranscriptionV1, parse_transcription_json, system_prompt_v1, system_prompt_vlm_first,
+};
 
 #[derive(Debug, Clone)]
 pub struct VlmPageRequest {
@@ -30,6 +33,8 @@ pub struct VlmPageRequest {
     pub writing_dir: WritingDirection,
     pub prev_tail: Option<String>,
     pub open_thead_hint: Option<Vec<Vec<String>>>,
+    /// Optional Wave-0 `BookContextSeed` + chunk-parallel `RollingState` bundle (`--vlm-first`).
+    pub context_hint: Option<PageContextHint>,
     pub max_tokens: u32,
     pub reasoning_effort: Option<String>,
     pub temperature: f32,
@@ -41,6 +46,28 @@ pub struct VlmPageRequest {
 pub struct VlmPageOutcome {
     pub raw_content: String,
     pub transcription: PageTranscriptionV1,
+    pub finish_reason: String,
+    pub cost: CostEntry,
+    pub used_model: String,
+    pub used_reasoning_effort: Option<String>,
+    pub downgraded_params: Vec<String>,
+}
+
+/// Request payload for a text-only structured JSON chat completion via `OpenAiVlmClient`.
+#[derive(Debug, Clone)]
+pub struct TextJsonRequest {
+    pub system_prompt: String,
+    pub user_prompt: String,
+    pub max_tokens: u32,
+    pub reasoning_effort: Option<String>,
+    pub temperature: f32,
+    pub stage: String,
+}
+
+/// Raw validated outcome from a text-only structured JSON chat completion.
+#[derive(Debug, Clone)]
+pub struct TextJsonOutcome {
+    pub raw_content: String,
     pub finish_reason: String,
     pub cost: CostEntry,
     pub used_model: String,
@@ -99,6 +126,16 @@ impl OpenAiVlmClient {
         format!("{}{}", self.cfg.base_url.trim_end_matches('/'), suffix)
     }
 
+    /// Build the exact OpenAI-compatible Chat Completions JSON body using default compat flags
+    /// (also useful for zero-API deterministic prompt-layout inspection & testing).
+    pub fn build_request_body_json(&self, req: &VlmPageRequest) -> Value {
+        let effort = req
+            .reasoning_effort
+            .as_deref()
+            .or(self.cfg.reasoning_effort.as_deref());
+        self.build_request_body(req, CompatFlags::default(), effort)
+    }
+
     fn build_request_body(
         &self,
         req: &VlmPageRequest,
@@ -128,23 +165,65 @@ impl OpenAiVlmClient {
             "image_only"
         };
 
-        let meta = json!({
-            "page_num": req.page_num,
-            "mode": mode_label,
-            "anchor_trust": req.anchor_trust,
-            "lang_hint": req.lang_hint.map(LangTag::as_bcp47),
-            "writing_direction": req.writing_dir,
-            "tile": req.tile_label,
-            "expected_slots": slots_summary,
-            "prev_page_tail": req.prev_tail,
-            "open_table_headers": req.open_thead_hint,
-        });
+        let mut user_parts = Vec::with_capacity(4);
+        let system_prompt = if let Some(ctx) = req.context_hint.as_ref() {
+            // Prefix-cache-pinned ordering: static system prompt -> book-constant seed ->
+            // volatile rolling state / page metadata -> optional anchor -> volatile image LAST.
+            let seed_json = serde_json::to_string(&ctx.book_seed).unwrap_or_default();
+            user_parts.push(json!({
+                "type": "text",
+                "text": format!("Book context:\n{seed_json}")
+            }));
 
-        let mut user_parts = Vec::with_capacity(3);
-        user_parts.push(json!({
-            "type": "text",
-            "text": format!("Page metadata:\n{meta}")
-        }));
+            let effective_prev_tail = ctx
+                .prev_tail_excerpt
+                .as_deref()
+                .or(req.prev_tail.as_deref());
+            let effective_open_thead = ctx
+                .open_table_headers
+                .as_ref()
+                .or(req.open_thead_hint.as_ref());
+            let meta = json!({
+                "page_num": req.page_num,
+                "mode": mode_label,
+                "anchor_trust": req.anchor_trust,
+                "lang_hint": req.lang_hint.map(LangTag::as_bcp47),
+                "writing_direction": req.writing_dir,
+                "tile": req.tile_label,
+                "direct_figure_bboxes": ctx.direct_figure_bboxes,
+                "expected_slots": slots_summary,
+                "prev_page_tail": effective_prev_tail,
+                "open_table_headers": effective_open_thead,
+                "rolling_state": {
+                    "prev_tail_excerpt": effective_prev_tail,
+                    "last_heading_stack": ctx.last_heading_stack,
+                    "open_table_headers": effective_open_thead,
+                    "prev_continues_next": ctx.prev_continues_next,
+                },
+            });
+            user_parts.push(json!({
+                "type": "text",
+                "text": format!("Page metadata:\n{meta}")
+            }));
+            system_prompt_vlm_first()
+        } else {
+            let meta = json!({
+                "page_num": req.page_num,
+                "mode": mode_label,
+                "anchor_trust": req.anchor_trust,
+                "lang_hint": req.lang_hint.map(LangTag::as_bcp47),
+                "writing_direction": req.writing_dir,
+                "tile": req.tile_label,
+                "expected_slots": slots_summary,
+                "prev_page_tail": req.prev_tail,
+                "open_table_headers": req.open_thead_hint,
+            });
+            user_parts.push(json!({
+                "type": "text",
+                "text": format!("Page metadata:\n{meta}")
+            }));
+            system_prompt_v1()
+        };
 
         if mode_label == "anchored"
             && let Some(anchor) = req.anchor_text.as_deref()
@@ -168,7 +247,7 @@ impl OpenAiVlmClient {
         let mut body = json!({
             "model": self.cfg.model,
             "messages": [
-                { "role": "system", "content": system_prompt_v1() },
+                { "role": "system", "content": system_prompt },
                 { "role": "user", "content": user_parts }
             ],
             "max_tokens": req.max_tokens,
@@ -188,21 +267,51 @@ impl OpenAiVlmClient {
         }
         body
     }
-}
 
-#[async_trait]
-impl VlmProvider for OpenAiVlmClient {
-    async fn transcribe_page(&self, req: VlmPageRequest) -> Result<VlmPageOutcome, AppError> {
+    fn build_text_json_body(
+        &self,
+        req: &TextJsonRequest,
+        compat: CompatFlags,
+        effort_override: Option<&str>,
+    ) -> Value {
+        let mut body = json!({
+            "model": self.cfg.model,
+            "messages": [
+                { "role": "system", "content": req.system_prompt },
+                { "role": "user", "content": req.user_prompt }
+            ],
+            "max_tokens": req.max_tokens,
+        });
+
+        if compat.send_temperature {
+            body["temperature"] = json!(req.temperature);
+        }
+        if compat.send_reasoning_effort
+            && let Some(eff) = effort_override
+            && !eff.trim().is_empty()
+        {
+            body["reasoning_effort"] = json!(eff.trim());
+        }
+        if compat.send_response_format {
+            body["response_format"] = json!({ "type": "json_object" });
+        }
+        body
+    }
+
+    async fn send_with_compat_downgrade<F>(
+        &self,
+        effort: Option<&str>,
+        build_body: F,
+    ) -> Result<(String, Option<String>, Vec<String>), AppError>
+    where
+        F: Fn(CompatFlags, Option<&str>) -> Value,
+    {
         let url = self.endpoint("/chat/completions");
-        let effort = req
-            .reasoning_effort
-            .as_deref()
-            .or(self.cfg.reasoning_effort.as_deref());
         let mut downgraded_params = Vec::new();
 
         for attempt in 0..3u8 {
             let compat = *self.compat.read().await;
-            let body = self.build_request_body(&req, compat, effort);
+            let body = build_body(compat, effort);
 
             let mut http_req = self.http.post(&url).json(&body);
             if let Some(key) = self.cfg.api_key.as_deref()
@@ -249,25 +358,60 @@ impl VlmProvider for OpenAiVlmClient {
             } else {
                 None
             };
-            let stage = if req.is_supervisor {
-                "vlm_supervisor"
-            } else if req.tile_label.is_some() {
-                "vlm_tile"
-            } else {
-                "vlm_primary"
-            };
-            return parse_chat_completion_response(
-                &raw_body,
-                &self.cfg,
-                stage,
-                used_effort,
-                downgraded_params,
-            );
+            return Ok((raw_body, used_effort, downgraded_params));
         }
 
         Err(AppError::Transient(
             "VLM capability downgrade retries exhausted".into(),
         ))
+    }
+
+    /// Execute a single text-only structured JSON chat completion reusing the client's
+    /// HTTP pool, capability auto-downgrade, Untrusted-200 guards, and repetition-loop detection.
+    pub async fn complete_text_json(
+        &self,
+        req: &TextJsonRequest,
+    ) -> Result<TextJsonOutcome, AppError> {
+        let effort = req
+            .reasoning_effort
+            .as_deref()
+            .or(self.cfg.reasoning_effort.as_deref());
+        let (raw_body, used_effort, downgraded_params) = self
+            .send_with_compat_downgrade(effort, |compat, eff| {
+                self.build_text_json_body(req, compat, eff)
+            })
+            .await?;
+        parse_text_json_response(
+            &raw_body,
+            &self.cfg,
+            &req.stage,
+            used_effort,
+            downgraded_params,
+        )
+    }
+}
+
+#[async_trait]
+impl VlmProvider for OpenAiVlmClient {
+    async fn transcribe_page(&self, req: VlmPageRequest) -> Result<VlmPageOutcome, AppError> {
+        let effort = req
+            .reasoning_effort
+            .as_deref()
+            .or(self.cfg.reasoning_effort.as_deref());
+        let (raw_body, used_effort, downgraded_params) = self
+            .send_with_compat_downgrade(effort, |compat, eff| {
+                self.build_request_body(&req, compat, eff)
+            })
+            .await?;
+
+        let stage = if req.is_supervisor {
+            "vlm_supervisor"
+        } else if req.tile_label.is_some() {
+            "vlm_tile"
+        } else {
+            "vlm_primary"
+        };
+        parse_chat_completion_response(&raw_body, &self.cfg, stage, used_effort, downgraded_params)
     }
 
     async fn probe(&self) -> Result<String, AppError> {
@@ -391,16 +535,20 @@ struct CompletionDetails {
 }
 
 /// Parse an OpenAI Chat Completions JSON response enforcing the **Untrusted-200 Rule**
-/// and repetition-loop detection.
-pub fn parse_chat_completion_response(
+/// and repetition-loop detection for text-only JSON tasks.
+pub fn parse_text_json_response(
     raw_body: &str,
     cfg: &VisionConfig,
     stage: &str,
     used_reasoning_effort: Option<String>,
     downgraded_params: Vec<String>,
-) -> Result<VlmPageOutcome, AppError> {
-    let parsed: ChatCompletionResp = serde_json::from_str(raw_body)
-        .map_err(|e| AppError::Transient(format!("invalid chat completions JSON: {e}")))?;
+) -> Result<TextJsonOutcome, AppError> {
+    let parsed: ChatCompletionResp =
+        serde_json::from_str(raw_body).map_err(|e| AppError::VlmInvalidOutput {
+            kind: "invalid_json".into(),
+            message: format!("invalid chat completions JSON: {e}"),
+            billed_cost: None,
+        })?;
 
     let usage = parsed.usage.unwrap_or_default();
     let cached_tokens = usage
@@ -413,12 +561,7 @@ pub fn parse_chat_completion_response(
         .as_ref()
         .map(|d| d.reasoning_tokens);
 
-    let est_usd = estimate_usd(
-        usage.prompt_tokens,
-        usage.completion_tokens,
-        cfg.input_usd_per_1m,
-        cfg.output_usd_per_1m,
-    );
+    let est_usd = cfg.estimate_cost_usd(usage.prompt_tokens, usage.completion_tokens);
     let used_model = parsed.model.unwrap_or_else(|| cfg.model.clone());
     let cost = CostEntry {
         provider: "openai_compat_vlm".into(),
@@ -443,8 +586,7 @@ pub fn parse_chat_completion_response(
     let finish_reason = choice.finish_reason.unwrap_or_default();
     let content = extract_message_text(choice.message.content);
 
-    // Untrusted-200 Rule: never accept truncated or empty content as a valid blank page,
-    // while ALWAYS preserving the billed token cost on the returned error!
+    // Untrusted-200 Rule: never accept truncated or empty content, preserving billed cost.
     if finish_reason == "length" || content.trim().is_empty() {
         return Err(AppError::TokenBudgetExhausted {
             reasoning_tokens,
@@ -456,30 +598,56 @@ pub fn parse_chat_completion_response(
     if detect_repetition_loop(&content) {
         return Err(AppError::VlmInvalidOutput {
             kind: "repetition_loop".into(),
-            message: "repetition loop detected in VLM output".into(),
+            message: "repetition loop detected in completion output".into(),
             billed_cost: Some(Box::new(cost)),
         });
     }
 
-    let transcription = match parse_transcription_json(&content) {
-        Ok(tx) => tx,
-        Err(err) => {
-            return Err(AppError::VlmInvalidOutput {
-                kind: "invalid_json".into(),
-                message: err.to_string(),
-                billed_cost: Some(Box::new(cost)),
-            });
-        }
-    };
-
-    Ok(VlmPageOutcome {
+    Ok(TextJsonOutcome {
         raw_content: content,
-        transcription,
         finish_reason,
         cost,
         used_model,
         used_reasoning_effort,
         downgraded_params,
+    })
+}
+
+/// Parse an OpenAI Chat Completions JSON response enforcing the **Untrusted-200 Rule**
+/// and repetition-loop detection.
+pub fn parse_chat_completion_response(
+    raw_body: &str,
+    cfg: &VisionConfig,
+    stage: &str,
+    used_reasoning_effort: Option<String>,
+    downgraded_params: Vec<String>,
+) -> Result<VlmPageOutcome, AppError> {
+    let raw = parse_text_json_response(
+        raw_body,
+        cfg,
+        stage,
+        used_reasoning_effort,
+        downgraded_params,
+    )?;
+    let transcription = match parse_transcription_json(&raw.raw_content) {
+        Ok(tx) => tx,
+        Err(err) => {
+            return Err(AppError::VlmInvalidOutput {
+                kind: "invalid_json".into(),
+                message: err.to_string(),
+                billed_cost: Some(Box::new(raw.cost)),
+            });
+        }
+    };
+
+    Ok(VlmPageOutcome {
+        raw_content: raw.raw_content,
+        transcription,
+        finish_reason: raw.finish_reason,
+        cost: raw.cost,
+        used_model: raw.used_model,
+        used_reasoning_effort: raw.used_reasoning_effort,
+        downgraded_params: raw.downgraded_params,
     })
 }
 
@@ -495,65 +663,158 @@ fn extract_message_text(content: Option<Value>) -> String {
     }
 }
 
-fn estimate_usd(input_tokens: u64, output_tokens: u64, in_rate: f64, out_rate: f64) -> f64 {
-    (input_tokens as f64 / 1_000_000.0) * in_rate.max(0.0)
-        + (output_tokens as f64 / 1_000_000.0) * out_rate.max(0.0)
-}
-
-/// Detects runaway repetition loops where a `>= 20`-char prose substring repeats `3+` times
-/// consecutively OR appears `3+` non-overlapping times within a compact window (catches 15–19 char
-/// CJK period loops too). Filters JSON structural syntax to avoid false positives on block arrays.
+/// Detects genuine runaway LLM repetition loops while never false-positiving on normal dense
+/// tables, bibliographies, or repeated JSON schema keys:
+/// - Check 1a: `>= 6` consecutive identical repeats of a `>= 24`-char chunk containing `>= 10`
+///   non-template alphanumeric chars (ignoring pure JSON punctuation / empty-cell templates).
+/// - Check 1b: `>= 3` consecutive identical repeats of a `>= 80`-char prose chunk (`>= 240` chars
+///   repeated verbatim back-to-back without JSON object/array delimiters).
+/// - Check 2: a `>= 40`-char pure-prose chunk (no JSON delimiters `"{}[]:`) occurring `>= 8`
+///   times within a `600`-char window.
 pub fn detect_repetition_loop(text: &str) -> bool {
-    const MIN_PAT: usize = 20;
-    const MIN_REPEATS: usize = 3;
+    const MIN_CONSEC_PAT: usize = 24;
+    const MAX_CONSEC_PAT: usize = 160;
+    const MIN_CONSEC_REPEATS: usize = 6;
+
+    const MIN_LONG_PROSE_PAT: usize = 80;
+    const MAX_LONG_PROSE_PAT: usize = 320;
+    const MIN_LONG_PROSE_REPEATS: usize = 3;
+
+    const PROSE_CHUNK_LEN: usize = 40;
+    const MIN_PROSE_OCCURRENCES: usize = 8;
+    const PROSE_WINDOW: usize = 600;
+
     let chars: Vec<char> = text.chars().collect();
     let n = chars.len();
-    if n < MIN_PAT * MIN_REPEATS {
+    if n < MIN_CONSEC_PAT * MIN_CONSEC_REPEATS {
         return false;
     }
 
-    // Check 1: exact consecutive repetition of any 20..=160 char prose pattern (3+ times).
-    let max_pat = (n / MIN_REPEATS).min(160);
-    for pat_len in MIN_PAT..=max_pat {
-        let limit = n - pat_len * MIN_REPEATS;
-        let mut i = 0;
-        while i <= limit {
-            let pat = &chars[i..i + pat_len];
-            let has_prose = pat.iter().filter(|c| c.is_alphanumeric()).count() >= 10;
-            if has_prose
-                && pat == &chars[i + pat_len..i + pat_len * 2]
-                && pat == &chars[i + pat_len * 2..i + pat_len * 3]
-            {
-                return true;
+    // Check 1a & 1b: exact O(n) sliding-run consecutive repeat scan per pattern length.
+    let max_pat = (n / MIN_LONG_PROSE_REPEATS).min(MAX_LONG_PROSE_PAT);
+    for pat_len in MIN_CONSEC_PAT..=max_pat {
+        let can_check_1a =
+            pat_len <= MAX_CONSEC_PAT && n >= pat_len * MIN_CONSEC_REPEATS;
+        let can_check_1b =
+            pat_len >= MIN_LONG_PROSE_PAT && n >= pat_len * MIN_LONG_PROSE_REPEATS;
+        if !can_check_1a && !can_check_1b {
+            continue;
+        }
+        let need_1a = (MIN_CONSEC_REPEATS - 1) * pat_len;
+        let need_1b = (MIN_LONG_PROSE_REPEATS - 1) * pat_len;
+        let mut run = 0usize;
+        for j in 0..(n - pat_len) {
+            if chars[j] == chars[j + pat_len] {
+                run += 1;
+                if can_check_1a && run >= need_1a {
+                    let start = j + 1 - need_1a;
+                    let pat = &chars[start..start + pat_len];
+                    if is_meaningful_consec_chunk(pat) {
+                        return true;
+                    }
+                }
+                if can_check_1b && run >= need_1b {
+                    let start = j + 1 - need_1b;
+                    let pat = &chars[start..start + pat_len];
+                    if is_long_prose_chunk(pat) {
+                        return true;
+                    }
+                }
+            } else {
+                run = 0;
             }
-            i += if pat_len >= 40 { 4 } else { 1 };
         }
     }
 
-    // Check 2: non-overlapping 20-char pure-prose chunk occurring 3+ times inside a 240-char span.
-    // Ignores chunks containing JSON delimiters so repeated schema keys never false-positive.
-    let mut seen: std::collections::HashMap<&[char], Vec<usize>> = std::collections::HashMap::new();
-    for i in 0..=(n - MIN_PAT) {
-        let chunk = &chars[i..i + MIN_PAT];
-        if chunk
-            .iter()
-            .any(|c| matches!(c, '"' | '{' | '}' | '[' | ']' | ':'))
-        {
-            continue;
-        }
-        if chunk.iter().filter(|c| c.is_alphanumeric()).count() < 10 {
-            continue;
-        }
-        let positions = seen.entry(chunk).or_default();
-        if positions.last().is_none_or(|&prev| i >= prev + MIN_PAT / 2) {
-            positions.push(i);
-            let len = positions.len();
-            if len >= MIN_REPEATS && positions[len - 1] - positions[len - MIN_REPEATS] <= 240 {
-                return true;
+    // Check 2: >= 40-char pure-prose chunk (no JSON delimiters `"{}[]:`) occurring >= 8 times
+    // within a 600-char window.
+    if n >= PROSE_CHUNK_LEN * MIN_PROSE_OCCURRENCES / 2 {
+        let mut seen: std::collections::HashMap<&[char], Vec<usize>> =
+            std::collections::HashMap::new();
+        for i in 0..=(n - PROSE_CHUNK_LEN) {
+            let chunk = &chars[i..i + PROSE_CHUNK_LEN];
+            if chunk
+                .iter()
+                .any(|c| matches!(c, '"' | '{' | '}' | '[' | ']' | ':'))
+            {
+                continue;
+            }
+            if chunk.iter().filter(|c| c.is_alphanumeric()).count() < 20 {
+                continue;
+            }
+            let positions = seen.entry(chunk).or_default();
+            if positions
+                .last()
+                .is_none_or(|&prev| i >= prev + PROSE_CHUNK_LEN / 2)
+            {
+                positions.push(i);
+                let len = positions.len();
+                if len >= MIN_PROSE_OCCURRENCES
+                    && positions[len - 1] - positions[len - MIN_PROSE_OCCURRENCES] <= PROSE_WINDOW
+                {
+                    return true;
+                }
             }
         }
     }
     false
+}
+
+fn is_meaningful_consec_chunk(pat: &[char]) -> bool {
+    let has_json = pat
+        .iter()
+        .any(|c| matches!(c, '"' | '{' | '}' | '[' | ']' | ':'));
+    if !has_json {
+        return pat.iter().filter(|c| c.is_alphanumeric()).count() >= 10;
+    }
+    // Ignore pure JSON punctuation, schema keys, and empty-cell templates.
+    let s: String = pat.iter().collect();
+    let mut non_template_alnum = 0usize;
+    for token in s.split(|c: char| !c.is_alphanumeric() && c != '_') {
+        if token.is_empty() {
+            continue;
+        }
+        let is_schema_tok = matches!(
+            token,
+            "type"
+                | "paragraph"
+                | "heading"
+                | "level"
+                | "list"
+                | "ordered"
+                | "items"
+                | "table"
+                | "headers"
+                | "rows"
+                | "cells"
+                | "content"
+                | "runs"
+                | "text"
+                | "t"
+                | "c"
+                | "r"
+                | "h"
+                | "b"
+                | "i"
+                | "u"
+                | "s"
+                | "null"
+                | "true"
+                | "false"
+                | "keep"
+                | "status"
+        );
+        if !is_schema_tok {
+            non_template_alnum += token.chars().filter(|c| c.is_alphanumeric()).count();
+        }
+    }
+    non_template_alnum >= 10
+}
+
+fn is_long_prose_chunk(pat: &[char]) -> bool {
+    !pat.iter()
+        .any(|c| matches!(c, '"' | '{' | '}' | '[' | ']'))
+        && pat.iter().filter(|c| c.is_alphanumeric()).count() >= 30
 }
 
 /// Helper for tests / capability assertions using serde.

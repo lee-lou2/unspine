@@ -29,6 +29,7 @@ pub enum ReviewKind {
     Tier0Mismatch,
     DamagedScan,
     LengthExhausted,
+    RepetitionLoop,
     CrossPageCoherence,
 }
 
@@ -140,6 +141,26 @@ pub struct PageVerifySummary {
     pub char_check_basis: String,
     pub attempts: u8,
     pub checks: Vec<VerifyCheck>,
+    /// Zero-cost deterministic pixel-statistics advisory: 0-char scan exhibits aged/degraded
+    /// paper darkening, yellowing, low contrast, or shattered/speckled ink strokes.
+    #[serde(default)]
+    pub aged_scan_low_contrast: bool,
+    /// Zero-cost diagnostic advisory: page has `>= 10%` Han and both Traditional-only and
+    /// Simplified-only Han characters (`>= 2` each, excluding Japanese Kana pages).
+    #[serde(default)]
+    pub tc_sc_mixed_warning: bool,
+    /// Zero-cost diagnostic advisory: VLM `repetition_loop` triggered fallback on this page.
+    #[serde(default)]
+    pub repetition_loop_fallback: bool,
+    /// Zero-cost diagnostic advisory: trusted digital page where VLM char count / native visible
+    /// char count is `< 0.85` or `> 1.25` (when native `>= 100` chars).
+    #[serde(default)]
+    pub low_text_coverage: bool,
+    /// Zero-cost diagnostic advisory: page exhibits a mid-word or mid-sentence non-prose splice
+    /// (e.g., journal submission strip, folio, running header, or metadata box inserted between
+    /// broken prose fragments or prepended onto a continuing fragment).
+    #[serde(default)]
+    pub mid_word_splice_warning: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -189,5 +210,29 @@ pub struct VerifyReport {
     #[serde(default)]
     pub text_layer_fallback_pages: Vec<u32>,
     pub cost_by_tier_usd: TierCostBreakdown,
+    #[serde(default)]
+    pub fusion_pages_applied: u32,
+    #[serde(default)]
+    pub fusion_pages_rejected_untrusted: u32,
+    #[serde(default)]
+    pub fusion_char_edits: u32,
+    #[serde(default)]
+    pub cascade_dpi300_retries: u32,
+    #[serde(default)]
+    pub cascade_spark_escalations: u32,
+    #[serde(default)]
+    pub cascade_wonder_escalations: u32,
+    #[serde(default)]
+    pub cascade_accepted: u32,
+    #[serde(default)]
+    pub aged_scan_low_contrast_pages: Vec<u32>,
+    #[serde(default)]
+    pub tc_sc_mixed_warning_pages: Vec<u32>,
+    #[serde(default)]
+    pub repetition_loop_fallback_pages: Vec<u32>,
+    #[serde(default)]
+    pub low_text_coverage_pages: Vec<u32>,
+    #[serde(default)]
+    pub mid_word_splice_warning_pages: Vec<u32>,
     pub caveats: Vec<String>,
 }

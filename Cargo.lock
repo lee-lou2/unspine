@@ -2838,6 +2838,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "unicode-normalization",
  "unspine-core",
 ]
 
@@ -2856,6 +2857,7 @@ dependencies = [
  "futures",
  "hex",
  "image",
+ "lopdf",
  "mime_guess",
  "rust-embed",
  "serde",

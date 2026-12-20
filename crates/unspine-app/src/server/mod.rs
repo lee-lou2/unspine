@@ -2,13 +2,15 @@
 
 pub mod guard;
 mod handlers;
+pub mod telemetry;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Request};
+use axum::extract::{DefaultBodyLimit, MatchedPath, Request};
 use axum::http::header::{
     CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderName, REFERRER_POLICY,
     X_CONTENT_TYPE_OPTIONS,
@@ -19,7 +21,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use rust_embed::RustEmbed;
 use tower_http::cors::{AllowOrigin, CorsLayer};
-use tower_http::trace::TraceLayer;
 
 use crate::engine_api::EngineHandle;
 
@@ -107,9 +108,9 @@ pub fn build_router_with_body_limit(
             get(handlers::download_batch_zip),
         )
         .fallback(serve_static)
+        .route_layer(middleware::from_fn(trace_http_privacy_safe))
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .layer(cors)
-        .layer(TraceLayer::new_for_http())
         .layer(middleware::from_fn(apply_security_headers))
         .with_state(engine)
 }
@@ -173,6 +174,28 @@ pub async fn serve(engine: Arc<dyn EngineHandle>, host: &str, port: u16) -> anyh
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
     tracing::info!("shutdown signal received, stopping Web Studio");
+}
+
+async fn trace_http_privacy_safe(req: Request<Body>, next: Next) -> Response {
+    let start = Instant::now();
+    let method = req.method().clone();
+    let matched_path = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|p| p.as_str().to_string())
+        .unwrap_or_else(|| "unmatched".to_string());
+    let resp = next.run(req).await;
+    let status = resp.status().as_u16();
+    let latency_ms = start.elapsed().as_millis() as u64;
+    tracing::debug!(
+        target: "unspine_http",
+        method = %method,
+        matched_path = %matched_path,
+        status,
+        latency_ms,
+        "http request"
+    );
+    resp
 }
 
 async fn apply_security_headers(req: Request<Body>, next: Next) -> Response {
@@ -257,10 +280,10 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::{RwLock, broadcast};
     use unspine_core::{
-        AppConfig, AppError, BatchSnapshot, DecisionsProviderKind, EpubCheckStatus, HitlMode,
-        JobEvent, JobEventKind, JobSnapshot, JobStatus, NormBox, PageRoute, Preset, ReaderProfile,
-        ReviewAction, ReviewActionKind, ReviewItem, ReviewKind, ReviewPhase, ReviewSeverity,
-        ReviewStatus, SafeConfigView, TierCostBreakdown, VerifyReport,
+        AppConfig, AppError, BatchSnapshot, EpubCheckStatus, HitlMode, JobEvent, JobEventKind,
+        JobSnapshot, JobStatus, NormBox, PageRoute, Preset, ReaderProfile, ReviewAction,
+        ReviewActionKind, ReviewItem, ReviewKind, ReviewPhase, ReviewSeverity, ReviewStatus,
+        SafeConfigView, TierCostBreakdown, VerifyReport,
     };
 
     use crate::engine_api::{
@@ -282,10 +305,9 @@ mod tests {
     }
 
     impl MockEngine {
-        fn new(secret_vision: &str, secret_decisions: &str) -> Self {
+        fn new(secret_vision: &str) -> Self {
             let mut cfg = AppConfig::default();
             cfg.vision.api_key = Some(secret_vision.to_string());
-            cfg.decisions.api_key = Some(secret_decisions.to_string());
             let (job_tx, _) = broadcast::channel(32);
             Self {
                 cfg: RwLock::new(cfg),
@@ -491,9 +513,6 @@ mod tests {
             {
                 cfg.vision.api_key = Some(k);
             }
-            if let Some(d) = patch.decisions_provider {
-                cfg.decisions.provider = d;
-            }
             if let Some(r) = patch.reader_profile {
                 cfg.epub.reader_profile = r;
             }
@@ -505,10 +524,6 @@ mod tests {
                 vision_ok: true,
                 vision_detail: "ok".into(),
                 vision_ms: 42,
-                decisions_ok: true,
-                decisions_detail: "ok".into(),
-                decisions_ms: 19,
-                decisions_supports_boxes: true,
             }
         }
 
@@ -592,6 +607,18 @@ mod tests {
                 blank_skipped_pages: vec![],
                 text_layer_fallback_pages: vec![],
                 cost_by_tier_usd: TierCostBreakdown::default(),
+                fusion_pages_applied: 0,
+                fusion_pages_rejected_untrusted: 0,
+                fusion_char_edits: 0,
+                cascade_dpi300_retries: 0,
+                cascade_spark_escalations: 0,
+                cascade_wonder_escalations: 0,
+                cascade_accepted: 0,
+                aged_scan_low_contrast_pages: vec![],
+                tc_sc_mixed_warning_pages: vec![],
+                repetition_loop_fallback_pages: vec![],
+                low_text_coverage_pages: vec![],
+                mid_word_splice_warning_pages: vec![],
                 caveats: vec![],
             })
         }
@@ -628,8 +655,7 @@ mod tests {
     #[tokio::test]
     async fn health_config_and_static_assets_work_without_leaking_keys() {
         let vision_secret = "SUPER_SECRET_VISION_TOKEN_9911";
-        let decisions_secret = "SUPER_SECRET_DECISIONS_TOKEN_8822";
-        let engine = Arc::new(MockEngine::new(vision_secret, decisions_secret));
+        let engine = Arc::new(MockEngine::new(vision_secret));
         let (addr, handle) = spawn_test_server(engine).await;
 
         let health = raw_request(
@@ -648,9 +674,7 @@ mod tests {
         assert!(cfg.starts_with("HTTP/1.1 200 OK"), "{cfg}");
         assert!(cfg.contains("\"key_configured\":true"));
         assert!(cfg.contains("…9911"));
-        assert!(cfg.contains("…8822"));
         assert!(!cfg.contains(vision_secret));
-        assert!(!cfg.contains(decisions_secret));
 
         let index = raw_request(
             addr,
@@ -670,7 +694,7 @@ mod tests {
 
     #[tokio::test]
     async fn upload_validates_pdf_magic_and_review_conflicts_return_409() {
-        let engine = Arc::new(MockEngine::new("vkey-1234", "dkey-5678"));
+        let engine = Arc::new(MockEngine::new("vkey-1234"));
         let (addr, handle) = spawn_test_server(Arc::clone(&engine)).await;
 
         let boundary = "----unspineBoundary";
@@ -787,10 +811,6 @@ mod tests {
             vision_reasoning_effort: None,
             vision_max_tokens: None,
             vision_concurrency: None,
-            decisions_provider: Some(DecisionsProviderKind::OpenAi),
-            decisions_base_url: None,
-            decisions_model: None,
-            decisions_api_key: None,
             reader_profile: Some(ReaderProfile::KindleFriendly),
             horizontalize_vertical: None,
         })
@@ -810,7 +830,7 @@ mod tests {
 
     #[tokio::test]
     async fn sse_replays_history_and_streams_events() {
-        let engine = Arc::new(MockEngine::new("vkey-1234", "dkey-5678"));
+        let engine = Arc::new(MockEngine::new("vkey-1234"));
         let tx = engine.job_tx.clone();
         let (addr, handle) = spawn_test_server(engine).await;
 
@@ -868,13 +888,12 @@ mod tests {
 
     #[tokio::test]
     async fn public_mode_redacts_config_and_blocks_config_mutation_and_test() {
-        let engine = Arc::new(MockEngine::new("vkey-secret-1111", "dkey-secret-2222"));
+        let engine = Arc::new(MockEngine::new("vkey-secret-1111"));
         {
             let mut cfg = engine.cfg.write().await;
             cfg.server.public_mode = true;
             cfg.vision.base_url = "https://private-proxy.example.internal/v1".into();
             cfg.vision.model = "acct1/muse-ember-1.1".into();
-            cfg.decisions.base_url = "https://private-decisions.example.internal/v1".into();
         }
         let (addr, handle) = spawn_test_server(engine).await;
 
@@ -887,10 +906,8 @@ mod tests {
         assert!(cfg.contains("\"public_mode\":true"), "{cfg}");
         assert!(cfg.contains("\"model\":\"muse-ember-1.1\""), "{cfg}");
         assert!(!cfg.contains("private-proxy.example.internal"), "{cfg}");
-        assert!(!cfg.contains("private-decisions.example.internal"), "{cfg}");
         assert!(!cfg.contains("acct1/"), "{cfg}");
         assert!(!cfg.contains("1111"), "{cfg}");
-        assert!(!cfg.contains("2222"), "{cfg}");
 
         let test_resp = raw_request(
             addr,
@@ -1114,7 +1131,7 @@ mod tests {
 
     #[tokio::test]
     async fn cors_rejects_evil_origin_and_allows_loopback() {
-        let engine = Arc::new(MockEngine::new("vkey-1234", "dkey-5678"));
+        let engine = Arc::new(MockEngine::new("vkey-1234"));
         let (addr, handle) = spawn_test_server(engine).await;
 
         let evil = raw_request(
@@ -1161,7 +1178,6 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
         cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
-        cfg.decisions.provider = DecisionsProviderKind::None;
         let engine = crate::pipeline::PipelineEngine::new(cfg).expect("engine");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local_addr");
@@ -1252,7 +1268,6 @@ mod tests {
         cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
         cfg.server.max_files_per_upload = 1;
         cfg.server.max_pages_per_pdf = 10;
-        cfg.decisions.provider = DecisionsProviderKind::None;
         let engine = crate::pipeline::PipelineEngine::new(cfg).expect("engine");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local_addr");
@@ -1409,7 +1424,6 @@ mod tests {
         let mut cfg = unspine_core::AppConfig::default();
         cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
         cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
-        cfg.decisions.provider = DecisionsProviderKind::None;
         let engine = crate::pipeline::PipelineEngine::new(cfg).expect("engine");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local_addr");
@@ -1469,9 +1483,72 @@ mod tests {
         handle.abort();
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn http_trace_middleware_omits_query_cookies_and_client_ip() {
+        use std::io;
+        use std::sync::Mutex as StdMutex;
+        use tracing_subscriber::fmt::MakeWriter;
+
+        #[derive(Clone, Default)]
+        struct BufWriter(Arc<StdMutex<Vec<u8>>>);
+        struct W(Arc<StdMutex<Vec<u8>>>);
+        impl io::Write for W {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> MakeWriter<'a> for BufWriter {
+            type Writer = W;
+            fn make_writer(&'a self) -> Self::Writer {
+                W(Arc::clone(&self.0))
+            }
+        }
+
+        let buf = BufWriter::default();
+        let sub = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_target(true)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(buf.clone())
+            .finish();
+        let dispatch = tracing::Dispatch::new(sub);
+        let _guard = tracing::dispatcher::set_default(&dispatch);
+
+        let engine = Arc::new(MockEngine::new("vkey-1234"));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let router = build_router(engine);
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let resp = raw_request(
+            addr,
+            "GET /api/jobs/job_1?secret=SECRET_CLIENT_FILENAME_999.pdf HTTP/1.1\r\nHost: localhost\r\nCookie: unspine_owner=CONFIDENTIAL_PII_TOKEN_XYZ\r\nCF-Connecting-IP: 203.0.113.42\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let logs = String::from_utf8_lossy(&buf.0.lock().unwrap()).into_owned();
+        assert!(
+            logs.contains("/api/jobs/{id}"),
+            "expected matched route template in http trace logs: {logs}"
+        );
+        assert!(!logs.contains("SECRET_CLIENT_FILENAME_999.pdf"), "{logs}");
+        assert!(!logs.contains("CONFIDENTIAL_PII_TOKEN_XYZ"), "{logs}");
+        assert!(!logs.contains("203.0.113.42"), "{logs}");
+
+        handle.abort();
+    }
+
     #[tokio::test]
     async fn b1_public_mode_disables_pause_endpoint_and_ui_discloses_raster_fallback() {
-        let engine = Arc::new(MockEngine::new("vkey-1234", "dkey-5678"));
+        let engine = Arc::new(MockEngine::new("vkey-1234"));
         engine.cfg.write().await.server.public_mode = true;
         let (addr, handle) = spawn_test_server(engine).await;
 
@@ -1530,7 +1607,6 @@ mod tests {
         cfg.server.ip_max_concurrent_jobs = 1;
         cfg.server.max_concurrent_jobs = 2;
         cfg.server.daily_budget_usd = 0.001;
-        cfg.decisions.provider = DecisionsProviderKind::None;
 
         let engine = crate::pipeline::PipelineEngine::new(cfg).expect("engine");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -1697,7 +1773,6 @@ mod tests {
         cfg.server.ip_max_concurrent_jobs = 1;
         cfg.server.max_concurrent_jobs = 2;
         cfg.server.max_pages_per_pdf = 1;
-        cfg.decisions.provider = DecisionsProviderKind::None;
 
         let engine = crate::pipeline::PipelineEngine::new(cfg).expect("engine");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");

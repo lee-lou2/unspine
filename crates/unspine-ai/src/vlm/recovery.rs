@@ -9,22 +9,23 @@
 //! - Rung 4: Lossless Raster Fallback (`Block::Figure` full page, `DegradedReason::RasterFallback`)
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use image::DynamicImage;
 use unspine_core::{
     AnchorTrust, AppError, Block, ColumnLayout, CostEntry, DegradedReason, FigurePlacement, Inline,
-    NormBox, OriginTier, PageDraft, PagePlan, PageRoute, PageSignals, PageVerifyState,
-    SlotDisposition, SlotLedgerEntry, VisionConfig,
+    LangTag, NormBox, OriginTier, PageDraft, PagePlan, PageRoute, PageSignals, PageVerifyState,
+    RegionKind, SlotDisposition, SlotLedgerEntry, VisionConfig, WritingDirection,
 };
 
 use super::client::{VlmPageRequest, VlmProvider};
+use super::context::PageContextHint;
 use super::schema::{
-    lower_to_page_draft_with_origin_and_dir, reconcile_special_cjk_from_anchor,
-    stitch_tile_transcriptions,
+    lower_to_page_draft_with_options, reconcile_special_cjk_from_anchor, stitch_tile_transcriptions,
 };
-use super::som::{
-    DEFAULT_VLM_MAX_LONG_EDGE, MAX_VLM_JPEG_BYTES, draw_som_overlay, encode_clean_page_jpeg,
-    project_regions_to_tile, requires_slot_accounting, split_page_tiles,
+use super::image_encode::{
+    DEFAULT_VLM_MAX_LONG_EDGE, encode_image_for_vlm_with_cap, project_regions_to_tile,
+    requires_slot_accounting, split_page_tiles,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,13 +49,24 @@ pub struct RecoveryContext<'a> {
 
 pub struct RecoveryInput<'a> {
     pub page_num: u32,
-    pub page_img: &'a DynamicImage,
+    /// Optional in-memory `DynamicImage`. Pass `None` alongside `preencoded_jpeg: Some(...)`
+    /// and `lazy_image_path: Some(...)` so raw uncompressed pixel buffers are dropped BEFORE
+    /// any network `.await` (critical for Peak RSS on concurrent 300 DPI scan pages).
+    pub page_img: Option<&'a DynamicImage>,
+    /// Optional pre-encoded VLM JPEG bytes for Attempt 0 / Rung 1 / Rung 3.
+    pub preencoded_jpeg: Option<Vec<u8>>,
+    /// Optional disk path to reload the page PNG lazily ONLY if Rung 2 spatial tiling triggers.
+    pub lazy_image_path: Option<PathBuf>,
     pub plan: &'a PagePlan,
     pub signals: &'a PageSignals,
     pub asset_map: &'a HashMap<String, String>,
     pub prev_tail: Option<String>,
     pub open_thead_hint: Option<Vec<Vec<String>>>,
+    pub context_hint: Option<PageContextHint>,
     pub full_page_raster_asset_id: Option<String>,
+    /// Optional explicit long-edge override (e.g. `Some(3200)` for 300 DPI aged-scan retry or
+    /// `Some(2400)` for 200 DPI archival escalation). `None` uses `DEFAULT_VLM_MAX_LONG_EDGE` (1600).
+    pub max_long_edge_override: Option<u32>,
 }
 
 pub struct RecoveryOutput {
@@ -94,6 +106,7 @@ pub fn classify_recovery_error(err: &AppError) -> &'static str {
             _ => "recovery_fallback",
         },
         AppError::SlotViolation { .. } => "recovery_fallback",
+        AppError::Other(msg) if err.is_model_output_defect() => classify_error_message(msg),
         _ => "recovery_fallback",
     }
 }
@@ -132,6 +145,43 @@ fn record_failure_code(codes: &mut Vec<&'static str>, code: &'static str) {
     }
 }
 
+/// Compute an adaptive Rung 0 `max_tokens` floor to eliminate avoidable Rung 0 -> Rung 1
+/// length-truncation retries on dense tables, dense CJK pages, and multi-column layouts.
+///
+/// - Default floor: `8_192`
+/// - Dense / table / multi-column floor: `16_384` (clamped to the configured ceiling)
+pub fn adaptive_attempt0_max_tokens(
+    cfg: &VisionConfig,
+    plan: &PagePlan,
+    signals: &PageSignals,
+) -> u32 {
+    let ceiling = cfg.max_tokens_ceiling.max(cfg.max_tokens).max(16_384);
+    let has_tables = plan.has_tables || plan.regions.iter().any(|r| r.kind == RegionKind::Table);
+    let is_multi_col = matches!(
+        plan.column_layout,
+        ColumnLayout::TwoColumn | ColumnLayout::MultiColumn | ColumnLayout::Mixed
+    ) || signals.likely_two_column;
+    let char_count = signals
+        .sanitized_text
+        .chars()
+        .count()
+        .max(signals.text_health.char_count);
+    let is_cjk = matches!(
+        signals.detected_lang,
+        LangTag::Ko | LangTag::Ja | LangTag::ZhHans | LangTag::ZhHant | LangTag::Mixed
+    );
+    let is_dense_cjk =
+        (is_cjk && char_count >= 900) || plan.writing_direction == WritingDirection::VerticalRl;
+    let is_dense_general = char_count >= 2_400;
+
+    let floor = if has_tables || is_multi_col || is_dense_cjk || is_dense_general {
+        16_384
+    } else {
+        8_192
+    };
+    cfg.max_tokens.max(floor).min(ceiling)
+}
+
 /// Execute the 4-rung recovery state machine for a single VLM-routed page.
 ///
 /// Only fatal auth/quota errors (`401`, `402`, `403`) abort immediately; all token-exhaustion,
@@ -145,7 +195,34 @@ pub async fn transcribe_with_recovery(
     let mut failure_codes: Vec<&'static str> = Vec::new();
     let mut running_spent = ctx.spent_usd;
 
-    let som_jpeg = draw_som_overlay(input.page_img, &input.plan.regions)?;
+    let max_long_edge = input
+        .max_long_edge_override
+        .unwrap_or(DEFAULT_VLM_MAX_LONG_EDGE);
+    let page_jpeg = if let Some(pre) = input.preencoded_jpeg {
+        pre
+    } else if let Some(img) = input.page_img {
+        encode_image_for_vlm_with_cap(img, max_long_edge)?
+    } else if let Some(ref path) = input.lazy_image_path {
+        let p = path.clone();
+        tokio::task::spawn_blocking(move || -> Result<Vec<u8>, AppError> {
+            let img = image::open(&p)
+                .map_err(|e| AppError::InvalidPdf(format!("decode VLM image failed: {e}")))?;
+            let bytes = encode_image_for_vlm_with_cap(&img, max_long_edge)?;
+            drop(img);
+            Ok(bytes)
+        })
+        .await
+        .map_err(|e| AppError::Other(format!("VLM JPEG encode task failed: {e}")))??
+    } else {
+        return Err(AppError::InvalidPdf(
+            "RecoveryInput missing both preencoded_jpeg and page_img/lazy_image_path".into(),
+        ));
+    };
+    let allow_deferred_figures = input
+        .context_hint
+        .as_ref()
+        .is_some_and(|c| c.direct_figure_bboxes)
+        && input.plan.regions.is_empty();
     let anchor_available = input.plan.anchor_trust != AnchorTrust::None
         && !input.signals.sanitized_text.trim().is_empty();
     let initial_trust = if anchor_available {
@@ -156,11 +233,12 @@ pub async fn transcribe_with_recovery(
 
     let within_budget = |spent: f64| ctx.max_cost_usd <= 0.0 || spent < ctx.max_cost_usd;
 
-    // Attempt 0 — Primary VLM call
-    let attempt0_max_tokens = ctx.primary_cfg.max_tokens.max(6144);
+    // Attempt 0 — Primary VLM call with adaptive token budget
+    let attempt0_max_tokens =
+        adaptive_attempt0_max_tokens(ctx.primary_cfg, input.plan, input.signals);
     let req0 = VlmPageRequest {
         page_num: input.page_num,
-        image_jpeg: som_jpeg.clone(),
+        image_jpeg: page_jpeg.clone(),
         anchor_text: if anchor_available {
             Some(input.signals.sanitized_text.clone())
         } else {
@@ -172,6 +250,7 @@ pub async fn transcribe_with_recovery(
         writing_dir: input.plan.writing_direction,
         prev_tail: input.prev_tail.clone(),
         open_thead_hint: input.open_thead_hint.clone(),
+        context_hint: input.context_hint.clone(),
         max_tokens: attempt0_max_tokens,
         reasoning_effort: ctx.primary_cfg.reasoning_effort.clone(),
         temperature: 0.0,
@@ -184,7 +263,7 @@ pub async fn transcribe_with_recovery(
         Ok(outcome) => {
             running_spent += outcome.cost.estimated_usd;
             costs.push(outcome.cost);
-            match lower_to_page_draft_with_origin_and_dir(
+            match lower_to_page_draft_with_options(
                 outcome.transcription,
                 input.page_num,
                 input.plan.route,
@@ -193,6 +272,7 @@ pub async fn transcribe_with_recovery(
                 input.plan.writing_direction,
                 &input.plan.regions,
                 input.asset_map,
+                allow_deferred_figures,
             ) {
                 Ok(mut draft) => {
                     if anchor_available {
@@ -247,12 +327,15 @@ pub async fn transcribe_with_recovery(
             .max_tokens_ceiling
             .max(ctx.primary_cfg.max_tokens)
             .max(16_384);
-        let bumped_tokens = ctx
-            .primary_cfg
-            .max_tokens
-            .saturating_mul(2)
-            .max(14_336)
-            .min(ceiling);
+        let bumped_tokens = if attempt0_max_tokens >= 16_384 {
+            ceiling
+        } else {
+            ctx.primary_cfg
+                .max_tokens
+                .saturating_mul(2)
+                .max(14_336)
+                .min(ceiling)
+        };
         let stepped_effort = if ctx.primary_cfg.reasoning_effort.is_some() {
             Some("low".to_string())
         } else {
@@ -266,7 +349,7 @@ pub async fn transcribe_with_recovery(
 
         let req1 = VlmPageRequest {
             page_num: input.page_num,
-            image_jpeg: som_jpeg.clone(),
+            image_jpeg: page_jpeg.clone(),
             anchor_text: None, // Always drop anchor on Rung 1 to break suspected anchor poisoning.
             anchor_trust: AnchorTrust::None,
             expected_slots: input.plan.regions.clone(),
@@ -274,6 +357,7 @@ pub async fn transcribe_with_recovery(
             writing_dir: input.plan.writing_direction,
             prev_tail: input.prev_tail.clone(),
             open_thead_hint: input.open_thead_hint.clone(),
+            context_hint: input.context_hint.clone(),
             max_tokens: bumped_tokens,
             reasoning_effort: stepped_effort,
             temperature: 0.0,
@@ -285,7 +369,7 @@ pub async fn transcribe_with_recovery(
             Ok(outcome) => {
                 running_spent += outcome.cost.estimated_usd;
                 costs.push(outcome.cost);
-                match lower_to_page_draft_with_origin_and_dir(
+                match lower_to_page_draft_with_options(
                     outcome.transcription,
                     input.page_num,
                     flipped_route,
@@ -294,6 +378,7 @@ pub async fn transcribe_with_recovery(
                     input.plan.writing_direction,
                     &input.plan.regions,
                     input.asset_map,
+                    allow_deferred_figures,
                 ) {
                     Ok(mut draft) => {
                         if anchor_available {
@@ -334,7 +419,9 @@ pub async fn transcribe_with_recovery(
                     attempts.push(format!("rung1:err({code});short_circuit=quota"));
                 } else if is_fatal_auth_or_quota(&e) || is_upstream_unavailable(&e) {
                     upstream_down = true;
-                    attempts.push(format!("rung1:err({code});short_circuit=upstream_unavailable"));
+                    attempts.push(format!(
+                        "rung1:err({code});short_circuit=upstream_unavailable"
+                    ));
                 } else {
                     attempts.push(format!("rung1:err({code})"));
                 }
@@ -346,19 +433,46 @@ pub async fn transcribe_with_recovery(
     // Rung 2 — Spatial Split & Stitch (2 overlapping 55%/55% tiles)
     if !budget_hit && !upstream_down {
         let two_col = matches!(input.plan.column_layout, ColumnLayout::TwoColumn);
-        let (tile_a_img, tile_b_img) = split_page_tiles(input.page_img, two_col);
         let slots_a = project_regions_to_tile(&input.plan.regions, two_col, false);
         let slots_b = project_regions_to_tile(&input.plan.regions, two_col, true);
-        let jpeg_a = if slots_a.is_empty() {
-            encode_clean_page_jpeg(&tile_a_img, DEFAULT_VLM_MAX_LONG_EDGE, MAX_VLM_JPEG_BYTES)?
+        let tile_jpegs: Option<(Vec<u8>, Vec<u8>)> = if let Some(img) = input.page_img {
+            let (tile_a_img, tile_b_img) = split_page_tiles(img, two_col);
+            let jpeg_a = encode_image_for_vlm_with_cap(&tile_a_img, max_long_edge)?;
+            drop(tile_a_img);
+            let jpeg_b = encode_image_for_vlm_with_cap(&tile_b_img, max_long_edge)?;
+            drop(tile_b_img);
+            Some((jpeg_a, jpeg_b))
+        } else if let Some(ref path) = input.lazy_image_path {
+            let p = path.clone();
+            match tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, Vec<u8>), AppError> {
+                let loaded = image::open(&p).map_err(|e| {
+                    AppError::InvalidPdf(format!("decode Rung 2 tile image failed: {e}"))
+                })?;
+                let (tile_a_img, tile_b_img) = split_page_tiles(&loaded, two_col);
+                drop(loaded);
+                let jpeg_a = encode_image_for_vlm_with_cap(&tile_a_img, max_long_edge)?;
+                drop(tile_a_img);
+                let jpeg_b = encode_image_for_vlm_with_cap(&tile_b_img, max_long_edge)?;
+                drop(tile_b_img);
+                Ok((jpeg_a, jpeg_b))
+            })
+            .await
+            {
+                Ok(Ok(pair)) => Some(pair),
+                Ok(Err(e)) => {
+                    tracing::warn!(page_num = input.page_num, error = %e, "rung2 lazy image load failed");
+                    None
+                }
+                Err(e) => {
+                    tracing::warn!(page_num = input.page_num, error = %e, "rung2 lazy image task failed");
+                    None
+                }
+            }
         } else {
-            draw_som_overlay(&tile_a_img, &slots_a)?
+            None
         };
-        let jpeg_b = if slots_b.is_empty() {
-            encode_clean_page_jpeg(&tile_b_img, DEFAULT_VLM_MAX_LONG_EDGE, MAX_VLM_JPEG_BYTES)?
-        } else {
-            draw_som_overlay(&tile_b_img, &slots_b)?
-        };
+
+        if let Some((jpeg_a, jpeg_b)) = tile_jpegs {
         let (label_a, label_b) = if two_col {
             ("left_column", "right_column")
         } else {
@@ -371,6 +485,12 @@ pub async fn transcribe_with_recovery(
             .as_ref()
             .map(|_| "low".to_string());
 
+        let tile_b_ctx = input.context_hint.clone().map(|mut c| {
+            c.prev_tail_excerpt = None;
+            c.open_table_headers = None;
+            c.prev_continues_next = false;
+            c
+        });
         let req_a = VlmPageRequest {
             page_num: input.page_num,
             image_jpeg: jpeg_a,
@@ -381,6 +501,7 @@ pub async fn transcribe_with_recovery(
             writing_dir: input.plan.writing_direction,
             prev_tail: input.prev_tail.clone(),
             open_thead_hint: input.open_thead_hint.clone(),
+            context_hint: input.context_hint.clone(),
             max_tokens: tile_max_tokens,
             reasoning_effort: tile_effort.clone(),
             temperature: 0.0,
@@ -397,6 +518,7 @@ pub async fn transcribe_with_recovery(
             writing_dir: input.plan.writing_direction,
             prev_tail: None,
             open_thead_hint: None,
+            context_hint: tile_b_ctx,
             max_tokens: tile_max_tokens,
             reasoning_effort: tile_effort,
             temperature: 0.0,
@@ -404,81 +526,93 @@ pub async fn transcribe_with_recovery(
             is_supervisor: false,
         };
 
-        let res_a = ctx.primary.transcribe_page(req_a).await;
-        match res_a {
-            Err(e) if is_fatal_auth_or_quota(&e) && costs.is_empty() => return Err(e),
-            Ok(out_a) => {
-                running_spent += out_a.cost.estimated_usd;
+        let (res_a, res_b) = tokio::join!(
+            ctx.primary.transcribe_page(req_a),
+            ctx.primary.transcribe_page(req_b),
+        );
+        match (res_a, res_b) {
+            (Ok(out_a), Ok(out_b)) => {
+                running_spent += out_a.cost.estimated_usd + out_b.cost.estimated_usd;
                 costs.push(out_a.cost);
-                match ctx.primary.transcribe_page(req_b).await {
-                    Err(e) if is_fatal_auth_or_quota(&e) && costs.is_empty() => return Err(e),
-                    Ok(out_b) => {
-                        running_spent += out_b.cost.estimated_usd;
-                        costs.push(out_b.cost);
-                        let merged =
-                            stitch_tile_transcriptions(out_a.transcription, out_b.transcription);
-                        match lower_to_page_draft_with_origin_and_dir(
-                            merged,
-                            input.page_num,
-                            PageRoute::VlmImageOnly,
-                            AnchorTrust::None,
-                            OriginTier::VlmRepaired,
-                            input.plan.writing_direction,
-                            &input.plan.regions,
-                            input.asset_map,
-                        ) {
-                            Ok(mut draft) => {
-                                if anchor_available {
-                                    reconcile_special_cjk_from_anchor(
-                                        &mut draft,
-                                        &input.signals.sanitized_text,
-                                    );
-                                }
-                                attempts.push(format!("rung2:ok(two_col={two_col})"));
-                                return Ok(RecoveryOutput {
-                                    draft,
-                                    costs,
-                                    rung_used: RecoveryRung::Rung2SplitStitch,
-                                    attempts,
-                                    failure_codes,
-                                });
-                            }
-                            Err(e) => {
-                                let code = classify_recovery_error(&e);
-                                tracing::warn!(page_num = input.page_num, code, error = %e, "rung2 lower failed");
-                                record_failure_code(&mut failure_codes, code);
-                                attempts.push(format!("rung2:lower_err({code})"));
-                            }
+                costs.push(out_b.cost);
+                let merged = stitch_tile_transcriptions(out_a.transcription, out_b.transcription);
+                match lower_to_page_draft_with_options(
+                    merged,
+                    input.page_num,
+                    PageRoute::VlmImageOnly,
+                    AnchorTrust::None,
+                    OriginTier::VlmRepaired,
+                    input.plan.writing_direction,
+                    &input.plan.regions,
+                    input.asset_map,
+                    allow_deferred_figures,
+                ) {
+                    Ok(mut draft) => {
+                        if anchor_available {
+                            reconcile_special_cjk_from_anchor(
+                                &mut draft,
+                                &input.signals.sanitized_text,
+                            );
                         }
+                        attempts.push(format!("rung2:ok(two_col={two_col})"));
+                        return Ok(RecoveryOutput {
+                            draft,
+                            costs,
+                            rung_used: RecoveryRung::Rung2SplitStitch,
+                            attempts,
+                            failure_codes,
+                        });
                     }
-                    Err(mut e) => {
-                        if let Some(billed) = e.take_billed_cost() {
-                            running_spent += billed.estimated_usd;
-                            costs.push(billed);
-                        }
+                    Err(e) => {
                         let code = classify_recovery_error(&e);
-                        tracing::warn!(page_num = input.page_num, code, error = %e, "rung2 tile_b failed");
+                        tracing::warn!(page_num = input.page_num, code, error = %e, "rung2 lower failed");
                         record_failure_code(&mut failure_codes, code);
-                        if is_upstream_unavailable(&e) {
-                            upstream_down = true;
-                        }
-                        attempts.push(format!("rung2_b:err({code})"));
+                        attempts.push(format!("rung2:lower_err({code})"));
                     }
                 }
             }
-            Err(mut e) => {
-                if let Some(billed) = e.take_billed_cost() {
-                    running_spent += billed.estimated_usd;
-                    costs.push(billed);
+            (res_a, res_b) => {
+                let mut fatal_err: Option<AppError> = None;
+                for (tag, res) in [("rung2_a", res_a), ("rung2_b", res_b)] {
+                    match res {
+                        Ok(out) => {
+                            running_spent += out.cost.estimated_usd;
+                            costs.push(out.cost);
+                        }
+                        Err(mut e) => {
+                            if let Some(billed) = e.take_billed_cost() {
+                                running_spent += billed.estimated_usd;
+                                costs.push(billed);
+                            }
+                            let code = classify_recovery_error(&e);
+                            tracing::warn!(page_num = input.page_num, tag, code, error = %e, "rung2 tile failed");
+                            record_failure_code(&mut failure_codes, code);
+                            if matches!(e, AppError::NonRetryable { status: 402, .. }) {
+                                budget_hit = true;
+                                upstream_down = true;
+                                attempts.push(format!("{tag}:err({code});short_circuit=quota"));
+                            } else if is_fatal_auth_or_quota(&e) {
+                                upstream_down = true;
+                                attempts.push(format!("{tag}:err({code});short_circuit=auth"));
+                                if fatal_err.is_none() {
+                                    fatal_err = Some(e);
+                                }
+                            } else {
+                                if is_upstream_unavailable(&e) {
+                                    upstream_down = true;
+                                }
+                                attempts.push(format!("{tag}:err({code})"));
+                            }
+                        }
+                    }
                 }
-                let code = classify_recovery_error(&e);
-                tracing::warn!(page_num = input.page_num, code, error = %e, "rung2 tile_a failed");
-                record_failure_code(&mut failure_codes, code);
-                if is_upstream_unavailable(&e) {
-                    upstream_down = true;
+                if let Some(err) = fatal_err
+                    && costs.is_empty()
+                {
+                    return Err(err);
                 }
-                attempts.push(format!("rung2_a:err({code})"));
             }
+        }
         }
         budget_hit |= !within_budget(running_spent);
     }
@@ -490,7 +624,7 @@ pub async fn transcribe_with_recovery(
     {
         let req_sup = VlmPageRequest {
             page_num: input.page_num,
-            image_jpeg: som_jpeg,
+            image_jpeg: page_jpeg,
             anchor_text: None,
             anchor_trust: AnchorTrust::None,
             expected_slots: input.plan.regions.clone(),
@@ -498,6 +632,7 @@ pub async fn transcribe_with_recovery(
             writing_dir: input.plan.writing_direction,
             prev_tail: input.prev_tail,
             open_thead_hint: input.open_thead_hint,
+            context_hint: input.context_hint,
             max_tokens: sup_cfg.max_tokens.max(12_288),
             reasoning_effort: sup_cfg.reasoning_effort.clone(),
             temperature: 0.0,
@@ -507,7 +642,7 @@ pub async fn transcribe_with_recovery(
         match sup.transcribe_page(req_sup).await {
             Ok(outcome) => {
                 costs.push(outcome.cost);
-                match lower_to_page_draft_with_origin_and_dir(
+                match lower_to_page_draft_with_options(
                     outcome.transcription,
                     input.page_num,
                     PageRoute::VlmImageOnly,
@@ -516,6 +651,7 @@ pub async fn transcribe_with_recovery(
                     input.plan.writing_direction,
                     &input.plan.regions,
                     input.asset_map,
+                    allow_deferred_figures,
                 ) {
                     Ok(draft) => {
                         attempts.push("rung3_supervisor:ok".into());
@@ -553,6 +689,10 @@ pub async fn transcribe_with_recovery(
 
     let degraded_reason = if budget_hit {
         DegradedReason::BudgetCapFallback
+    } else if failure_codes.contains(&"repetition_loop")
+        && !failure_codes.contains(&"token_budget_exhausted")
+    {
+        DegradedReason::VlmRepetitionLoop
     } else {
         DegradedReason::VlmLengthExhausted
     };
@@ -688,6 +828,7 @@ fn build_native_fallback_draft(
         slot_accounting,
         dropped_elements: Vec::new(),
         anchor_discrepancies: Vec::new(),
+        uncertainty_flags: Vec::new(),
         degraded: Some(degraded),
     }
 }
@@ -745,6 +886,7 @@ fn build_raster_fallback_draft(
         slot_accounting,
         dropped_elements: Vec::new(),
         anchor_discrepancies: Vec::new(),
+        uncertainty_flags: Vec::new(),
         degraded: Some(degraded),
     }
 }

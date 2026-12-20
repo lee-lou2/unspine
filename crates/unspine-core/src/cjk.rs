@@ -14,6 +14,8 @@
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
+use crate::cjk_tables::{LATIN_BIGRAM_SCORE, LATIN_TOP256_BIGRAM_BITS, TOP_COMMON_HAN};
+use crate::ir::{Block, Inline};
 use crate::types::{CmapVerdict, LangTag};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -484,6 +486,7 @@ pub fn normalize_span(raw: &str, ctx: &NormCtx) -> (String, CjkNormStats) {
         }
         out.push(ch);
     }
+    let out = normalize_cjk_numeral_zeros(&out);
 
     // Step 6: Diagnostics (FFFD and suspicious PUA, exempting a single leading bullet PUA).
     stats.fffd_count = out.chars().filter(|&c| c == '\u{FFFD}').count() as u32;
@@ -656,6 +659,12 @@ pub fn score_cross_page(tail: &LineBoundary, head: &LineBoundary) -> StitchScore
 
     if !term && !head.has_indent && ends_with_ko_connective(tail_trim) {
         return StitchScore::Join;
+    }
+
+    // Hard negative guard: short unpunctuated title/caption tail with low measured fill ratio
+    // (e.g. `"그림 1. 요약"` at `fill_ratio = 0.30`) must strictly Split.
+    if tail_trim.chars().count() < 20 && tail.fill_ratio > 0.0 && tail.fill_ratio < 0.50 {
+        return StitchScore::Split;
     }
 
     let starts_lower_or_close = head_trim
@@ -879,15 +888,201 @@ pub fn is_arabic_dominant(text: &str) -> bool {
     is_arabic_dominant_counts(ko, ja_kana, han, latin, arabic)
 }
 
-/// Page-level broken-CMap plausibility check designed for concatenated page text (`>= 12` chars).
-/// Returns `(is_broken, ks_x_1001_ratio, reasons)`.
-pub fn detect_broken_cmap_page(text: &str) -> (bool, Option<f32>, Vec<String>) {
-    let mut reasons = Vec::new();
-    let total_chars = text.chars().filter(|c| !c.is_whitespace()).count();
+/// Per-font / script-isolated CMap integrity audit result (Fix 2 & Fix 4).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FontCmapAudit {
+    pub is_broken: bool,
+    pub is_shifted: bool,
+    pub ks_x_1001_ratio: Option<f32>,
+    pub top_han_ratio: Option<f32>,
+    pub latin_bigram_ratio: Option<f32>,
+    pub reasons: Vec<String>,
+}
+
+/// Returns `true` if ASCII lowercase pair `(a, b)` is in the Top-256 English/Latin bigram bitset.
+pub fn is_common_latin_bigram(a: u8, b: u8) -> bool {
+    let la = a.to_ascii_lowercase();
+    let lb = b.to_ascii_lowercase();
+    if !la.is_ascii_lowercase() || !lb.is_ascii_lowercase() {
+        return false;
+    }
+    let idx = ((la - b'a') as usize) * 26 + ((lb - b'a') as usize);
+    let word = idx / 64;
+    let bit = idx % 64;
+    word < LATIN_TOP256_BIGRAM_BITS.len() && (LATIN_TOP256_BIGRAM_BITS[word] & (1u64 << bit)) != 0
+}
+
+/// Quantized `0..=255` English/Latin bigram log-weight for lowercase ASCII pair `(a, b)`.
+pub fn latin_bigram_score(a: u8, b: u8) -> u8 {
+    let la = a.to_ascii_lowercase();
+    let lb = b.to_ascii_lowercase();
+    if !la.is_ascii_lowercase() || !lb.is_ascii_lowercase() {
+        return 0;
+    }
+    let idx = ((la - b'a') as usize) * 26 + ((lb - b'a') as usize);
+    LATIN_BIGRAM_SCORE[idx]
+}
+
+/// Returns `true` if `ch` is in the static high-frequency CJK Unified Ideograph table
+/// (~1,447 common ZH-Hans, ZH-Hant, Japanese Joyo Kanji, and Korean Hanja codepoints).
+pub fn is_top_common_han(ch: char) -> bool {
+    TOP_COMMON_HAN.binary_search(&(ch as u32)).is_ok()
+}
+
+/// Returns `true` if `ch` is a Kangxi Radical (`U+2F00..=U+2FDF`).
+pub fn is_kangxi_radical_char(ch: char) -> bool {
+    (0x2F00..=0x2FDF).contains(&(ch as u32))
+}
+
+/// Returns `true` if `ch` is a Unicode Private Use Area codepoint (`U+E000..=U+F8FF` or supplementary PUA).
+pub fn is_pua_char(ch: char) -> bool {
+    is_pua(ch)
+}
+
+/// Returns `true` if `ch` is a JIS-protected CJK Compatibility Ideograph (`U+FA0E..=U+FA2D`, `U+FA6B..=U+FA6D`).
+pub fn is_protected_jis_compat(ch: char) -> bool {
+    is_protected_compat_ideograph(ch as u32)
+}
+
+/// Compute Top-256 Latin bigram hit ratio and mean quantized log-likelihood over eligible alpha words.
+/// Returns `Some((top256_ratio, mean_score, bigram_count))` when at least one eligible bigram exists.
+pub fn latin_bigram_metrics(text: &str) -> Option<(f32, f32, usize)> {
+    let words = collect_eligible_latin_words(text);
+    score_latin_words_with_shift(&words, 0)
+}
+
+/// Fix 4: Detect `+1`/`-1` or general Caesar/codepoint-offset shifted CMaps across
+/// Latin/ASCII, Hangul (`U+AC00..=U+D7A3`), and Han (`U+4E00..=U+9FFF`) independently.
+pub fn detect_caesar_shifted_cmap(text: &str) -> Option<String> {
+    // 1. Raw ASCII codepoint ±1 shift (e.g., space 0x20 -> '!' 0x21, '.' -> '/', 'z' -> '{').
+    if let Some(reason) = detect_raw_ascii_offset_shift(text) {
+        return Some(reason);
+    }
+
+    // 2. Latin alphabetic Caesar shift (e.g., `Ifmmp Xpsme`, `UpVojdpef`, ROT13).
+    let latin_words = collect_eligible_latin_words(text);
+    if let Some((base_top256, base_score, bg_count)) = score_latin_words_with_shift(&latin_words, 0)
+        && bg_count >= 6
+    {
+        let mut best_k = 0u8;
+        let mut best_score = base_score;
+        let mut best_top256 = base_top256;
+        for k in 1u8..26 {
+            if let Some((top256, score, _)) = score_latin_words_with_shift(&latin_words, k)
+                && score > best_score
+            {
+                best_score = score;
+                best_top256 = top256;
+                best_k = k;
+            }
+        }
+        let delta = best_score - base_score;
+        let is_off_by_one = best_k == 25 || best_k == 1;
+        if is_off_by_one
+            && bg_count >= 6
+            && base_score <= 115.0
+            && best_score >= 120.0
+            && delta >= 38.0
+            && best_top256 >= 0.72
+        {
+            let shift_dir = if best_k == 25 { "+1" } else { "-1" };
+            return Some(format!(
+                "caesar_shifted_latin({shift_dir} score={base_score:.1}->{best_score:.1} n={bg_count})"
+            ));
+        }
+        if !is_off_by_one
+            && best_k != 0
+            && bg_count >= 12
+            && base_score <= 110.0
+            && best_score >= 125.0
+            && delta >= 45.0
+            && best_top256 >= 0.75
+        {
+            let encoded_shift = (26 - best_k) % 26;
+            return Some(format!(
+                "caesar_shifted_latin(+{encoded_shift} score={base_score:.1}->{best_score:.1} n={bg_count})"
+            ));
+        }
+    }
+
+    // 3. Hangul syllable codepoint offset shift (skip when genuine Old Hangul is present).
+    let mut hangul_cps: Vec<u32> = Vec::new();
+    let mut has_old_hangul = false;
+    let mut han_cps: Vec<u32> = Vec::new();
+    for ch in text.chars() {
+        let cp = ch as u32;
+        if (0xAC00..=0xD7A3).contains(&cp) {
+            hangul_cps.push(cp);
+        } else if is_archaic_hangul_jamo(cp) {
+            has_old_hangul = true;
+        } else if (0x4E00..=0x9FFF).contains(&cp) {
+            han_cps.push(cp);
+        }
+    }
+
+    if !has_old_hangul && hangul_cps.len() >= 6 {
+        let (base_plaus, base_ksx, base_t0) = hangul_shift_plausibility(&hangul_cps, 0);
+        for &delta in &[-1i32, 1, -2, 2, -28, 28] {
+            let (cand_plaus, cand_ksx, cand_t0) = hangul_shift_plausibility(&hangul_cps, delta);
+            let jump = cand_plaus - base_plaus;
+            let suspicious_base = base_ksx < 0.78
+                || base_plaus < 0.72
+                || (delta.abs() == 1 && base_t0 < 0.12 && cand_t0 >= 0.30);
+            if suspicious_base && cand_plaus >= 0.85 && cand_ksx >= 0.85 && jump >= 0.22 {
+                let encoded = -delta;
+                return Some(format!(
+                    "caesar_shifted_hangul({encoded:+} plaus={base_plaus:.2}->{cand_plaus:.2} ksx={base_ksx:.2}->{cand_ksx:.2})"
+                ));
+            }
+        }
+    }
+
+    // 4. Han ideograph codepoint offset shift (`+1`/`-1`/`±2`).
+    if han_cps.len() >= 8 {
+        let base_top = top_han_ratio_shifted(&han_cps, 0);
+        if base_top < 0.30 {
+            for &delta in &[-1i32, 1, -2, 2] {
+                let cand_top = top_han_ratio_shifted(&han_cps, delta);
+                if cand_top >= 0.55 && (cand_top - base_top) >= 0.30 {
+                    let encoded = -delta;
+                    return Some(format!(
+                        "caesar_shifted_han({encoded:+} top_han={base_top:.2}->{cand_top:.2})"
+                    ));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Fix 2 + Fix 4: Script-isolated per-font CMap integrity check.
+/// Evaluates Hangul, Han, and Latin spans independently so clean Latin text can NEVER dilute
+/// a broken CJK font (and vice versa).
+pub fn detect_broken_cmap_font(text: &str) -> FontCmapAudit {
+    let mut audit = FontCmapAudit::default();
+    let non_ws = text.chars().filter(|c| !c.is_whitespace()).count();
+    if non_ws == 0 {
+        return audit;
+    }
+
+    let fffd_cnt = text.chars().filter(|&c| c == '\u{FFFD}').count();
+    let pua_cnt = count_suspicious_pua(text) as usize;
+    if fffd_cnt > 0 && (fffd_cnt as f32 / non_ws as f32) > 0.01 {
+        audit.reasons.push(format!("font_fffd={fffd_cnt}/{non_ws}"));
+    }
+    if pua_cnt > 0 && (pua_cnt as f32 / non_ws as f32) > 0.02 {
+        audit.reasons.push(format!("font_pua={pua_cnt}/{non_ws}"));
+    }
+    if text.contains("(cid:") {
+        audit.reasons.push("font_cid_literal".into());
+    }
+
     let mut hangul_syl = 0usize;
     let mut ksx_ok = 0usize;
     let mut has_old_hangul = false;
     let mut han = 0usize;
+    let mut top_han_ok = 0usize;
     let mut in_6200_band = 0usize;
     let mut band_counts = [0usize; 216]; // (0x3400..=0x9FFF) in 128-cp buckets
 
@@ -902,6 +1097,9 @@ pub fn detect_broken_cmap_page(text: &str) -> (bool, Option<f32>, Vec<String>) {
             has_old_hangul = true;
         } else if (0x3400..=0x9FFF).contains(&cp) {
             han += 1;
+            if is_top_common_han(ch) {
+                top_han_ok += 1;
+            }
             if (0x6200..=0x629F).contains(&cp) {
                 in_6200_band += 1;
             }
@@ -912,33 +1110,25 @@ pub fn detect_broken_cmap_page(text: &str) -> (bool, Option<f32>, Vec<String>) {
         }
     }
 
-    let ks_x_1001_ratio = if hangul_syl > 0 {
-        Some(ksx_ok as f32 / hangul_syl as f32)
-    } else {
-        None
-    };
-
-    if total_chars < 12 {
-        return (false, ks_x_1001_ratio, reasons);
-    }
-
-    // 1. Shifted Korean Hangul CMap (KS X 1001 plausibility; skipped when Old Hangul is present).
-    if !has_old_hangul
-        && hangul_syl >= 12
-        && let Some(ratio) = ks_x_1001_ratio
-        && ratio < 0.72
-    {
-        reasons.push(format!("low_ksx1001_ratio={ratio:.3}"));
-    }
-
-    // 2. Shifted Latin->Han CMap concentrated in a narrow 128-codepoint rare-Han band (e.g. U+6200..=U+629F).
-    if han >= 15 {
-        let ratio_6200 = in_6200_band as f32 / han as f32;
-        if in_6200_band >= 10 && ratio_6200 >= 0.25 {
-            reasons.push(format!(
-                "rare_han_band_6200={in_6200_band}/{han}({ratio_6200:.2})"
+    if hangul_syl > 0 {
+        let ratio = ksx_ok as f32 / hangul_syl as f32;
+        audit.ks_x_1001_ratio = Some(ratio);
+        if !has_old_hangul && hangul_syl >= 8 && ratio < 0.72 {
+            audit.reasons.push(format!(
+                "font_low_ksx1001={ratio:.3}({ksx_ok}/{hangul_syl})"
             ));
-        } else {
+        }
+    }
+
+    if han > 0 {
+        let top_ratio = top_han_ok as f32 / han as f32;
+        audit.top_han_ratio = Some(top_ratio);
+        let ratio_6200 = in_6200_band as f32 / han as f32;
+        if in_6200_band >= 6 && ratio_6200 >= 0.25 {
+            audit.reasons.push(format!(
+                "font_rare_han_6200={in_6200_band}/{han}({ratio_6200:.2})"
+            ));
+        } else if han >= 12 {
             let (max_idx, &max_cnt) = band_counts
                 .iter()
                 .enumerate()
@@ -946,28 +1136,192 @@ pub fn detect_broken_cmap_page(text: &str) -> (bool, Option<f32>, Vec<String>) {
                 .unwrap_or((0, &0));
             let band_start = 0x3400 + (max_idx as u32) * 128;
             let band_ratio = max_cnt as f32 / han as f32;
-            let spaced_han_tokens = text
-                .split_whitespace()
-                .filter(|tok| {
-                    let h = tok
-                        .chars()
-                        .filter(|&c| (0x3400..=0x9FFF).contains(&(c as u32)))
-                        .count();
-                    (2..=16).contains(&h)
-                })
-                .count();
-            if band_start != 0x4E00
-                && max_cnt >= 15
-                && (band_ratio >= 0.30 || (band_ratio >= 0.25 && spaced_han_tokens >= 3))
-            {
-                reasons.push(format!(
-                    "han_band_cluster=0x{band_start:04X}:{max_cnt}/{han}({band_ratio:.2})"
+            if band_start != 0x4E00 && max_cnt >= 10 && band_ratio >= 0.30 {
+                audit.reasons.push(format!(
+                    "font_han_band_cluster=0x{band_start:04X}:{max_cnt}/{han}({band_ratio:.2})"
                 ));
             }
         }
+        if han >= 15 && top_ratio < 0.22 {
+            audit.reasons.push(format!(
+                "font_low_top_han={top_ratio:.3}({top_han_ok}/{han})"
+            ));
+        }
     }
 
-    // 3. Shifted Latin-to-Latin gibberish tokens (expand ligatures first so e.g. xpslﬂpx -> xpslflpx).
+    if let Some((top256_ratio, _score, bg_count)) = latin_bigram_metrics(text) {
+        audit.latin_bigram_ratio = Some(top256_ratio);
+        if bg_count >= 24 && top256_ratio < 0.45 {
+            audit.reasons.push(format!(
+                "font_low_latin_bigrams={top256_ratio:.3}(n={bg_count})"
+            ));
+        }
+    }
+
+    // Latin gibberish / consonant-run check (isolated to Latin words only).
+    let (lat_reasons, _) = check_latin_gibberish_tokens(text);
+    audit.reasons.extend(lat_reasons);
+
+    if let Some(shift_reason) = detect_caesar_shifted_cmap(text) {
+        audit.is_shifted = true;
+        audit.reasons.push(shift_reason);
+    }
+
+    audit.is_broken = !audit.reasons.is_empty();
+    audit
+}
+
+fn collect_eligible_latin_words(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    for raw_tok in text.split_whitespace() {
+        let trimmed =
+            raw_tok.trim_matches(|c: char| !c.is_alphanumeric() && expand_ligature(c).is_none());
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.chars().any(|c| {
+            c.is_ascii_digit() || matches!(c, '/' | '\\' | '_' | '@' | '=' | ':' | '.' | '#' | '-')
+        }) {
+            continue;
+        }
+        let mut expanded = String::with_capacity(trimmed.len());
+        let mut all_ascii_alpha = true;
+        for ch in trimmed.chars() {
+            if let Some(lig) = expand_ligature(ch) {
+                expanded.push_str(lig);
+            } else if ch.is_ascii_alphabetic() {
+                expanded.push(ch);
+            } else {
+                all_ascii_alpha = false;
+                break;
+            }
+        }
+        if !all_ascii_alpha || expanded.len() < 3 {
+            continue;
+        }
+        // Exempt ALL-CAPS acronyms (HTTPS, POSIX, JSON, PDF, etc.).
+        if expanded.bytes().all(|b| b.is_ascii_uppercase()) {
+            continue;
+        }
+        words.push(expanded);
+    }
+    words
+}
+
+fn score_latin_words_with_shift(words: &[String], shift: u8) -> Option<(f32, f32, usize)> {
+    let mut total_score = 0u64;
+    let mut top256_hits = 0usize;
+    let mut bg_count = 0usize;
+    for w in words {
+        let bytes = w.as_bytes();
+        if bytes.len() < 2 {
+            continue;
+        }
+        for pair in bytes.windows(2) {
+            let a = ((pair[0].to_ascii_lowercase() - b'a') + shift) % 26 + b'a';
+            let b = ((pair[1].to_ascii_lowercase() - b'a') + shift) % 26 + b'a';
+            total_score += latin_bigram_score(a, b) as u64;
+            if is_common_latin_bigram(a, b) {
+                top256_hits += 1;
+            }
+            bg_count += 1;
+        }
+    }
+    if bg_count == 0 {
+        return None;
+    }
+    Some((
+        top256_hits as f32 / bg_count as f32,
+        total_score as f32 / bg_count as f32,
+        bg_count,
+    ))
+}
+
+fn detect_raw_ascii_offset_shift(text: &str) -> Option<String> {
+    // Raw ASCII +1 shift maps space (0x20) -> '!' (0x21), '.' (0x2E) -> '/' (0x2F), 'z' -> '{'.
+    let bang_count = text.bytes().filter(|&b| b == b'!').count();
+    let printable_ascii = text.bytes().filter(|b| (0x21..=0x7E).contains(b)).count();
+    if printable_ascii < 10 || bang_count < 2 {
+        return None;
+    }
+    let decoded_minus1: String = text
+        .chars()
+        .map(|c| {
+            let cp = c as u32;
+            if (0x21..=0x7E).contains(&cp) {
+                char::from_u32(cp - 1).unwrap_or(c)
+            } else {
+                c
+            }
+        })
+        .collect();
+    let base_words = collect_eligible_latin_words(text);
+    let cand_words = collect_eligible_latin_words(&decoded_minus1);
+    let base_score = score_latin_words_with_shift(&base_words, 0)
+        .map(|(_, s, _)| s)
+        .unwrap_or(0.0);
+    if let Some((cand_top256, cand_score, cand_n)) = score_latin_words_with_shift(&cand_words, 0)
+        && cand_n >= 6
+        && cand_score >= 120.0
+        && cand_top256 >= 0.72
+        && (cand_score - base_score) >= 40.0
+    {
+        return Some(format!(
+            "caesar_shifted_ascii(+1 score={base_score:.1}->{cand_score:.1} n={cand_n})"
+        ));
+    }
+    None
+}
+
+fn hangul_shift_plausibility(syllables: &[u32], delta: i32) -> (f32, f32, f32) {
+    let mut score_sum = 0.0f32;
+    let mut ksx_ok = 0usize;
+    let mut t0_cnt = 0usize;
+    for &cp in syllables {
+        let shifted = cp as i32 + delta;
+        if !(0xAC00..=0xD7A3).contains(&shifted) {
+            continue;
+        }
+        let scp = shifted as u32;
+        if let Some(ch) = char::from_u32(scp) {
+            if is_ksx1001_syllable(ch) {
+                ksx_ok += 1;
+                score_sum += 0.65;
+            }
+            let t = (scp - 0xAC00) % 28;
+            if t == 0 {
+                t0_cnt += 1;
+            }
+            score_sum += match t {
+                0 => 0.35,
+                1 | 4 | 8 | 16 | 17 | 19 | 21 => 0.30,
+                20 => 0.20,
+                7 | 22 | 23 | 24 | 25 | 26 | 27 => 0.08,
+                _ => 0.0,
+            };
+        }
+    }
+    let n = syllables.len().max(1) as f32;
+    (score_sum / n, ksx_ok as f32 / n, t0_cnt as f32 / n)
+}
+
+fn top_han_ratio_shifted(han_cps: &[u32], delta: i32) -> f32 {
+    if han_cps.is_empty() {
+        return 0.0;
+    }
+    let hits = han_cps
+        .iter()
+        .filter(|&&cp| {
+            let shifted = cp as i32 + delta;
+            (0x3400..=0x9FFF).contains(&shifted)
+                && TOP_COMMON_HAN.binary_search(&(shifted as u32)).is_ok()
+        })
+        .count();
+    hits as f32 / han_cps.len() as f32
+}
+
+fn check_latin_gibberish_tokens(text: &str) -> (Vec<String>, usize) {
+    let mut reasons = Vec::new();
     let mut eligible_words = 0usize;
     let mut total_alpha = 0usize;
     let mut total_vowels = 0usize;
@@ -980,7 +1334,6 @@ pub fn detect_broken_cmap_page(text: &str) -> (bool, Option<f32>, Vec<String>) {
         if trimmed.is_empty() {
             continue;
         }
-        // Skip URLs, paths, emails, code identifiers, and numeric tokens.
         if trimmed.chars().any(|c| {
             c.is_ascii_digit() || matches!(c, '/' | '\\' | '_' | '@' | '=' | ':' | '.' | '#' | '-')
         }) {
@@ -1001,7 +1354,6 @@ pub fn detect_broken_cmap_page(text: &str) -> (bool, Option<f32>, Vec<String>) {
         if !all_ascii_alpha || expanded.len() < 4 {
             continue;
         }
-        // Exempt ALL-CAPS acronyms (HTTPS, POSIX, JSON, etc.).
         if expanded.bytes().all(|b| b.is_ascii_uppercase()) {
             continue;
         }
@@ -1049,6 +1401,124 @@ pub fn detect_broken_cmap_page(text: &str) -> (bool, Option<f32>, Vec<String>) {
         reasons.push("latin_consonant_run>=7".into());
     }
 
+    (reasons, eligible_words)
+}
+
+/// Page-level broken-CMap plausibility check designed for concatenated page text (`>= 12` chars).
+/// Returns `(is_broken, ks_x_1001_ratio, reasons)`.
+pub fn detect_broken_cmap_page(text: &str) -> (bool, Option<f32>, Vec<String>) {
+    let mut reasons = Vec::new();
+    let total_chars = text.chars().filter(|c| !c.is_whitespace()).count();
+    let mut hangul_syl = 0usize;
+    let mut ksx_ok = 0usize;
+    let mut has_old_hangul = false;
+    let mut han = 0usize;
+    let mut top_han_ok = 0usize;
+    let mut in_6200_band = 0usize;
+    let mut band_counts = [0usize; 216]; // (0x3400..=0x9FFF) in 128-cp buckets
+
+    for ch in text.chars() {
+        let cp = ch as u32;
+        if (0xAC00..=0xD7A3).contains(&cp) {
+            hangul_syl += 1;
+            if is_ksx1001_syllable(ch) {
+                ksx_ok += 1;
+            }
+        } else if is_archaic_hangul_jamo(cp) {
+            has_old_hangul = true;
+        } else if (0x3400..=0x9FFF).contains(&cp) {
+            han += 1;
+            if is_top_common_han(ch) {
+                top_han_ok += 1;
+            }
+            if (0x6200..=0x629F).contains(&cp) {
+                in_6200_band += 1;
+            }
+            let b = ((cp - 0x3400) / 128) as usize;
+            if b < band_counts.len() {
+                band_counts[b] += 1;
+            }
+        }
+    }
+
+    let ks_x_1001_ratio = if hangul_syl > 0 {
+        Some(ksx_ok as f32 / hangul_syl as f32)
+    } else {
+        None
+    };
+
+    if total_chars < 8 {
+        return (false, ks_x_1001_ratio, reasons);
+    }
+
+    // 1. Shifted Korean Hangul CMap (KS X 1001 plausibility; skipped when Old Hangul is present).
+    if !has_old_hangul
+        && hangul_syl >= 8
+        && let Some(ratio) = ks_x_1001_ratio
+        && ratio < 0.72
+    {
+        reasons.push(format!("low_ksx1001_ratio={ratio:.3}"));
+    }
+
+    // 2. Shifted Latin->Han CMap concentrated in a narrow 128-codepoint rare-Han band or missing Top Han.
+    if han >= 12 {
+        let ratio_6200 = in_6200_band as f32 / han as f32;
+        if in_6200_band >= 6 && ratio_6200 >= 0.25 {
+            reasons.push(format!(
+                "rare_han_band_6200={in_6200_band}/{han}({ratio_6200:.2})"
+            ));
+        } else {
+            let (max_idx, &max_cnt) = band_counts
+                .iter()
+                .enumerate()
+                .max_by_key(|&(_, c)| c)
+                .unwrap_or((0, &0));
+            let band_start = 0x3400 + (max_idx as u32) * 128;
+            let band_ratio = max_cnt as f32 / han as f32;
+            let spaced_han_tokens = text
+                .split_whitespace()
+                .filter(|tok| {
+                    let h = tok
+                        .chars()
+                        .filter(|&c| (0x3400..=0x9FFF).contains(&(c as u32)))
+                        .count();
+                    (2..=16).contains(&h)
+                })
+                .count();
+            if band_start != 0x4E00
+                && max_cnt >= 12
+                && (band_ratio >= 0.30 || (band_ratio >= 0.25 && spaced_han_tokens >= 3))
+            {
+                reasons.push(format!(
+                    "han_band_cluster=0x{band_start:04X}:{max_cnt}/{han}({band_ratio:.2})"
+                ));
+            }
+        }
+        let top_han_ratio = top_han_ok as f32 / han as f32;
+        if han >= 15 && top_han_ratio < 0.22 {
+            reasons.push(format!(
+                "low_top_han_ratio={top_han_ratio:.3}({top_han_ok}/{han})"
+            ));
+        }
+    }
+
+    // 3. Shifted Latin-to-Latin gibberish tokens + Top-256 Latin bigram plausibility.
+    let (lat_reasons, _) = check_latin_gibberish_tokens(text);
+    reasons.extend(lat_reasons);
+    if let Some((top256_ratio, _score, bg_count)) = latin_bigram_metrics(text)
+        && bg_count >= 24
+        && top256_ratio < 0.45
+    {
+        reasons.push(format!(
+            "latin_low_top256_bigrams={top256_ratio:.3}(n={bg_count})"
+        ));
+    }
+
+    // 4. +1 / Caesar-shifted CMap detector (Latin, Hangul, Han).
+    if let Some(shift_reason) = detect_caesar_shifted_cmap(text) {
+        reasons.push(shift_reason);
+    }
+
     (!reasons.is_empty(), ks_x_1001_ratio, reasons)
 }
 
@@ -1062,13 +1532,14 @@ pub fn detect_dominant_lang(text: &str) -> LangTag {
         LangTag::Ko
     } else if ja_kana > 0 && (ja_kana + han) * 4 >= total && (ja_kana + han) >= arabic {
         LangTag::Ja
-    } else if ko >= 15
-        && ko * 4 >= latin
+    } else if ko >= 12
+        && ko * 5 >= latin
         && ko * 100 >= cjk_total * 15
         && ko >= arabic
         && ko >= ja_kana
     {
-        // Bilingual KO/EN papers: each Hangul syllable carries ~2.5-3x Latin char density.
+        // Bilingual KO/EN papers: 1 Hangul syllable carries ~3.5-5x Latin char density,
+        // so 50/50 KO-EN pages (latin up to ~5*ko, >= 15% of CJK+Latin) stay Korean.
         LangTag::Ko
     } else if ja_kana >= 10 && (ja_kana + han) * 4 >= latin && (ja_kana + han) >= arabic {
         LangTag::Ja
@@ -1597,6 +2068,101 @@ fn starts_with_ko_bound_suffix(s: &str) -> bool {
     false
 }
 
+/// Returns `true` when `prev_last` is a Hangul syllable and `next_trim` begins with a Korean
+/// bound particle or verbal sentence-final ending (e.g. `순이었` + `다.`, `이름` + `을 `)
+/// that MUST attach directly without inserting a space during cross-page stitching.
+pub fn is_ko_attached_continuation(prev_last: char, next_trim: &str) -> bool {
+    if !is_hangul_syllable_or_jamo(prev_last) {
+        return false;
+    }
+    if starts_with_ko_bound_suffix(next_trim) {
+        return true;
+    }
+    // Single-syllable Hangul tail immediately followed by punctuation (`다.`, `아,`, `요.`, `까?`)
+    // after a non-terminal Hangul syllable (excluding standalone discourse particles like `예,`).
+    let mut it = next_trim.chars();
+    if let (Some(c0), Some(c1)) = (it.next(), it.next())
+        && is_hangul_syllable_or_jamo(c0)
+        && !matches!(c0, '예' | '네' | '즉' | '단' | '또' | '더' | '곧')
+        && matches!(
+            c1,
+            ',' | '.' | '!' | '?' | ';' | '，' | '。' | '！' | '？' | '”' | '’' | ')' | '）'
+        )
+    {
+        return true;
+    }
+    for ending in [
+        "었다", "았다", "였다", "했다", "한다", "된다", "지만", "는데", "으며", "으면",
+    ] {
+        if let Some(rest) = next_trim.strip_prefix(ending)
+            && (rest.is_empty()
+                || rest.chars().next().is_some_and(|c| {
+                    c.is_whitespace() || c.is_ascii_punctuation() || is_cjk_close_punct(c)
+                }))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Curated set of common 1-syllable standalone Korean determiners, adverbs, pronouns, nouns,
+/// and counters that legitimately precede another Hangul word with a space across a page break
+/// (e.g. `새 법이`, `큰 집이`, `한 명이`, `그 날이`, `두 개가`, `이 일이`, `수 있다`, `것 같다`).
+const KO_STANDALONE_SINGLE_SYLLABLES: &[char] = &[
+    '그', '이', '저', '한', '두', '세', '네', '새', '큰', '옛', '각', '매', '약', '총', '전', '현',
+    '신', '구', '제', '못', '안', '잘', '더', '또', '다', '꼭', '늘', '곧', '즉', '단', '및', '등',
+    '수', '것', '때', '곳', '점', '중', '내', '외', '위', '앞', '뒤', '옆', '속', '끝', '밖', '일',
+    '말', '글', '책', '집', '힘', '몸', '눈', '손', '발', '길', '물', '불', '땅', '해', '달', '별',
+    '산', '강', '숲', '꿈', '삶', '밤', '낮', '봄', '돈', '값', '맛', '멋', '빛', '법', '죄', '벌',
+    '병', '술', '밥', '국', '빵', '차', '꽃', '잎', '씨', '알', '개', '소', '양', '닭', '쥐', '뱀',
+    '용', '곰', '범', '옷', '칼', '창', '활', '배', '방', '문', '벽', '틀', '판', '줄', '선', '원',
+    '면', '층', '칸', '쪽', '편', '부', '과', '팀', '반', '조', '군', '시', '도', '동', '읍', '리',
+    '촌', '성', '왕', '님', '분', '명', '인', '자', '형', '남', '여', '애', '종', '품', '류', '식',
+    '론', '학', '사', '지', '표', '률', '율', '량', '치', '폭', '비', '합', '곱', '몫', '장', '절',
+    '항', '호', '목', '건', '회', '번', '년', '월', '주', '초', '살', '만', '억', '권', '대', '척',
+    '채', '켤', '쌍', '송', '마', '포', '잔', '나', '너', '왜', '좀', '막', '참', '꽤', '퍽', '썩',
+    '영', '덜', '갓', '딱', '쭉', '확', '푹', '싹', '뚝', '탁', '톡', '툭', '열', '백', '천',
+];
+
+/// Richer context-aware Korean cross-page seam attachment check:
+/// 1. Delegates to `is_ko_attached_continuation(prev_last, next_trim)` for bound particles,
+///    sentence-final endings (`었다`, `다.`, `아,`), etc.
+/// 2. Detects mid-word splits where `prev_trim` ends with a single isolated non-standalone
+///    Hangul syllable (optionally preceded by an opening quote/bracket like `‘생` + `활인구`,
+///    or `귀솟음 기` + `법이`, `연` + `구자가`, `청` + `도군`, `진` + `행하는`) immediately
+///    followed by a Hangul syllable on the next page.
+pub fn is_ko_attached_continuation_pair(prev_trim: &str, next_trim: &str) -> bool {
+    let (Some(prev_last), Some(next_first)) =
+        (prev_trim.chars().next_back(), next_trim.chars().next())
+    else {
+        return false;
+    };
+    if is_ko_attached_continuation(prev_last, next_trim) {
+        return true;
+    }
+    if !is_hangul_syllable_or_jamo(prev_last) || !is_hangul_syllable_or_jamo(next_first) {
+        return false;
+    }
+    let last_tok = prev_trim.split_whitespace().last().unwrap_or("");
+    let stripped_open = last_tok.trim_start_matches([
+        '\'', '"', '‘', '“', '(', '[', '「', '『', '〈', '《', '【',
+    ]);
+    let mut chars = stripped_open.chars();
+    let Some(only_ch) = chars.next() else {
+        return false;
+    };
+    if chars.next().is_some() || !is_hangul_syllable_or_jamo(only_ch) {
+        return false;
+    }
+    // Opening quote/bracket + single Hangul syllable (e.g. `‘생` + `활인구`) is always mid-word.
+    let had_opening_punct = stripped_open.len() < last_tok.len();
+    if had_opening_punct {
+        return true;
+    }
+    !KO_STANDALONE_SINGLE_SYLLABLES.contains(&only_ch)
+}
+
 fn looks_like_mid_word_ko_split(prev_no_sp: &str, next_no_sp: &str) -> bool {
     let next_first_tok = next_no_sp.split_whitespace().next().unwrap_or("");
     let next_syllables = next_first_tok
@@ -1613,19 +2179,917 @@ fn looks_like_mid_word_ko_split(prev_no_sp: &str, next_no_sp: &str) -> bool {
             .is_some_and(is_hangul_syllable_or_jamo)
 }
 
-fn ends_with_terminal_punct(s: &str) -> bool {
-    if s.ends_with(['.', '!', '?', '。', '！', '？']) {
+/// Normalize visual circle glyphs (`○` U+25CB / `◯` U+25EF) to Ideographic Number Zero (`〇` U+3007)
+/// strictly inside CJK numeral sequences (e.g., `一八九○年` -> `一八九〇年`, `二○○九年` -> `二〇〇九年`).
+/// Standalone circle bullets (`○ 항목`), placeholders (`○○`), and non-numeral uses are untouched.
+pub fn normalize_cjk_numeral_zeros(s: &str) -> String {
+    if !s.contains('\u{25CB}') && !s.contains('\u{25EF}') {
+        return s.to_string();
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let is_cjk_num_strict = |c: char| {
+        matches!(
+            c,
+            '一' | '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十' | '零' | '〇'
+        )
+    };
+    let is_cjk_num_or_suffix = |c: char| {
+        is_cjk_num_strict(c)
+            || matches!(
+                c,
+                '年' | '月' | '日' | '代' | '世' | '至' | '到' | '號' | '号' | '條' | '条' | '—'
+                    | '–'
+                    | '-'
+                    | '~'
+                    | '～'
+            )
+    };
+    for i in 0..chars.len() {
+        let ch = chars[i];
+        if matches!(ch, '\u{25CB}' | '\u{25EF}') {
+            let mut l = i;
+            while l > 0 && matches!(chars[l - 1], '\u{25CB}' | '\u{25EF}') {
+                l -= 1;
+            }
+            let has_left_num = l > 0 && is_cjk_num_strict(chars[l - 1]);
+            let mut r = i + 1;
+            while r < chars.len() && matches!(chars[r], '\u{25CB}' | '\u{25EF}') {
+                r += 1;
+            }
+            let has_right_num_or_unit = r < chars.len() && is_cjk_num_or_suffix(chars[r]);
+            if has_left_num && has_right_num_or_unit {
+                out.push('\u{3007}');
+                continue;
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
+const TERMINAL_PUNCT_CHARS: [char; 8] = [
+    '.', '!', '?', '。', '！', '？', '\u{FF0E}', '\u{FF61}',
+];
+
+fn ends_with_terminal_punct_core(s: &str) -> bool {
+    if s.ends_with(TERMINAL_PUNCT_CHARS) {
         return true;
     }
-    // Closing quote preceded immediately by terminal punctuation (e.g. `했다."` or `終わる。」`).
+    // Closing quote preceded immediately by terminal punctuation (e.g. `했다."`, `終わる。」`, `転用できる．」`).
     let mut it = s.chars().rev();
     if let (Some(last), Some(prev)) = (it.next(), it.next())
         && matches!(last, '"' | '\'' | '”' | '’' | '」' | '』' | ')' | '）')
-        && matches!(prev, '.' | '!' | '?' | '。' | '！' | '？')
+        && TERMINAL_PUNCT_CHARS.contains(&prev)
     {
         return true;
     }
     false
+}
+
+/// Strip a trailing footnote reference marker (`¹`, `[1]`, `*`, `†`, or 1-3 superscript digits
+/// directly following sentence-ending punctuation like `以下。1` or `sentence.1`) while never
+/// stripping decimal/section numbers like `3.14` or `v2.1`.
+fn strip_trailing_footnote_marker(s: &str) -> &str {
+    let mut cur = s.trim_end();
+    // 1. Unicode superscript digits and footnote daggers/asterisks.
+    let stripped_sup = cur.trim_end_matches([
+        '⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹', '†', '‡', '*',
+    ]);
+    if stripped_sup.len() < cur.len() && ends_with_terminal_punct_core(stripped_sup.trim_end()) {
+        return stripped_sup.trim_end();
+    }
+    // 2. Bracketed footnote marker (`[1]`..`[999]` or `(1)`..`(999)`) immediately after terminal punct.
+    if let Some((open, inner_end)) = cur
+        .strip_suffix(']')
+        .map(|rest| ('[', rest))
+        .or_else(|| cur.strip_suffix(')').map(|rest| ('(', rest)))
+        && let Some(pos) = inner_end.rfind(open)
+    {
+        let inside = &inner_end[pos + 1..];
+        let before = inner_end[..pos].trim_end();
+        if (1..=3).contains(&inside.len())
+            && inside.bytes().all(|b| b.is_ascii_digit())
+            && ends_with_terminal_punct_core(before)
+        {
+            return before;
+        }
+    }
+    // 3. Plain-text 1..=3 ASCII digits flattened from `<sup>1</sup>` / `NoteRef` directly after
+    //    sentence-ending punctuation (never after digit+dot like `3.14` or `v2.1`).
+    let bytes = cur.as_bytes();
+    let mut digit_start = bytes.len();
+    while digit_start > 0 && bytes[digit_start - 1].is_ascii_digit() {
+        digit_start -= 1;
+    }
+    let digit_len = bytes.len() - digit_start;
+    if (1..=3).contains(&digit_len) && digit_start > 0 {
+        let prefix = &cur[..digit_start];
+        if ends_with_terminal_punct_core(prefix) {
+            let is_decimal = prefix.ends_with('.')
+                && prefix
+                    .strip_suffix('.')
+                    .and_then(|p| p.chars().next_back())
+                    .is_some_and(|c| c.is_ascii_digit());
+            if !is_decimal {
+                cur = prefix;
+            }
+        }
+    }
+    cur
+}
+
+pub fn ends_with_terminal_punct(s: &str) -> bool {
+    let trimmed = s.trim_end();
+    if trimmed.is_empty() {
+        return false;
+    }
+    ends_with_terminal_punct_core(strip_trailing_footnote_marker(trimmed))
+}
+
+/// Checks whether a rich inline sequence ends with sentence-terminal punctuation,
+/// ignoring trailing `Inline::NoteRef` / `Inline::PageBreak` / whitespace-only nodes
+/// before applying `ends_with_terminal_punct` (including `U+FF0E` `．` and `U+FF61` `｡`).
+pub fn inlines_end_with_terminal_punct(inlines: &[Inline]) -> bool {
+    let mut end = inlines.len();
+    while end > 0 {
+        match &inlines[end - 1] {
+            Inline::NoteRef { .. } | Inline::PageBreak { .. } => {
+                end -= 1;
+            }
+            Inline::Text { text } if text.trim().is_empty() => {
+                end -= 1;
+            }
+            _ => break,
+        }
+    }
+    let text: String = inlines[..end].iter().map(Inline::plain_text).collect();
+    ends_with_terminal_punct(text.trim_end())
+}
+
+/// Checks whether a `Block` ends with sentence-terminal punctuation (using AST-aware
+/// `Inline::NoteRef` stripping for paragraphs).
+pub fn block_ends_with_terminal_punct(blk: &Block) -> bool {
+    match blk {
+        Block::Paragraph { content, .. } => inlines_end_with_terminal_punct(content),
+        _ => ends_with_terminal_punct(&blk.plain_text()),
+    }
+}
+
+fn starts_with_numbered_cjk_label(t: &str, prefix: &str) -> bool {
+    t.strip_prefix(prefix).is_some_and(|rest| {
+        rest.chars().next().is_some_and(|c| {
+            c.is_whitespace()
+                || c.is_ascii_digit()
+                || ('０'..='９').contains(&c)
+                || matches!(c, '.' | ':' | '：' | '-' | '–')
+        })
+    })
+}
+
+fn parse_caption_label_prefix(t: &str) -> Option<(bool, &str)> {
+    // Bracketed Korean labels like `<표 1>`, `[그림 2]` carry an explicit closing bracket delimiter.
+    for (open, close) in [("<표", '>'), ("[표", ']'), ("<그림", '>'), ("[그림", ']')] {
+        if let Some(rest) = t.strip_prefix(open) {
+            if let Some(end) = rest.find(close) {
+                return Some((true, &rest[end + close.len_utf8()..]));
+            }
+            return Some((false, rest));
+        }
+    }
+
+    let after_kw = {
+        let lower = t.to_ascii_lowercase();
+        if let Some((prefix_len, _)) = [
+            "figure ", "fig. ", "fig.", "fig ", "table ", "tab. ", "tab.", "tab ", "chart ",
+            "diagram ",
+        ]
+        .iter()
+        .find_map(|&kw| lower.starts_with(kw).then_some((kw.len(), kw)))
+        {
+            &t[prefix_len..]
+        } else {
+            ["표", "그림", "表", "図", "图"].iter().find_map(|&kw| {
+                starts_with_numbered_cjk_label(t, kw).then(|| t.strip_prefix(kw).unwrap_or(""))
+            })?
+        }
+    };
+
+    let after_ws = after_kw.trim_start();
+    // Consume a figure/table identifier token like `1`, `2-1`, `2.1`, `A-1`, `S2`, `IV`.
+    let mut num_end = 0usize;
+    let mut saw_digit_or_roman = false;
+    for (idx, ch) in after_ws.char_indices() {
+        let is_num_part = ch.is_ascii_digit()
+            || ('０'..='９').contains(&ch)
+            || matches!(ch, '-' | '–' | '—' | '.')
+            || (num_end == 0 && ch.is_ascii_uppercase())
+            || (saw_digit_or_roman && ch.is_ascii_alphabetic());
+        if is_num_part {
+            if ch.is_ascii_digit()
+                || ('０'..='９').contains(&ch)
+                || matches!(ch, 'I' | 'V' | 'X')
+            {
+                saw_digit_or_roman = true;
+            }
+            num_end = idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if !saw_digit_or_roman {
+        return None;
+    }
+    let num_tok = &after_ws[..num_end];
+    let mut rest = &after_ws[num_end..];
+    // Trailing `.` consumed inside `num_tok` (e.g. `Table 1. Summary`) is an explicit delimiter.
+    let mut has_explicit_delim = num_tok.ends_with('.');
+    let rest_trim = rest.trim_start();
+    if let Some(after_d) = rest_trim
+        .strip_prefix(':')
+        .or_else(|| rest_trim.strip_prefix('：'))
+        .or_else(|| rest_trim.strip_prefix('.'))
+        .or_else(|| rest_trim.strip_prefix('—'))
+        .or_else(|| rest_trim.strip_prefix('–'))
+        .or_else(|| rest_trim.strip_prefix(')'))
+        .or_else(|| rest_trim.strip_prefix('）'))
+        .or_else(|| rest_trim.strip_prefix(']'))
+        .or_else(|| rest_trim.strip_prefix('>'))
+    {
+        has_explicit_delim = true;
+        rest = after_d;
+    }
+    Some((has_explicit_delim, rest))
+}
+
+fn looks_like_prose_reference_continuation(rest: &str) -> bool {
+    let mut s = rest.trim_start();
+    // Skip optional inline citation right after label, e.g. `그림 1 [4]은 ...`.
+    if let Some(after_open) = s.strip_prefix('[')
+        && let Some(close) = after_open.find(']')
+        && close > 0
+        && close <= 12
+        && after_open[..close]
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, ',' | '-' | '–' | ' '))
+    {
+        s = after_open[close + 1..].trim_start();
+    }
+    if s.is_empty() {
+        return false;
+    }
+
+    // Chinese / Japanese / Korean grammatical particles and prose reference verbs immediately
+    // following a figure/table label with no caption delimiter (e.g. `图 2-1 的现场...`,
+    // `그림 1 [4]은 ...`, `図 1 に示すように...`).
+    const CJK_PROSE_REF_LEADS: &[&str] = &[
+        "的", "中", "显示", "表明", "说明", "列出", "总结", "给出", "反映", "展示", "对比",
+        "统计", "所示", "可见", "进一步", "还", "也", "是", "为", "与", "和", "及", "均", "已",
+        "将", "对", "可", "由", "在", "按", "では", "には", "から", "より", "は", "が", "の",
+        "を", "に", "で", "と", "も", "에서", "으로", "처럼", "보다", "까지", "부터", "은", "는",
+        "이", "가", "을", "를", "의", "에", "과", "와", "도", "로",
+    ];
+    if CJK_PROSE_REF_LEADS.iter().any(|&p| s.starts_with(p)) {
+        return true;
+    }
+
+    // English lowercase prose-reference verbs/function words (e.g. `Figure 2 shows ...`,
+    // `Table 1 summarizes ...`, `Fig. 3 is ...`).
+    if s.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
+        let first_word: String = s
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .collect();
+        const EN_PROSE_REF_WORDS: &[&str] = &[
+            "shows",
+            "show",
+            "illustrates",
+            "illustrate",
+            "presents",
+            "present",
+            "summarizes",
+            "summarize",
+            "compares",
+            "compare",
+            "lists",
+            "list",
+            "depicts",
+            "depict",
+            "displays",
+            "display",
+            "demonstrates",
+            "demonstrate",
+            "reveals",
+            "reveal",
+            "confirms",
+            "confirm",
+            "indicates",
+            "indicate",
+            "provides",
+            "provide",
+            "gives",
+            "give",
+            "reports",
+            "report",
+            "contains",
+            "contain",
+            "describes",
+            "describe",
+            "outlines",
+            "outline",
+            "highlights",
+            "highlight",
+            "details",
+            "explains",
+            "explain",
+            "plots",
+            "plot",
+            "tracks",
+            "maps",
+            "is",
+            "was",
+            "are",
+            "were",
+            "can",
+            "will",
+            "has",
+            "have",
+            "had",
+            "also",
+            "further",
+            "furthermore",
+            "clearly",
+            "above",
+            "below",
+            "in",
+            "of",
+            "and",
+            "or",
+            "to",
+            "from",
+            "respectively",
+        ];
+        if EN_PROSE_REF_WORDS.contains(&first_word.as_str()) {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn has_multi_sentence_prose(t: &str) -> bool {
+    // Check for an internal sentence boundary followed by substantial continuation prose.
+    for (idx, ch) in t.char_indices() {
+        if matches!(ch, '。' | '！' | '？') {
+            let tail = t[idx + ch.len_utf8()..].trim();
+            if tail.chars().count() >= 8 {
+                return true;
+            }
+        } else if ch == '.' {
+            let tail = &t[idx + 1..];
+            if let Some(after_sp) = tail.strip_prefix(' ') {
+                let before = t[..idx].trim_end();
+                let last_tok = before.split_whitespace().last().unwrap_or("");
+                let is_abbrev = last_tok.len() <= 4
+                    || last_tok.chars().all(|c| c.is_ascii_digit() || c == '-' || c == '.');
+                if !is_abbrev && after_sp.trim().chars().count() >= 12 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns true if a short paragraph looks like a standalone table/figure caption label
+/// (`Table 1.`, `표 1.`, `그림 1.`, `Figure 1.`, `表 1`, `図 1`, `图 1`), while rejecting
+/// body prose sentences that reference a figure/table (`图 2-1 的现场...`, `Figure 2 shows...`,
+/// `그림 1 [4]은 ...`).
+pub fn is_caption_label_text(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() || t.chars().count() > 240 {
+        return false;
+    }
+    let Some((has_explicit_delim, rest)) = parse_caption_label_prefix(t) else {
+        return false;
+    };
+    if !has_explicit_delim && looks_like_prose_reference_continuation(rest) {
+        return false;
+    }
+    if has_multi_sentence_prose(rest.trim_start()) {
+        return false;
+    }
+    // Mid-sentence incomplete prose fragments with clause punctuation and no explicit caption
+    // delimiter (e.g. `图 2-1 ..., 抓好...热硫`) are body prose, never captions.
+    if !has_explicit_delim
+        && !ends_with_terminal_punct(t)
+        && t.chars().count() >= 20
+        && rest.contains(['，', '；', ';'])
+    {
+        return false;
+    }
+    true
+}
+
+/// Find the byte end of a leading academic journal submission/peer-review date strip
+/// (e.g., `Received August 11, 2025 Revised August 22, 2025 Accepted August 25, 2025`,
+/// `투고일 2025.08.11 수정일 2025.08.22 게재확정일 2025.08.25`, `收稿日期...录用日期...`).
+/// Returns `Some((strip_trimmed, remainder_trimmed))` when `text` starts with such a strip.
+pub fn split_leading_journal_submission_strip(text: &str) -> Option<(&str, &str)> {
+    let trimmed = text.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+
+    // English journal date strips: require at least 2 date-event keywords starting at index 0.
+    const EN_START_KWS: &[&str] = &[
+        "received",
+        "submitted",
+        "revised",
+        "accepted",
+        "date received",
+        "manuscript received",
+    ];
+    let starts_en = EN_START_KWS.iter().any(|&kw| {
+        lower.starts_with(kw)
+            && lower[kw.len()..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_whitespace() || matches!(c, ':' | ';'))
+    });
+
+    // Korean / Chinese / Japanese journal submission keywords.
+    const CJK_START_KWS: &[&str] = &[
+        "투고일",
+        "접수일",
+        "원고접수",
+        "논문접수",
+        "수정일",
+        "심사일",
+        "게재확정일",
+        "게재 확정일",
+        "收稿日期",
+        "修回日期",
+        "录用日期",
+        "受付日",
+        "受理日",
+    ];
+    let starts_cjk = CJK_START_KWS.iter().any(|&kw| trimmed.starts_with(kw));
+
+    if !starts_en && !starts_cjk {
+        return None;
+    }
+
+    if starts_en {
+        // Walk across `Received/Revised/Accepted/Published/Available online ... <year>` clauses.
+        // Require at least 2 distinct keywords (or 1 keyword + year when standalone).
+        const EN_EVENT_KWS: &[&str] = &[
+            "received",
+            "submitted",
+            "revised",
+            "accepted",
+            "published online",
+            "available online",
+            "published",
+        ];
+        let mut kw_hits = 0usize;
+        let mut last_date_end = 0usize;
+        let mut scan_pos = 0usize;
+        let bytes = lower.as_bytes();
+        while scan_pos < lower.len().min(260) {
+            let slice = &lower[scan_pos..];
+            if let Some(&kw) = EN_EVENT_KWS.iter().find(|&&kw| {
+                slice.starts_with(kw)
+                    && (scan_pos == 0 || !bytes[scan_pos - 1].is_ascii_alphanumeric())
+                    && slice[kw.len()..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_whitespace() || matches!(c, ':' | ';'))
+            }) {
+                let after_kw = scan_pos + kw.len();
+                // Look for a 4-digit year (`19xx` or `20xx`) within 40 bytes after the keyword.
+                let window_end = trimmed.len().min(after_kw + 48);
+                let mut search_end = window_end;
+                while search_end > after_kw && !trimmed.is_char_boundary(search_end) {
+                    search_end -= 1;
+                }
+                if let Some(year_end) = find_first_year_end(&trimmed[after_kw..search_end]) {
+                    kw_hits += 1;
+                    last_date_end = after_kw + year_end;
+                    scan_pos = last_date_end;
+                    // Skip trailing punctuation/separators between date clauses (`;`, `,`, `·`, `|`, `/`, `.`, spaces).
+                    while scan_pos < trimmed.len() {
+                        let ch = trimmed[scan_pos..].chars().next().unwrap();
+                        if ch.is_whitespace() || matches!(ch, ';' | ',' | '·' | '|' | '/' | '.') {
+                            scan_pos += ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            }
+            break;
+        }
+        if kw_hits >= 2 && last_date_end > 0 {
+            let strip = trimmed[..last_date_end].trim();
+            let rem = trimmed[last_date_end..]
+                .trim_start_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, ';' | '|' | '·' | '/')
+                })
+                .trim_start();
+            return Some((strip, rem));
+        }
+        return None;
+    }
+
+    // CJK/Korean submission date strip: walk across `투고일/수정일/게재확정일/심사일/접수일 ... <date>` clauses.
+    let mut kw_hits = 0usize;
+    let mut last_date_end = 0usize;
+    let mut scan_pos = 0usize;
+    while scan_pos < trimmed.len().min(320) {
+        let slice = &trimmed[scan_pos..];
+        if let Some(&kw) = CJK_START_KWS.iter().find(|&&kw| slice.starts_with(kw)) {
+            let after_kw = scan_pos + kw.len();
+            let mut window_end = trimmed.len().min(after_kw + 48);
+            while window_end > after_kw && !trimmed.is_char_boundary(window_end) {
+                window_end -= 1;
+            }
+            if let Some(date_end) = find_cjk_date_end(&trimmed[after_kw..window_end]) {
+                kw_hits += 1;
+                last_date_end = after_kw + date_end;
+                scan_pos = last_date_end;
+                while scan_pos < trimmed.len() {
+                    let ch = trimmed[scan_pos..].chars().next().unwrap();
+                    if ch.is_whitespace() || matches!(ch, ';' | ',' | '·' | '|' | '/') {
+                        scan_pos += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+        break;
+    }
+    if kw_hits >= 2 && last_date_end > 0 {
+        let strip = trimmed[..last_date_end].trim();
+        let rem = trimmed[last_date_end..]
+            .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '·' | '/'))
+            .trim_start();
+        return Some((strip, rem));
+    }
+    None
+}
+
+fn find_first_year_end(window: &str) -> Option<usize> {
+    let b = window.as_bytes();
+    if b.len() < 4 {
+        return None;
+    }
+    for i in 0..=b.len() - 4 {
+        let is_year = (b[i] == b'1' && b[i + 1] == b'9' || b[i] == b'2' && b[i + 1] == b'0')
+            && b[i + 2].is_ascii_digit()
+            && b[i + 3].is_ascii_digit();
+        let left_ok = i == 0 || !b[i - 1].is_ascii_digit();
+        let right_ok = i + 4 == b.len() || !b[i + 4].is_ascii_digit();
+        if is_year && left_ok && right_ok {
+            // Also include ISO `-MM-DD` / `.MM.DD` / `/MM/DD` if the year comes first (`2025-08-25`).
+            let mut end = i + 4;
+            let rest = &b[end..];
+            if rest.len() >= 4
+                && matches!(rest[0], b'-' | b'.' | b'/')
+                && rest[1].is_ascii_digit()
+            {
+                let mut p = 1;
+                while p < rest.len()
+                    && (rest[p].is_ascii_digit() || matches!(rest[p], b'-' | b'.' | b'/'))
+                {
+                    p += 1;
+                }
+                while p > 0 && matches!(rest[p - 1], b'-' | b'.' | b'/') {
+                    p -= 1;
+                }
+                end += p;
+            }
+            return Some(end);
+        }
+    }
+    None
+}
+
+fn find_cjk_date_end(window: &str) -> Option<usize> {
+    // Match `YYYY.MM.DD` / `YYYY-MM-DD` / `YYYY년 M월 D일` / `YYYY年M月D日`
+    let mut end = 0usize;
+    let mut seen_digit = false;
+    for (idx, ch) in window.char_indices() {
+        if ch.is_ascii_digit() {
+            seen_digit = true;
+            end = idx + ch.len_utf8();
+        } else if !seen_digit && (ch.is_whitespace() || matches!(ch, ':' | '：')) {
+            continue;
+        } else if seen_digit
+            && (ch.is_whitespace()
+                || matches!(ch, '.' | '-' | '/' | '년' | '월' | '일' | '年' | '月' | '日'))
+        {
+            if matches!(ch, '일' | '日') {
+                return Some(idx + ch.len_utf8());
+            }
+            if !ch.is_whitespace() {
+                end = idx + ch.len_utf8();
+            }
+        } else {
+            break;
+        }
+    }
+    if seen_digit && end > 0 {
+        // Trim trailing `.` / `-` / `/`
+        let mut s = &window[..end];
+        s = s.trim_end_matches(['.', '-', '/', ' ']);
+        (!s.is_empty()).then_some(s.len())
+    } else {
+        None
+    }
+}
+
+/// Returns true when the entire paragraph is a standalone academic journal submission/review
+/// date strip (`Received ... Revised ... Accepted ...`, `투고일 ... 수정일 ... 게재확정일 ...`, etc.).
+pub fn is_journal_submission_strip(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() || t.chars().count() > 260 {
+        return false;
+    }
+    split_leading_journal_submission_strip(t).is_some_and(|(_, rem)| rem.trim().is_empty())
+}
+
+/// Returns true if a short paragraph is an explicit table/figure note, legend, source, or
+/// correspondence/copyright/affiliation/submission footer rather than main body prose.
+pub fn is_explicit_float_note_text(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() || t.chars().count() > 320 {
+        return false;
+    }
+    if is_journal_submission_strip(t) {
+        return true;
+    }
+    if t.starts_with(['※', '▲', '▽', '△', '▼', '†', '‡'])
+        || t.starts_with("* ")
+        || t.starts_with("*Corresponding")
+        || t.starts_with("*corresponding")
+        || t.starts_with("*교신")
+    {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("this is an open access")
+        || (lower.contains("open access")
+            && (lower.contains("creative commons") || lower.contains("distributed under the terms")))
+        || (t.chars().count() <= 240
+            && (t.contains("현재 소속:")
+                || t.contains("현재소속:")
+                || lower.contains("current affiliation:")))
+    {
+        return true;
+    }
+    if lower.starts_with("note:")
+        || lower.starts_with("notes:")
+        || lower.starts_with("source:")
+        || lower.starts_with("sources:")
+        || lower.starts_with("data source:")
+        || lower.starts_with("legend:")
+        || lower.starts_with("abbreviations:")
+        || lower.starts_with("unit:")
+        || lower.starts_with("units:")
+        || lower.starts_with("adapted from")
+        || lower.starts_with("reprinted from")
+        || lower.starts_with("corresponding author")
+        || lower.starts_with("correspondence:")
+        || lower.starts_with("e-mail:")
+        || lower.starts_with("email:")
+        || lower.starts_with("tel:")
+        || lower.starts_with("fax:")
+        || lower.starts_with("doi:")
+        || lower.starts_with("https://doi.org/")
+        || lower.starts_with("copyright ©")
+        || lower.starts_with("© 19")
+        || lower.starts_with("© 20")
+    {
+        return true;
+    }
+    t.starts_with("출처:")
+        || t.starts_with("출처 :")
+        || t.starts_with("자료:")
+        || t.starts_with("자료 :")
+        || t.starts_with("주:")
+        || t.starts_with("주)")
+        || t.starts_with("주 :")
+        || t.starts_with("단위:")
+        || t.starts_with("단위 :")
+        || t.starts_with("범례:")
+        || t.starts_with("약어:")
+        || t.starts_with("교신저자")
+        || t.starts_with("註")
+        || t.starts_with("注:")
+        || t.starts_with("注：")
+        || t.starts_with("注)")
+        || t.starts_with("注）")
+        || t.starts_with("資料來源")
+        || t.starts_with("资料来源")
+        || t.starts_with("來源:")
+        || t.starts_with("來源：")
+        || t.starts_with("来源:")
+        || t.starts_with("来源：")
+        || t.starts_with("出典")
+        || t.starts_with("単位:")
+        || t.starts_with("単位：")
+        || t.starts_with("单位:")
+        || t.starts_with("单位：")
+        || t.starts_with("備考")
+        || t.starts_with("备注")
+}
+
+/// Returns true if a short paragraph directly adjacent to a `Block::Table` or `Block::Figure`
+/// looks like a table/figure legend or footnote (e.g. `최대 인력 수임.`, `Values are presented as...`, `▲=증가`).
+fn is_attached_table_note_text(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if is_caption_label_text(t) || is_explicit_float_note_text(t) {
+        return true;
+    }
+    let char_len = t.chars().count();
+    if char_len > 120 {
+        return false;
+    }
+    if t.contains('=') || t.contains('±') {
+        return true;
+    }
+    if (t.starts_with('(') && t.ends_with(')')) || (t.starts_with('（') && t.ends_with('）')) {
+        return true;
+    }
+    // Korean nominal table-note endings (`~임.`, `~음.`, `~함.`, `~됨.`).
+    if char_len <= 80
+        && ["임.", "음.", "함.", "됨.", "임", "음"]
+            .iter()
+            .any(|sfx| t.ends_with(sfx))
+    {
+        return true;
+    }
+    // Short English table-note leads right after a table/figure.
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("values ")
+        || lower.starts_with("data ")
+        || lower.starts_with("numbers ")
+        || lower.starts_with("percentages ")
+        || lower.starts_with("totals ")
+        || lower.starts_with("statistically ")
+        || lower.starts_with("significant ")
+        || lower.starts_with("maximum ")
+        || lower.starts_with("minimum ")
+        || lower.starts_with("all values ")
+        || lower.starts_with("p-value")
+        || lower.starts_with("p <")
+        || lower.starts_with("p<")
+    {
+        return true;
+    }
+    // Footnote-keyed legend lines like `a) ...` / `b) ...`.
+    let bytes = t.as_bytes();
+    if char_len <= 100
+        && bytes.len() >= 3
+        && bytes[0].is_ascii_lowercase()
+        && matches!(bytes[1], b')' | b'.')
+        && bytes[2] == b' '
+    {
+        return true;
+    }
+    false
+}
+
+/// Classify every block in `blocks` as floating/non-prose (`true`) vs main body content (`false`)
+/// for cross-page prose seam selection, `BookEditor` skeletons, and `RollingState` tails.
+///
+/// Unconditionally floating: `Table`, `Figure`, `FootnoteDef`, `PageBreak`, `Callout`, and
+/// paragraphs matching explicit caption / source / legend / correspondence patterns.
+/// Contextually floating: short table-note paragraphs immediately preceding a `Table`/`Figure`
+/// (captions) or chained immediately after a `Table`/`Figure`.
+pub fn classify_floating_seam_blocks(blocks: &[Block]) -> Vec<bool> {
+    let n = blocks.len();
+    let mut is_float = vec![false; n];
+    let mut is_float_anchor = vec![false; n];
+
+    for (i, blk) in blocks.iter().enumerate() {
+        match blk {
+            Block::Table { .. } | Block::Figure { .. } => {
+                is_float[i] = true;
+                is_float_anchor[i] = true;
+            }
+            Block::FootnoteDef { .. } | Block::PageBreak { .. } | Block::Callout { .. } => {
+                is_float[i] = true;
+            }
+            Block::Paragraph { .. } => {
+                let txt = blk.plain_text();
+                if is_caption_label_text(&txt) || is_explicit_float_note_text(&txt) {
+                    is_float[i] = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Forward propagation: short table-note paragraphs chained immediately after a Table/Figure.
+    let mut after_float_anchor = false;
+    for i in 0..n {
+        if is_float_anchor[i] {
+            after_float_anchor = true;
+        } else if matches!(blocks[i], Block::PageBreak { .. } | Block::FootnoteDef { .. }) {
+            // Transparent structural marker; keep anchor state.
+        } else if after_float_anchor && let Block::Paragraph { .. } = &blocks[i] {
+            if is_float[i] || is_attached_table_note_text(&blocks[i].plain_text()) {
+                is_float[i] = true;
+            } else {
+                after_float_anchor = false;
+            }
+        } else {
+            after_float_anchor = false;
+        }
+    }
+
+    // Backward propagation: caption/legend paragraph immediately before a Table/Figure.
+    let mut before_float_anchor = false;
+    for i in (0..n).rev() {
+        if is_float_anchor[i] {
+            before_float_anchor = true;
+        } else if matches!(blocks[i], Block::PageBreak { .. } | Block::FootnoteDef { .. }) {
+            // Transparent structural marker; keep anchor state.
+        } else if before_float_anchor && let Block::Paragraph { .. } = &blocks[i] {
+            if is_float[i] || is_caption_label_text(&blocks[i].plain_text()) {
+                is_float[i] = true;
+            } else {
+                before_float_anchor = false;
+            }
+        } else {
+            before_float_anchor = false;
+        }
+    }
+
+    is_float
+}
+
+/// Index of the first non-floating prose/structural body block in `blocks`.
+pub fn find_first_seam_prose_idx(blocks: &[Block]) -> Option<usize> {
+    let floats = classify_floating_seam_blocks(blocks);
+    floats.iter().position(|&f| !f)
+}
+
+/// Index of the last non-floating prose/structural body block in `blocks`.
+pub fn find_last_seam_prose_idx(blocks: &[Block]) -> Option<usize> {
+    let floats = classify_floating_seam_blocks(blocks);
+    floats.iter().rposition(|&f| !f)
+}
+
+/// Zero-cost diagnostic detector for mixed Traditional/Simplified Han characters on a page:
+/// returns `true` when `>= 10%` of non-whitespace characters are Han AND both `SIMP_ONLY_HAN`
+/// and `TRAD_ONLY_HAN` appear (`>= 2` of each), excluding Japanese pages (`>= 5%` Kana with
+/// `>= 8` Kana chars) where standard Shinjitai naturally mixes forms from both lists.
+pub fn has_tc_sc_mixed_warning(text: &str) -> bool {
+    let mut non_ws = 0usize;
+    let mut han = 0usize;
+    let mut kana = 0usize;
+    let mut trad_hits = 0usize;
+    let mut simp_hits = 0usize;
+
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        non_ws += 1;
+        let cp = ch as u32;
+        if matches!(cp, 0x3040..=0x30FF | 0x31F0..=0x31FF) {
+            kana += 1;
+        } else if matches!(
+            cp,
+            0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x2F00..=0x2FD5 | 0xF900..=0xFAFF
+        ) {
+            han += 1;
+            if TRAD_ONLY_HAN.contains(&ch) {
+                trad_hits += 1;
+            } else if SIMP_ONLY_HAN.contains(&ch) {
+                simp_hits += 1;
+            }
+        }
+    }
+
+    if non_ws == 0 || han * 10 < non_ws {
+        return false;
+    }
+    // Exclude Japanese pages where Shinjitai naturally shares characters with both lists.
+    if kana >= 8 && kana * 20 >= non_ws {
+        return false;
+    }
+    trad_hits >= 2 && simp_hits >= 2
 }
 
 fn ends_with_ko_connective(s: &str) -> bool {
@@ -1663,7 +3127,7 @@ fn has_unclosed_opener(s: &str) -> bool {
     paren > 0 || corner > 0 || dbl_corner > 0 || curly > 0
 }
 
-fn is_scene_break(s: &str) -> bool {
+pub fn is_scene_break(s: &str) -> bool {
     let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
     !compact.is_empty()
         && compact
@@ -1892,6 +3356,30 @@ mod tests {
             ),
             StitchScore::Split
         );
+        // Short unpunctuated title/caption tail with low fill ratio must strictly Split.
+        assert_eq!(
+            score_cross_page(
+                &mk("그림 1. 요약", 0.30, false, false),
+                &mk("다음 문단이 이어진다.", 0.80, false, false)
+            ),
+            StitchScore::Split
+        );
+        // Absent-geometry scan mid-sentence seam (fill_ratio = 0.0) without indent joins cleanly.
+        assert_eq!(
+            score_cross_page(
+                &mk("근대 국가론의 형성 과정에서 가장 중요한 전환점은", 0.0, false, false),
+                &mk("종교 개혁 이후 세속 권력의 확립이었다.", 0.0, false, false)
+            ),
+            StitchScore::Join
+        );
+        // Digital paragraph ending mid-sentence at fill_ratio = 0.65 yields Uncertain(0.65) >= 0.55.
+        assert_eq!(
+            score_cross_page(
+                &mk("The committee reviewed every regional submission across", 0.65, false, false),
+                &mk("Metropolitan districts during the fiscal quarter.", 0.80, false, false)
+            ),
+            StitchScore::Uncertain(0.65)
+        );
     }
 
     #[test]
@@ -2028,9 +3516,32 @@ mod tests {
         );
         assert_eq!(detect_dominant_lang(bilingual_ko), LangTag::Ko);
 
-        // Pure English paper with 3 CJK author names (< 15 CJK chars) stays En.
+        // 50/50 bilingual KO-EN journal page (~4.5x Latin/Hangul ratio, e.g. phwr_ko_digital_691) -> Ko.
+        // 3 * 79 = 237 Latin letters vs 52 Hangul syllables (~4.56x ratio, 18.0% Hangul).
+        let bilingual_ko_4_5x = format!(
+            "{} {}",
+            "Epidemiological surveillance and vaccination coverage evaluation across regional cohorts. "
+                .repeat(3),
+            "주간건강과질병 감염병 감시와 예방접종률 변화 분석 보고서입니다. 지역 코호트별 발생 추이 평가 결과를 요약합니다. 추가 검토함."
+        );
+        assert_eq!(detect_dominant_lang(&bilingual_ko_4_5x), LangTag::Ko);
+
+        // Compact bilingual KO-EN title/header with >= 12 Hangul syllables (ko=12, latin=42) -> Ko.
+        let short_bilingual_ko =
+            "Public Health Weekly Report Surveillance Summary 주간건강과질병감시보고서";
+        assert_eq!(detect_dominant_lang(short_bilingual_ko), LangTag::Ko);
+
+        // Pure English paper with 3 CJK author names (< 12 Hangul chars) stays En.
         let en_with_authors = "This benchmark paper evaluates cross-platform document reconstruction quality over multi-column layouts, complex tables, and embedded vector graphics authored by 金철수, 佐藤花子, and 王小明 in 2026.";
         assert_eq!(detect_dominant_lang(en_with_authors), LangTag::En);
+
+        // Pure English paper quoting a brief Korean phrase (< 15% ratio, latin > 5*ko) stays En.
+        let en_with_short_ko_quote = format!(
+            "{} 한국어짧은인용문구입니다",
+            "This English methodology section explains statistical calibration and baseline verification across public datasets. "
+                .repeat(2)
+        );
+        assert_eq!(detect_dominant_lang(&en_with_short_ko_quote), LangTag::En);
 
         // Bilingual ZH-Hant + EN and JA + EN stay ZhHant / Ja when density-weighted.
         let bilingual_tc = format!(
@@ -2108,5 +3619,305 @@ mod tests {
         let clean_en = "HTTPS JSON API uses OAuth2 JWT tokens with Rust Tokio Axum PostgreSQL synchronization. Check src/main.rs, my_snake_case_fn, HttpRequestBuilder, and getElementById.";
         let (b_en, _, rs_en) = detect_broken_cmap_page(clean_en);
         assert!(!b_en, "clean EN/tech false positive: {rs_en:?}");
+    }
+
+    #[test]
+    fn cjk_tables_invariants_and_caesar_shift_detection() {
+        // Verify TOP_COMMON_HAN is strictly sorted without duplicates.
+        assert!(TOP_COMMON_HAN.windows(2).all(|w| w[0] < w[1]));
+        let top256_popcount: u32 = LATIN_TOP256_BIGRAM_BITS
+            .iter()
+            .map(|w| w.count_ones())
+            .sum();
+        assert_eq!(top256_popcount, 256);
+
+        // +1 Latin short & medium Caesar shift.
+        assert!(
+            detect_caesar_shifted_cmap("Ifmmp Xpsme").is_some(),
+            "short +1 Latin must be detected"
+        );
+        assert!(
+            detect_caesar_shifted_cmap(
+                "Uif rvjdl cspxo gpy kvnqt pwfs uif mbaz eph jo rvbsufsmz sfqpsu"
+            )
+            .is_some(),
+            "medium +1 Latin must be detected"
+        );
+        // Raw ASCII +1 shift where space -> '!' and '.' -> '/'.
+        assert!(
+            detect_caesar_shifted_cmap("Ifmmp!Xpsme!Uijt!jt!b!uftu/").is_some(),
+            "raw ASCII +1 shift must be detected"
+        );
+
+        // +1 Hangul shift (`안녕하세요 대한민국 경제 보고서` shifted by +1).
+        let shifted_hangul: String = "안녕하세요 대한민국 경제 보고서입니다"
+            .chars()
+            .map(|c| {
+                let cp = c as u32;
+                if (0xAC00..=0xD7A3).contains(&cp) {
+                    char::from_u32(cp + 1).unwrap()
+                } else {
+                    c
+                }
+            })
+            .collect();
+        assert!(
+            detect_caesar_shifted_cmap(&shifted_hangul).is_some(),
+            "+1 Hangul shift must be detected: {shifted_hangul}"
+        );
+
+        // +1 Han shift.
+        let shifted_han: String = "這是一個關於國家經濟發展的學術研究報告"
+            .chars()
+            .map(|c| char::from_u32(c as u32 + 1).unwrap())
+            .collect();
+        assert!(
+            detect_caesar_shifted_cmap(&shifted_han).is_some(),
+            "+1 Han shift must be detected: {shifted_han}"
+        );
+
+        // Per-font/script dilution immunity: 400 chars of clean English + 12 broken Hangul syllables
+        // MUST still trigger `detect_broken_cmap_font`.
+        let diluted = format!(
+            "{} 괚괚봙괅셁콹딁먉핶솵샦잙",
+            "This clean English paragraph describes distributed systems architecture and reliable software engineering practices. "
+                .repeat(4)
+        );
+        let audit = detect_broken_cmap_font(&diluted);
+        assert!(
+            audit.is_broken,
+            "clean English must NOT dilute broken Hangul: {audit:?}"
+        );
+
+        // Clean multilingual text has zero false positives.
+        for clean in [
+            "Hello World from Unspine PDF conversion engine.",
+            "PostgreSQL Kubernetes Tokio Axum OAuth JWT HTTPS",
+            "안녕하세요 대한민국 경제 성장률 보고서입니다.",
+            "這是一個關於國家經濟發展的學術研究報告。",
+            "東京の研究室では日本語の文書を電子化している。",
+        ] {
+            assert!(
+                detect_caesar_shifted_cmap(clean).is_none(),
+                "false positive Caesar shift on clean text: {clean}"
+            );
+            let font_audit = detect_broken_cmap_font(clean);
+            assert!(
+                !font_audit.is_broken,
+                "false positive font audit on clean text: {clean} -> {font_audit:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_punct_handles_trailing_footnote_markers_without_decimal_false_positives() {
+        assert!(ends_with_terminal_punct("控制环境温度在摄氏四十度以下。"));
+        assert!(ends_with_terminal_punct("控制环境温度在摄氏四十度以下。1"));
+        assert!(ends_with_terminal_punct("检出率提升至百分之九十六点二。3"));
+        assert!(ends_with_terminal_punct("This sentence ends with a footnote.1"));
+        assert!(ends_with_terminal_punct("문장이 각주와 함께 끝난다.[12]"));
+        assert!(ends_with_terminal_punct("끝났다.\"2"));
+        assert!(ends_with_terminal_punct("終わる。」1"));
+        assert!(ends_with_terminal_punct("했다.²"));
+
+        // Decimals, section numbers, and mid-sentence CJK clauses must remain false.
+        assert!(!ends_with_terminal_punct("Version 2.1"));
+        assert!(!ends_with_terminal_punct("safe factor is 1.05"));
+        assert!(!ends_with_terminal_punct("抓好变形缝橡胶止水带接头热硫"));
+        assert!(!ends_with_terminal_punct("Figure 1"));
+    }
+
+    #[test]
+    fn cjk_numeral_zero_normalizes_circles_only_inside_numeral_sequences() {
+        assert_eq!(
+            normalize_cjk_numeral_zeros("於一八七五年至一八九○年間相繼建成"),
+            "於一八七五年至一八九〇年間相繼建成"
+        );
+        assert_eq!(
+            normalize_cjk_numeral_zeros("銳減至二○○九年的二百三十八條"),
+            "銳減至二〇〇九年的二百三十八條"
+        );
+        assert_eq!(
+            normalize_cjk_numeral_zeros("一八七◯至一八九五年"),
+            "一八七〇至一八九五年"
+        );
+        // Bullets and non-numeral placeholders must stay untouched.
+        assert_eq!(
+            normalize_cjk_numeral_zeros("○ 첫 번째 항목과 ○○ 기관"),
+            "○ 첫 번째 항목과 ○○ 기관"
+        );
+    }
+
+    #[test]
+    fn terminal_punct_u_ff0e_u_ff61_and_noteref_inlines() {
+        assert!(ends_with_terminal_punct("本データセットが転用できる．"));
+        assert!(ends_with_terminal_punct("本データセットが転用できる．1"));
+        assert!(ends_with_terminal_punct("終わり｡"));
+        assert!(ends_with_terminal_punct("終わり｡[2]"));
+        assert!(ends_with_terminal_punct("「完了した．」"));
+        assert!(!ends_with_terminal_punct("本データセットが転用できる"));
+
+        // AST-level Inline::NoteRef stripping handles even non-numeric footnote labels.
+        let with_ref = vec![
+            Inline::Text {
+                text: "将舱内环境温度控制在摄氏四十度以下。".into(),
+            },
+            Inline::NoteRef {
+                note_id: "fn1".into(),
+                label: "※1".into(),
+                target_href: None,
+            },
+        ];
+        assert!(inlines_end_with_terminal_punct(&with_ref));
+
+        let mid_with_ref = vec![
+            Inline::Text {
+                text: "본 연구에서는 감염병 대응 인력의".into(),
+            },
+            Inline::NoteRef {
+                note_id: "fn2".into(),
+                label: "1".into(),
+                target_href: None,
+            },
+        ];
+        assert!(!inlines_end_with_terminal_punct(&mid_with_ref));
+    }
+
+    #[test]
+    fn tc_sc_mixed_warning_flags_mixed_han_and_excludes_japanese_and_modern_korean() {
+        // Mixed 1956 Traditional + Simplified Han (>= 10% Han, >= 2 of each) -> true.
+        assert!(has_tc_sc_mixed_warning(
+            "漢字簡化第一表：这个表里有简化汉字，原來體系與現代發展並存。"
+        ));
+        // Pure Traditional -> false.
+        assert!(!has_tc_sc_mixed_warning(
+            "這是一個關於國家經濟發展與學術研究的歷史報告。"
+        ));
+        // Pure Simplified -> false.
+        assert!(!has_tc_sc_mixed_warning(
+            "这是一个关于国家经济发展与学术研究的历史报告。"
+        ));
+        // Standard Japanese Shinjitai with Hiragana/Katakana -> false!
+        assert!(!has_tc_sc_mixed_warning(
+            "本研究では視覚的質問応答のデータセットを用いて学術的な問題と時間の関連性を議論する。"
+        ));
+        // Modern Korean (< 10% Han) -> false.
+        assert!(!has_tc_sc_mixed_warning(
+            "대한민국의 감염병 대응 인력 현황에 대한 연구 결과입니다."
+        ));
+    }
+
+    #[test]
+    fn classify_floating_seam_blocks_skips_tables_notes_captions_callouts_and_correspondence() {
+        use crate::ir::{CalloutKind, OriginTier, TableRenderMode};
+        let mk_p = |id: &str, text: &str| Block::Paragraph {
+            id: id.into(),
+            content: vec![Inline::Text { text: text.into() }],
+            source_page: 1,
+            origin: OriginTier::VlmPrimary,
+            human_locked: false,
+        };
+        let blocks = vec![
+            mk_p("cap", "표 1. 감염병 대응 인력 현황"),
+            Block::Table {
+                id: "t1".into(),
+                caption: None,
+                headers: vec![],
+                rows: vec![],
+                render_mode: TableRenderMode::NativeHtml,
+                fallback_asset_id: None,
+                source_page: 1,
+            },
+            mk_p("n1", "▲=증가, ▽=감소."),
+            mk_p("n2", "최대 인력 수임."),
+            Block::Callout {
+                id: "c1".into(),
+                callout_kind: CalloutKind::Sidebar,
+                title: Some("Key messages".into()),
+                blocks: vec![],
+                source_page: 1,
+            },
+            mk_p("prose", "알 수 있었다. 지자체의 법정 감염병 대응 인력은"),
+            mk_p("corr", "* Corresponding author: research@example.org"),
+        ];
+        assert_eq!(find_first_seam_prose_idx(&blocks), Some(5));
+        assert_eq!(find_last_seam_prose_idx(&blocks), Some(5));
+    }
+
+    #[test]
+    fn caption_label_distinguishes_true_captions_from_prose_figure_references() {
+        // Real captions -> true
+        assert!(is_caption_label_text(
+            "图 2-1 国内二十四条运营管廊渗漏隐患部位分布统计 (%)"
+        ));
+        assert!(is_caption_label_text(
+            "表 1-1 典型四舱式干线综合管廊断面净尺寸与收纳管线配置标准"
+        ));
+        assert!(is_caption_label_text("Table 1. Summary of baseline metrics, 2020–2025"));
+        assert!(is_caption_label_text("그림 1. 세계보건기구의 모형"));
+        assert!(is_caption_label_text("<표 1> 연도별 현황"));
+
+        // Prose sentences referencing a figure/table -> false (regression guard for v2d_zhs_book_digital!)
+        assert!(!is_caption_label_text(
+            "图 2-1 的现场普查结果进一步印证，抓好变形缝橡胶止水带接头热硫"
+        ));
+        assert!(!is_caption_label_text(
+            "그림 1 [4]은 연구를 통해 도출된 지역의 낮은 걷기실천율과 관련된 요인이다."
+        ));
+        assert!(!is_caption_label_text(
+            "Figure 2 shows the error distribution across all cohorts."
+        ));
+        assert!(!is_caption_label_text(
+            "Table 1 summarizes the baseline results across languages."
+        ));
+        assert!(!is_caption_label_text("図 1 に示すように、誤差は大幅に減少した。"));
+    }
+
+    #[test]
+    fn journal_submission_strip_splits_inline_and_marks_float_notes() {
+        let inline = "Received August 11, 2025 Revised August 22, 2025 Accepted August 25, 2025 아, 뎅기열, 장티푸스";
+        let (strip, rem) = split_leading_journal_submission_strip(inline).expect("strip found");
+        assert_eq!(
+            strip,
+            "Received August 11, 2025 Revised August 22, 2025 Accepted August 25, 2025"
+        );
+        assert_eq!(rem, "아, 뎅기열, 장티푸스");
+        assert!(is_journal_submission_strip(strip));
+        assert!(is_explicit_float_note_text(strip));
+
+        let ko_strip = "투고일: 2025.08.11 수정일: 2025.08.22 게재확정일: 2025.08.25";
+        assert!(is_journal_submission_strip(ko_strip));
+        assert!(is_explicit_float_note_text(ko_strip));
+
+        assert!(is_explicit_float_note_text(
+            "주효준 현재 소속: 질병관리청 기획조정관 정보통계데이터담당관"
+        ));
+        assert!(is_explicit_float_note_text(
+            "Hyojun Ju’s current affiliation: Division of Information, Statistics and Data"
+        ));
+        assert!(is_explicit_float_note_text(
+            "This is an Open Access aritcle distributed under the terms of the Creative Commons Attribution License"
+        ));
+        assert!(is_ko_attached_continuation('리', "아, 뎅기열"));
+        assert!(is_ko_attached_continuation('있', "다. 지역사회건강조사의"));
+        assert!(is_ko_attached_continuation('되', "었다. 강한"));
+        assert!(is_ko_attached_continuation_pair(
+            "모서리 기둥을 중앙 기둥보다 12센티미터 높게 세우는 귀솟음 기",
+            "법이 더해져, 구조적 안전과 시각적 웅장함이 완벽히 일치한다."
+        ));
+        assert!(is_ko_attached_continuation_pair(
+            "지역사회 ‘생",
+            "활인구’라는 개념을 도입하였다."
+        ));
+        assert!(is_ko_attached_continuation_pair(
+            "치유농업 프로그램을 연",
+            "구자가 직접 설계하였다."
+        ));
+        // Genuine 1-syllable standalone Korean words MUST keep their word space!
+        assert!(!is_ko_attached_continuation_pair("새", "법이 제정되었다."));
+        assert!(!is_ko_attached_continuation_pair("큰", "집이 보였다."));
+        assert!(!is_ko_attached_continuation_pair("한", "명이 참여하였다."));
+        assert!(!is_ko_attached_continuation_pair("그", "날이 다가왔다."));
+        assert!(!is_ko_attached_continuation_pair("체험할 수", "있는 공간"));
     }
 }

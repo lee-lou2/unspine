@@ -1,25 +1,27 @@
-//! Multi-tier verification engine (Tier 0 deterministic, Tier 1 Decisions, Tier 2 repair/HITL, Tier 3 book audit).
+//! Multi-tier verification engine (Tier 0 deterministic, Tier 2 repair/HITL, Tier 3 book audit, E4 digital fusion).
 
 pub mod book_audit;
+pub mod fusion;
 pub mod hitl;
 pub mod tier0;
-pub mod tier1;
 
 pub use book_audit::run_tier3_book_audit;
+pub use fusion::{
+    DiffOp, FusionBlockEdit, FusionMode, PageFusionOutcome, TextLayerTrustGate,
+    evaluate_text_layer_trust, fuse_vlm_draft_with_digital_spans, myers_diff,
+};
 pub use hitl::{
     apply_automated_patch, apply_review_action_to_draft, build_review_items,
     build_review_items_for_spread, ensure_not_human_locked, validate_resolution,
 };
 pub use tier0::{
-    collect_all_draft_text, compute_proxy_score, draft_plain_text, extract_critical_tokens,
-    find_dangling_placeholders, has_composable_nfd, run_tier0_checks,
+    collect_all_draft_text, compute_proxy_score, detect_mid_word_splice_warning, draft_plain_text,
+    extract_critical_tokens, find_dangling_placeholders, has_composable_nfd, run_tier0_checks,
 };
-pub use tier1::{CropHaloJudgment, Tier1Judge, Tier1Judgment, run_tier1_verify};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use async_trait::async_trait;
     use unspine_core::{
         AnchorTrust, AppError, AssetEntry, BboxPrecision, Block, BookIr, BookMetadata, Chapter,
         DarkModeHint, DegradedPage, DegradedReason, DroppedElement, EpubCheckStatus,
@@ -82,6 +84,7 @@ mod tests {
             slot_accounting: vec![],
             dropped_elements: vec![],
             anchor_discrepancies: vec![],
+            uncertainty_flags: vec![],
             degraded: None,
         }
     }
@@ -101,7 +104,7 @@ mod tests {
             precision: BboxPrecision::Snapped,
             reading_order: 1,
             confidence: 0.9,
-            source: unspine_core::BoxSource::LiquidBox,
+            source: unspine_core::BoxSource::VlmFallback,
             anomalies: vec![],
         }
     }
@@ -397,78 +400,6 @@ mod tests {
         );
     }
 
-    struct MockJudge {
-        page: Tier1Judgment,
-        crop: CropHaloJudgment,
-    }
-
-    #[async_trait]
-    impl Tier1Judge for MockJudge {
-        async fn judge_page(
-            &self,
-            _page_img_jpeg: &[u8],
-            _summary_json: serde_json::Value,
-        ) -> Result<Tier1Judgment, AppError> {
-            Ok(self.page.clone())
-        }
-
-        async fn judge_crop_halo(
-            &self,
-            _halo_png: &[u8],
-            _slot_id: &str,
-        ) -> Result<CropHaloJudgment, AppError> {
-            Ok(self.crop.clone())
-        }
-    }
-
-    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
-        let waker = std::task::Waker::noop();
-        let mut cx = std::task::Context::from_waker(waker);
-        let mut fut = std::pin::pin!(fut);
-        loop {
-            match fut.as_mut().poll(&mut cx) {
-                std::task::Poll::Ready(out) => return out,
-                std::task::Poll::Pending => std::thread::yield_now(),
-            }
-        }
-    }
-
-    #[test]
-    fn tier1_mock_judge_and_crop_halo() {
-        let judge = MockJudge {
-            page: Tier1Judgment {
-                transcription_complete: 0.96,
-                reading_order_correct: 0.91,
-                header_footer_leaked: 0.05,
-                any_unboxed_visual: 0.65, // fails inverted correlation check!
-                overall_fidelity: 3.1,    // fails >= 3.2 threshold
-                needs_human_review: 0.20,
-                review_reason: Some("figure_crop_ambiguous".into()),
-            },
-            crop: CropHaloJudgment {
-                crop_clips_content: 0.72, // fails <= 0.25
-                crop_is_decorative: 0.10, // passes <= 0.70
-                crop_includes_body_or_caption: 0.40,
-            },
-        };
-        let draft = base_draft("Clean prose.");
-        let signals = base_signals("Clean prose.", LangTag::En);
-        let halos = vec![("fig_1".to_string(), vec![1u8, 2, 3])];
-        let checks = block_on(run_tier1_verify(
-            &judge, &draft, &signals, &[0u8; 4], &halos,
-        ))
-        .expect("mock judge should succeed");
-
-        assert!(find_check(&checks, "transcription_complete").passed);
-        assert!(find_check(&checks, "reading_order_correct").passed);
-        assert!(find_check(&checks, "header_footer_leaked").passed);
-        assert!(!find_check(&checks, "any_unboxed_visual").passed);
-        assert!(!find_check(&checks, "overall_fidelity").passed);
-        assert!(!find_check(&checks, "crop_clips_content:fig_1").passed);
-        assert!(find_check(&checks, "crop_is_decorative:fig_1").passed);
-        assert!(!find_check(&checks, "crop_includes_body_or_caption:fig_1").passed);
-    }
-
     #[test]
     fn hitl_critical_blocks_auto_approve_and_enforces_cas_and_human_lock() {
         let signals = base_signals("Rate is 12.5%", LangTag::En);
@@ -549,7 +480,7 @@ mod tests {
         });
         let check = unspine_core::VerifyCheck {
             name: "crop_clips_content:fig_1".into(),
-            tier: 1,
+            tier: 0,
             passed: false,
             score: Some(0.4),
             threshold: Some(0.75),
@@ -646,7 +577,7 @@ mod tests {
         let mut unlocked_draft = base_draft("Unreviewed text");
         let warn_check = unspine_core::VerifyCheck {
             name: "crop_clips_content:fig_1".into(),
-            tier: 1,
+            tier: 0,
             passed: false,
             score: Some(0.55),
             threshold: Some(0.75),
@@ -745,6 +676,7 @@ mod tests {
                     },
                 ],
                 footnotes: vec![],
+                is_titlepage: false,
             }],
             assets: vec![
                 AssetEntry {
@@ -783,6 +715,11 @@ mod tests {
             char_check_basis: "scan_unverified".into(),
             attempts: 1,
             checks: vec![],
+            aged_scan_low_contrast: false,
+            tc_sc_mixed_warning: false,
+            repetition_loop_fallback: false,
+            low_text_coverage: false,
+            mid_word_splice_warning: false,
         }];
         let report = run_tier3_book_audit(
             "job_audit",
@@ -991,6 +928,7 @@ mod tests {
                     source_page: 1,
                 }],
                 footnotes: vec![],
+                is_titlepage: false,
             }],
             assets: vec![mk_asset("a_tbl_1")],
         };
@@ -1078,6 +1016,191 @@ mod tests {
     }
 
     #[test]
+    fn tier0_exempts_bibliographic_journal_hf_on_scans_while_catching_contact_and_financial_drops()
+    {
+        use unspine_core::ReviewKind;
+
+        let mut scan_signals = base_signals("", LangTag::Ko);
+        scan_signals.spans.clear();
+
+        // 1. Legitimate bibliographic journal running headers/footers on scanned pages
+        //    MUST pass `slot_accounting_bijection` and emit 0 HITL reviews.
+        let mut biblio_draft = base_draft("본문 문단입니다.");
+        biblio_draft.anchor_trust = AnchorTrust::None;
+        biblio_draft.dropped_elements = vec![
+            DroppedElement {
+                kind: "running_footer".into(),
+                text_preview: "www.phwr.org Vol 18, No 38, 2025".into(),
+                reason: "running footer".into(),
+                bbox: None,
+            },
+            DroppedElement {
+                kind: "running_header".into(),
+                text_preview:
+                    "리뷰와 전망 eISSN 2586-0868 https://doi.org/10.56786/PHWR.2025.18.38".into(),
+                reason: "running header".into(),
+                bbox: None,
+            },
+            DroppedElement {
+                kind: "running_header".into(),
+                text_preview: "Journal of Public Health ISSN 1234-5678".into(),
+                reason: "running header".into(),
+                bbox: None,
+            },
+            DroppedElement {
+                kind: "running_header".into(),
+                text_preview: "주간 건강과 질병 제19권 제45호 (2026)".into(),
+                reason: "running header".into(),
+                bbox: None,
+            },
+            DroppedElement {
+                kind: "running_header".into(),
+                text_preview: "2024–2025 Annual Report".into(),
+                reason: "year header".into(),
+                bbox: None,
+            },
+        ];
+        let biblio_checks = run_tier0_checks(&biblio_draft, &scan_signals, &[]);
+        assert!(
+            find_check(&biblio_checks, "slot_accounting_bijection").passed,
+            "bibliographic journal H/F must not fail slot_accounting_bijection: {:?}",
+            find_check(&biblio_checks, "slot_accounting_bijection")
+        );
+        let biblio_reviews = build_review_items(
+            "job_scan",
+            &biblio_draft,
+            &biblio_checks,
+            &[],
+            HitlMode::AskOnUncertain,
+        );
+        assert!(
+            biblio_reviews.is_empty(),
+            "bibliographic journal H/F must emit 0 HITL reviews, got: {biblio_reviews:?}"
+        );
+
+        // 2. Dropping `*Corresponding author` / `Tel:` / `E-mail:` MUST still fail Tier 0
+        //    and trigger a Critical review with EditText (NOT "Figure/table slot invariant failed" / CropOverride).
+        for contact_preview in [
+            "*Corresponding author: 오홍상, Tel: +82-2-870-3240, E-mail: elvis5@snu.ac.kr",
+            "*Corresponding author: 홍길동, E-mail: hong@snu.ac.kr",
+        ] {
+            let mut contact_draft = base_draft("본문 문단입니다.");
+            contact_draft.anchor_trust = AnchorTrust::None;
+            contact_draft.dropped_elements = vec![DroppedElement {
+                kind: "running_footer".into(),
+                text_preview: contact_preview.into(),
+                reason: "footer".into(),
+                bbox: None,
+            }];
+            let checks = run_tier0_checks(&contact_draft, &scan_signals, &[]);
+            let slot_chk = find_check(&checks, "slot_accounting_bijection");
+            assert!(
+                !slot_chk.passed,
+                "contact footer drop must fail slot_accounting_bijection: {contact_preview}"
+            );
+            let reviews = build_review_items(
+                "job_scan",
+                &contact_draft,
+                &checks,
+                &[],
+                HitlMode::AskOnUncertain,
+            );
+            assert_eq!(reviews.len(), 1);
+            let rev = &reviews[0];
+            assert_eq!(rev.severity, ReviewSeverity::Critical);
+            assert_eq!(rev.kind, ReviewKind::Tier0Mismatch);
+            assert_eq!(rev.recommended_action, ReviewActionKind::EditText);
+            assert!(
+                !rev.allowed_actions
+                    .contains(&ReviewActionKind::CropOverride),
+                "dropped H/F review must not offer CropOverride: {:?}",
+                rev.allowed_actions
+            );
+            assert!(
+                !rev.reason_short
+                    .contains("Figure/table slot invariant failed"),
+                "dropped H/F review must not be mislabeled as figure/table slot violation: {}",
+                rev.reason_short
+            );
+            assert!(
+                rev.reason_short
+                    .contains("Dropped header/footer may contain substantive text"),
+                "unexpected reason_short: {}",
+                rev.reason_short
+            );
+        }
+
+        // 3. Financial / currency / non-bibliographic multi-numeric rows MUST still fail on scans.
+        for fin_preview in [
+            "매출액 ₩1,234,000 전년비 +12%",
+            "www.company.com Revenue $500 $600",
+            "Total 300 450",
+        ] {
+            let mut fin_draft = base_draft("본문 문단입니다.");
+            fin_draft.anchor_trust = AnchorTrust::None;
+            fin_draft.dropped_elements = vec![DroppedElement {
+                kind: "running_footer".into(),
+                text_preview: fin_preview.into(),
+                reason: "footer".into(),
+                bbox: None,
+            }];
+            let checks = run_tier0_checks(&fin_draft, &scan_signals, &[]);
+            assert!(
+                !find_check(&checks, "slot_accounting_bijection").passed,
+                "financial/multi-numeric drop must stay blocked: {fin_preview}"
+            );
+        }
+
+        // 4. Genuine missing figure slot STILL uses Figure/table slot wording and CropOverride.
+        let mut missing_fig_draft = base_draft("본문 문단입니다.");
+        missing_fig_draft.anchor_trust = AnchorTrust::None;
+        let expected = vec![fig_region("p0001_fig_01")];
+        let fig_checks = run_tier0_checks(&missing_fig_draft, &scan_signals, &expected);
+        let fig_reviews = build_review_items(
+            "job_scan",
+            &missing_fig_draft,
+            &fig_checks,
+            &expected,
+            HitlMode::AskOnUncertain,
+        );
+        assert_eq!(fig_reviews.len(), 1);
+        assert_eq!(
+            fig_reviews[0].recommended_action,
+            ReviewActionKind::CropOverride
+        );
+        assert!(
+            fig_reviews[0]
+                .reason_short
+                .contains("Figure/table slot invariant failed")
+        );
+    }
+
+    #[test]
+    fn callout_title_flows_into_draft_plain_text() {
+        use unspine_core::CalloutKind;
+
+        let mut draft = base_draft("");
+        draft.blocks = vec![Block::Callout {
+            id: "p2_callout".into(),
+            callout_kind: CalloutKind::Note,
+            title: Some("핵심요약".into()),
+            blocks: vec![Block::Paragraph {
+                id: "p2_b1".into(),
+                content: vec![Inline::Text {
+                    text: "① 해외 유입 감염병 대응 전략".into(),
+                }],
+                source_page: 2,
+                origin: OriginTier::VlmPrimary,
+                human_locked: false,
+            }],
+            source_page: 2,
+        }];
+        let plain = draft_plain_text(&draft);
+        assert!(plain.contains("핵심요약"));
+        assert!(plain.contains("① 해외 유입 감염병 대응 전략"));
+    }
+
+    #[test]
     fn hitl_two_up_spread_halves_generate_distinct_review_ids_without_btreemap_collision() {
         use std::collections::BTreeMap;
         use unspine_core::{SpreadHalf, VerifyCheck};
@@ -1088,12 +1211,12 @@ mod tests {
         assert_eq!(right_draft.page_num, 1);
 
         let failed_checks = vec![VerifyCheck {
-            name: "transcription_complete".into(),
-            tier: 1,
+            name: "crit_tok_f1".into(),
+            tier: 0,
             passed: false,
-            score: Some(0.35),
-            threshold: Some(0.80),
-            detail: "incomplete scan".into(),
+            score: Some(0.72),
+            threshold: Some(0.95),
+            detail: "digit mismatch".into(),
         }];
 
         let left_reviews = build_review_items_for_spread(
@@ -1115,8 +1238,16 @@ mod tests {
 
         assert_eq!(left_reviews.len(), 1);
         assert_eq!(right_reviews.len(), 1);
-        assert!(left_reviews[0].review_id.contains("_L_"), "{:?}", left_reviews[0].review_id);
-        assert!(right_reviews[0].review_id.contains("_R_"), "{:?}", right_reviews[0].review_id);
+        assert!(
+            left_reviews[0].review_id.contains("_L_"),
+            "{:?}",
+            left_reviews[0].review_id
+        );
+        assert!(
+            right_reviews[0].review_id.contains("_R_"),
+            "{:?}",
+            right_reviews[0].review_id
+        );
         assert_ne!(left_reviews[0].review_id, right_reviews[0].review_id);
 
         let mut map = BTreeMap::new();

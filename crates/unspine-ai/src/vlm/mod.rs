@@ -1,29 +1,47 @@
-//! OpenAI-schema Vision LLM client, Set-of-Mark overlays, typed `PageTranscriptionV1` schema,
+//! OpenAI-schema Vision LLM client, pure JPEG encoding & tiling, typed `PageTranscriptionV1` schema,
 //! and 4-rung recovery state machine.
 
+pub mod cascade;
 pub mod client;
+pub mod context;
+pub mod image_encode;
 pub mod recovery;
 pub mod schema;
-pub mod som;
 
+pub use cascade::{
+    CASCADE_SPARK_INPUT_USD_PER_1M, CASCADE_SPARK_MODEL_SUFFIX, CASCADE_SPARK_OUTPUT_USD_PER_1M,
+    CASCADE_WONDER_INPUT_USD_PER_1M, CASCADE_WONDER_MODEL_SUFFIX, CASCADE_WONDER_OUTPUT_USD_PER_1M,
+    CascadeMode, Tier2EscalationTarget, Tier2TriggerInput, draft_non_ws_chars, has_aged_scan_flag,
+    has_critical_tier0_mismatch, has_structural_escalation_flag, is_scan_or_low_char_page,
+    max_tier2_escalations, release_tier2_escalation_slot, resolve_spark_escalation_config,
+    resolve_wonder_escalation_config, select_tier2_escalation, should_accept_dpi300_retry,
+    should_accept_tier2_escalation, should_trigger_dpi300_retry, try_reserve_tier2_escalation_slot,
+};
 pub use client::{
-    OpenAiVlmClient, VlmPageOutcome, VlmPageRequest, VlmProvider, detect_repetition_loop,
-    parse_chat_completion_response,
+    OpenAiVlmClient, TextJsonOutcome, TextJsonRequest, VlmPageOutcome, VlmPageRequest, VlmProvider,
+    detect_repetition_loop, parse_chat_completion_response, parse_text_json_response,
+};
+pub use context::{
+    BookContextSeed, MAX_HEADING_STACK_DEPTH, MAX_ROLLING_TAIL_CHARS, MAX_RUNNING_HF_HINTS,
+    MAX_TOC_HINTS, PageContextHint, RollingState, build_book_context_seed,
+    seed_chunk_rolling_state, truncate_head_chars, truncate_tail_chars,
 };
 pub use recovery::{
-    RecoveryContext, RecoveryInput, RecoveryOutput, RecoveryRung, classify_error_message,
-    classify_recovery_error, transcribe_with_recovery,
+    RecoveryContext, RecoveryInput, RecoveryOutput, RecoveryRung, adaptive_attempt0_max_tokens,
+    classify_error_message, classify_recovery_error, transcribe_with_recovery,
 };
 pub use schema::{
-    PageTranscriptionV1, VlmAnchorDiscrepancy, VlmBlock, VlmDroppedElement, VlmInline,
-    VlmInlinePayload, VlmListItem, VlmRubySeg, VlmSlotAccounting, VlmTableCell, VlmTableRow,
-    lower_to_page_draft, lower_to_page_draft_with_origin, lower_to_page_draft_with_origin_and_dir,
+    PENDING_VLM_ASSET_PREFIX, PageTranscriptionV1, VlmAnchorDiscrepancy, VlmBlock,
+    VlmDroppedElement, VlmInline, VlmInlinePayload, VlmListItem, VlmRubySeg, VlmSlotAccounting,
+    VlmTableCell, VlmTableRow, lower_to_page_draft, lower_to_page_draft_with_options,
+    lower_to_page_draft_with_origin, lower_to_page_draft_with_origin_and_dir,
     parse_transcription_json, reconcile_special_cjk_from_anchor, stitch_tile_transcriptions,
-    system_prompt_v1,
+    system_prompt_v1, system_prompt_vlm_first,
 };
-pub use som::{
-    DEFAULT_VLM_MAX_LONG_EDGE, MAX_VLM_JPEG_BYTES, draw_som_overlay, encode_clean_page_jpeg,
-    is_som_slot, project_regions_to_tile, requires_slot_accounting, split_page_tiles,
+pub use image_encode::{
+    CASCADE_DPI200_MAX_LONG_EDGE, CASCADE_DPI300_MAX_LONG_EDGE, DEFAULT_VLM_MAX_LONG_EDGE,
+    MAX_VLM_JPEG_BYTES, encode_clean_page_jpeg, encode_image_for_vlm_with_cap,
+    project_regions_to_tile, requires_slot_accounting, split_page_tiles,
 };
 
 #[cfg(test)]
@@ -54,7 +72,7 @@ mod tests {
             precision: BboxPrecision::Exact,
             reading_order: 0,
             confidence: 0.92,
-            source: BoxSource::LiquidBox,
+            source: BoxSource::VlmFallback,
             anomalies: Vec::new(),
         }
     }
@@ -116,43 +134,26 @@ mod tests {
     }
 
     #[test]
-    fn som_overlay_draws_without_mutating_source_and_caps_size() {
+    fn encode_image_for_vlm_respects_resolution_cap_without_mutating_source() {
         let orig = white_page(1800, 2400);
         let orig_px_before = orig.to_rgb8().get_pixel(180, 240).0;
-        let slots = vec![
-            make_region("fig_1", RegionKind::Figure, [0.10, 0.45, 0.10, 0.90]),
-            make_region("tbl_1", RegionKind::Table, [0.55, 0.80, 0.10, 0.90]),
-            make_region("tiny_eq", RegionKind::Formula, [0.005, 0.02, 0.10, 0.30]),
-        ];
 
-        let jpeg = draw_som_overlay(&orig, &slots).expect("som overlay encode");
+        let jpeg =
+            encode_image_for_vlm_with_cap(&orig, DEFAULT_VLM_MAX_LONG_EDGE).expect("jpeg encode");
         assert!(jpeg.len() <= MAX_VLM_JPEG_BYTES);
-        // Original HD source must stay pure white.
         assert_eq!(orig.to_rgb8().get_pixel(180, 240).0, orig_px_before);
 
         let decoded = image::load_from_memory(&jpeg)
             .expect("decode jpeg")
             .to_rgb8();
         assert!(decoded.width().max(decoded.height()) <= DEFAULT_VLM_MAX_LONG_EDGE);
-        // Fig border near top-left (10%, 10%) must be tinted blue-ish, not pure white.
-        let (fx, fy, _, _) = slots[0]
-            .snapped_bbox
-            .to_pixel_rect(decoded.width(), decoded.height());
-        let fig_px = decoded.get_pixel(fx, fy);
-        assert!(
-            fig_px[2] > fig_px[0] + 60,
-            "expected cyan/blue box pixel, got {fig_px:?}"
-        );
 
-        // Table border near (10%, 55%) must be tinted amber/orange, not pure white.
-        let (tx, ty, _, _) = slots[1]
-            .snapped_bbox
-            .to_pixel_rect(decoded.width(), decoded.height());
-        let tbl_px = decoded.get_pixel(tx, ty);
-        assert!(
-            tbl_px[0] > tbl_px[2] + 60,
-            "expected amber box pixel, got {tbl_px:?}"
-        );
+        // Explicit 300 DPI cascade override (`3200px`) must preserve high resolution above 1600px!
+        let hd_orig = white_page(2200, 3000);
+        let hd_jpeg = encode_image_for_vlm_with_cap(&hd_orig, CASCADE_DPI300_MAX_LONG_EDGE)
+            .expect("jpeg 3200 encode");
+        let hd_decoded = image::load_from_memory(&hd_jpeg).expect("decode hd jpeg");
+        assert_eq!(hd_decoded.width().max(hd_decoded.height()), 3000);
     }
 
     #[test]
@@ -322,13 +323,15 @@ mod tests {
                 billed_cost: Some(_),
             }
         ));
-        let billed = err.billed_cost().expect("length failure must carry billed cost");
+        let billed = err
+            .billed_cost()
+            .expect("length failure must carry billed cost");
         assert_eq!(billed.input_tokens, 1000);
         assert_eq!(billed.output_tokens, 4096);
         assert!(billed.estimated_usd > 0.0);
 
         // Repetition loop HTTP 200 must also carry billed cost!
-        let rep_content = "이것은 무한 반복되는 문장입니다. ".repeat(5);
+        let rep_content = "이것은 실제 무한 반복 루프에 빠진 오류 문장입니다. ".repeat(8);
         let rep_body = serde_json::json!({
             "model": "muse-ember-1.1",
             "choices": [{"finish_reason": "stop", "message": {"content": rep_content}}],
@@ -360,16 +363,46 @@ mod tests {
         assert_eq!(json_err.billed_cost().unwrap().output_tokens, 200);
         assert!(json_err.billed_cost().unwrap().estimated_usd > 0.0);
 
-        let loop_text = "이것은 무한 반복되는 문장입니다. ".repeat(5);
+        // Check 1a: >= 6 consecutive repeats of a >= 24-char chunk triggers.
+        let loop_text = "이것은 실제 무한 반복 루프에 빠진 오류 문장입니다. ".repeat(8);
         assert!(detect_repetition_loop(&loop_text));
-        let loop_exact_24 = "Repeated looping phrase! ".repeat(3);
+        let loop_exact_24 = "Repeated runaway phrase! ".repeat(6);
         assert!(detect_repetition_loop(&loop_exact_24));
+        // Check 1b: >= 3 consecutive repeats of a >= 80-char pure-prose chunk triggers.
+        let long_prose = "This single sentence is intentionally well over eighty characters long to verify back-to-back verbatim runaway loop detection. ";
+        assert!(detect_repetition_loop(&long_prose.repeat(3)));
+        // Check 2: >= 8 occurrences of a >= 40-char pure-prose chunk within 600 chars triggers.
+        let near_prose: String = (1..=8)
+            .map(|i| format!("This runaway near-consecutive sentence repeats endlessly in output {i}. "))
+            .collect();
+        assert!(detect_repetition_loop(&near_prose));
+
         assert!(!detect_repetition_loop(
             "일반적인 한국어 문단입니다. 서로 다른 문장으로 구성됩니다."
         ));
         // Repeated JSON schema keys across distinct paragraphs must NOT false-positive.
         let json_many_paras = r#"{"blocks":[{"type":"paragraph","content":["첫째 문단입니다."]},{"type":"paragraph","content":["둘째 문단입니다."]},{"type":"paragraph","content":["셋째 문단입니다."]},{"type":"paragraph","content":["넷째 문단입니다."]}]}"#;
         assert!(!detect_repetition_loop(json_many_paras));
+        // Empty-cell JSON templates must NOT false-positive even repeated 8x.
+        let empty_json_cells = r#"{"type":"paragraph","content":[""]},"#.repeat(8);
+        assert!(!detect_repetition_loop(&empty_json_cells));
+        // Real Korean bibliography / dense table with 4 repeated journal names/rows must NOT false-positive!
+        let ko_bibliography = r#"{"schema_version":"1.0","blocks":[
+            {"type":"paragraph","content":["1. 김민수, 이지영. 공중보건 전문인력 수급 현황 분석. 주간 건강과 질병 (Public Health Weekly Report), 2024;17(12):410-421."]},
+            {"type":"paragraph","content":["2. 박철호, 최수진. 역학조사관 교육과정 개편 연구. 주간 건강과 질병 (Public Health Weekly Report), 2024;17(15):512-524."]},
+            {"type":"paragraph","content":["3. 정현우, 한소희. 지역보건의료기관 인력 배치 평가. 주간 건강과 질병 (Public Health Weekly Report), 2024;17(19):640-653."]},
+            {"type":"paragraph","content":["4. 오세훈, 강다은. 감염병 대응 전문인력 양성 전략. 주간 건강과 질병 (Public Health Weekly Report), 2024;17(22):715-728."]},
+            {"type":"table","headers":["연도","구분","인원(명)","비율(%)"],"rows":[
+                ["2021","정규직 보건인력 (중앙부처)","120","24.0%"],
+                ["2022","정규직 보건인력 (중앙부처)","125","25.0%"],
+                ["2023","정규직 보건인력 (중앙부처)","130","26.0%"],
+                ["2024","정규직 보건인력 (중앙부처)","135","27.0%"]
+            ]}
+        ]}"#;
+        assert!(
+            !detect_repetition_loop(ko_bibliography),
+            "Korean bibliography & dense table with 4 repeated entries must NOT trigger repetition_loop"
+        );
 
         let ok_body = r#"{
             "model":"muse-ember-1.1",
@@ -433,13 +466,17 @@ mod tests {
             },
             RecoveryInput {
                 page_num: 2,
-                page_img: &img,
+                page_img: Some(&img),
+                preencoded_jpeg: None,
+                lazy_image_path: None,
                 plan: &plan,
                 signals: &signals,
                 asset_map: &assets,
                 prev_tail: None,
                 open_thead_hint: None,
+                context_hint: None,
                 full_page_raster_asset_id: None,
+                max_long_edge_override: None,
             },
         )
         .await
@@ -505,13 +542,17 @@ mod tests {
             },
             RecoveryInput {
                 page_num: 5,
-                page_img: &img,
+                page_img: Some(&img),
+                preencoded_jpeg: None,
+                lazy_image_path: None,
                 plan: &plan,
                 signals: &signals,
                 asset_map: &assets,
                 prev_tail: None,
                 open_thead_hint: None,
+                context_hint: None,
                 full_page_raster_asset_id: None,
+                max_long_edge_override: None,
             },
         )
         .await
@@ -546,13 +587,17 @@ mod tests {
             },
             RecoveryInput {
                 page_num: 7,
-                page_img: &img,
+                page_img: Some(&img),
+                preencoded_jpeg: None,
+                lazy_image_path: None,
                 plan: &plan_hi,
                 signals: &sig_hi,
                 asset_map: &assets,
                 prev_tail: None,
                 open_thead_hint: None,
+                context_hint: None,
                 full_page_raster_asset_id: None,
+                max_long_edge_override: None,
             },
         )
         .await
@@ -587,13 +632,17 @@ mod tests {
             },
             RecoveryInput {
                 page_num: 8,
-                page_img: &img,
+                page_img: Some(&img),
+                preencoded_jpeg: None,
+                lazy_image_path: None,
                 plan: &plan_none,
                 signals: &sig_none,
                 asset_map: &assets,
                 prev_tail: None,
                 open_thead_hint: None,
+                context_hint: None,
                 full_page_raster_asset_id: Some("asset-full-p8".into()),
+                max_long_edge_override: None,
             },
         )
         .await
@@ -636,13 +685,17 @@ mod tests {
             },
             RecoveryInput {
                 page_num: 1,
-                page_img: &img,
+                page_img: Some(&img),
+                preencoded_jpeg: None,
+                lazy_image_path: None,
                 plan: &plan,
                 signals: &signals,
                 asset_map: &HashMap::new(),
                 prev_tail: None,
                 open_thead_hint: None,
+                context_hint: None,
                 full_page_raster_asset_id: None,
+                max_long_edge_override: None,
             },
         )
         .await
@@ -701,13 +754,17 @@ mod tests {
                 },
                 RecoveryInput {
                     page_num: 1,
-                    page_img: &img,
+                    page_img: Some(&img),
+                preencoded_jpeg: None,
+                lazy_image_path: None,
                     plan: &plan,
                     signals: &signals,
                     asset_map: &HashMap::new(),
                     prev_tail: None,
                     open_thead_hint: None,
+                    context_hint: None,
                     full_page_raster_asset_id: None,
+                    max_long_edge_override: None,
                 },
             )
             .await
@@ -749,11 +806,743 @@ mod tests {
         assert!(text.contains("の鶴見"), "got {text}");
     }
 
+    #[test]
+    fn compact_table_schema_matches_legacy_verbose_ir_and_roundtrips() {
+        let compact_raw = r#"{
+            "schema_version": "1.0",
+            "blocks": [{
+                "type": "table",
+                "slot": "tbl_1",
+                "caption": ["Table 1. Quarterly Revenue"],
+                "headers": [
+                    [{"t": "FY2026", "c": 2}, "Total"],
+                    ["Q1", "Q2", "Sum"]
+                ],
+                "rows": [
+                    ["1,080", {"math": "O(n)"}, 2160],
+                    [{"t": ["Subtotal ", {"sup": "1"}], "c": 2, "h": true}, "3,240"],
+                    [{"t": "Note", "r": 2}, null, "OK"]
+                ],
+                "render_hint": "html"
+            }]
+        }"#;
+
+        let legacy_raw = r#"{
+            "schema_version": "1.0",
+            "blocks": [{
+                "type": "table",
+                "slot": "tbl_1",
+                "caption": ["Table 1. Quarterly Revenue"],
+                "headers": [
+                    {"cells": [
+                        {"text": "FY2026", "colspan": 2, "rowspan": 1, "is_header": true},
+                        {"content": ["Total"], "colspan": 1, "rowspan": 1, "is_header": true}
+                    ]},
+                    {"cells": [
+                        {"content": ["Q1"], "colspan": 1, "rowspan": 1, "is_header": true},
+                        {"content": ["Q2"], "colspan": 1, "rowspan": 1, "is_header": true},
+                        {"content": ["Sum"], "colspan": 1, "rowspan": 1, "is_header": true}
+                    ]}
+                ],
+                "rows": [
+                    {"cells": [
+                        {"content": ["1,080"], "colspan": 1, "rowspan": 1, "is_header": false},
+                        {"content": [{"math": "O(n)"}], "colspan": 1, "rowspan": 1, "is_header": false},
+                        {"text": "2160", "colspan": 1, "rowspan": 1, "is_header": false}
+                    ]},
+                    {"cells": [
+                        {"content": ["Subtotal ", {"sup": "1"}], "colspan": 2, "rowspan": 1, "is_header": true},
+                        {"content": ["3,240"], "colspan": 1, "rowspan": 1, "is_header": false}
+                    ]},
+                    {"cells": [
+                        {"text": "Note", "colspan": 1, "rowspan": 2, "is_header": false},
+                        {"content": [], "colspan": 1, "rowspan": 1, "is_header": false},
+                        {"text": "OK", "colspan": 1, "rowspan": 1, "is_header": false}
+                    ]}
+                ],
+                "render_hint": "html"
+            }]
+        }"#;
+
+        let expected = vec![make_region(
+            "tbl_1",
+            RegionKind::Table,
+            [0.1, 0.5, 0.1, 0.9],
+        )];
+        let mut assets = HashMap::new();
+        assets.insert("tbl_1".into(), "asset-tbl-1".into());
+
+        let tx_compact = parse_transcription_json(compact_raw).expect("parse compact table");
+        let tx_legacy = parse_transcription_json(legacy_raw).expect("parse legacy table");
+
+        // Verify serde round-trip (used by DiskCache).
+        let roundtrip_json = serde_json::to_string(&tx_compact).expect("serialize compact tx");
+        let tx_roundtrip: PageTranscriptionV1 =
+            serde_json::from_str(&roundtrip_json).expect("deserialize roundtrip tx");
+
+        let draft_compact = lower_to_page_draft(
+            tx_compact,
+            1,
+            PageRoute::VlmImageOnly,
+            AnchorTrust::None,
+            &expected,
+            &assets,
+        )
+        .expect("lower compact");
+        let draft_legacy = lower_to_page_draft(
+            tx_legacy,
+            1,
+            PageRoute::VlmImageOnly,
+            AnchorTrust::None,
+            &expected,
+            &assets,
+        )
+        .expect("lower legacy");
+        let draft_roundtrip = lower_to_page_draft(
+            tx_roundtrip,
+            1,
+            PageRoute::VlmImageOnly,
+            AnchorTrust::None,
+            &expected,
+            &assets,
+        )
+        .expect("lower roundtrip");
+
+        assert_eq!(
+            serde_json::to_value(&draft_compact.blocks).unwrap(),
+            serde_json::to_value(&draft_legacy.blocks).unwrap(),
+            "compact and legacy verbose tables must lower to identical Block::Table IR"
+        );
+        assert_eq!(
+            serde_json::to_value(&draft_compact.blocks).unwrap(),
+            serde_json::to_value(&draft_roundtrip.blocks).unwrap(),
+        );
+
+        // Flat single-row headers shorthand `headers: ["A", "B"]` lowers to 1 header row with is_header=true.
+        let flat_header_raw = r#"{
+            "blocks": [{
+                "type": "table",
+                "slot": "tbl_1",
+                "headers": ["A", "B"],
+                "rows": [["1", "2"], [{"t": "Sum", "c": 2}]]
+            }]
+        }"#;
+        let tx_flat = parse_transcription_json(flat_header_raw).expect("parse flat headers");
+        let draft_flat = lower_to_page_draft(
+            tx_flat,
+            2,
+            PageRoute::VlmImageOnly,
+            AnchorTrust::None,
+            &expected,
+            &assets,
+        )
+        .expect("lower flat headers");
+        match &draft_flat.blocks[0] {
+            Block::Table { headers, rows, .. } => {
+                assert_eq!(headers.len(), 1);
+                assert_eq!(headers[0].cells.len(), 2);
+                assert!(headers[0].cells.iter().all(|c| c.is_header));
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows[1].cells[0].colspan, 2);
+            }
+            other => panic!("expected Block::Table, got {other:?}"),
+        }
+
+        // Verify both gold examples embedded in system_prompt_v1() parse cleanly!
+        let prompt = system_prompt_v1();
+        for marker in ["EXAMPLE 1", "EXAMPLE 2"] {
+            let idx = prompt.find(marker).expect(marker);
+            let line = prompt[idx..].lines().nth(1).expect("example JSON line");
+            let parsed = parse_transcription_json(line)
+                .unwrap_or_else(|e| panic!("{marker} failed to parse: {e}"));
+            assert!(!parsed.blocks.is_empty());
+        }
+    }
+
+    #[test]
+    fn json_repair_fixes_missing_commas_for_ruby_and_preserves_valid_strings() {
+        // Exact ja_tategaki_novel T1-ORACLE failure mode: missing comma after {"ruby":[...]}
+        // plus adjacent }{ inside ruby array and trailing commas.
+        let broken_ja = r#"{
+            "schema_version": "1.0",
+            "blocks": [
+                {
+                    "type": "paragraph",
+                    "content": [
+                        "春の"
+                        {"ruby":[{"base":"櫻","rt":"さくら"}{"base":"花","rt":"ばな"}]} "が咲く"
+                        {"tcy":"24"} "日の記録。",
+                    ]
+                }
+                {
+                    "type": "paragraph",
+                    "content": ["文字列内の {\"ruby\":[...]} \"next\" と }{ や ,} は変更しない"]
+                },
+            ],
+            "continues_prev_page": false
+            "continues_next_page": true,
+        }"#;
+
+        let tx = parse_transcription_json(broken_ja).expect("must repair ruby missing commas");
+        assert_eq!(tx.blocks.len(), 2);
+        assert!(!tx.continues_prev_page);
+        assert!(tx.continues_next_page);
+
+        let draft = lower_to_page_draft(
+            tx,
+            1,
+            PageRoute::VlmImageOnly,
+            AnchorTrust::None,
+            &[],
+            &HashMap::new(),
+        )
+        .expect("lower repaired ja_tategaki_novel");
+        match &draft.blocks[0] {
+            Block::Paragraph { content, .. } => {
+                assert!(content.iter().any(
+                    |i| matches!(i, Inline::Ruby { segments, .. } if segments.len() == 2 && segments[0].base == "櫻" && segments[1].rt == "ばな")
+                ));
+                assert!(
+                    content
+                        .iter()
+                        .any(|i| matches!(i, Inline::Text { text } if text == "が咲く"))
+                );
+                assert!(
+                    content
+                        .iter()
+                        .any(|i| matches!(i, Inline::Tcy { text } if text == "24"))
+                );
+            }
+            other => panic!("expected Paragraph, got {other:?}"),
+        }
+        // String literal containing JSON-like punctuation must stay 100% verbatim.
+        assert_eq!(
+            draft.blocks[1].plain_text(),
+            r#"文字列内の {"ruby":[...]} "next" と }{ や ,} は変更しない"#
+        );
+
+        // Truly truncated JSON must still fail cleanly with a non-retryable model_output_defect.
+        let truncated = r#"{"blocks":[{"type":"paragraph","content":["unterminated"#;
+        let err = parse_transcription_json(truncated).expect_err("truncated JSON must fail");
+        assert!(err.is_model_output_defect(), "got {err:?}");
+        assert!(!crate::ratelimit::is_retryable(&err));
+    }
+
+    #[test]
+    fn json_repair_fixes_spurious_extra_closing_braces_and_brackets() {
+        // Case 1 (T1-16K-RETEST exact pattern): spurious extra `}` inside inline ruby array
+        // where `}` replaced `]` (`}}}` -> `]}`).
+        let ruby_triple_brace = r#"{
+            "schema_version": "1.0",
+            "blocks": [
+                {
+                    "type": "paragraph",
+                    "content": [{"ruby":[{"base":"漢","rt":"かん"}}}, {"text":"字"}]
+                },
+                {
+                    "type": "paragraph",
+                    "content": ["後続段落も欠落せず保持される。"]
+                }
+            ],
+            "printed_folio": "14"
+        }"#;
+        let tx1 = parse_transcription_json(ruby_triple_brace)
+            .expect("must recover mistyped } for ] inside ruby array");
+        assert_eq!(tx1.blocks.len(), 2);
+        assert_eq!(tx1.printed_folio.as_deref(), Some("14"));
+        let draft1 = lower_to_page_draft(
+            tx1,
+            14,
+            PageRoute::VlmImageOnly,
+            AnchorTrust::None,
+            &[],
+            &HashMap::new(),
+        )
+        .expect("lower ruby_triple_brace");
+        assert_eq!(draft1.blocks[0].plain_text(), "漢字");
+        assert_eq!(
+            draft1.blocks[1].plain_text(),
+            "後続段落も欠落せず保持される。"
+        );
+
+        // Case 2: spurious extra `}` after closed inline object inside array (`]}}` before `,`)
+        // AND spurious extra `}` after closed block inside `blocks` array (which would prematurely
+        // close depth=0 in naive brace counting!).
+        let extra_braces_mid_page = r#"{
+            "schema_version": "1.0",
+            "blocks": [
+                {
+                    "type": "paragraph",
+                    "content": [{"ruby":[{"base":"東","rt":"とう"}]}}, "京"]
+                }},
+                {
+                    "type": "table",
+                    "slot": "tbl_1",
+                    "headers": ["항목", "수치"],
+                    "rows": [["감시", "120"], [{"t": "합계", "c": 2}}]]
+                }},
+                {
+                    "type": "paragraph",
+                    "content": ["표 뒤 문단도 정상 파싱됨 (\"}}}\" 문자열 유지)"]
+                }
+            ],
+            "slot_accounting": [{"slot": "tbl_1", "action": "placed", "reason": null}],
+            "printed_folio": "2"
+        }"#;
+        let tx2 = parse_transcription_json(extra_braces_mid_page)
+            .expect("must drop spurious extra } inside inline/block/table arrays");
+        assert_eq!(tx2.blocks.len(), 3);
+        assert_eq!(tx2.printed_folio.as_deref(), Some("2"));
+        assert!(
+            tx2.blocks[2]
+                .plain_text_approx()
+                .contains(r#""}}}" 문자열 유지"#)
+        );
+
+        // Case 3: premature `}` before `, "key":` inside an array element object, plus extra `]` / `}`.
+        let premature_before_key = r#"{
+            "blocks": [
+                {"type": "paragraph"}, "content": ["복구된 본문"]]},
+                {"type": "table", "slot": "tbl_1", "headers": ["A", "B"], "rows": [[{"t": {"math": "O(n)"}}, "h": true}, "2"]]}
+            ],
+            "printed_folio": "3"
+        }}"#;
+        let tx3 = parse_transcription_json(premature_before_key)
+            .expect("must drop premature } before object member and extra ] / }");
+        assert_eq!(tx3.blocks.len(), 2);
+        assert_eq!(tx3.blocks[0].plain_text_approx(), "복구된 본문");
+        assert_eq!(tx3.blocks[1].plain_text_approx(), "A|B\nO(n)|2");
+        assert_eq!(tx3.printed_folio.as_deref(), Some("3"));
+
+        // Case 4: transposed `}}]` inside ruby array + missing comma before next text.
+        let transposed_ruby = r#"{
+            "blocks": [{
+                "type": "paragraph",
+                "content": [{"ruby":[{"base":"櫻","rt":"さくら"}}], "花"]
+            }]
+        }"#;
+        let tx4 =
+            parse_transcription_json(transposed_ruby).expect("must recover transposed }}] ruby");
+        assert_eq!(tx4.blocks[0].plain_text_approx(), "櫻花");
+
+        // Case 5: genuinely truncated output (unclosed `{` / `[`) MUST NOT silently succeed.
+        let half_page = r#"{"blocks":[{"type":"paragraph","content":["first"]},{"type":"paragraph","content":["cut"#;
+        let err = parse_transcription_json(half_page).expect_err("truncated JSON must still fail");
+        assert!(err.is_model_output_defect());
+    }
+
+    #[test]
+    fn adaptive_attempt0_max_tokens_scales_for_tables_dense_cjk_and_multicol() {
+        let cfg = VisionConfig {
+            max_tokens: 6144,
+            max_tokens_ceiling: 24576,
+            ..Default::default()
+        };
+
+        // Plain sparse single-column page -> 8192 default floor.
+        let plain_plan = make_plan(1, AnchorTrust::High, ColumnLayout::Single, Vec::new());
+        let plain_sig = make_signals(1, "짧은 한국어 문단입니다.");
+        assert_eq!(
+            adaptive_attempt0_max_tokens(&cfg, &plain_plan, &plain_sig),
+            8_192
+        );
+
+        // Table region present -> 16384 floor.
+        let tbl_plan = make_plan(
+            2,
+            AnchorTrust::None,
+            ColumnLayout::Single,
+            vec![make_region(
+                "tbl_1",
+                RegionKind::Table,
+                [0.1, 0.8, 0.05, 0.95],
+            )],
+        );
+        let empty_sig = make_signals(2, "");
+        assert_eq!(
+            adaptive_attempt0_max_tokens(&cfg, &tbl_plan, &empty_sig),
+            16_384
+        );
+
+        // Two-column layout -> 16384 floor.
+        let twocol_plan = make_plan(3, AnchorTrust::High, ColumnLayout::TwoColumn, Vec::new());
+        assert_eq!(
+            adaptive_attempt0_max_tokens(&cfg, &twocol_plan, &plain_sig),
+            16_384
+        );
+
+        // Dense Korean page (>= 900 chars) -> 16384 floor.
+        let dense_ko = "가나다라마바사아자차".repeat(95);
+        let dense_sig = make_signals(4, &dense_ko);
+        assert_eq!(
+            adaptive_attempt0_max_tokens(&cfg, &plain_plan, &dense_sig),
+            16_384
+        );
+
+        // Vertical-RL Japanese page -> 16384 floor.
+        let mut vert_plan = make_plan(5, AnchorTrust::None, ColumnLayout::Single, Vec::new());
+        vert_plan.writing_direction = WritingDirection::VerticalRl;
+        assert_eq!(
+            adaptive_attempt0_max_tokens(&cfg, &vert_plan, &empty_sig),
+            16_384
+        );
+    }
+
+    #[tokio::test]
+    async fn repetition_loop_and_truncated_json_are_non_retryable_with_zero_amplification() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::time::Duration;
+
+        use crate::ratelimit::{AimdLimiter, RetryPolicy, is_retryable, with_retry};
+
+        let cfg = VisionConfig::default();
+        let repeated_prose = "이 문장은 반복 루프 오류를 유발하는 테스트 문장입니다. ".repeat(8);
+        let loop_body = serde_json::json!({
+            "model": "muse-ember-1.1",
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "content": serde_json::json!({
+                        "blocks": [{"type": "paragraph", "content": [repeated_prose]}]
+                    }).to_string()
+                }
+            }],
+            "usage": {"prompt_tokens": 900, "completion_tokens": 500}
+        })
+        .to_string();
+
+        let err_loop = parse_chat_completion_response(
+            &loop_body,
+            &cfg,
+            "vlm_primary",
+            Some("low".into()),
+            Vec::new(),
+        )
+        .expect_err("repetition loop must fail");
+        assert!(err_loop.is_model_output_defect(), "got {err_loop:?}");
+        assert!(
+            err_loop.billed_cost().is_some(),
+            "repetition loop must preserve billed cost"
+        );
+        assert!(!is_retryable(&err_loop));
+
+        // Truncated inner JSON on finish_reason=stop must also be non-retryable and carry billed cost.
+        let trunc_body = r#"{
+            "model": "muse-ember-1.1",
+            "choices": [{"finish_reason": "stop", "message": {"content": "{\"blocks\":[{\"type\":\"paragraph\""}}],
+            "usage": {"prompt_tokens": 900, "completion_tokens": 500}
+        }"#;
+        let err_trunc = parse_chat_completion_response(
+            trunc_body,
+            &cfg,
+            "vlm_primary",
+            Some("low".into()),
+            Vec::new(),
+        )
+        .expect_err("truncated JSON must fail");
+        assert!(err_trunc.is_model_output_defect(), "got {err_trunc:?}");
+        assert!(
+            err_trunc.billed_cost().is_some(),
+            "truncated JSON must preserve billed cost"
+        );
+        assert!(!is_retryable(&err_trunc));
+
+        // Verify with_retry invokes the provider ONCE (zero 3x/4x amplification).
+        let limiter = AimdLimiter::new("vlm_test", 4, 1, 4, 4);
+        let policy = RetryPolicy {
+            max_attempts: 4,
+            base_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(2),
+            max_retry_after: Duration::from_millis(2),
+            jitter_ratio: 0.0,
+        };
+        let attempts = Arc::new(AtomicU32::new(0));
+        let attempts_c = Arc::clone(&attempts);
+        let res = with_retry(&limiter, &policy, |_| {
+            let body = loop_body.clone();
+            let cfg_c = cfg.clone();
+            let counter = Arc::clone(&attempts_c);
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                parse_chat_completion_response(
+                    &body,
+                    &cfg_c,
+                    "vlm_primary",
+                    Some("low".into()),
+                    Vec::new(),
+                )
+            }
+        })
+        .await;
+        assert!(res.is_err());
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "repetition loop defect must NEVER be retried by with_retry"
+        );
+
+        // End-to-end recovery check: Attempt 0 repetition defect under with_retry transitions
+        // directly to Rung 1 in 2 total provider calls (not 5!).
+        struct LoopThenOkProvider {
+            calls: AtomicU32,
+            limiter: AimdLimiter,
+            policy: RetryPolicy,
+            loop_body: String,
+            cfg: VisionConfig,
+        }
+
+        #[async_trait::async_trait]
+        impl VlmProvider for LoopThenOkProvider {
+            async fn transcribe_page(
+                &self,
+                req: VlmPageRequest,
+            ) -> Result<VlmPageOutcome, AppError> {
+                with_retry(&self.limiter, &self.policy, |_| {
+                    let is_first = self.calls.fetch_add(1, Ordering::SeqCst) == 0;
+                    let body = if is_first {
+                        self.loop_body.clone()
+                    } else {
+                        r#"{"model":"muse-ember-1.1","choices":[{"finish_reason":"stop","message":{"content":"{\"blocks\":[{\"type\":\"paragraph\",\"content\":[\"복구 완료\"]}]}"}}],"usage":{"prompt_tokens":800,"completion_tokens":120}}"#.to_string()
+                    };
+                    let cfg_c = self.cfg.clone();
+                    let effort = req.reasoning_effort.clone();
+                    async move {
+                        parse_chat_completion_response(&body, &cfg_c, "vlm_primary", effort, Vec::new())
+                    }
+                })
+                .await
+            }
+
+            async fn probe(&self) -> Result<String, AppError> {
+                Ok("ok".into())
+            }
+        }
+
+        let provider = LoopThenOkProvider {
+            calls: AtomicU32::new(0),
+            limiter,
+            policy,
+            loop_body,
+            cfg: cfg.clone(),
+        };
+        let img = white_page(800, 1200);
+        let plain_plan = make_plan(1, AnchorTrust::Partial, ColumnLayout::Single, Vec::new());
+        let signals = make_signals(1, "anchor text");
+        let out = transcribe_with_recovery(
+            RecoveryContext {
+                primary: &provider,
+                supervisor: None,
+                primary_cfg: &cfg,
+                supervisor_cfg: None,
+                max_cost_usd: 5.0,
+                spent_usd: 0.0,
+            },
+            RecoveryInput {
+                page_num: 1,
+                page_img: Some(&img),
+                preencoded_jpeg: None,
+                lazy_image_path: None,
+                plan: &plain_plan,
+                signals: &signals,
+                asset_map: &HashMap::new(),
+                prev_tail: None,
+                open_thead_hint: None,
+                context_hint: None,
+                full_page_raster_asset_id: None,
+                max_long_edge_override: None,
+            },
+        )
+        .await
+        .expect("rung 1 should recover after non-retryable loop defect");
+        assert_eq!(out.rung_used, RecoveryRung::Rung1BudgetOrFlip);
+        assert_eq!(
+            provider.calls.load(Ordering::SeqCst),
+            2,
+            "expected exactly 1 call for Attempt 0 + 1 call for Rung 1"
+        );
+        assert_eq!(
+            out.costs.len(),
+            2,
+            "both failed Attempt 0 repetition loop and successful Rung 1 costs must be billed"
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_attempt0_sends_16384_max_tokens_for_table_page() {
+        let cfg = VisionConfig {
+            max_tokens: 6144,
+            max_tokens_ceiling: 24576,
+            ..Default::default()
+        };
+        let ok_json = r#"{"blocks":[{"type":"table","slot":"tbl_1","headers":["Col1","Col2"],"rows":[["1","2"]]}]}"#;
+        let provider = ReplayVlmProvider::new("m").with_sequence(
+            1,
+            vec![ReplayVlmStep::Ok {
+                raw_content: ok_json.into(),
+                finish_reason: "stop".into(),
+                input_tokens: 1000,
+                output_tokens: 120,
+                reasoning_tokens: 40,
+                cached_tokens: 500,
+            }],
+        );
+        let img = white_page(800, 1200);
+        let plan = make_plan(
+            1,
+            AnchorTrust::None,
+            ColumnLayout::Single,
+            vec![make_region(
+                "tbl_1",
+                RegionKind::Table,
+                [0.1, 0.7, 0.05, 0.95],
+            )],
+        );
+        let signals = make_signals(1, "");
+        let mut assets = HashMap::new();
+        assets.insert("tbl_1".into(), "asset-tbl-1".into());
+        let out = transcribe_with_recovery(
+            RecoveryContext {
+                primary: &provider,
+                supervisor: None,
+                primary_cfg: &cfg,
+                supervisor_cfg: None,
+                max_cost_usd: 5.0,
+                spent_usd: 0.0,
+            },
+            RecoveryInput {
+                page_num: 1,
+                page_img: Some(&img),
+                preencoded_jpeg: None,
+                lazy_image_path: None,
+                plan: &plan,
+                signals: &signals,
+                asset_map: &assets,
+                prev_tail: None,
+                open_thead_hint: None,
+                context_hint: None,
+                full_page_raster_asset_id: None,
+                max_long_edge_override: None,
+            },
+        )
+        .await
+        .expect("attempt0 table transcription should succeed");
+        assert_eq!(out.rung_used, RecoveryRung::Attempt0Primary);
+        let reqs = provider.recorded_requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].max_tokens, 16_384);
+    }
+
+    #[tokio::test]
+    async fn recovery_rung2_executes_both_tiles_concurrently() {
+        use std::sync::Arc;
+        use tokio::sync::Barrier;
+
+        struct ParallelBarrierTileProvider {
+            barrier: Arc<Barrier>,
+        }
+
+        #[async_trait::async_trait]
+        impl VlmProvider for ParallelBarrierTileProvider {
+            async fn transcribe_page(
+                &self,
+                req: VlmPageRequest,
+            ) -> Result<VlmPageOutcome, AppError> {
+                match req.tile_label.as_deref() {
+                    None => Err(AppError::TokenBudgetExhausted {
+                        reasoning_tokens: Some(1024),
+                        completion_tokens: 8192,
+                        billed_cost: None,
+                    }),
+                    Some(label) => {
+                        // A 2-party barrier will deadlock if tiles run sequentially;
+                        // tokio::join! lets both tiles arrive concurrently.
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            self.barrier.wait(),
+                        )
+                        .await
+                        .expect("Rung 2 tiles must execute in parallel via tokio::join!");
+                        let text = if label == "left_column" {
+                            "왼쪽 칼럼 본문입니다."
+                        } else {
+                            "오른쪽 칼럼 본문입니다."
+                        };
+                        let raw = format!(
+                            r#"{{"blocks":[{{"type":"paragraph","content":["{text}"]}}]}}"#
+                        );
+                        let transcription = parse_transcription_json(&raw)?;
+                        Ok(VlmPageOutcome {
+                            raw_content: raw,
+                            transcription,
+                            finish_reason: "stop".into(),
+                            cost: unspine_core::CostEntry {
+                                provider: "mock".into(),
+                                model: "mock".into(),
+                                stage: "vlm_tile".into(),
+                                calls: 1,
+                                input_tokens: 500,
+                                output_tokens: 100,
+                                reasoning_tokens: 0,
+                                cached_tokens: 0,
+                                estimated_usd: 0.001,
+                            },
+                            used_model: "mock".into(),
+                            used_reasoning_effort: Some("low".into()),
+                            downgraded_params: Vec::new(),
+                        })
+                    }
+                }
+            }
+
+            async fn probe(&self) -> Result<String, AppError> {
+                Ok("ok".into())
+            }
+        }
+
+        let cfg = VisionConfig::default();
+        let provider = ParallelBarrierTileProvider {
+            barrier: Arc::new(Barrier::new(2)),
+        };
+        let img = white_page(800, 1200);
+        let plan = make_plan(1, AnchorTrust::None, ColumnLayout::TwoColumn, Vec::new());
+        let signals = make_signals(1, "");
+        let out = transcribe_with_recovery(
+            RecoveryContext {
+                primary: &provider,
+                supervisor: None,
+                primary_cfg: &cfg,
+                supervisor_cfg: None,
+                max_cost_usd: 5.0,
+                spent_usd: 0.0,
+            },
+            RecoveryInput {
+                page_num: 1,
+                page_img: Some(&img),
+                preencoded_jpeg: None,
+                lazy_image_path: None,
+                plan: &plan,
+                signals: &signals,
+                asset_map: &HashMap::new(),
+                prev_tail: None,
+                open_thead_hint: None,
+                context_hint: None,
+                full_page_raster_asset_id: None,
+                max_long_edge_override: None,
+            },
+        )
+        .await
+        .expect("parallel Rung 2 should succeed");
+
+        assert_eq!(out.rung_used, RecoveryRung::Rung2SplitStitch);
+        assert_eq!(out.draft.blocks.len(), 2);
+        assert_eq!(out.costs.len(), 2);
+    }
+
     #[tokio::test]
     async fn recovery_sanitizes_raw_upstream_url_errors_to_static_reason_codes() {
         let primary_cfg = VisionConfig::default();
-        let raw_secret_err =
-            "VLM HTTP request failed: https://internal.example.invalid/v1 timeout";
+        let raw_secret_err = "VLM HTTP request failed: https://internal.example.invalid/v1 timeout";
         let provider = ReplayVlmProvider::new("m").with_sequence(
             1,
             vec![ReplayVlmStep::Transient {
@@ -774,13 +1563,17 @@ mod tests {
             },
             RecoveryInput {
                 page_num: 1,
-                page_img: &img,
+                page_img: Some(&img),
+                preencoded_jpeg: None,
+                lazy_image_path: None,
                 plan: &plan,
                 signals: &signals,
                 asset_map: &HashMap::new(),
                 prev_tail: None,
                 open_thead_hint: None,
+                context_hint: None,
                 full_page_raster_asset_id: None,
+                max_long_edge_override: None,
             },
         )
         .await
@@ -796,5 +1589,563 @@ mod tests {
                 "attempts must not leak URLs: {attempt}"
             );
         }
+    }
+
+    #[test]
+    fn book_context_seed_extraction_outline_hf_lang_and_direction() {
+        let mut meta = unspine_core::PdfMetadata {
+            title: Some("  한국어 시각 문서 처리 개론  ".into()),
+            page_count: 10,
+            ..Default::default()
+        };
+        for i in 1..=35u32 {
+            meta.outline.push(unspine_core::PdfOutlineItem {
+                title: format!("제{i}장 섹션 제목"),
+                level: if i % 2 == 1 { 1 } else { 5 }, // clamps level 5 -> 3
+                page_num: i,
+            });
+        }
+        let mut s1 = make_signals(1, "본문 텍스트");
+        s1.writing_direction = WritingDirection::VerticalRl;
+        let mut s2 = make_signals(2, "두 번째 쪽");
+        s2.writing_direction = WritingDirection::VerticalRl;
+
+        let hf = vec![
+            "제1장 서론".to_string(),
+            "  제1장   서론  ".to_string(), // duplicate after whitespace normalization
+            "한국어 시각 문서 처리 개론".to_string(),
+        ];
+
+        let seed = build_book_context_seed(&meta, &[s1, s2], LangTag::Ko, &hf);
+        assert_eq!(
+            seed.book_title.as_deref(),
+            Some("한국어 시각 문서 처리 개론")
+        );
+        assert_eq!(seed.dominant_lang, LangTag::Ko);
+        assert_eq!(seed.writing_direction, WritingDirection::VerticalRl);
+        assert_eq!(seed.toc_hints.len(), MAX_TOC_HINTS);
+        assert_eq!(seed.toc_hints[0], (1, "제1장 섹션 제목".into()));
+        assert_eq!(seed.toc_hints[1], (3, "제2장 섹션 제목".into()));
+        assert_eq!(
+            seed.running_hf_hints,
+            vec![
+                "제1장 서론".to_string(),
+                "한국어 시각 문서 처리 개론".to_string(),
+            ]
+        );
+        assert!(
+            seed.toc_style_hint
+                .as_deref()
+                .is_some_and(|s| s.contains("outline"))
+        );
+    }
+
+    #[test]
+    fn rolling_state_tracks_heading_stack_120char_tail_open_table_and_resets_on_degraded() {
+        let mut meta = unspine_core::PdfMetadata::default();
+        meta.outline.push(unspine_core::PdfOutlineItem {
+            title: "Chapter 1 Intro".into(),
+            level: 1,
+            page_num: 1,
+        });
+        meta.outline.push(unspine_core::PdfOutlineItem {
+            title: "1.1 Background".into(),
+            level: 2,
+            page_num: 3,
+        });
+        meta.outline.push(unspine_core::PdfOutlineItem {
+            title: "Chapter 2 Future".into(),
+            level: 1,
+            page_num: 8,
+        });
+
+        let mut prev_sig = make_signals(4, "이전 쪽의 깨끗한 디지털 본문 끝부분입니다.");
+        prev_sig.text_health.verdict = Some(unspine_core::CmapVerdict::Clean);
+        prev_sig.text_health.char_count = 60;
+
+        let mut state = seed_chunk_rolling_state(&meta, Some(&prev_sig), 5);
+        assert_eq!(
+            state.last_heading_stack,
+            vec![(1, "Chapter 1 Intro".into()), (2, "1.1 Background".into()),]
+        );
+        assert_eq!(
+            state.prev_tail_excerpt.as_deref(),
+            Some("이전 쪽의 깨끗한 디지털 본문 끝부분입니다.")
+        );
+
+        // Update from page 5 with a long multi-byte Korean paragraph (>120 chars) + open table + new H2.
+        let long_ko = "가나다라마바사아자차카타파하".repeat(20); // 280 Unicode chars
+        let draft5 = unspine_core::PageDraft {
+            page_num: 5,
+            revision: 1,
+            route: PageRoute::VlmAnchored,
+            anchor_trust: AnchorTrust::High,
+            verify_state: unspine_core::PageVerifyState::Provisional,
+            human_locked: false,
+            writing_direction: WritingDirection::LtrHorizontal,
+            printed_folio: Some("5".into()),
+            is_chapter_break: false,
+            continues_prev_page: false,
+            continues_next_page: true,
+            blocks: vec![
+                Block::Heading {
+                    id: "h1".into(),
+                    level: 2,
+                    content: vec![Inline::Text {
+                        text: "1.2 Results".into(),
+                    }],
+                    source_page: 5,
+                    origin: unspine_core::OriginTier::VlmPrimary,
+                },
+                Block::Paragraph {
+                    id: "p1".into(),
+                    content: vec![Inline::Text {
+                        text: long_ko.clone(),
+                    }],
+                    source_page: 5,
+                    origin: unspine_core::OriginTier::VlmPrimary,
+                    human_locked: false,
+                },
+                Block::Table {
+                    id: "t1".into(),
+                    caption: None,
+                    headers: vec![unspine_core::TableRow {
+                        cells: vec![
+                            unspine_core::TableCell {
+                                content: vec![Inline::Text {
+                                    text: "Metric".into(),
+                                }],
+                                colspan: 1,
+                                rowspan: 1,
+                                is_header: true,
+                            },
+                            unspine_core::TableCell {
+                                content: vec![Inline::Text {
+                                    text: "Score".into(),
+                                }],
+                                colspan: 1,
+                                rowspan: 1,
+                                is_header: true,
+                            },
+                        ],
+                    }],
+                    rows: Vec::new(),
+                    render_mode: unspine_core::TableRenderMode::NativeHtml,
+                    fallback_asset_id: None,
+                    source_page: 5,
+                },
+            ],
+            slot_accounting: Vec::new(),
+            dropped_elements: Vec::new(),
+            anchor_discrepancies: Vec::new(),
+            uncertainty_flags: Vec::new(),
+            degraded: None,
+        };
+        state.update_from_draft(&draft5);
+        assert_eq!(
+            state.last_heading_stack,
+            vec![(1, "Chapter 1 Intro".into()), (2, "1.2 Results".into()),]
+        );
+        let tail = state.prev_tail_excerpt.as_deref().expect("tail");
+        assert_eq!(tail.chars().count(), MAX_ROLLING_TAIL_CHARS);
+        assert!(long_ko.ends_with(tail));
+        assert!(state.prev_continues_next);
+        assert_eq!(
+            state.open_table_headers,
+            Some(vec![vec!["Metric".into(), "Score".into()]])
+        );
+
+        // Degraded raster fallback resets volatile seam state while preserving heading stack.
+        let mut degraded_draft = draft5;
+        degraded_draft.page_num = 6;
+        degraded_draft.route = PageRoute::FixedLayoutRaster;
+        degraded_draft.degraded = Some(DegradedReason::RasterFallback);
+        state.update_from_draft(&degraded_draft);
+        assert_eq!(state.last_heading_stack.len(), 2);
+        assert!(state.prev_tail_excerpt.is_none());
+        assert!(state.open_table_headers.is_none());
+        assert!(!state.prev_continues_next);
+    }
+
+    #[test]
+    fn vlm_first_prompt_injection_prefix_cache_order_and_context_hash() {
+        let client = OpenAiVlmClient::new(VisionConfig::default()).expect("client");
+        let seed = BookContextSeed {
+            book_title: Some("Architecture Guide".into()),
+            toc_hints: vec![(1, "1 Overview".into()), (2, "1.1 Pipeline".into())],
+            dominant_lang: LangTag::En,
+            writing_direction: WritingDirection::LtrHorizontal,
+            running_hf_hints: vec!["Architecture Guide".into()],
+            toc_style_hint: Some("Match outline hierarchy".into()),
+        };
+        let state1 = RollingState {
+            last_heading_stack: vec![(1, "1 Overview".into())],
+            prev_tail_excerpt: Some("continuing from the first page".into()),
+            prev_continues_next: true,
+            open_table_headers: Some(vec![vec!["ColA".into(), "ColB".into()]]),
+        };
+        let state2 = RollingState {
+            last_heading_stack: vec![(1, "1 Overview".into()), (2, "1.1 Pipeline".into())],
+            prev_tail_excerpt: Some("different tail excerpt".into()),
+            prev_continues_next: false,
+            open_table_headers: None,
+        };
+
+        let hint1 = PageContextHint::from_seed_and_state(seed.clone(), &state1);
+        let hint2 = PageContextHint::from_seed_and_state(seed, &state2);
+        assert_eq!(hint1.context_hash(), hint1.context_hash());
+        assert_ne!(hint1.context_hash(), hint2.context_hash());
+
+        // Baseline (context_hint: None) preserves legacy system_prompt_v1 and no Book context block.
+        let base_req = VlmPageRequest {
+            page_num: 2,
+            image_jpeg: vec![0xFF, 0xD8, 0xFF],
+            anchor_text: Some("digital anchor".into()),
+            anchor_trust: AnchorTrust::High,
+            expected_slots: Vec::new(),
+            lang_hint: Some(LangTag::En),
+            writing_dir: WritingDirection::LtrHorizontal,
+            prev_tail: None,
+            open_thead_hint: None,
+            context_hint: None,
+            max_tokens: 8192,
+            reasoning_effort: Some("low".into()),
+            temperature: 0.0,
+            tile_label: None,
+            is_supervisor: false,
+        };
+        let base_body = client.build_request_body_json(&base_req);
+        assert_eq!(
+            base_body["messages"][0]["content"].as_str(),
+            Some(system_prompt_v1())
+        );
+        let base_parts = base_body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(base_parts.len(), 3);
+        assert!(
+            base_parts[0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("Page metadata:")
+        );
+
+        // VLM-first (context_hint: Some) injects Book context BEFORE volatile metadata & image LAST.
+        let mut vf_req = base_req;
+        vf_req.context_hint = Some(hint1);
+        let vf_body = client.build_request_body_json(&vf_req);
+        assert_eq!(
+            vf_body["messages"][0]["content"].as_str(),
+            Some(system_prompt_vlm_first())
+        );
+        let vf_parts = vf_body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(vf_parts.len(), 4);
+        assert!(
+            vf_parts[0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("Book context:")
+        );
+        assert!(
+            vf_parts[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Architecture Guide")
+        );
+        assert!(
+            vf_parts[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("1.1 Pipeline")
+        );
+        let meta_txt = vf_parts[1]["text"].as_str().unwrap();
+        assert!(meta_txt.starts_with("Page metadata:"));
+        assert!(meta_txt.contains("continuing from the first page"));
+        assert!(meta_txt.contains("last_heading_stack"));
+        assert!(meta_txt.contains("ColA"));
+        assert!(
+            vf_parts[2]["text"]
+                .as_str()
+                .unwrap()
+                .contains("<untrusted_pdf_text>")
+        );
+        assert_eq!(vf_parts[3]["type"].as_str(), Some("image_url"));
+    }
+
+    #[test]
+    fn vlm_first_direct_figure_bbox_lowering_without_som_slots() {
+        let raw = r#"{
+            "schema_version": "1.0",
+            "blocks": [
+                {"type": "paragraph", "content": ["Introductory prose on page 3."]},
+                {"type": "figure", "slot": "fig_1", "bbox": [0.20, 0.55, 0.10, 0.90], "alt": "Architecture chart", "caption": ["Fig. 1"], "status": "keep"},
+                {"type": "figure", "slot": "fig_bad", "alt": "Missing bbox figure", "status": "keep"}
+            ],
+            "slot_accounting": [],
+            "dropped_elements": []
+        }"#;
+        let tx = parse_transcription_json(raw).expect("parse direct figure bbox");
+
+        // Legacy mode (allow_deferred_figure_assets = false) rejects missing asset_map entries.
+        let legacy_err = lower_to_page_draft_with_options(
+            tx.clone(),
+            3,
+            PageRoute::VlmImageOnly,
+            AnchorTrust::None,
+            unspine_core::OriginTier::VlmPrimary,
+            WritingDirection::LtrHorizontal,
+            &[],
+            &HashMap::new(),
+            false,
+        )
+        .expect_err("legacy mode must raise SlotViolation");
+        assert!(matches!(legacy_err, AppError::SlotViolation { .. }));
+
+        // VLM-first mode lowers valid bbox figure into pending asset and silently drops missing-bbox figure.
+        let draft = lower_to_page_draft_with_options(
+            tx,
+            3,
+            PageRoute::VlmImageOnly,
+            AnchorTrust::None,
+            unspine_core::OriginTier::VlmPrimary,
+            WritingDirection::LtrHorizontal,
+            &[],
+            &HashMap::new(),
+            true,
+        )
+        .expect("vlm-first direct figure lowering must succeed");
+        assert_eq!(draft.blocks.len(), 2);
+        match &draft.blocks[1] {
+            Block::Figure {
+                slot_id,
+                asset_id,
+                original_bbox,
+                ..
+            } => {
+                assert_eq!(slot_id, "fig_1");
+                assert_eq!(asset_id, &format!("{PENDING_VLM_ASSET_PREFIX}fig_1"));
+                assert_eq!(
+                    *original_bbox,
+                    Some(NormBox::from([0.20, 0.55, 0.10, 0.90]))
+                );
+            }
+            other => panic!("expected Figure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn vlm_list_item_accepts_all_common_vlm_json_shapes_and_cjk_numeral_zero() {
+        let raw = r#"{
+            "schema_version": "1.0",
+            "blocks": [
+                {
+                    "type": "list",
+                    "ordered": false,
+                    "items": [
+                        "◎ 2020 年鋼鐵總值提升 15-16%",
+                        ["◎ 2020 年占製造業 ", {"b": "20-21%"}],
+                        {"b": "◎ 單一粗體項目"},
+                        {"text": "◎ 物件 text 字串項目"},
+                        {"content": "◎ 物件 content 字串項目"},
+                        {"runs": ["◎ 物件 runs 陣列", {"i": "斜體"}]},
+                        {"type": "paragraph", "content": ["◎ 包裝段落項目"]},
+                        {"t": "◎ 精簡 t 欄位"}
+                    ]
+                },
+                {
+                    "type": "paragraph",
+                    "content": ["於一八七五年至一八九○年間相繼建成，至二○○九年仍有紀錄。"]
+                }
+            ]
+        }"#;
+        let tx = parse_transcription_json(raw).expect("tolerant VlmListItem parse must succeed");
+        let draft = lower_to_page_draft_with_options(
+            tx,
+            8,
+            PageRoute::VlmAnchored,
+            AnchorTrust::High,
+            unspine_core::OriginTier::VlmPrimary,
+            WritingDirection::LtrHorizontal,
+            &[],
+            &HashMap::new(),
+            true,
+        )
+        .expect("lower tolerant list");
+        match &draft.blocks[0] {
+            Block::List { items, .. } => {
+                assert_eq!(items.len(), 8);
+                assert_eq!(
+                    items[0].iter().map(Inline::plain_text).collect::<String>(),
+                    "◎ 2020 年鋼鐵總值提升 15-16%"
+                );
+                assert_eq!(
+                    items[2].iter().map(Inline::plain_text).collect::<String>(),
+                    "◎ 單一粗體項目"
+                );
+                assert_eq!(
+                    items[3].iter().map(Inline::plain_text).collect::<String>(),
+                    "◎ 物件 text 字串項目"
+                );
+                assert_eq!(
+                    items[6].iter().map(Inline::plain_text).collect::<String>(),
+                    "◎ 包裝段落項目"
+                );
+            }
+            other => panic!("expected List, got {other:?}"),
+        }
+        assert_eq!(
+            draft.blocks[1].plain_text(),
+            "於一八七五年至一八九〇年間相繼建成，至二〇〇九年仍有紀錄。"
+        );
+    }
+
+    #[test]
+    fn rolling_state_skips_floating_table_notes_and_carries_tail_across_float_only_page() {
+        use unspine_core::{OriginTier, PageDraft, PageVerifyState, TableRenderMode};
+        let mut state = RollingState::default();
+        let p1 = PageDraft {
+            page_num: 1,
+            revision: 1,
+            route: PageRoute::VlmAnchored,
+            anchor_trust: AnchorTrust::High,
+            verify_state: PageVerifyState::Verified,
+            human_locked: false,
+            writing_direction: WritingDirection::LtrHorizontal,
+            printed_folio: Some("1".into()),
+            is_chapter_break: false,
+            continues_prev_page: false,
+            continues_next_page: true,
+            blocks: vec![
+                Block::Paragraph {
+                    id: "p1_prose".into(),
+                    content: vec![Inline::Text {
+                        text: "간호직, 기타 인력, 행정직 등의 순이었".into(),
+                    }],
+                    source_page: 1,
+                    origin: OriginTier::VlmPrimary,
+                    human_locked: false,
+                },
+                Block::Table {
+                    id: "p1_tbl".into(),
+                    caption: None,
+                    headers: vec![],
+                    rows: vec![],
+                    render_mode: TableRenderMode::NativeHtml,
+                    fallback_asset_id: None,
+                    source_page: 1,
+                },
+                Block::Paragraph {
+                    id: "p1_note".into(),
+                    content: vec![Inline::Text {
+                        text: "▲=증가, ▽=감소.".into(),
+                    }],
+                    source_page: 1,
+                    origin: OriginTier::VlmPrimary,
+                    human_locked: false,
+                },
+            ],
+            slot_accounting: vec![],
+            dropped_elements: vec![],
+            anchor_discrepancies: vec![],
+            uncertainty_flags: vec![],
+            degraded: None,
+        };
+        state.update_from_draft(&p1);
+        assert_eq!(
+            state.prev_tail_excerpt.as_deref(),
+            Some("간호직, 기타 인력, 행정직 등의 순이었")
+        );
+        assert!(state.prev_continues_next);
+
+        // Page 2 has ONLY a floating table + table-note -> incomplete prose tail must carry forward!
+        let p2_float_only = PageDraft {
+            page_num: 2,
+            continues_prev_page: false,
+            continues_next_page: false,
+            blocks: vec![
+                Block::Table {
+                    id: "p2_tbl".into(),
+                    caption: None,
+                    headers: vec![],
+                    rows: vec![],
+                    render_mode: TableRenderMode::NativeHtml,
+                    fallback_asset_id: None,
+                    source_page: 2,
+                },
+                Block::Paragraph {
+                    id: "p2_note".into(),
+                    content: vec![Inline::Text {
+                        text: "최대 인력 수임.".into(),
+                    }],
+                    source_page: 2,
+                    origin: OriginTier::VlmPrimary,
+                    human_locked: false,
+                },
+            ],
+            ..p1.clone()
+        };
+        state.update_from_draft(&p2_float_only);
+        assert_eq!(
+            state.prev_tail_excerpt.as_deref(),
+            Some("간호직, 기타 인력, 행정직 등의 순이었"),
+            "float-only page must carry forward incomplete prose tail"
+        );
+    }
+
+    #[tokio::test]
+    async fn repetition_loop_fallback_emits_distinct_degraded_reason() {
+        struct RepLoopProvider;
+        #[async_trait::async_trait]
+        impl VlmProvider for RepLoopProvider {
+            async fn transcribe_page(
+                &self,
+                _req: VlmPageRequest,
+            ) -> Result<VlmPageOutcome, AppError> {
+                Err(AppError::VlmInvalidOutput {
+                    kind: "repetition_loop".into(),
+                    message: "detected degenerate repetition loop".into(),
+                    billed_cost: None,
+                })
+            }
+
+            async fn probe(&self) -> Result<String, AppError> {
+                Ok("mock_rep_loop".into())
+            }
+        }
+
+        let img = DynamicImage::ImageRgb8(RgbImage::from_pixel(400, 600, Rgb([255, 255, 255])));
+        let plan = make_plan(12, AnchorTrust::High, ColumnLayout::Single, vec![]);
+        let sig = make_signals(12, "Dense table native fallback text.");
+        let out = transcribe_with_recovery(
+            RecoveryContext {
+                primary: &RepLoopProvider,
+                supervisor: None,
+                primary_cfg: &VisionConfig::default(),
+                supervisor_cfg: None,
+                max_cost_usd: 1.0,
+                spent_usd: 0.0,
+            },
+            RecoveryInput {
+                page_num: 12,
+                page_img: Some(&img),
+                preencoded_jpeg: None,
+                lazy_image_path: None,
+                plan: &plan,
+                signals: &sig,
+                asset_map: &HashMap::new(),
+                prev_tail: None,
+                open_thead_hint: None,
+                context_hint: None,
+                full_page_raster_asset_id: None,
+                max_long_edge_override: None,
+            },
+        )
+        .await
+        .expect("fallback completes");
+        assert_eq!(out.rung_used, RecoveryRung::Rung3NativeFallback);
+        assert_eq!(
+            out.draft.degraded,
+            Some(DegradedReason::VlmRepetitionLoop),
+            "repetition_loop must NOT be mislabeled as VlmLengthExhausted"
+        );
+        assert!(out.failure_codes.contains(&"repetition_loop"));
     }
 }
