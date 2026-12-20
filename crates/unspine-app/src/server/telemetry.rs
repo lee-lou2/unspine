@@ -9,7 +9,9 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use unspine_core::{AppError, CostLedger, JobStatus, PageDraft, PageRoute, ReviewItem, ReviewStatus};
+use unspine_core::{
+    AppError, CostLedger, JobStatus, PageDraft, PageRoute, ReviewItem, ReviewStatus,
+};
 
 /// Closed schema identifier for per-job operational telemetry events.
 pub const TELEMETRY_SCHEMA_V1: &str = "unspine.job_telemetry.v1";
@@ -113,9 +115,7 @@ pub fn classify_app_error(err: &AppError) -> TelemetryErrorCode {
         AppError::SlotViolation { .. } => TelemetryErrorCode::SlotViolation,
         AppError::StaleRevision { .. } => TelemetryErrorCode::StaleRevision,
         AppError::HumanLocked { .. } => TelemetryErrorCode::HumanLocked,
-        AppError::CriticalCannotAutoApprove { .. } => {
-            TelemetryErrorCode::CriticalCannotAutoApprove
-        }
+        AppError::CriticalCannotAutoApprove { .. } => TelemetryErrorCode::CriticalCannotAutoApprove,
         AppError::Epub(_) => TelemetryErrorCode::EpubError,
         AppError::Eval(_) => TelemetryErrorCode::EvalError,
         AppError::Config(_) => TelemetryErrorCode::ConfigError,
@@ -315,6 +315,8 @@ pub fn emit_job_telemetry(event: &JobTelemetryEventV1) -> String {
             sanitize_job_id(&event.job_id)
         )
     });
+    #[cfg(test)]
+    tracing::callsite::rebuild_interest_cache();
     tracing::info!(target: "unspine_telemetry", "{json}");
     json
 }
@@ -501,7 +503,8 @@ mod tests {
 
         // 2. Also exercise a failing job (corrupt PDF after admission -> inspect_pdf failure)
         // with the exact same sentinel filename + body + IP to prove error logs never leak filename/text.
-        let bad_pdf_bytes = format!("%PDF-1.4\n%% {SENTINEL_TEXT}\ncorrupt xref %%EOF\n").into_bytes();
+        let bad_pdf_bytes =
+            format!("%PDF-1.4\n%% {SENTINEL_TEXT}\ncorrupt xref %%EOF\n").into_bytes();
         let fail_batch = engine
             .submit_files_for_client(
                 vec![UploadedPdf {

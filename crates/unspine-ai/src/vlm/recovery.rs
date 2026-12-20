@@ -18,9 +18,9 @@ use unspine_core::{
 };
 
 use super::client::{VlmPageRequest, VlmProvider};
+use super::context::PageContextHint;
 use super::schema::{
-    lower_to_page_draft_with_origin_and_dir, reconcile_special_cjk_from_anchor,
-    stitch_tile_transcriptions,
+    lower_to_page_draft_with_options, reconcile_special_cjk_from_anchor, stitch_tile_transcriptions,
 };
 use super::som::{
     DEFAULT_VLM_MAX_LONG_EDGE, MAX_VLM_JPEG_BYTES, draw_som_overlay, encode_clean_page_jpeg,
@@ -54,6 +54,7 @@ pub struct RecoveryInput<'a> {
     pub asset_map: &'a HashMap<String, String>,
     pub prev_tail: Option<String>,
     pub open_thead_hint: Option<Vec<Vec<String>>>,
+    pub context_hint: Option<PageContextHint>,
     pub full_page_raster_asset_id: Option<String>,
 }
 
@@ -183,7 +184,20 @@ pub async fn transcribe_with_recovery(
     let mut failure_codes: Vec<&'static str> = Vec::new();
     let mut running_spent = ctx.spent_usd;
 
-    let som_jpeg = draw_som_overlay(input.page_img, &input.plan.regions)?;
+    let som_jpeg = if input.plan.regions.is_empty() {
+        encode_clean_page_jpeg(
+            input.page_img,
+            DEFAULT_VLM_MAX_LONG_EDGE,
+            MAX_VLM_JPEG_BYTES,
+        )?
+    } else {
+        draw_som_overlay(input.page_img, &input.plan.regions)?
+    };
+    let allow_deferred_figures = input
+        .context_hint
+        .as_ref()
+        .is_some_and(|c| c.direct_figure_bboxes)
+        && input.plan.regions.is_empty();
     let anchor_available = input.plan.anchor_trust != AnchorTrust::None
         && !input.signals.sanitized_text.trim().is_empty();
     let initial_trust = if anchor_available {
@@ -211,6 +225,7 @@ pub async fn transcribe_with_recovery(
         writing_dir: input.plan.writing_direction,
         prev_tail: input.prev_tail.clone(),
         open_thead_hint: input.open_thead_hint.clone(),
+        context_hint: input.context_hint.clone(),
         max_tokens: attempt0_max_tokens,
         reasoning_effort: ctx.primary_cfg.reasoning_effort.clone(),
         temperature: 0.0,
@@ -223,7 +238,7 @@ pub async fn transcribe_with_recovery(
         Ok(outcome) => {
             running_spent += outcome.cost.estimated_usd;
             costs.push(outcome.cost);
-            match lower_to_page_draft_with_origin_and_dir(
+            match lower_to_page_draft_with_options(
                 outcome.transcription,
                 input.page_num,
                 input.plan.route,
@@ -232,6 +247,7 @@ pub async fn transcribe_with_recovery(
                 input.plan.writing_direction,
                 &input.plan.regions,
                 input.asset_map,
+                allow_deferred_figures,
             ) {
                 Ok(mut draft) => {
                     if anchor_available {
@@ -316,6 +332,7 @@ pub async fn transcribe_with_recovery(
             writing_dir: input.plan.writing_direction,
             prev_tail: input.prev_tail.clone(),
             open_thead_hint: input.open_thead_hint.clone(),
+            context_hint: input.context_hint.clone(),
             max_tokens: bumped_tokens,
             reasoning_effort: stepped_effort,
             temperature: 0.0,
@@ -327,7 +344,7 @@ pub async fn transcribe_with_recovery(
             Ok(outcome) => {
                 running_spent += outcome.cost.estimated_usd;
                 costs.push(outcome.cost);
-                match lower_to_page_draft_with_origin_and_dir(
+                match lower_to_page_draft_with_options(
                     outcome.transcription,
                     input.page_num,
                     flipped_route,
@@ -336,6 +353,7 @@ pub async fn transcribe_with_recovery(
                     input.plan.writing_direction,
                     &input.plan.regions,
                     input.asset_map,
+                    allow_deferred_figures,
                 ) {
                     Ok(mut draft) => {
                         if anchor_available {
@@ -376,7 +394,9 @@ pub async fn transcribe_with_recovery(
                     attempts.push(format!("rung1:err({code});short_circuit=quota"));
                 } else if is_fatal_auth_or_quota(&e) || is_upstream_unavailable(&e) {
                     upstream_down = true;
-                    attempts.push(format!("rung1:err({code});short_circuit=upstream_unavailable"));
+                    attempts.push(format!(
+                        "rung1:err({code});short_circuit=upstream_unavailable"
+                    ));
                 } else {
                     attempts.push(format!("rung1:err({code})"));
                 }
@@ -413,6 +433,12 @@ pub async fn transcribe_with_recovery(
             .as_ref()
             .map(|_| "low".to_string());
 
+        let tile_b_ctx = input.context_hint.clone().map(|mut c| {
+            c.prev_tail_excerpt = None;
+            c.open_table_headers = None;
+            c.prev_continues_next = false;
+            c
+        });
         let req_a = VlmPageRequest {
             page_num: input.page_num,
             image_jpeg: jpeg_a,
@@ -423,6 +449,7 @@ pub async fn transcribe_with_recovery(
             writing_dir: input.plan.writing_direction,
             prev_tail: input.prev_tail.clone(),
             open_thead_hint: input.open_thead_hint.clone(),
+            context_hint: input.context_hint.clone(),
             max_tokens: tile_max_tokens,
             reasoning_effort: tile_effort.clone(),
             temperature: 0.0,
@@ -439,6 +466,7 @@ pub async fn transcribe_with_recovery(
             writing_dir: input.plan.writing_direction,
             prev_tail: None,
             open_thead_hint: None,
+            context_hint: tile_b_ctx,
             max_tokens: tile_max_tokens,
             reasoning_effort: tile_effort,
             temperature: 0.0,
@@ -456,7 +484,7 @@ pub async fn transcribe_with_recovery(
                 costs.push(out_a.cost);
                 costs.push(out_b.cost);
                 let merged = stitch_tile_transcriptions(out_a.transcription, out_b.transcription);
-                match lower_to_page_draft_with_origin_and_dir(
+                match lower_to_page_draft_with_options(
                     merged,
                     input.page_num,
                     PageRoute::VlmImageOnly,
@@ -465,6 +493,7 @@ pub async fn transcribe_with_recovery(
                     input.plan.writing_direction,
                     &input.plan.regions,
                     input.asset_map,
+                    allow_deferred_figures,
                 ) {
                     Ok(mut draft) => {
                         if anchor_available {
@@ -550,6 +579,7 @@ pub async fn transcribe_with_recovery(
             writing_dir: input.plan.writing_direction,
             prev_tail: input.prev_tail,
             open_thead_hint: input.open_thead_hint,
+            context_hint: input.context_hint,
             max_tokens: sup_cfg.max_tokens.max(12_288),
             reasoning_effort: sup_cfg.reasoning_effort.clone(),
             temperature: 0.0,
@@ -559,7 +589,7 @@ pub async fn transcribe_with_recovery(
         match sup.transcribe_page(req_sup).await {
             Ok(outcome) => {
                 costs.push(outcome.cost);
-                match lower_to_page_draft_with_origin_and_dir(
+                match lower_to_page_draft_with_options(
                     outcome.transcription,
                     input.page_num,
                     PageRoute::VlmImageOnly,
@@ -568,6 +598,7 @@ pub async fn transcribe_with_recovery(
                     input.plan.writing_direction,
                     &input.plan.regions,
                     input.asset_map,
+                    allow_deferred_figures,
                 ) {
                     Ok(draft) => {
                         attempts.push("rung3_supervisor:ok".into());

@@ -17,7 +17,10 @@ use unspine_core::{
     WritingDirection,
 };
 
-use super::schema::{PageTranscriptionV1, parse_transcription_json, system_prompt_v1};
+use super::context::PageContextHint;
+use super::schema::{
+    PageTranscriptionV1, parse_transcription_json, system_prompt_v1, system_prompt_vlm_first,
+};
 
 #[derive(Debug, Clone)]
 pub struct VlmPageRequest {
@@ -30,6 +33,8 @@ pub struct VlmPageRequest {
     pub writing_dir: WritingDirection,
     pub prev_tail: Option<String>,
     pub open_thead_hint: Option<Vec<Vec<String>>>,
+    /// Optional Wave-0 `BookContextSeed` + chunk-parallel `RollingState` bundle (`--vlm-first`).
+    pub context_hint: Option<PageContextHint>,
     pub max_tokens: u32,
     pub reasoning_effort: Option<String>,
     pub temperature: f32,
@@ -99,6 +104,16 @@ impl OpenAiVlmClient {
         format!("{}{}", self.cfg.base_url.trim_end_matches('/'), suffix)
     }
 
+    /// Build the exact OpenAI-compatible Chat Completions JSON body using default compat flags
+    /// (also useful for zero-API deterministic prompt-layout inspection & testing).
+    pub fn build_request_body_json(&self, req: &VlmPageRequest) -> Value {
+        let effort = req
+            .reasoning_effort
+            .as_deref()
+            .or(self.cfg.reasoning_effort.as_deref());
+        self.build_request_body(req, CompatFlags::default(), effort)
+    }
+
     fn build_request_body(
         &self,
         req: &VlmPageRequest,
@@ -128,23 +143,65 @@ impl OpenAiVlmClient {
             "image_only"
         };
 
-        let meta = json!({
-            "page_num": req.page_num,
-            "mode": mode_label,
-            "anchor_trust": req.anchor_trust,
-            "lang_hint": req.lang_hint.map(LangTag::as_bcp47),
-            "writing_direction": req.writing_dir,
-            "tile": req.tile_label,
-            "expected_slots": slots_summary,
-            "prev_page_tail": req.prev_tail,
-            "open_table_headers": req.open_thead_hint,
-        });
+        let mut user_parts = Vec::with_capacity(4);
+        let system_prompt = if let Some(ctx) = req.context_hint.as_ref() {
+            // Prefix-cache-pinned ordering: static system prompt -> book-constant seed ->
+            // volatile rolling state / page metadata -> optional anchor -> volatile image LAST.
+            let seed_json = serde_json::to_string(&ctx.book_seed).unwrap_or_default();
+            user_parts.push(json!({
+                "type": "text",
+                "text": format!("Book context:\n{seed_json}")
+            }));
 
-        let mut user_parts = Vec::with_capacity(3);
-        user_parts.push(json!({
-            "type": "text",
-            "text": format!("Page metadata:\n{meta}")
-        }));
+            let effective_prev_tail = ctx
+                .prev_tail_excerpt
+                .as_deref()
+                .or(req.prev_tail.as_deref());
+            let effective_open_thead = ctx
+                .open_table_headers
+                .as_ref()
+                .or(req.open_thead_hint.as_ref());
+            let meta = json!({
+                "page_num": req.page_num,
+                "mode": mode_label,
+                "anchor_trust": req.anchor_trust,
+                "lang_hint": req.lang_hint.map(LangTag::as_bcp47),
+                "writing_direction": req.writing_dir,
+                "tile": req.tile_label,
+                "direct_figure_bboxes": ctx.direct_figure_bboxes,
+                "expected_slots": slots_summary,
+                "prev_page_tail": effective_prev_tail,
+                "open_table_headers": effective_open_thead,
+                "rolling_state": {
+                    "prev_tail_excerpt": effective_prev_tail,
+                    "last_heading_stack": ctx.last_heading_stack,
+                    "open_table_headers": effective_open_thead,
+                    "prev_continues_next": ctx.prev_continues_next,
+                },
+            });
+            user_parts.push(json!({
+                "type": "text",
+                "text": format!("Page metadata:\n{meta}")
+            }));
+            system_prompt_vlm_first()
+        } else {
+            let meta = json!({
+                "page_num": req.page_num,
+                "mode": mode_label,
+                "anchor_trust": req.anchor_trust,
+                "lang_hint": req.lang_hint.map(LangTag::as_bcp47),
+                "writing_direction": req.writing_dir,
+                "tile": req.tile_label,
+                "expected_slots": slots_summary,
+                "prev_page_tail": req.prev_tail,
+                "open_table_headers": req.open_thead_hint,
+            });
+            user_parts.push(json!({
+                "type": "text",
+                "text": format!("Page metadata:\n{meta}")
+            }));
+            system_prompt_v1()
+        };
 
         if mode_label == "anchored"
             && let Some(anchor) = req.anchor_text.as_deref()
@@ -168,7 +225,7 @@ impl OpenAiVlmClient {
         let mut body = json!({
             "model": self.cfg.model,
             "messages": [
-                { "role": "system", "content": system_prompt_v1() },
+                { "role": "system", "content": system_prompt },
                 { "role": "user", "content": user_parts }
             ],
             "max_tokens": req.max_tokens,
@@ -399,13 +456,12 @@ pub fn parse_chat_completion_response(
     used_reasoning_effort: Option<String>,
     downgraded_params: Vec<String>,
 ) -> Result<VlmPageOutcome, AppError> {
-    let parsed: ChatCompletionResp = serde_json::from_str(raw_body).map_err(|e| {
-        AppError::VlmInvalidOutput {
+    let parsed: ChatCompletionResp =
+        serde_json::from_str(raw_body).map_err(|e| AppError::VlmInvalidOutput {
             kind: "invalid_json".into(),
             message: format!("invalid chat completions JSON: {e}"),
             billed_cost: None,
-        }
-    })?;
+        })?;
 
     let usage = parsed.usage.unwrap_or_default();
     let cached_tokens = usage
