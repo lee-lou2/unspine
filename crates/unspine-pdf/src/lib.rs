@@ -3,6 +3,7 @@
 pub mod crop;
 pub mod image_pack;
 pub mod inspect;
+pub mod preflight;
 pub mod render;
 
 pub use crop::{CroppedResult, crop_region, render_halo_crop};
@@ -14,10 +15,18 @@ pub use inspect::{
     BboxLayoutPage, BboxWord, MAX_GSTATE_DEPTH, MAX_OPS_PER_PAGE, SpreadSplit, dedup_faux_bold,
     detect_two_up_spread, inspect_pdf, parse_bbox_layout_xml,
 };
+pub use preflight::{
+    MAX_FORM_XOBJECT_DEPTH, MAX_FORM_XOBJECT_INVOCATIONS_PER_PAGE, MAX_FORM_XOBJECTS_PER_PAGE,
+    MAX_PAGE_DIM_PT, MAX_PAGE_PIXELS_AT_150_DPI, MAX_PREFLIGHT_DOC_CONTENT_BYTES,
+    MAX_PREFLIGHT_FORM_CONTENT_BYTES, MAX_PREFLIGHT_GSTATE_DEPTH, MAX_PREFLIGHT_OPS_PER_PAGE,
+    MAX_PREFLIGHT_PAGE_CONTENT_BYTES, MAX_PREFLIGHT_TEXT_OPS_PER_PAGE, PdfSafetyError,
+    preflight_pdf_safety, preflight_pdf_safety_mem,
+};
 pub use render::{
-    DEFAULT_MAX_API_IMAGE_BYTES, PdfRenderer, PopplerRenderer, PopplerStatus, RenderPurpose,
-    check_poppler_available, encode_jpeg_under_limit, encode_png, is_image_visually_blank,
-    quantize_dimensions,
+    DEFAULT_MAX_API_IMAGE_BYTES, DEFAULT_MAX_POPPLER_PROCS, DEFAULT_POPPLER_MAX_MEM_MB,
+    PdfRenderer, PopplerRenderer, PopplerStatus, RenderPurpose, check_poppler_available,
+    encode_jpeg_under_limit, encode_png, is_image_visually_blank, poppler_max_mem_bytes,
+    poppler_max_procs, quantize_dimensions, run_poppler_command,
 };
 
 #[cfg(test)]
@@ -1091,5 +1100,165 @@ end end";
             }
         }
         assert!(!is_image_visually_blank(&DynamicImage::ImageRgb8(aged)));
+    }
+
+    #[test]
+    fn p1_4_poppler_env_parsing_and_concurrency_semaphore() {
+        use crate::render::{
+            SyncSemaphore, parse_poppler_max_mem_bytes, parse_poppler_max_procs,
+        };
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::thread;
+        use std::time::Duration;
+
+        assert_eq!(parse_poppler_max_procs(None), DEFAULT_MAX_POPPLER_PROCS);
+        assert_eq!(parse_poppler_max_procs(Some("0")), 1);
+        assert_eq!(parse_poppler_max_procs(Some("4")), 4);
+        assert_eq!(parse_poppler_max_procs(Some("99")), 16);
+        assert_eq!(parse_poppler_max_procs(Some("bad")), DEFAULT_MAX_POPPLER_PROCS);
+
+        assert_eq!(
+            parse_poppler_max_mem_bytes(None),
+            Some(DEFAULT_POPPLER_MAX_MEM_MB * 1024 * 1024)
+        );
+        assert_eq!(parse_poppler_max_mem_bytes(Some("0")), None);
+        assert_eq!(
+            parse_poppler_max_mem_bytes(Some("512")),
+            Some(512 * 1024 * 1024)
+        );
+        assert_eq!(
+            parse_poppler_max_mem_bytes(Some("999999")),
+            Some(65_536 * 1024 * 1024)
+        );
+
+        #[cfg(unix)]
+        {
+            use crate::render::compute_effective_rlimit;
+            let req = 768 * 1024 * 1024u64;
+            let (cur, max) =
+                compute_effective_rlimit(req, libc::RLIM_INFINITY, libc::RLIM_INFINITY);
+            #[allow(clippy::unnecessary_cast)]
+            {
+                assert_eq!(cur as u64, req);
+                assert_eq!(max as u64, req);
+            }
+            // Must never raise a tighter existing hard limit.
+            let tight = 256 * 1024 * 1024 as libc::rlim_t;
+            let (cur2, max2) = compute_effective_rlimit(req, tight, tight);
+            assert_eq!(cur2, tight);
+            assert_eq!(max2, tight);
+        }
+
+        // Verify SyncSemaphore strictly caps concurrent holders at 2 across 6 worker threads.
+        let sem = Arc::new(SyncSemaphore::new(2));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let s = Arc::clone(&sem);
+            let a = Arc::clone(&active);
+            let p = Arc::clone(&peak);
+            handles.push(thread::spawn(move || {
+                let _permit = s.acquire();
+                let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
+                p.fetch_max(cur, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(25));
+                a.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+        for h in handles {
+            h.join().expect("join semaphore worker");
+        }
+        assert!(peak.load(Ordering::SeqCst) <= 2);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p1_4_subprocess_resource_limit_signal_and_bad_alloc_classification() {
+        use crate::render::{is_subprocess_limit_error, run_command_with_timeout};
+        use std::process::Command;
+        use std::time::Duration;
+
+        // 1. SIGABRT / SIGKILL termination maps to typed pdf_resource_limit error.
+        let mut kill_cmd = Command::new("sh");
+        kill_cmd.args(["-c", "kill -9 $$"]);
+        let err_sig = run_command_with_timeout(&mut kill_cmd, Duration::from_secs(5), 65_536, "pdftotext")
+            .expect_err("SIGKILL child must return error");
+        assert!(
+            err_sig.to_string().contains("pdf_resource_limit:"),
+            "expected pdf_resource_limit error, got: {err_sig}"
+        );
+        assert!(is_subprocess_limit_error(&err_sig));
+
+        // 2. std::bad_alloc non-zero exit maps to typed pdf_resource_limit error.
+        let mut oom_cmd = Command::new("sh");
+        oom_cmd.args(["-c", "echo 'terminate called after throwing std::bad_alloc' >&2; exit 1"]);
+        let err_oom = run_command_with_timeout(&mut oom_cmd, Duration::from_secs(5), 65_536, "pdftoppm")
+            .expect_err("bad_alloc child must return error");
+        assert!(
+            err_oom.to_string().contains("pdf_resource_limit:"),
+            "expected pdf_resource_limit error, got: {err_oom}"
+        );
+        assert!(is_subprocess_limit_error(&err_oom));
+
+        // 3. SIGABRT with `std::out_of_range` (Poppler -bbox-layout string bug, not OOM)
+        //    must NOT be misclassified as pdf_resource_limit so plain pdftotext fallback still works.
+        let mut oor_cmd = Command::new("sh");
+        oor_cmd.args([
+            "-c",
+            "echo 'libc++abi: terminating due to uncaught exception of type std::out_of_range: basic_string' >&2; kill -6 $$",
+        ]);
+        let oor_out = run_command_with_timeout(&mut oor_cmd, Duration::from_secs(5), 65_536, "pdftotext")
+            .expect("std::out_of_range SIGABRT must pass through for plain fallback");
+        assert!(!oor_out.status.success());
+    }
+
+    #[test]
+    fn p1_4_render_page_png_blocks_giant_mediabox_before_spawning_poppler() {
+        use lopdf::{Document, Object, Stream, dictionary};
+        use std::path::PathBuf;
+        use tempfile::NamedTempFile;
+
+        let mut doc = Document::with_version("1.4");
+        let pages_id = doc.new_object_id();
+        let content_id = doc.add_object(Stream::new(dictionary! {}, b"BT /F1 12 Tf (X) Tj ET".to_vec()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.0.into(), 0.0.into(), 1_000_000.0.into(), 1_000_000.0.into()],
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Count" => 1i64,
+                "Kids" => vec![page_id.into()],
+            }),
+        );
+        let cat = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", cat);
+
+        let tmp = NamedTempFile::new().expect("tempfile");
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).expect("save pdf");
+        std::fs::write(tmp.path(), &bytes).expect("write pdf");
+
+        // Point renderer at non-existent binaries so any Poppler invocation would fail with ENOENT;
+        // preflight MUST reject with pdf_safety_rejected BEFORE spawning either binary.
+        let renderer = PopplerRenderer::with_bins(
+            PathBuf::from("/nonexistent/pdftoppm_sentinel"),
+            PathBuf::from("/nonexistent/pdfinfo_sentinel"),
+        );
+        let err = renderer
+            .render_page_png(tmp.path(), 1, RenderPurpose::Preview)
+            .expect_err("giant MediaBox must fail in preflight");
+        assert!(
+            err.to_string().contains("pdf_safety_rejected:")
+                && err.to_string().contains("MediaBox"),
+            "expected preflight rejection before Poppler spawn, got: {err}"
+        );
     }
 }

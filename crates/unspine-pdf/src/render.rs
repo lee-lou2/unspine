@@ -3,8 +3,8 @@
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,9 +16,24 @@ use tempfile::TempDir;
 use tracing::debug;
 use unspine_core::{AppError, NormBox};
 
+use crate::preflight::preflight_pdf_safety_cached;
+
 /// Safe raw image payload ceiling (3.0 MB) leaving headroom for +33% base64 JSON inflation
 /// under 4.0–4.5 MB provider request caps.
 pub const DEFAULT_MAX_API_IMAGE_BYTES: usize = 3_000_000;
+
+/// Default per-Poppler-child virtual address space cap on Linux (768 MiB).
+/// Calibrated empirically against `corpus/v2/dev` (max 69.6 MiB RSS @ 300 DPI) and
+/// `layer_c/dev` full 31 MB books (max 94.0 MiB RSS @ 300 DPI) with generous headroom for
+/// Linux shared libraries and Noto CJK font mmaps while keeping `2 × 768 MiB` safely below a
+/// 2 GiB pod memory limit alongside the ~150 MiB Rust server.
+pub const DEFAULT_POPPLER_MAX_MEM_MB: u64 = 768;
+
+/// Default maximum concurrent Poppler child processes across all jobs and worker threads.
+pub const DEFAULT_MAX_POPPLER_PROCS: usize = 2;
+
+const MAX_POPPLER_PROCS_UPPER: usize = 16;
+const MAX_POPPLER_MEM_MB_UPPER: u64 = 65_536;
 
 /// Hard pixel ceiling (100 MP) guarding against decompression/blueprint OOM bombs.
 const MAX_RENDER_PIXELS: u64 = 100_000_000;
@@ -26,6 +41,190 @@ const MAX_RENDER_PIXELS: u64 = 100_000_000;
 /// Subprocess safety limits shared across `render.rs` and `inspect.rs`.
 pub(crate) const MAX_SUBPROCESS_STDOUT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SUBPROCESS_STDERR_BYTES: usize = 1024 * 1024;
+
+/// Blocking fair counting semaphore protecting global Poppler subprocess concurrency.
+pub(crate) struct SyncSemaphore {
+    available: Mutex<usize>,
+    cvar: Condvar,
+}
+
+pub(crate) struct SyncSemaphorePermit<'a> {
+    sem: &'a SyncSemaphore,
+}
+
+impl SyncSemaphore {
+    pub(crate) fn new(permits: usize) -> Self {
+        Self {
+            available: Mutex::new(permits.max(1)),
+            cvar: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn acquire(&self) -> SyncSemaphorePermit<'_> {
+        let mut avail = self.available.lock().unwrap_or_else(|e| e.into_inner());
+        while *avail == 0 {
+            avail = self.cvar.wait(avail).unwrap_or_else(|e| e.into_inner());
+        }
+        *avail -= 1;
+        SyncSemaphorePermit { sem: self }
+    }
+}
+
+impl Drop for SyncSemaphorePermit<'_> {
+    fn drop(&mut self) {
+        let mut avail = self
+            .sem
+            .available
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *avail += 1;
+        self.sem.cvar.notify_one();
+    }
+}
+
+static POPPLER_CONCURRENCY_SEMAPHORE: LazyLock<SyncSemaphore> =
+    LazyLock::new(|| SyncSemaphore::new(poppler_max_procs()));
+
+/// Env-configurable max concurrent Poppler processes (`UNSPINE_MAX_POPPLER_PROCS`, default `2`,
+/// clamped `1..=16`).
+pub fn poppler_max_procs() -> usize {
+    let raw = std::env::var("UNSPINE_MAX_POPPLER_PROCS").ok();
+    parse_poppler_max_procs(raw.as_deref())
+}
+
+pub(crate) fn parse_poppler_max_procs(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, MAX_POPPLER_PROCS_UPPER))
+        .unwrap_or(DEFAULT_MAX_POPPLER_PROCS)
+}
+
+/// Env-configurable per-Poppler-child memory limit in bytes (`UNSPINE_POPPLER_MAX_MEM_MB`,
+/// default `768` MiB; explicit `0` disables the OS rlimit).
+pub fn poppler_max_mem_bytes() -> Option<u64> {
+    let raw = std::env::var("UNSPINE_POPPLER_MAX_MEM_MB").ok();
+    parse_poppler_max_mem_bytes(raw.as_deref())
+}
+
+pub(crate) fn parse_poppler_max_mem_bytes(raw: Option<&str>) -> Option<u64> {
+    match raw.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(0) => None,
+        Some(mb) => Some(mb.min(MAX_POPPLER_MEM_MB_UPPER).saturating_mul(1024 * 1024)),
+        None => Some(DEFAULT_POPPLER_MAX_MEM_MB * 1024 * 1024),
+    }
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(crate) fn compute_effective_rlimit(
+    requested_bytes: u64,
+    cur_cur: libc::rlim_t,
+    cur_max: libc::rlim_t,
+) -> (libc::rlim_t, libc::rlim_t) {
+    #[allow(clippy::unnecessary_cast)]
+    let requested = requested_bytes.min(libc::rlim_t::MAX as u64) as libc::rlim_t;
+    let next_max = if cur_max == libc::RLIM_INFINITY {
+        requested
+    } else {
+        requested.min(cur_max)
+    };
+    let next_cur = if cur_cur == libc::RLIM_INFINITY {
+        next_max
+    } else {
+        next_max.min(cur_cur)
+    };
+    (next_cur, next_max)
+}
+
+/// Enforce `RLIMIT_AS` on Linux Poppler subprocesses prior to `exec`.
+/// Intentionally omitted on macOS where dyld's shared cache maps multi-GiB virtual address space
+/// and breaks `exec` under `RLIMIT_AS` (Layer B `lopdf` preflight blocks pathological PDFs on all OSes).
+#[cfg(target_os = "linux")]
+fn apply_poppler_mem_limit(cmd: &mut Command, limit_bytes: u64) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: `getrlimit` and `setrlimit` are direct async-signal-safe syscalls that only
+    // tighten the forked child's virtual address space limit prior to `exec`.
+    unsafe {
+        cmd.pre_exec(move || {
+            let mut cur = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut cur) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let (next_cur, next_max) =
+                compute_effective_rlimit(limit_bytes, cur.rlim_cur, cur.rlim_max);
+            let next = libc::rlimit {
+                rlim_cur: next_cur,
+                rlim_max: next_max,
+            };
+            if unsafe { libc::setrlimit(libc::RLIMIT_AS, &next) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn apply_poppler_mem_limit(_cmd: &mut Command, _limit_bytes: u64) {}
+
+/// Detect Poppler termination caused by memory/resource limits (`RLIMIT_AS`, OOM-kill, `SIGABRT`,
+/// `std::bad_alloc`, etc.) so callers fail cleanly instead of retrying or misclassifying as a scan.
+pub(crate) fn classify_subprocess_resource_failure(
+    status: ExitStatus,
+    stderr: &[u8],
+    label: &str,
+) -> Option<AppError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal()
+            && matches!(
+                sig,
+                libc::SIGKILL | libc::SIGABRT | libc::SIGSEGV | libc::SIGBUS | libc::SIGXCPU
+            )
+        {
+            let tail = String::from_utf8_lossy(stderr).trim().to_string();
+            let lower_tail = tail.to_ascii_lowercase();
+            // Poppler's `-bbox-layout` can abort on certain CJK PDFs with `std::out_of_range`
+            // (a string-indexing bug, not OOM) while plain `pdftotext` succeeds cleanly.
+            if sig == libc::SIGABRT
+                && lower_tail.contains("std::out_of_range")
+                && !lower_tail.contains("bad_alloc")
+                && !lower_tail.contains("out of memory")
+            {
+                return None;
+            }
+            let detail = if tail.is_empty() {
+                format!("signal {sig}")
+            } else {
+                let brief: String = tail.chars().take(180).collect();
+                format!("signal {sig}: {brief}")
+            };
+            return Some(AppError::InvalidPdf(format!(
+                "pdf_resource_limit: {label} terminated by memory/resource limit ({detail})"
+            )));
+        }
+    }
+    if !status.success() {
+        let stderr_str = String::from_utf8_lossy(stderr);
+        let lower = stderr_str.to_ascii_lowercase();
+        if lower.contains("bad_alloc")
+            || lower.contains("out of memory")
+            || lower.contains("cannot allocate memory")
+            || lower.contains("memory exhausted")
+            || lower.contains("memory allocation failed")
+            || lower.contains("not enough memory")
+        {
+            let brief: String = stderr_str.trim().chars().take(180).collect();
+            return Some(AppError::InvalidPdf(format!(
+                "pdf_resource_limit: {label} exceeded memory limit ({brief})"
+            )));
+        }
+    }
+    None
+}
 
 /// Env-configurable render timeout scaled by DPI (default `60s`, clamped `10..=600s`;
 /// `1.5x` for `dpi >= 240` so high-DPI crops never spuriously time out on slow ARM hosts).
@@ -70,7 +269,18 @@ fn read_env_secs(var: &str, default_secs: u64, min_secs: u64, max_secs: u64) -> 
     parse_timeout_secs(val.as_deref(), default_secs, min_secs, max_secs)
 }
 
-/// Execute a subprocess with concurrent bounded stdout/stderr draining and a hard wall timeout.
+/// Execute a Poppler subprocess through the shared global concurrency semaphore, Linux `RLIMIT_AS`
+/// memory cap, bounded stdout/stderr pipes, and hard wall timeout.
+pub fn run_poppler_command(
+    cmd: &mut Command,
+    timeout: Duration,
+    label: &str,
+) -> Result<Output, AppError> {
+    run_command_with_timeout(cmd, timeout, MAX_SUBPROCESS_STDOUT_BYTES, label)
+}
+
+/// Execute a subprocess with global Poppler concurrency limiting, Linux `RLIMIT_AS` memory cap,
+/// concurrent bounded stdout/stderr draining, and a hard wall timeout.
 /// Kills and reaps the child immediately on timeout or stdout overflow.
 pub(crate) fn run_command_with_timeout(
     cmd: &mut Command,
@@ -78,6 +288,10 @@ pub(crate) fn run_command_with_timeout(
     max_stdout_bytes: usize,
     label: &str,
 ) -> Result<Output, AppError> {
+    let _permit = POPPLER_CONCURRENCY_SEMAPHORE.acquire();
+    if let Some(limit_bytes) = poppler_max_mem_bytes() {
+        apply_poppler_mem_limit(cmd, limit_bytes);
+    }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd
         .spawn()
@@ -178,6 +392,9 @@ pub(crate) fn run_command_with_timeout(
             "{label} stdout exceeded {max_stdout_bytes} byte limit"
         )));
     }
+    if let Some(limit_err) = classify_subprocess_resource_failure(status, &stderr, label) {
+        return Err(limit_err);
+    }
     Ok(Output {
         status,
         stdout,
@@ -187,7 +404,10 @@ pub(crate) fn run_command_with_timeout(
 
 pub(crate) fn is_subprocess_limit_error(err: &AppError) -> bool {
     let msg = err.to_string();
-    msg.contains("timed out after") || msg.contains("stdout exceeded")
+    msg.contains("timed out after")
+        || msg.contains("stdout exceeded")
+        || msg.contains("pdf_resource_limit:")
+        || msg.contains("pdf_safety_rejected:")
 }
 
 /// Availability status for Poppler CLI tools (for `unspine doctor`).
@@ -310,7 +530,7 @@ impl PopplerRenderer {
     }
 
     /// Render a page when displayed `(width_pt, height_pt)` are already known.
-    /// Queries `/Rotate` via `pdfinfo` so rotated pages keep exact upright dimensions.
+    /// Runs pre-Poppler safety preflight first, then queries `/Rotate` via `pdfinfo`.
     pub fn render_page_with_dims(
         &self,
         pdf_path: &Path,
@@ -319,10 +539,12 @@ impl PopplerRenderer {
         height_pt: f32,
         purpose: RenderPurpose,
     ) -> Result<DynamicImage, AppError> {
-        let rot_deg = self
-            .query_page_info(pdf_path, page_num)
-            .map(|(_, _, r)| r)
-            .unwrap_or(0);
+        preflight_pdf_safety_cached(pdf_path)?;
+        let rot_deg = match self.query_page_info(pdf_path, page_num) {
+            Ok((_, _, r)) => r,
+            Err(err) if is_subprocess_limit_error(&err) => return Err(err),
+            Err(_) => 0,
+        };
         self.render_page_with_dims_and_rot(
             pdf_path, page_num, width_pt, height_pt, rot_deg, purpose,
         )
@@ -470,6 +692,7 @@ impl PdfRenderer for PopplerRenderer {
         page_num: u32,
         purpose: RenderPurpose,
     ) -> Result<DynamicImage, AppError> {
+        preflight_pdf_safety_cached(pdf_path)?;
         let (w_pt, h_pt, rot_deg) = self.query_page_info(pdf_path, page_num)?;
         self.render_page_with_dims_and_rot(pdf_path, page_num, w_pt, h_pt, rot_deg, purpose)
     }
@@ -486,6 +709,7 @@ impl PdfRenderer for PopplerRenderer {
                 "page_num is 1-based and must be >= 1".into(),
             ));
         }
+        preflight_pdf_safety_cached(pdf_path)?;
         let (w_pt, h_pt, _) = self.query_page_info(pdf_path, page_num)?;
         let safe_dpi = dpi.clamp(72.0, 450.0);
         let full_w = ((w_pt / 72.0) * safe_dpi).round().max(1.0) as u64;

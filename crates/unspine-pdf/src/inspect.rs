@@ -24,6 +24,9 @@ use unspine_core::{
     WritingDirection,
 };
 
+use crate::preflight::{
+    classify_lopdf_load_error, mark_pdf_preflight_safe, preflight_document_safety,
+};
 use crate::render::{
     MAX_SUBPROCESS_STDOUT_BYTES, is_subprocess_limit_error, pdfinfo_timeout, pdftotext_timeout,
     run_command_with_timeout,
@@ -252,7 +255,7 @@ impl PageGeom {
     }
 }
 
-fn inspect_load_options() -> LoadOptions {
+pub(crate) fn inspect_load_options() -> LoadOptions {
     LoadOptions {
         max_decompressed_size: Some(MAX_OBJSTM_DECOMPRESS_BYTES),
         filter: Some(filter_inspect_object),
@@ -286,12 +289,21 @@ fn filter_inspect_object(id: ObjectId, obj: &mut Object) -> Option<(ObjectId, Ob
     Some((id, obj.clone()))
 }
 
-/// Fast in-memory PDF page count (with `pdfinfo` fallback) for admission checks before queuing.
+/// Fast in-memory PDF safety preflight + page count (with bounded `pdfinfo` fallback)
+/// for admission checks before queuing.
 pub fn count_pdf_pages_mem(bytes: &[u8]) -> Result<u32, AppError> {
-    if let Ok(doc) = Document::load_mem_with_options(bytes, inspect_load_options()) {
-        let count = doc.get_pages().len() as u32;
-        if count > 0 {
-            return Ok(count);
+    match Document::load_mem_with_options(bytes, inspect_load_options()) {
+        Ok(doc) => {
+            preflight_document_safety(&doc).map_err(AppError::from)?;
+            let count = doc.get_pages().len() as u32;
+            if count > 0 {
+                return Ok(count);
+            }
+        }
+        Err(err) => {
+            if let Some(safety) = classify_lopdf_load_error(&err) {
+                return Err(safety.into());
+            }
         }
     }
     let tmp_path = std::env::temp_dir().join(format!(
@@ -305,7 +317,7 @@ pub fn count_pdf_pages_mem(bytes: &[u8]) -> Result<u32, AppError> {
     std::fs::write(&tmp_path, bytes)?;
     let info = run_pdfinfo(&tmp_path);
     let _ = std::fs::remove_file(&tmp_path);
-    if let Some(meta) = info
+    if let Some(meta) = info?
         && meta.page_count > 0
     {
         return Ok(meta.page_count);
@@ -315,7 +327,8 @@ pub fn count_pdf_pages_mem(bytes: &[u8]) -> Result<u32, AppError> {
     ))
 }
 
-/// Inspect a PDF combining `pdfinfo`, `lopdf`, and `pdftotext -bbox-layout`.
+/// Inspect a PDF combining pre-Poppler `lopdf` structural safety preflight, `pdfinfo`,
+/// `lopdf` content inspection, and `pdftotext -bbox-layout`.
 pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), AppError> {
     if !pdf_path.exists() {
         return Err(AppError::InvalidPdf(format!(
@@ -324,8 +337,22 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
         )));
     }
 
-    let pdfinfo_meta = run_pdfinfo(pdf_path);
-    let lopdf_doc = Document::load_with_options(pdf_path, inspect_load_options()).ok();
+    // Layer B pre-Poppler structural safety gate: MUST run BEFORE spawning pdfinfo/pdftotext/pdfimages.
+    let lopdf_doc = match Document::load_with_options(pdf_path, inspect_load_options()) {
+        Ok(doc) => {
+            preflight_document_safety(&doc).map_err(AppError::from)?;
+            mark_pdf_preflight_safe(pdf_path);
+            Some(doc)
+        }
+        Err(err) => {
+            if let Some(safety) = classify_lopdf_load_error(&err) {
+                return Err(safety.into());
+            }
+            None
+        }
+    };
+
+    let pdfinfo_meta = run_pdfinfo(pdf_path)?;
 
     if lopdf_doc.is_none() && pdfinfo_meta.is_none() {
         return Err(AppError::InvalidPdf(format!(
@@ -360,7 +387,7 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
             Err(_) => (Vec::new(), true),
         },
     };
-    let pdfimages_by_page = run_pdfimages_list(pdf_path);
+    let pdfimages_by_page = run_pdfimages_list(pdf_path)?;
     if metadata.page_count == 0 {
         metadata.page_count = bbox_pages.len() as u32;
     }
@@ -1148,18 +1175,21 @@ struct PdfInfoMeta {
     page_count: u32,
 }
 
-fn run_pdfinfo(pdf_path: &Path) -> Option<PdfInfoMeta> {
+fn run_pdfinfo(pdf_path: &Path) -> Result<Option<PdfInfoMeta>, AppError> {
     let mut cmd = Command::new("pdfinfo");
     cmd.arg("-isodates").arg(pdf_path);
-    let out = run_command_with_timeout(
+    let out = match run_command_with_timeout(
         &mut cmd,
         pdfinfo_timeout(),
         MAX_SUBPROCESS_STDOUT_BYTES,
         "pdfinfo",
-    )
-    .ok()?;
+    ) {
+        Ok(o) => o,
+        Err(err) if is_subprocess_limit_error(&err) => return Err(err),
+        Err(_) => return Ok(None),
+    };
     if !out.status.success() {
-        return None;
+        return Ok(None);
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let mut meta = PdfInfoMeta {
@@ -1184,7 +1214,7 @@ fn run_pdfinfo(pdf_path: &Path) -> Option<PdfInfoMeta> {
             _ => {}
         }
     }
-    Some(meta)
+    Ok(Some(meta))
 }
 
 fn run_pdftotext_bbox_layout(pdf_path: &Path) -> Result<Vec<BboxLayoutPage>, AppError> {
@@ -1263,20 +1293,22 @@ fn run_pdftotext_plain_fallback(pdf_path: &Path) -> Result<Vec<BboxLayoutPage>, 
     Ok(pages)
 }
 
-fn run_pdfimages_list(pdf_path: &Path) -> HashMap<u32, Vec<(u32, u32)>> {
+fn run_pdfimages_list(pdf_path: &Path) -> Result<HashMap<u32, Vec<(u32, u32)>>, AppError> {
     let mut out_map: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
     let mut cmd = Command::new("pdfimages");
     cmd.arg("-list").arg(pdf_path);
-    let Ok(out) = run_command_with_timeout(
+    let out = match run_command_with_timeout(
         &mut cmd,
         pdfinfo_timeout(),
         MAX_SUBPROCESS_STDOUT_BYTES,
         "pdfimages",
-    ) else {
-        return out_map;
+    ) {
+        Ok(o) => o,
+        Err(err) if is_subprocess_limit_error(&err) => return Err(err),
+        Err(_) => return Ok(out_map),
     };
     if !out.status.success() {
-        return out_map;
+        return Ok(out_map);
     }
     let text = String::from_utf8_lossy(&out.stdout);
     for line in text.lines().skip(2) {
@@ -1302,7 +1334,7 @@ fn run_pdfimages_list(pdf_path: &Path) -> HashMap<u32, Vec<(u32, u32)>> {
             out_map.entry(page).or_default().push((w, h));
         }
     }
-    out_map
+    Ok(out_map)
 }
 
 fn merge_lopdf_metadata(doc: &Document, metadata: &mut PdfMetadata) {
@@ -2682,14 +2714,18 @@ mod tests {
         assert_eq!(walk_stats.peak_gstate_depth, MAX_GSTATE_DEPTH);
         assert!(!walk_stats.truncated_ops);
 
-        // 2. Full `inspect_pdf` parses the malicious PDF cleanly without OOM or panic.
+        // 2. Full `inspect_pdf` now rejects the 50,000-deep `q` bomb in Layer B preflight
+        //    BEFORE spawning Poppler (preventing Poppler's ~58 MiB / unbounded C++ stack growth).
         let tmp = NamedTempFile::new().expect("tempfile");
         let mut pdf_bytes = Vec::new();
         doc.save_to(&mut pdf_bytes).expect("save pdf");
         std::fs::write(tmp.path(), &pdf_bytes).expect("write pdf");
-        let (meta, pages) = inspect_pdf(tmp.path()).expect("inspect malicious q-bomb pdf");
-        assert_eq!(meta.page_count, 1);
-        assert_eq!(pages.len(), 1);
+        let err = inspect_pdf(tmp.path()).expect_err("q-bomb must be rejected pre-Poppler");
+        assert!(
+            err.to_string().contains("pdf_safety_rejected:")
+                && err.to_string().contains("graphics state stack depth"),
+            "expected preflight q-stack rejection, got: {err}"
+        );
     }
 
     #[test]
@@ -2925,7 +2961,8 @@ mod tests {
         }
 
         // End-to-end inspect_pdf on (a) 3.5 MiB compressed q-stream (under 4 MiB cap, >1.8M ops)
-        // and (b) 5 MiB compressed q-stream (exceeds 4 MiB decompress cap).
+        // and (b) 5 MiB compressed q-stream (exceeds 4 MiB decompress cap) now rejects both
+        // BEFORE spawning Poppler (closing the Poppler C++ 2 GiB OOM vector).
         for (label, raw_stream) in [
             ("3.5MiB_q_stream", b"q\n".repeat(1_800_000)),
             ("5MiB_q_over_cap", b"q\n".repeat(2_600_000)),
@@ -2933,10 +2970,12 @@ mod tests {
             let pdf_bytes = build_single_page_pdf_bytes(raw_stream, true);
             let tmp = NamedTempFile::new().expect("tempfile");
             std::fs::write(tmp.path(), &pdf_bytes).expect("write pdf");
-            let (meta, pages) =
-                inspect_pdf(tmp.path()).unwrap_or_else(|e| panic!("inspect {label} failed: {e}"));
-            assert_eq!(meta.page_count, 1, "{label}");
-            assert_eq!(pages.len(), 1, "{label}");
+            let err = inspect_pdf(tmp.path())
+                .expect_err(&format!("{label} must be rejected pre-Poppler"));
+            assert!(
+                err.to_string().contains("pdf_safety_rejected:"),
+                "{label} unexpected error: {err}"
+            );
         }
     }
 }

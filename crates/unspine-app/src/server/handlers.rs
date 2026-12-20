@@ -74,7 +74,13 @@ impl IntoResponse for ApiError {
 
 fn map_app_error(err: &AppError) -> (StatusCode, &'static str) {
     match err {
-        AppError::InvalidPdf(_) => (StatusCode::BAD_REQUEST, "invalid_pdf"),
+        AppError::InvalidPdf(msg) => {
+            if msg.starts_with("pdf_safety_rejected:") || msg.starts_with("pdf_resource_limit:") {
+                (StatusCode::BAD_REQUEST, "invalid_file")
+            } else {
+                (StatusCode::BAD_REQUEST, "invalid_pdf")
+            }
+        }
         AppError::InvalidBbox(_) => (StatusCode::BAD_REQUEST, "invalid_bbox"),
         AppError::Config(_) => (StatusCode::BAD_REQUEST, "invalid_config"),
         AppError::StaleRevision { .. } => (StatusCode::CONFLICT, "stale_revision"),
