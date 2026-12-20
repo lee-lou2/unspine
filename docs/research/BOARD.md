@@ -1,18 +1,19 @@
 # Mission 2 Research & Architecture Redesign Board
 
-> **Last Updated:** 2026-12-20 11:15 KST  
-> **Current Phase:** `Phase 0 Complete -> GATE-0 Ready; Starting Phase 1 (P1-0 Prod Patch + Parallel Exploration)`  
-> **Base Main SHA:** `cc9ecdb` (plus 7 merged Phase 0 reports/harnesses; image input `bfff141` / `7447df3` deployed by supervisor)
+> **Last Updated:** 2026-12-20 11:30 KST  
+> **Current Phase:** `Phase 1 (Step 1A/1B) — P1-0 Prod Patch Pushed, Ruler v2.0 Frozen, Running Live BASE-v2 & E1/E6`  
+> **P1-0 Prod Patch SHA (advice-18):** `bbcd797` (`182/182` tests, `0` clippy warnings, live 100-DPI KO PNG smoke: `0` reviews, EPUBCheck `0` errors, `fake.png` → `400 invalid_file`)
 
 ## Gate Status
 
-GATE-0: READY
+GATE-0: APPROVED_CONDITIONAL
 GATE-1: PENDING
 GATE-2: PENDING
+배포 요청: bbcd797
 
-- `GATE-0` deliverables complete & merged: 30-case visual metric audit (`docs/research/p0_metric_audit.md`), Sealed v2 Corpus (`corpus/v2/FROZEN_V2.sha256`, `48/48 OK`, `24` sealed test books = `16` synthetic_exact + `8` real_public incl. 2 authentic 0-char Korean scans, `0` sealed evals), 20-page Hard-Page Model Bakeoff + Dev-Only Helium Visual Oracle (`docs/research/p0_hard_page_oracle.md`), 3 competing Round 0 Architecture Proposals (`r0_design_vlm_first_no_decisions.md`, `r0_design_book_editor_dsl.md`, `r0_design_fusion_cascade.md`), Competitor Audit (`p0_competitor_landscape.md`), and Phase 1 Portfolio Synthesis (`docs/research/p0_synthesis_portfolio.md`).
-- `GATE-1`: Phase 1 parallel exploration (`P1-0` + `E1`–`E6`) & winning candidate selection on `corpus/v2/dev` + `hard-page-bench`.
-- `GATE-2`: Phase 2 integration/pruning/docs + Phase 3 single-shot Sealed v2 evaluation (`synthetic_exact` + `real_public` separated & combined) + fresh competitor baselines.
+- **Frozen Ruler (`eval-ruler-v2.0`)**: SHA-256 `31830e94b6f596a08a31940259d2eb04c05308a070ee9fdb6b2bb295fde66e36` (Rust + Python byte-identical; `docs/research/p1_ruler_and_splits.md`). Re-scoring `v1/test-book` benefited `mineru_standard (+1.11)` & `pdf_craft (+1.04)` MORE than `unspine (+0.58)`, verifying tool neutrality.
+- **Frozen `dev-A` / `dev-B` Split**: SHA-256 `d3f97e546a99d49d7acd1f1f6896cad44710db19c10f6206a863654bea8241f9` (`corpus/v2/dev_split.json`: `dev-A` = 16 tuning books / 160p; `dev-B` = 8 GATE-1 holdout books / 84p with **4 KO + 4 `real_public`**).
+- **Sealed Test v2**: `corpus/v2/FROZEN_V2.sha256` (`48/48 OK`), global hard cap `<= 3` total runs across all candidate IDs (`0` runs recorded).
 
 ---
 
@@ -20,8 +21,8 @@ GATE-2: PENDING
 
 - **Spend Log:** `bench/spend.jsonl` (enforced via `bench/research/api_client.py` with `fcntl.flock`)
 - **Hard Caps:** **$25.00 USD** cumulative / **$8.00 USD** per UTC day
-- **Cumulative Spend:** `$1.2413 / $25.00` (`124` calls, `0` errors; remaining `$23.7587`)
-- **Today (UTC) Spend:** `$1.2413 / $8.00` (remaining `$6.7587`)
+- **Cumulative Spend:** `$1.3908 / $25.00` (`156` calls, `0` errors; remaining `$23.6092`)
+- **Today (UTC) Spend:** `$1.3908 / $8.00` (remaining `$6.6092`; Phase 1 approved cap `$6.50`)
 - **Available Runtime Vision Ladder:** `muse-ember-1.1`, `muse-spark-1.3`, `muse-wonder-1.0`, `muse-wonder-full-1.0`, plus `d1.3-ultra` (prefix configured exclusively via `UNSPINE_VISION_MODEL` env)
 - **Strict Policy:** Helium / Neon XHigh are used strictly as researchers, visual auditors, GT labelers, and dev-only oracle upper-bound / judge — **never** as per-page runtime inference backends.
 
@@ -54,6 +55,8 @@ GATE-2: PENDING
 | `T1-C6` | T1-ORACLE | `wonder-full-1.0` (`low`, 150 DPI) on 10 hardest pages | `model=muse-wonder-full-1.0` | Comp `87.04` (`Δ vs C5 = -0.25`, 95% CI `[-1.52, +0.79]`, TIED; `$0.04837/p`) | `$0.4837` | **REJECT** |
 | `T1-C7` | T1-ORACLE | Higher resolution `220 DPI` improves dense KO/table pages (`n=6`) | `dpi=220` (`ember` & `spark`) | `ember`: `-1.25 [-3.51, -0.05]` (**SIG_LOWER**); `spark`: `64.01` (2 length exhaustions) | `$0.0600` | **REJECT (keep 150 DPI)** |
 | `T1-C8` | T1-ORACLE | Causal test: `max_tokens=16384` solves giant table truncation (`odb_zh_hant_0da5ee88_p1`) | `max_tokens=6144 -> 16384` | `ember_16k`: `fin=stop`, `TblGrid 0.8939`, `CT 0.9889` (`$0.0054`); `spark_16k`: **`TblGrid 0.9743`**, **`CT 0.9945`** (`$0.0111`) | `$0.0165` | **ADOPT (compact schema + 16k cap)** |
+| `T1-16K-R` | T1-16K-RETEST | De-confounded re-test of `medium` effort & `220 DPI` at `max_tokens=16384` (`n=8`, `0/32` truncations) | `16384` cap, `low` vs `medium`, `150` vs `220` DPI | `R1` (`ember low 150`) `90.70` vs `R2` (`med`) `70.50` (`TIED`, `JSON 75%`) vs `R3` (`220`) `70.55` (`TIED`); on valid `dpi6` `5/6` pages tied (`97.42/97.43/97.44`); caught real JSON bug = **spurious extra `}`** (`5/5`) | `$0.1494` | **CONFIRMED REJECT global `medium`/`220 DPI`; fix extra-`}` repair in E1** |
+| `P1-0` | Prod Patch (`advice-18`) | Suppress full-page scan/image `Figure` slot + clean `invalid_file` error (`bbcd797`) | `planner.rs`, `pipeline.rs`, `handlers.rs` | `182/182` tests, `0` clippy warns; live 100-DPI KO PNG: `0` reviews, `slot_ledger_ok=true`, EPUBCheck `0/0`, `fake.png` → `400 invalid_file` | `$0.0012` | **PUSHED (`bbcd797`) — 배포 요청** |
 
 ---
 
