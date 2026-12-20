@@ -1,0 +1,129 @@
+{
+  "schema_version": "2.0",
+  "book_id": "v2d_real_ko_butterfly_ws_scan",
+  "title": "朝鮮나비이름의由來記 (석주명, 1947)",
+  "track": "real_public",
+  "split": "dev",
+  "lang": "ko",
+  "pages": 9,
+  "logical_pages": 9,
+  "is_scanned": true,
+  "is_two_up_spread": false,
+  "source_kind": "authentic_real_scan",
+  "scan_authenticity": "authentic_real_scan",
+  "gt_method": "wikisource_human_proofread_v2.1",
+  "gt_verified_by": "wikisource_q3_plus_visual_audit_v2.1",
+  "dpi": 150,
+  "skew_deg": 0.4,
+  "layout_profile": "single_col_monograph_ko_hanja_latin_vintage_scan",
+  "source_provenance": {
+    "source": "Korean Wikisource ProofreadPage (q>=3) — 朝鮮나비이름의由來記 (1947, 石宙明)",
+    "url": "https://ko.wikisource.org/wiki/색인:朝鮮나비이름의由來記.pdf",
+    "license": "Public Domain (1947)",
+    "origin_slice": "pages 4-12 (book pp. 1-9), verified 0 native text chars"
+  },
+  "expected_chapters": [
+    "朝鮮나비이름의由來記"
+  ],
+  "toc_hierarchy": [
+    {
+      "level": 1,
+      "title": "朝鮮나비이름의由來記",
+      "start_page": 1
+    }
+  ],
+  "running_hf_patterns": [
+    "^\\s*\\d{1,2}\\s*$"
+  ],
+  "min_expected_figures": 0,
+  "min_expected_tables": 0,
+  "expected_footnotes": 0,
+  "sample_cross_page_seams": [
+    {
+      "id": "seam_p2_p3",
+      "page_from": 2,
+      "page_to": 3,
+      "tail": "검은테떠들석팔랑 (Ochlodes ochracea rikuchina) —— ochracea 의 오-카色 (赭色) 이란 全然 特徵이",
+      "head": "못되는 色이므로 翅緣을둘린 굵은黑色部를 따서 命名하였다."
+    },
+    {
+      "id": "seam_p4_p5",
+      "page_from": 4,
+      "page_to": 5,
+      "tail": "과연 그幼虫이 이 아욱을 먹는지 알수가없다. 여하튼 朝鮮産 6種의 흰점팔랑나비 中",
+      "head": "第一 작은種類이니 꼬마를 붙인것이다."
+    },
+    {
+      "id": "seam_p5_p6",
+      "page_from": 5,
+      "page_to": 6,
+      "tail": "뱀눈나비科에서는 朝鮮에서 가장 豊産하는種類로 夏節만되면 배추흰나비에 못지않게 많은것이다. 日",
+      "head": "本名으로는 科名을 代表하는 이름으로 되어있지만 朝鮮名의 굴뚝나비는 其色彩가 黑色에 가까운데서 由來되었다."
+    },
+    {
+      "id": "seam_p7_p8",
+      "page_from": 7,
+      "page_to": 8,
+      "tail": "금강산귤빛부전 (Thecla michaelis) —— 學名에 包含된 人名보다도 最初의發見地인 金剛山을 따서 이름",
+      "head": "을 짓기로 한다. 이 種類의 朝鮮産은 1926年에 처음으로 紹介되었지만 그後도 몇마리 잡히지않은 珍品이다."
+    },
+    {
+      "id": "seam_p8_p9",
+      "page_from": 8,
+      "page_to": 9,
+      "tail": "學名으로는 前者가 北方을 意味하는것이된다. 歐羅巴와 共通되는것은 後者이고 그 英",
+      "head": "名은 Wood White이라고 한다."
+    }
+  ],
+  "negative_non_stitch_seams": [
+    {
+      "id": "neg_p1_p2",
+      "page_from": 1,
+      "page_to": 2,
+      "tail": "이種類는 翅脈도 細弱하고 色彩도 薄弱하니 각씨멧노랑나비라고 하여서 적당할듯하다.",
+      "head": "갈구리나비 (Euchlo scolymus) —— 日本名은 前翅前角에 黃斑이있는것을 表現하는것이나"
+    },
+    {
+      "id": "neg_p3_p4",
+      "page_from": 3,
+      "page_to": 4,
+      "tail": "메팔랑나비와 극히 비슷하고 퍽 작으니 이런 이름이 생겼는데 朝鮮서는 몇마리 않 잡혔다.",
+      "head": "꼬마부전나비 (Cupido minimus) —— 學名의 minimus 와 英名의 Small Blue 가 같이"
+    },
+    {
+      "id": "neg_p6_p7",
+      "page_from": 6,
+      "page_to": 7,
+      "tail": "이系統의나비로 朝鮮에는 이外에 4種이 있는데 다음과같다.",
+      "head": "그늘나비 (Lethe, Neope, Pararge, Triphysa) —— 뱀눈나비科의 몇개屬의 共同名인데"
+    }
+  ],
+  "critical_numeric_tokens": [
+    "1947",
+    "1926",
+    "6種",
+    "4種"
+  ],
+  "reference_text_pages": [
+    {
+      "page_num": 1,
+      "text": "朝鮮나비의 朝鮮이름은 主로 筆者가 制定하야 1947年1月5日에 朝鮮生物學會를 通過시킨것인데 學術的이고 자세한것은 國立科學博物館 動物學部硏究報告 第2卷第1號에 밀고 여기는 새로 制定된 朝鮮이름들을 가나다의順으로 排列하야 通用的으로 記錄해보기로 하겠는데 便宜를爲하야 學名(拉典名)은 附하였다.\n가락지장사 (Aphantopus hyperantus) —— 英名 Ringlet에서 由來한것으로 前後兩翅 裏面外側에 排列된 環紋列은 이 나비의 朝鮮名과 잘 어울린다.\n까마귀부전 (Strymon) —— 日本名에서 由來된것으로 이屬의 生態와 形態로보아 적당한 이름이다.\n각씨멧노랑나비 (Gonepteryx m e haguru aspasia) —— 멧노랑나비와 비슷하야 同屬에屬하는 唯一의種이다. 이種類는 翅脈도 細弱하고 色彩도 薄弱하니 각씨멧노랑나비라고 하여서 적당할듯하다."
+    },
+    {
+      "page_num": 2,
+      "text": "갈구리나비 (Euchlo scolymus) —— 日本名은 前翅前角에 黃斑이있는것을 表現하는것이나 이黃斑은 雄에限한것이고 雌에는 없는것으로 오히려 그 前角이 갈구리모양으로된 特徵을 잡는것이 雌雄에 共通된것이요 또 나비全體를 通해서도 特徵이되는것이니 갈구리나비라고하는것이 좋을듯하다.\n개마별박이세줄나비 (Neptis andetria) —— 별박이세줄나비 (N. pryeri) 와 극히 비슷하여 한때는 兩種이 混同되었었다. 이兩種은 拮抗하는關係가 있는모양으로 개마별박이는 主로 蓋馬高臺에만 限하고 産하는데 普通별박이는 主로 蓋馬高臺를 除外한 全國에 産한다. 개마별박이는 白帶가 좁고 後翅裏面基部의 黑點들이 더 크다.\n개마암고운부전 (Thecla betulina) —— 암고운부전 (Th. betulae) 과 極히 近緣의種類인데 蓋馬高臺에서 몇마리 알려졌을 뿐이다.\n거꾸로여덟팔 —— Araschnia burejana 의 種名이요 또 屬名이다. 學名의 거미줄의뜻도 나쁘지는않지만 그形態를 一層 잘 表現한 日本名에서 따기로 하였다.\n검은태떠들석팔랑 (Ochlodes ochracea rikuchina) —— ochracea 의 오-카色 (赭色) 이란 全然 特徵이"
+    },
+    {
+      "page_num": 3,
+      "text": "못되는 色이므로 翅緣을둘린 굵은黑色部를 따서 命名하였다.\n검은테주홍부전나비 (Lycaena virgaureae) —— 日本名에서 由來된이름으로 其形態를 잘 表現한것이다. 이種類는 蓋馬高臺에서만 몇마리 잡혔을뿐이다.\n고운점박이푸른부전 (Maculinea euphemus) —— 고운점박이란 學名과 一致할뿐만아니라 사실 이種類의 斑紋들은 곱게 排列되어있다.\n꼬리명주나비 (Sericinus telamon) —— 日本名의 細尾蝶의 尾와 Sericinus의 세리신 (細의膠質) 을 따서 만든 이름인데 이種類의 形態가 잘 表現되어있다. 學名의 telamon 은 拉典語로 人像柱의 뜻으로 역시 이種類의 形態를 잘 表現한 말 같기도하지만 朝鮮名制定에는 이말에서는 따지않었다.\n꼬마까마귀부전 (Strymon prunoides) —— 學名대로 벗나무까마귀부전과 비슷한 種類이지만 이種類는 까마귀부전類 中에서 가장 작은것이니 꼬마를 붙이는것이 좋을것같다.\n꼬마메팔랑나비 (Erynnis tages popoviana) —— 메팔랑나비와 극히 비슷하고 퍽 작으니 이런 이름이 생겼는데 朝鮮서는 몇마리 않 잡혔다."
+    },
+    {
+      "page_num": 5,
+      "text": "第一 작은種類이니 꼬마를 붙인것이다.\n공작나비 (Nymphalis io) —— 學名에서보다 英名이나 日本名에있는 孔雀을따는것이 이種類를 잘 表現한 이름이라고 할수가있겠다. 이 나비의 圓紋은 누구에게나 孔雀을 聯想시키기때문이다. 그러니 이와 비슷한 무늬를가진 Precis almana asterie는 其産地로보아 남방공작나비라고 부르게하였다. 學名의 asterie의 星의 뜻은 잘 않 맞는 表現이다.\n꽃팔랑나비 (Hesperia florinda) —— 學名과 一致한 이름이요 高山에올라 高山植物의꽃이 많이 핀곳에서 잡을수가있으니 꽃에 因緣많은 나비이다.\n관모산지옥나비 (Erebia rossii ero) —— 日本名에서 由來한것인데 冠帽山에서 처음으로 趙福成氏가 採集하였고 其後도 잡혔대야 其附近서 몇마리 잡혔을 뿐이다.\n구름표범나비 (Argynnis anad i omene) —— 日本名에서 由來된 이름으로 後翅裏面 雲狀色彩에 아주 적합한 이름이다.\n굴뚝나비 —— Eumenis dryas의 種名인 동시에 屬名이다. 뱀눈나비科에서는 朝鮮에서 가장 豊産하는種類로 夏節만되면 배추흰나비에 못지않게 많은것이다. 日"
+    },
+    {
+      "page_num": 8,
+      "text": "을 짓기로 한다. 이 種類의 朝鮮産은 1926年에 처음으로 紹介되었지만 그後도 몇마리 잡히지않은 珍品이다.\n금강석녹색부전 (Thecla diamantina) —— 金剛石은 學名과도 一致하고 좋은이름이니 그대로 따기로한다.\n금빛어리표범 (Euphydryas aurinia mandschurica) —— 금빛은 學名의 aurinia 에서 온 말인데 이種類의 色彩가 어리표범種類中에서는 金色을 나타내는편이다. 亞種名은 滿洲産의뜻이나 朝鮮에도 적지않은데 日本에는 勿論없다. 日本名에는 滿洲대신 朝鮮이 붙이여있다.\n기생나비 (Leptidea amurensis) —— 學名의 Leptidea 는 美, 細, 小等의意인 希臘語의 leptos에서 由來한것이고 사실 이種類의 形態로나 生態로 기생을 聯想시킨다.\n이屬에 屬하는 또 한종의 L. sinapis는 그形狀이 一層 丸型인데 그産地가 北偏하야 南朝鮮에는 없으니 북방기생나비로 하기로한다. 學名의 Sinapis 는 芥屬植物로 其幼虫의 食草요 前者의 學名은 시베리아의 Amur産을 意味하는것이니 學名으로는 前者가 北方을 意味하는것이된다. 歐羅巴와 共通되는것은 後者이고 그 英"
+    }
+  ]
+}

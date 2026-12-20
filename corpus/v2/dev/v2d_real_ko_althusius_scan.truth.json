@@ -1,0 +1,121 @@
+{
+  "schema_version": "2.0",
+  "book_id": "v2d_real_ko_althusius_scan",
+  "title": "요하네스 알투지우스의 국가론과 법이론 연구 (서론 및 제2장 도입)",
+  "track": "real_public",
+  "split": "dev",
+  "lang": "ko",
+  "pages": 12,
+  "logical_pages": 12,
+  "is_scanned": true,
+  "is_two_up_spread": false,
+  "source_kind": "authentic_real_scan",
+  "scan_authenticity": "authentic_real_scan",
+  "gt_method": "visual_non_circular_v2.1",
+  "gt_verified_by": "visual_png_audit_v2.1",
+  "dpi": 150,
+  "skew_deg": 0.9,
+  "layout_profile": "single_col_korean_thesis_heavy_footnotes_library_stamp_scan",
+  "source_provenance": {
+    "source": "Internet Archive / Seoul National University Library Canon flatbed scan (Korean academic monograph on Johannes Althusius)",
+    "url": "https://archive.org/details/ia_won_hong_cho",
+    "license": "Public academic thesis scan (Internet Archive)",
+    "origin_slice": "12-page excerpt (book pp. 3-14, Ch. I–II.1), verified 0 native text chars"
+  },
+  "expected_chapters": [
+    "I. 문제의 제기",
+    "II. 근대 국가론과 법이론의 배경",
+    "1. 서구 근대의 '國家性'(Staatlichkeit) 형성의 이론적 토대"
+  ],
+  "toc_hierarchy": [
+    {
+      "level": 1,
+      "title": "I. 문제의 제기",
+      "start_page": 1
+    },
+    {
+      "level": 1,
+      "title": "II. 근대 국가론과 법이론의 배경",
+      "start_page": 10
+    },
+    {
+      "level": 2,
+      "title": "1. 서구 근대의 '國家性'(Staatlichkeit) 형성의 이론적 토대",
+      "start_page": 10
+    }
+  ],
+  "running_hf_patterns": [
+    "^\\s*[-–—~]?\\s*\\d{1,2}\\s*[-–—~]?\\s*$",
+    "서울대학교"
+  ],
+  "min_expected_figures": 0,
+  "min_expected_tables": 0,
+  "expected_footnotes": 55,
+  "sample_cross_page_seams": [
+    {
+      "id": "seam_p1_p2",
+      "page_from": 1,
+      "page_to": 2,
+      "tail": "이러한 기에르케의 알투지우스 국가론에 대한 분석",
+      "head": "은 20세기초 까지 매우 권위있는 것으로 받아드려 졌다."
+    },
+    {
+      "id": "seam_p2_p3",
+      "page_from": 2,
+      "page_to": 3,
+      "tail": "Frederick S. Carney, (11) Peter J. Wint-",
+      "head": "ers, (12) Jacques Dagory, (13) Hans Thieme (14) 등이 알투지우스의 정치사상에 관해 본격적인 연구를 진행시켜 왔다."
+    },
+    {
+      "id": "seam_p7_p8",
+      "page_from": 7,
+      "page_to": 8,
+      "tail": "첫째 1880년대의 Gierke의 연구를 始發로 해서 「요하네스 알투지우스 협회」",
+      "head": "의 연구업적에 이르기 까지 알투지우스를 근대유럽 초기의 선구적인 자연법학자와 (사회)계약론자로 인식해서"
+    },
+    {
+      "id": "seam_p10_p11",
+      "page_from": 10,
+      "page_to": 11,
+      "tail": "일탈한 세속화된 자연법(Profanes Naturrecht)과 실정법이 지배하는 이른 바 세속국가",
+      "head": "의 정치적 질서와 법질서가 역사의 전면에 부상하는 중대한 전환기였다."
+    }
+  ],
+  "negative_non_stitch_seams": [
+    {
+      "id": "neg_p9_p10",
+      "page_from": 9,
+      "page_to": 10,
+      "tail": "3권으로 된 法理論과 法體系書인 Dicaeologicae lib.1.2.3(Herborn 1617)이었다.",
+      "head": "알투지우스가 생존하였던 16세기중엽~17세기초의 유럽은 휴머니즘사상"
+    }
+  ],
+  "critical_numeric_tokens": [
+    "1841~1921",
+    "1932",
+    "1603",
+    "1610",
+    "1614",
+    "1617",
+    "1576",
+    "1150~1650"
+  ],
+  "reference_text_pages": [
+    {
+      "page_num": 1,
+      "text": "19세기말 독일의 저명한 단체법 (Genossenschaftsrecht) 연구가인 Otto von Gierke (1841~1921)는 그의 저서 『요하네스 알투지우스와 자연법상의 국가이론의 발전: 法體系史에 대한 공훈』 (Johannes Althusius und die Entwicklung der naturrechtlichen Staatstheorien: Zugleich ein Beitrag zur Geschichte der Rechtssystematik) (Breslau 1880, 1929 & Aalen 1958)에서 지난 5 세기간에 독일의 지성이 서구 정신과학사(Geisteswissenschaftsgeschichte) 에 기여한 바가 소홀히 취급되어 왔음을 지적하면서 알투지우스를 위요한 독일 정치사상가 및 법사상가들의 역할을 강조하였다.(1) 그래서 알투지우스는 기에르케에 의해서 서구 정치사상사 上에 재차 소개되기 전까지 무려 2세기 半 동안이나 망각의 세계에 묻혀 있었다. (2)\n그런데 기에르케는 상술한 저서에서 알투지우스를 서구 근대 최초의 자연법 사상과 사회계약론에 토대를 둔 國家學(Staatswissenschaft)의 수립자요, 또한 J.J. Rousseau의 선구자로서 서구 근대 최초의 국민주권론자이며 민주주의자라고 격찬하였는데(3) 이러한 기에르케의 알투지우스 국가론에 대한 분석"
+    },
+    {
+      "page_num": 2,
+      "text": "은 20세기초 까지 매우 권위있는 것으로 받아드려 졌다.\n그러나 1932년에 하버드대학의 Carl Joachim Friedrich가 『요하네스 알투지우스의 정치학 방법론 개요』 (Politica Methodice Digesta of Johannes Althusius (Althaus) (Cambridge, 1932)의 序文에서 알투지우스의 정치공동체 내에서의 “共生”(symbiosis) 사상에 主眼하여 알투지우스를 20세기초에 히틀러의 국가 사회주의에서 볼 수 있는 바와 같은 ‘共同體 至上論者’요 심지어는 ‘사회주의자’라고까지 평가내리고 그를 서구 근대초기의 一聯의 국가절대주의자들, 예컨데 Machiavelli, Bodin ~ Grotius, 그리고 Hobbes 등의 사이에 포함시킴으로써(4) 알투지우스는 종전의 Gierke의 해석과는 달리 민주주의자가 아닌 절대군주론자 내지 절대 국가론자라는 새로운 관점이 부각되었다.\n이러한 새로운 해석의 출현으로 인해서 1940년대~1960년대간에는 P.S. Gerbrandy, (5) Josepf Bischof,(6) Erik Wolf,(7) Heinz Werner Antholz,(8) Ernst Reibstein,(9) Stanley Parry, ((10) Frederick S. Carney,(11) Peter J. Wint-"
+    },
+    {
+      "page_num": 9,
+      "text": "본 연구를 진행시키는데 있어서 기본적인 史料로 활용한 것은 알투지우스의 정치이론서인 Politica Methodice Digesta…(43) 제1판(Herborn 1603) 과 제2판 (Groningen 1610) 및 제3판(Herborn 1614)과 그리고 로마법의 『法學提要』(Instituten) 체계를 改編·增補한 『2권으로 된 로마법학』(Jurisprudentia Romana lib.1, 2(Basel 1586, 1588))과 이 로마법학書를 대폭 증보하여 포괄적인 일반 국가법(Allgemeine Staatsrecht) 체계로 변경해 준 3권으로 된 法理論과 法體系書인 Dicaeologicae lib.1.2.3(Herborn 1617)(44)이었다."
+    },
+    {
+      "page_num": 10,
+      "text": "알투지우스가 생존하였던 16세기중엽~17세기초의 유럽은 휴머니즘사상(45)과  唯名論(Nominalismus)(46) 및 세속화(Säkularisierung)(47)의 조류로 인하여 보편적인 교황권력(Papstum)과 성직자 정치(Hierokratie) 및 제국이념(Reichsidee)이 쇠퇴하고(48) 종래의 문화양식이 변화(49)되는 가운데 集權化된 세속국가 내지 세속적인 ‘國家性’(Staatlichkeit)(50) — ‘국가의 상태나 지위’라는 의미를 지닌 國家性의 본질을 장 보당은 그의 『국가론』(1576)에서 ‘국가의 절대적이고 영속적인 힘’(la puissance absolue & perpetuelle d'une Republique), 또는 ‘시민과 臣民속에서 법의 구속을 벗어나 있는 최고의 권한’(summa in cives ac subditos legibusque soluta potestas), 즉 ‘主權’(souveraineté, 또는 Majestas)(51)이라는 말로 표현했지만 — 이 형성되는 시기였다.\n다시 말해서 이 시기는 敎權과 이와 결탁한 帝權이 군립하였던 종교적 내지 황제지배적 질서 대신에 세속 군주권을 중심으로 한 국가권력(일명 主權)과 神法으로 부터 일탈한 세속화된 자연법(Profanes Naturrecht)과 실정법이 지배하는 이른 바 세속국가"
+    }
+  ]
+}

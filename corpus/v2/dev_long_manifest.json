@@ -1,0 +1,421 @@
+{
+  "schema_version": "1.0",
+  "manifest_id": "unspine-dev-long-stress-v1",
+  "purpose": "Long-Document Stress Tier (advice-22 #3): verifies scaling, zero page drops, heading/text invariants, EPUBCheck 0 errors, streaming RSS, and cost caps on 20-492p real books without touching sealed corpus/v2/test/.",
+  "policy": "Strictly dev & exposed-v1 / campaign stress corpora only; zero corpus/v2/test/ files.",
+  "invariants": {
+    "dropped_pages": {
+      "rule": "dropped_pages == 0",
+      "description": "Every physical/logical input page must be represented with zero silent page drops or truncated tails."
+    },
+    "body_text_preservation": {
+      "dsl_text_invariance_nes_min": 0.995,
+      "sampled_text_nes_non_regression": "Must not regress below baseline on v1/test-book (0.733) or Layer C books."
+    },
+    "heading_hierarchy_integrity": {
+      "valid_nesting": true,
+      "zero_empty_headings": true,
+      "nav_xhtml_matches_h1_h3": true,
+      "description": "Monotonic h1..h3 hierarchy with zero skipped/empty headings and full nav.xhtml TOC reflection."
+    },
+    "epubcheck_validity": {
+      "max_errors": 0,
+      "tier_a_valid": true,
+      "description": "EPUBCheck 0 errors and Tier-A internal EPUB3 structural validation pass."
+    },
+    "memory_rss": {
+      "target_arm64_streaming_mb": 250,
+      "hard_ceiling_extreme_492p_mb": 2048,
+      "description": "Peak RSS <= 250 MB under streaming single-render architecture (E6-PERF-OBS); hard ceiling <= 2 GiB (2048 MB) even on 492p NIST SP 800-53r5."
+    },
+    "cost_cap": {
+      "max_usd_per_book_cap": 0.5,
+      "target_usd_per_100p": 0.25,
+      "description": "Per-book API cost <= $0.50 cap (target <= $0.25 / 100 pages; digital fast-path books near $0.00-$0.05)."
+    },
+    "latency_guard": {
+      "max_p99_sec_per_page": 25.0,
+      "regression_watch_book": "c_ko_phwr_translate",
+      "regression_baseline_sec_per_page": 54.5,
+      "description": "Eliminate pathological per-page retry/JSON loops (c_ko_phwr_translate must drop well below 54.5s/p)."
+    }
+  },
+  "summary": {
+    "total_documents": 21,
+    "total_pages": 2449,
+    "tier_1_v1_test_book": {
+      "books": 8,
+      "pages": 247
+    },
+    "tier_2_layer_c_long": {
+      "books": 5,
+      "pages": 455
+    },
+    "tier_3_layer_a_100p_plus": {
+      "documents": 8,
+      "pages": 1747,
+      "max_pages": 492
+    }
+  },
+  "tiers": {
+    "tier_1_v1_test_book": {
+      "description": "Exposed v1 multi-page book suite (8 books / 247p) with full 7-tool competitor baseline scores.",
+      "competitor_baselines": {
+        "ruler_version": "eval-ruler-v2.0",
+        "ruler_sha256": "31830e94b6f596a08a31940259d2eb04c05308a070ee9fdb6b2bb295fde66e36",
+        "note": "Exact eval-ruler-v2.0 competitor scores on v3-test-book-final EPUBs (epubcheck=SKIP); re-score under eval-ruler-v2.1 when ruler-v2.1 merges.",
+        "tools": [
+          {
+            "tool": "pdf_craft",
+            "backend": "DeepSeek-OCR",
+            "book_composite_100": 64.31,
+            "toc_f1": 0.315,
+            "stitch_rate": 0.438,
+            "text_nes": 0.643
+          },
+          {
+            "tool": "unspine",
+            "backend": "muse-ember-1.1",
+            "book_composite_100": 62.53,
+            "toc_f1": 0.345,
+            "stitch_rate": 0.288,
+            "text_nes": 0.733
+          },
+          {
+            "tool": "mineru_standard",
+            "backend": "mineru+pandoc",
+            "book_composite_100": 48.77,
+            "toc_f1": 0.304,
+            "stitch_rate": 0.1,
+            "text_nes": 0.665
+          },
+          {
+            "tool": "docling",
+            "backend": "docling+pandoc",
+            "book_composite_100": 46.49,
+            "toc_f1": 0.243,
+            "stitch_rate": 0.025,
+            "text_nes": 0.592
+          },
+          {
+            "tool": "mineru_flash",
+            "backend": "mineru-flash+pandoc",
+            "book_composite_100": 46.02,
+            "toc_f1": 0.333,
+            "stitch_rate": 0.112,
+            "text_nes": 0.662
+          },
+          {
+            "tool": "marker",
+            "backend": "marker+pandoc",
+            "book_composite_100": 45.7,
+            "toc_f1": 0.256,
+            "stitch_rate": 0.188,
+            "text_nes": 0.751
+          },
+          {
+            "tool": "pdftotext_pandoc",
+            "backend": "poppler+pandoc",
+            "book_composite_100": 23.02,
+            "toc_f1": 0.0,
+            "stitch_rate": 0.0,
+            "text_nes": 0.632
+          }
+        ]
+      },
+      "books": [
+        {
+          "book_id": "book_en_geodiffusion",
+          "lang": "en",
+          "pages": 23,
+          "is_scanned": false,
+          "pdf_rel": "corpus/v1/test-book/book_en_geodiffusion.pdf",
+          "truth_rel": "corpus/v1/test-book/book_en_geodiffusion.book_truth.json",
+          "size_bytes": 18418334,
+          "pdf_sha256": "e8e6d1d302ffb00f29a6b2e44ed5d143f0bbb888197a9a00d0dd9b846e14fccf",
+          "truth_sha256": "9a110d5568914b4cb50b65c23e6d8552ffb96c0f688d2e4ffbeb19a586b71300",
+          "expected_chapters": 6,
+          "positive_seams": 5,
+          "reference_pages": 4
+        },
+        {
+          "book_id": "book_en_olmocr",
+          "lang": "en",
+          "pages": 33,
+          "is_scanned": false,
+          "pdf_rel": "corpus/v1/test-book/book_en_olmocr.pdf",
+          "truth_rel": "corpus/v1/test-book/book_en_olmocr.book_truth.json",
+          "size_bytes": 14506405,
+          "pdf_sha256": "630a0fe6a3914d81be6fef76cada7748b2d4ccaf35fcf1443e8df11a89d57b0c",
+          "truth_sha256": "a12caef6182641e5064ab363be2b930c1e1e3d9e4a58421b352cec8d0da2bf8e",
+          "expected_chapters": 24,
+          "positive_seams": 5,
+          "reference_pages": 4
+        },
+        {
+          "book_id": "book_ja_matcha_scan",
+          "lang": "ja",
+          "pages": 20,
+          "is_scanned": true,
+          "pdf_rel": "corpus/v1/test-book/book_ja_matcha_scan.pdf",
+          "truth_rel": "corpus/v1/test-book/book_ja_matcha_scan.book_truth.json",
+          "size_bytes": 6418587,
+          "pdf_sha256": "0f8a2b1732ee98b1b8e6f548eb214d97fe83a98cd01bf35be5078e325301514c",
+          "truth_sha256": "d74ba5c889668b9be6aaa17d9b8da4a9af4929cf059cb43c7118874ee73e3e17",
+          "expected_chapters": 5,
+          "positive_seams": 5,
+          "reference_pages": 4
+        },
+        {
+          "book_id": "book_ja_ruri",
+          "lang": "ja",
+          "pages": 39,
+          "is_scanned": false,
+          "pdf_rel": "corpus/v1/test-book/book_ja_ruri.pdf",
+          "truth_rel": "corpus/v1/test-book/book_ja_ruri.book_truth.json",
+          "size_bytes": 503737,
+          "pdf_sha256": "beda5fae76983c77b0025df2960c09c6dbddb93e1f873add454f8e043b2d6dc8",
+          "truth_sha256": "4a25b338968d1a3d431615c4582f452ef3710eecad87ea1df4e13d9bf88acd09",
+          "expected_chapters": 3,
+          "positive_seams": 5,
+          "reference_pages": 4
+        },
+        {
+          "book_id": "book_ko_phwr_pcr",
+          "lang": "ko",
+          "pages": 20,
+          "is_scanned": false,
+          "pdf_rel": "corpus/v1/test-book/book_ko_phwr_pcr.pdf",
+          "truth_rel": "corpus/v1/test-book/book_ko_phwr_pcr.book_truth.json",
+          "size_bytes": 1714230,
+          "pdf_sha256": "7e8cc1da198c00f995b73862c42dca29d2cd34b3ee31e07b165aafaa8ac42ac3",
+          "truth_sha256": "665e80a2a30364045af9e7ee6a507d77eba201a6baca78702f4b4ae0b0ddcf33",
+          "expected_chapters": 2,
+          "positive_seams": 2,
+          "reference_pages": 4
+        },
+        {
+          "book_id": "book_ko_phwr_travel_scan",
+          "lang": "ko",
+          "pages": 20,
+          "is_scanned": true,
+          "pdf_rel": "corpus/v1/test-book/book_ko_phwr_travel_scan.pdf",
+          "truth_rel": "corpus/v1/test-book/book_ko_phwr_travel_scan.book_truth.json",
+          "size_bytes": 8362684,
+          "pdf_sha256": "87e31f12c5ab649ff9ffa5961f101b79e8e85f95da49238702eccdfcb6d7a106",
+          "truth_sha256": "7d308ce17778f73bec0950fbd36cc2703b893fa5bee6cb110b4338f234b536e4",
+          "expected_chapters": 6,
+          "positive_seams": 1,
+          "reference_pages": 4
+        },
+        {
+          "book_id": "book_zh_hans_capproxies",
+          "lang": "zh_hans",
+          "pages": 60,
+          "is_scanned": false,
+          "pdf_rel": "corpus/v1/test-book/book_zh_hans_capproxies.pdf",
+          "truth_rel": "corpus/v1/test-book/book_zh_hans_capproxies.book_truth.json",
+          "size_bytes": 1988469,
+          "pdf_sha256": "257be1a6d6e07e9e0f516f3ce3724697c8bc39b44d0e69808cc0103fe0fa1fdf",
+          "truth_sha256": "9f5948b54ac2811678c4b63ac1c800f2b2bca0e14440a7278bdcedef5bc9fa15",
+          "expected_chapters": 9,
+          "positive_seams": 5,
+          "reference_pages": 4
+        },
+        {
+          "book_id": "book_zh_hant_wp002",
+          "lang": "zh_hant",
+          "pages": 32,
+          "is_scanned": false,
+          "pdf_rel": "corpus/v1/test-book/book_zh_hant_wp002.pdf",
+          "truth_rel": "corpus/v1/test-book/book_zh_hant_wp002.book_truth.json",
+          "size_bytes": 1854087,
+          "pdf_sha256": "610fcfd140e88965c3faeb65896b3d81e6b0fc42a76435a5f229d5276c6bf8de",
+          "truth_sha256": "1d78ea47cc6f64db426e3410ec889bdf9451cddbda8d1fed838dda5baea8b792",
+          "expected_chapters": 24,
+          "positive_seams": 5,
+          "reference_pages": 4
+        }
+      ]
+    },
+    "tier_2_layer_c_long": {
+      "description": "5 long real-world books (31-157p, 455p total) from corpus/campaign/layer_c covering KO pathology, KO 157p guide, EN 98p scan, JA 52p journal, and ZH-Hans 117p manual.",
+      "books": [
+        {
+          "book_id": "c_ko_phwr_translate",
+          "title": "2025년 경남권 외국인 감염병 대응 관련 통‧번역 체계 현황 조사 연구",
+          "lang": "ko",
+          "campaign_split": "test",
+          "pages": 31,
+          "is_scanned": false,
+          "mode": "digital",
+          "pdf_rel": "corpus/campaign/data/layer_c/test/c_ko_phwr_translate.pdf",
+          "truth_rel": "corpus/campaign/data/layer_c/test/c_ko_phwr_translate.book_truth.json",
+          "size_bytes": 1203635,
+          "pdf_sha256": "623b53cbd9836d4bf13a622185e1c16b8c41c671a179174cf2845f0d7bdf40b7",
+          "truth_sha256": "92ae0ad24e1462e0f67734ae7d86ad2b147265f1adfeb6c45a8bc0562f290339",
+          "stress_role": "Pathological latency regression target (54.5s/p runaway retry loop observed in Phase 0 M0-AUDIT)."
+        },
+        {
+          "book_id": "c_ko_medical_ai_guide",
+          "title": "의료 데이터 기반 인공지능 모델 연구 가이드라인 (개정 최종)",
+          "lang": "ko",
+          "campaign_split": "dev",
+          "pages": 157,
+          "is_scanned": false,
+          "mode": "digital",
+          "pdf_rel": "corpus/campaign/data/layer_c/dev/c_ko_medical_ai_guide.pdf",
+          "truth_rel": "corpus/campaign/data/layer_c/dev/c_ko_medical_ai_guide.book_truth.json",
+          "size_bytes": 32473892,
+          "pdf_sha256": "0ed43be6c032eba1b6fe520ab8f5f2725ef3032235f5b17d40cc4fbb9539ebea",
+          "truth_sha256": "e550b51fad6a24f36d08903ff2a1c838a50932c9f2815f9aa0e814d08b289df0",
+          "stress_role": "157-page Korean MFDS medical AI clinical guide — long-book hierarchy, tables, streaming RSS & cost stress."
+        },
+        {
+          "book_id": "c_en_game_of_life_scan",
+          "title": "The Game of Life and How to Play It (1925)",
+          "lang": "en",
+          "campaign_split": "dev",
+          "pages": 98,
+          "is_scanned": true,
+          "mode": "real_scan",
+          "pdf_rel": "corpus/campaign/data/layer_c/dev/c_en_game_of_life_scan.pdf",
+          "truth_rel": "corpus/campaign/data/layer_c/dev/c_en_game_of_life_scan.book_truth.json",
+          "size_bytes": 4963424,
+          "pdf_sha256": "5f9583d39b19e5ee3d16b7a0d6d684ba5f0452832e71ad2e2a70c8700c90f783",
+          "truth_sha256": "88219cdfb0fa37bb1a861c5e7754036e2943ffb7f40cd9a2d447ce885cf1df30",
+          "stress_role": "98-page real scanned English monograph — sustained long-book VLM OCR + cross-page stitch stress."
+        },
+        {
+          "book_id": "c_ja_jnlp_jmteb",
+          "title": "JMTEBとJMTEB-lite：日本語テキスト埋め込みベンチマークおよびその軽量版",
+          "lang": "ja",
+          "campaign_split": "dev",
+          "pages": 52,
+          "is_scanned": false,
+          "mode": "digital",
+          "pdf_rel": "corpus/campaign/data/layer_c/dev/c_ja_jnlp_jmteb.pdf",
+          "truth_rel": "corpus/campaign/data/layer_c/dev/c_ja_jnlp_jmteb.book_truth.json",
+          "size_bytes": 4217524,
+          "pdf_sha256": "728b0e576b848f4426338c28c11df5458a67809a88e8d97cedb1ebfd83135e0d",
+          "truth_sha256": "30108df632bbf8326b31014faecfde75209a6930f60fd1858258d46c6a260ecc",
+          "stress_role": "52-page Japanese NLP benchmark journal article — dense CJK tables, math, multi-level headings."
+        },
+        {
+          "book_id": "c_zhs_citespace_guide",
+          "title": "CiteSpace 中文指南（第3版）",
+          "lang": "zh_hans",
+          "campaign_split": "dev",
+          "pages": 117,
+          "is_scanned": false,
+          "mode": "digital",
+          "pdf_rel": "corpus/campaign/data/layer_c/dev/c_zhs_citespace_guide.pdf",
+          "truth_rel": "corpus/campaign/data/layer_c/dev/c_zhs_citespace_guide.book_truth.json",
+          "size_bytes": 18204725,
+          "pdf_sha256": "75af02c7e536c9249600760444b7d6de580c7240c9fa9c0a04fd949585db5627",
+          "truth_sha256": "ae40d6c1f0cfdf8c90fa590902b7ffad6b6e2ab6b3d029532932e0ce4010cccd",
+          "stress_role": "117-page Simplified Chinese technical manual — long CJK hierarchy, figures, memory & cost stress."
+        }
+      ]
+    },
+    "tier_3_layer_a_100p_plus": {
+      "description": "All 8 100p+ robustness/scale PDFs (108-492p, 1,747p total) from corpus/campaign/layer_a for streaming memory/RSS, zero-page-drop, and EPUBCheck scale stress.",
+      "documents": [
+        {
+          "doc_id": "gov_en_nist_0003_NIST.SP.800-53r5",
+          "lang": "en",
+          "pages": 492,
+          "has_native_text": true,
+          "pdf_rel": "corpus/campaign/data/layer_a/files/gov_en_nist_0003_NIST.SP.800-53r5.pdf",
+          "size_bytes": 6073678,
+          "pdf_sha256": "fc63bcd61715d0181dd8e85998b1e6201ae3515fc6626102101cab1841e11ec6",
+          "edge_tags": [],
+          "exists_in_main_checkout": true
+        },
+        {
+          "doc_id": "pdfjs_0184_freeculture",
+          "lang": "en",
+          "pages": 352,
+          "has_native_text": true,
+          "pdf_rel": "corpus/campaign/data/layer_a/files/pdfjs_0184_freeculture.pdf",
+          "size_bytes": 2598727,
+          "pdf_sha256": "753441c619c529c8d0fc3e7e470f07c9547838fc7229bea8c1dcf854acee03b4",
+          "edge_tags": [],
+          "exists_in_main_checkout": true
+        },
+        {
+          "doc_id": "gov_ja_digital_0002_20260715_resources_standard_guid",
+          "lang": "ja",
+          "pages": 322,
+          "has_native_text": true,
+          "pdf_rel": "corpus/campaign/data/layer_a/files/gov_ja_digital_0002_20260715_resources_standard_guid.pdf",
+          "size_bytes": 8805158,
+          "pdf_sha256": "296eeae91f0b26f0aa8a3aac2667a8fbf9dd727fdb40a64cb52977934086c32b",
+          "edge_tags": [],
+          "exists_in_main_checkout": true
+        },
+        {
+          "doc_id": "gov_ja_digital_0005_20220509_resources_standard_guid",
+          "lang": "ja",
+          "pages": 123,
+          "has_native_text": true,
+          "pdf_rel": "corpus/campaign/data/layer_a/files/gov_ja_digital_0005_20220509_resources_standard_guid.pdf",
+          "size_bytes": 11935821,
+          "pdf_sha256": "7a56332b2770c6a6961ac7957aa29b28d6e8f9a1b8c1fd9f52054787fa3d0adf",
+          "edge_tags": [],
+          "exists_in_main_checkout": true
+        },
+        {
+          "doc_id": "pypdf_samples_0012_GeoTopo-komprimiert",
+          "lang": "en",
+          "pages": 117,
+          "has_native_text": true,
+          "pdf_rel": "corpus/campaign/data/layer_a/files/pypdf_samples_0012_GeoTopo-komprimiert.pdf",
+          "size_bytes": 1793479,
+          "pdf_sha256": "20430e92d42bc06c606f5889d9832c8e5c4dde17f8333f99fbcba96b3a0cba14",
+          "edge_tags": [
+            "objstm_xref",
+            "tagged_pdfa"
+          ],
+          "exists_in_main_checkout": true
+        },
+        {
+          "doc_id": "pypdf_samples_0013_GeoTopo",
+          "lang": "en",
+          "pages": 117,
+          "has_native_text": true,
+          "pdf_rel": "corpus/campaign/data/layer_a/files/pypdf_samples_0013_GeoTopo.pdf",
+          "size_bytes": 5321132,
+          "pdf_sha256": "a0b9242aef9b5a2c4850160cc9aaf64f5c7b8be705d6872ae28aebf5ab512540",
+          "edge_tags": [
+            "objstm_xref",
+            "tagged_pdfa"
+          ],
+          "exists_in_main_checkout": true
+        },
+        {
+          "doc_id": "gov_ja_digital_0001_20260715_resources_standard_guid",
+          "lang": "ja",
+          "pages": 116,
+          "has_native_text": true,
+          "pdf_rel": "corpus/campaign/data/layer_a/files/gov_ja_digital_0001_20260715_resources_standard_guid.pdf",
+          "size_bytes": 2349299,
+          "pdf_sha256": "da33794425dc7ed6d374d33821b44f7d20199a040a963300db98c920b017223f",
+          "edge_tags": [],
+          "exists_in_main_checkout": true
+        },
+        {
+          "doc_id": "gov_ja_ipa_0006_setsumei_2025_soshiki",
+          "lang": "ja",
+          "pages": 108,
+          "has_native_text": true,
+          "pdf_rel": "corpus/campaign/data/layer_a/files/gov_ja_ipa_0006_setsumei_2025_soshiki.pdf",
+          "size_bytes": 2258601,
+          "pdf_sha256": "31ea335f457b4a1572940a7d04e3a30fb49d5497bcbb4dd5121a9463c0c2dac8",
+          "edge_tags": [],
+          "exists_in_main_checkout": true
+        }
+      ]
+    }
+  }
+}
