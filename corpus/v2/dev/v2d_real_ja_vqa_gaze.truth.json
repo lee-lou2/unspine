@@ -1,0 +1,150 @@
+{
+  "book_id": "v2d_real_ja_vqa_gaze",
+  "lang": "ja",
+  "pages": 12,
+  "is_scanned": false,
+  "expected_chapters": [
+    "はじめに",
+    "関連研究",
+    "LookVQA: 視線情報付き VQA データセット",
+    "データ収集"
+  ],
+  "running_hf_patterns": [
+    "自然言語処理",
+    "Vol\\.\\s*32\\s*No\\.\\s*1",
+    "March\\s+2025",
+    "稲積，河野，湯口，川西，吉野",
+    "Visual\\s+Question\\s+Answering\\s+における視線情報を用いた質問の曖昧性解消",
+    "^\\s*\\d{1,3}\\s*$",
+    "Vol\\.\\ \\d+\\ No\\.\\ \\d+",
+    "Visual\\ Question\\ Answering\\ における視線情報を用いた質問の曖昧性解消"
+  ],
+  "min_expected_figures": 4,
+  "min_expected_tables": 5,
+  "expected_footnotes": 0,
+  "sample_cross_page_seams": [
+    {
+      "id": "seam_p4_p5",
+      "page_from": 4,
+      "page_to": 5,
+      "tail": "22)．近年では，大規模言語モデルを利用したモデルが台頭しており (OpenAI 2023)，医",
+      "head": "用画像やビジネス文書を対象とした幅広い VQA タスクにおいて，その有効性が確認されてい る ("
+    }
+  ],
+  "reference_text_pages": [
+    {
+      "page_num": 1,
+      "text": "一般論文 Peer-Reviewed Visual Question Answering における視線情報を用いた 質問の曖昧性解消 稲積 駿a,b ・河野 誠也b,a ・湯口 彰重c,b ・川西 康友b,a ・吉野幸一郎d,b,a 画像に対する質問応答 (VQA: Visual Question Answering) のような画像を参照する 会話では指示語の利用により質問に曖昧さが生じる．また，言語によっては質問の 中核となる情報を持つ項の省略が行われ，問題はさらに複雑になる．こうした質問 の曖昧さが生じる場合，質問の話者は相手と言外に共有している情報，例えば視線 （注視）や指差しなど，を前提にしている場合が多い．本研究ではこうした視線情報 の参照による質問の曖昧性解消に着目し，注視対象の物体と質問の指示語や省略が 対応づいた視線情報付き VQA データセット (LookVQA) を提案する．本研究では さらに，本データセットにおける質問応答の精度を高めるため，話者の視線元から の注視対象推定を活用する質問応答モデルを提案する．実験の結果，提案モデルは LookVQA における特定の質問タイプに精度良く回答ができ，注視対象推定を用い ない既存モデルと比較して優れた性能を達成した．\nキーワード：画像に対する質問応答，視線情報，質問の曖昧性解消，ヒューマンロボットイ ンタラクション Disambiguating Ambiguous Questions using Eye-Gaze in Visual Question Answering Shun Inadumia,b , Seiya Kawanob,a , Akishige Yuguchic,b , Yasutomo Kawanishib,a and Koichiro Yoshinod,b,a Situated conversations, which refer to visual information as visual question answering (VQA), often contain ambiguities caused by reliance on directive information.\nWord ellipsis exacerbates the problem on some languages such as Japanese, which happens on central contents of the questions such as subjects or objects. Contexts in conversational situations, such as joint attention between a user and a system, or user gaze can clarify such ambiguities in questions. In this study, we propose the Gaze-grounded VQA dataset (LookVQA), which corresponds to directive or ellipsis a 奈良先端科学技術大学院大学, Nara Institute of Science and Technology b 理化学研究所 ガーディアンロボットプロジェクト, Guardian Robot Project, RIKEN c 東京理科大学, Tokyo University of Science d 東京科学大学, Institute of Science Tokyo 本論文は人工知能学会言語・音声理解と対話処理研究会第 99 回研究会 (稲積 他 2023)，言語処理学会第 30 回年次大 会 (稲積 他 2024)，The 2024 Joint International Conference on Computational Linguistics Language Resources and Evaluation (Inadumi et al. 2024) で発表した論文を拡張・翻訳したものである．\n(C) The Association for Natural Language Processing. Licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)."
+    },
+    {
+      "page_num": 4,
+      "text": "線形層のアダプタ (Dumoulin et al. 2018) を追加する．アダプタは注視対象を表す注視領域と 全体画像を統合する役割を持ち，アダプタの追加によりモデルは注視対象部分に焦点を置くこ とが可能となる．画像から得られる情報を限定して，曖昧な質問に対し適切な回答を得ること を期待する．\n実験では，ベースラインと提案モデルを日本語キャプション (Yoshikawa et al. 2017) および 日本語 VQA (Shimizu et al. 2018) で学習し，LookVQA で評価を行った．注視領域の推定には 既存の注視対象推定モデル (Chong et al. 2020) を用いた．実験条件として，視線情報をアダプ タで用いる場合（正例，推定値）と用いない場合を比較した．\n視線情報を用いた提案モデルは，注視対象の属性を問う質問タイプに精度良く回答ができ， ベースラインと比較してテストセット全体の性能が向上した．一方で，画像全体の理解を要す る質問タイプに対しては，ベースラインが正確な回答を与える傾向にあった．また，物体の位 置関係を問う質問や物体の個数を問う質問といった質問タイプは，いずれのモデルも正確に回 答を与えることが困難であることが判明し，LookVQA のタスクを扱うモデルにおける改善の 方向が明らかとなった．\n関連研究 2.1 VQA: 画像に対する質問応答 Visual Question Answering (VQA) は，画像に関する質問に対してシステムが回答を与えるタ に位置する (Antol et al. 2015; Goyal et al. 2017; Shimizu et al. 2018)．その問題設定として，あ らかじめ用意された回答群から回答を選択する形式（選択型の VQA）(Antol et al. 2015; Goyal et al. 2017) や自由に回答を生成する形式（自由回答型の VQA）(Shimizu et al. 2018) がある．\n基本的に，VQA の質問は画像の情報から回答が一意に定まるよう設定されているが，本研究 は視線情報を持たない場合に曖昧になるような質問を研究対象としている．このため，視線元 となる人物を含む画像と注視対象の物体名が明記されていない質問を，自由回答型の設定で収 集した．また， Antol et al. (2015), Goyal et al. (2017) にならって，10 件の回答をテストセッ トの各質問に付与し，回答の多義性・多様性を考慮した評価を実施できるようにする．\n選択型の VQA を扱う初期のモデルは，質問文に応じた画像特徴を注意機構 (Vaswani et al. 2017) を用いて取得し，その特徴を利用して回答を出力することを志向していた (Kim et al.\n2018; Dumoulin et al. 2018)．大規模なテキスト・画像データで学習された事前学習済みモデル (Radford et al. 2019; Raffel et al. 2020; Radford et al. 2021) の登場以後，これらのモデルを利用 した生成型の VQA を扱うモデルが提案されてきた (Mokady et al. 2021; Cho et al. 2021; Sung et al. 2022)．近年では，大規模言語モデルを利用したモデルが台頭しており (OpenAI 2023)，医"
+    },
+    {
+      "page_num": 7,
+      "text": "図2 3.2.1 LookVQA の構築プロセス． Step1: 画像と視線情報の選定 質問と回答を収集する前に，前処理として視線情報の選別を行い，機械的に 14,000 件の画像・ 視線情報ペアを選定した．Gazefollow に含まれる視線情報の中には，視線先が画像枠外を指し ているケースや視線先そのものが誤っているケースが存在する．視線情報に対する再アノテー ションのコストを除去するべく，COCO の物体セグメンテーションを利用し，視線が物体を指 していないケースを除いた．具体的には，GazeFollow と COCO で共通する画像を対象に，注視 先の点が物体セグメンテーションに含まれている GazeFollow の訓練・テストセットのアノテー ションを抽出した．\n3.2.2 Step2: 質問と回答の収集 クラウドソーシングにより，26,296 件の質問・回答を収集した．視線情報が付与された画像 と COCO の物体ラベルをもとに，注視先の物体に関する質問とその回答のペアを，同一のワー カが作成する4 ．ただし，画像が不鮮明である場合，注視対象が確認できない場合，あるいは物 体ラベルに誤りがある場合は，ワーカに質問と回答の作成をしないよう依頼した．\nワーカに対して与えた，質問と回答を作成する際の注意事項を以下に示す． • 質問の文字数は 10 文字以上とする． • 注視対象の物体名は質問文中に含めない．\n• 画像内の情報のみで回答できる質問を作成する． 第 1・第 2 の項目は，それぞれ，多様な質問・回答に視線情報を要する質問をデータセットに含 める目的で設定した．第 3 の項目は，画像の内容以外で曖昧になる質問をデータセットに含め ない目的で設定した．例えば，「彼はこの後何をするでしょうか?」といった常識を要する質問 で生じる曖昧さは本研究で扱わない．\n4 ワーカへの報酬は 10 件の質問・回答ペアあたり 80 円と設定した．"
+    },
+    {
+      "page_num": 9,
+      "text": "回答の平均文字長は LookVQA の方が長い． 表 2 に LookVQA に含まれる質問タイプの類型を示す．表 2 より，LookVQA に含まれる “what” 形式の質問の割合は 81.85%である．Shimizu et al. (2018) の Table 1 より，VQA-ja に含 まれる “what” 形式の質問の割合は 67.10%であることから，LookVQA は VQA-ja よりも “what” 形式の質問の割合が 14.75%多い．物体の位置関係を問う “where” 形式の質問や物体の個数を問 う “how” 形式の質問の割合は，あわせて 12.04%である．LookVQA には，その他に，現在時刻 を問う “when” タイプの質問や人物に関する “who” タイプの質問も収録されている．\n3.3.2 質問に含まれる省略 LookVQA に含まれる省略の種類を確認するべく，表 3 に LookVQA のテストセットに含まれ る質問における述語項関係の頻度を報告する．テストセットに含まれる全ての曖昧な質問 (qAQ ) および明確な質問 (qCQ ) に対し，日本語の統合解析ツール (Ueda et al. 2023) を用いて述語項 関係を集計した．表 3 より，LookVQA のテストセットにおいて qAQ は qCQ と比較してガ格や ヲ格の省略を頻繁に含むことがわかる．この結果から，特に日本語においてしばしば起こる主 語や目的語の省略が行われた発話が収録できていることが示唆された．\n画像数 質問・回答ペア ユニークな質問数 ユニークな回答数 質問の平均文字長 回答の平均文字長 表1 表3 LookVQA VQA-ja 質問タイプ 10,760 17,276 8,628 5,853 15.37 4.92 99,208 793,664 358,844 135,743 14.82 4.56 What is/are/do/does color condition kind shape others Where How Which Others LookVQA と日本語 VQA(VQA-ja) の 統計情報．\n日本語表現 質問数 ― 何, どんな, どの + 色 + 状態 + 種類 + 形 ― どこ どれ, いくつ どちら, どっち いつ, 誰, なぜ 14,141 7,215 3,626 1,240 1,085 表2 LookVQA の質問の類型．各質問は日本語 表現に含まれる単語にもとづいて分類した．\n質問 ガ格 ヲ格 二格 AQ CQ 2,044 2,912 1,028 1,584 LookVQA のテストセットにおける述語項関係の頻度．AQ は 3.2 節の Step3 で得た曖昧な質問．\nCQ はアノテータの作業により明確化した質問．"
+    },
+    {
+      "page_num": 12,
+      "text": "視線情報を考慮する質問応答モデル 本節では LookVQA に対して実際に視線情報を考慮した回答生成が可能な質問応答モデルの 構築方法を説明する．一般的な環境でパラメータチューニングが容易なベースラインとして， ClipCap (Mokady et al. 2021) および VL-T5 (Cho et al. 2021) に基づく手法を用いる．また， ClipCap にアダプタを追加するモデル (ClipCap + Adapter) を提案する．提案モデル中で注視 領域を得るための注視対象推定についても説明する．\n4.1 ベースライン 4.1.1 ClipCap ClipCap は事前学習済みの画像エンコーダ (Radford et al. 2021)・言語デコーダ (Radford et al.\n2019) で構成された画像キャプションモデルであり (Mokady et al. 2021)，VQA タスクに対して も適用事例がある (Schwenk et al. 2022)．\n画像エンコーダ ClipCap の画像エンコーダは，RGB の全体画像 I ∈ RW ×H×3 を入力として， 言語デコーダへ入力可能な画像ベクトル集合 r = {r1 , . . . , rn } を出力する．ただし，W ・H は それぞれ画像の横・縦の画素数，n は r の要素数であり，r の要素 ri は質問 q のトークン埋め 込み10 と同じ次元を持つ．CLIP (Radford et al. 2021) の画像エンコーダと単一の線形層 f (·) に より，全体画像 I をベクトル集合 p = {p1 , . . . , pn } に変換する（式 1）．\n{p1 , . . . , pn } = f (CLIP(I)) (1) 多層の Transformer ブロック F (·) (Vaswani et al. 2017) を用いてベクトル集合 p を，p と同次 元の r に変換する（式 2） ．CLIP の画像エンコーダとデコーダを結ぶ，これらの Transformer ブ ロックを Mapping Network と呼び，これらブロックを訓練するのみで画像キャプショニングと いった視覚・言語タスクを扱うことができる (Mokady et al. 2021)．\n{r1 , . . . , rn } = F ({p1 , . . . , pn }) (2) 言語デコーダ 言語デコーダは，質問 q = {q1 , . . . , qm } と画像ベクトル集合 r から構成した入 力系列（式 3）から，回答系列 y を自己回帰的に出力する．\n{r1 , . . . , rn , [SEP1], q1 , . . . , qm , [SEP2]} (3) ここで，q の各要素はトークン埋め込みを表し，[SEP1] と [SEP2] はそれぞれ “質問:” と “回答:” でありデコーダに与えるプロンプトを意味する．\n10 言語デコーダの Tokenizer が出力するトークン毎のベクトルを意味する．"
+    }
+  ],
+  "schema_version": "corpus_v2.0",
+  "split": "dev",
+  "track": "real_public",
+  "title": "Visual Question Answering における視線情報を用いた質問の曖昧性解消",
+  "layout_profile": "real_ja_nlp_journal",
+  "scan_authenticity": "digital_native",
+  "is_two_up_spread": false,
+  "logical_pages": 12,
+  "dpi": null,
+  "skew_deg": null,
+  "toc_hierarchy": [
+    {
+      "level": 1,
+      "title": "はじめに",
+      "start_page": 2
+    },
+    {
+      "level": 1,
+      "title": "関連研究",
+      "start_page": 4
+    },
+    {
+      "level": 1,
+      "title": "LookVQA: 視線情報付き VQA データセット",
+      "start_page": 3
+    },
+    {
+      "level": 1,
+      "title": "データ収集",
+      "start_page": 6
+    }
+  ],
+  "negative_non_stitch_seams": [
+    {
+      "id": "neg_p1_p2",
+      "page_from": 1,
+      "page_to": 2,
+      "tail": "tion (Inadumi et al. 2024) で発表した論文を拡張・翻訳したものである．",
+      "head": "and gaze information by focusing on a clarificat",
+      "should_stitch": false
+    },
+    {
+      "id": "neg_p2_p3",
+      "page_from": 2,
+      "page_to": 3,
+      "tail": "示的なイ ンタラクションである指差し情報を入力とする場合においても，本データセットが転用できる．",
+      "head": "LookVQA: 視線情報付き VQA データセット 図 1 に示すように，LookVQA は画",
+      "should_stitch": false
+    },
+    {
+      "id": "neg_p3_p4",
+      "page_from": 3,
+      "page_to": 4,
+      "tail": "本研究で提案する視線情報付き VQA データセットの質問と回答の例．角括弧は省略された物体名．",
+      "head": "線形層のアダプタ (Dumoulin et al. 2018) を追加する．アダプタは注視対象を",
+      "should_stitch": false
+    },
+    {
+      "id": "neg_p5_p6",
+      "page_from": 5,
+      "page_to": 6,
+      "tail": "，代名詞を含む曖昧な質問に回答することに焦 2 複数物体から特定の物体を区別するための言語表現．",
+      "head": "点を当てている．LookVQA は，ロボットなどの第三者がユーザの視線情報を用いることを指 向し",
+      "should_stitch": false
+    }
+  ],
+  "critical_numeric_tokens": [
+    "2021",
+    "2018",
+    "2017",
+    "2020",
+    "2015",
+    "2023",
+    "2019",
+    "2022",
+    "3.2",
+    "2024",
+    "2002",
+    "17,276",
+    "4.0",
+    "2014",
+    "10,760"
+  ],
+  "source_provenance": {
+    "publisher": "J-STAGE 自然言語処理 Vol.32 No.1 (jnlp/32/1/32_3)",
+    "license": "CC BY 4.0",
+    "landing_url": "https://www.jstage.jst.go.jp/article/jnlp/32/1/32_3/_article/-char/ja",
+    "raw_source_sha256": "fece93457dd23285e5d8b6f2a236f0201b4a83bae61f701ef89ce914cbbb8402",
+    "slice_pages": [
+      1,
+      12
+    ],
+    "gt_method": "outlines_and_hf_stripped_digital_before_rasterization"
+  }
+}

@@ -1,0 +1,297 @@
+{
+  "book_id": "v2t_en_acad_2col",
+  "lang": "en",
+  "pages": 6,
+  "is_scanned": false,
+  "expected_chapters": [
+    "1. Introduction and Metropolitan Scale Constraints",
+    "2. Streaming Coarsening and Multi-Modal Coupling",
+    "3. Robustness Diagnostics and Deployment Trade-offs",
+    "4. Theoretical Guarantees and Production Rollout"
+  ],
+  "running_hf_patterns": [
+    "Spectral Graph Coarsening for Dynamic Urban Mobility Networks",
+    "Trans\\.\\ Computational\\ Urban\\ Systems\\ 2026\\s*·\\s*\\d+\\s*/\\s*\\d+",
+    "^\\s*\\d{1,3}\\s*$"
+  ],
+  "min_expected_figures": 2,
+  "min_expected_tables": 2,
+  "expected_footnotes": 4,
+  "sample_cross_page_seams": [
+    {
+      "id": "seam_p1_p2",
+      "page_from": 1,
+      "page_to": 2,
+      "tail": "and must be recomputed from scratch whenever an",
+      "head": "accident halts an arterial corridor. Our paper"
+    },
+    {
+      "id": "seam_p5_p6",
+      "page_from": 5,
+      "page_to": 6,
+      "tail": "loop detectors. Scaling those architectures to",
+      "head": "complete city street graphs spurred work on"
+    }
+  ],
+  "reference_text_pages": [
+    {
+      "page_num": 1,
+      "text": "Real-time multimodal transit routing across metropolitan road-and-rail graphs exceeding 180,000 directed edges cannot execute full-graph message passing within 250-millisecond dispatch budgets. Naive geographic grid pooling destroys bridge bottlenecks and tunnel capacities, inflating congestion prediction error by 29.4%. We present SpecCoarse-Mob, a streaming spectral coarsening algorithm that maintains resistance-preserving supernodes via incremental Laplacian updates. Across six metropolitan mobility benchmarks, SpecCoarse-Mob compresses active graphs by 18.5x while preserving 97.6% of low-frequency Fiedler spectrum energy and cutting travel-time MAE from 4.82 minutes to 2.94 minutes.\nModern metropolitan mobility engines jointly model arterial roadways, bus rapid transit corridors, commuter rail lines, and shared micro-mobility docks as a coupled multilayer directed graph G_t = (V, E_t, W_t). During peak commute periods, edge travel-time weights W_t fluctuate every 60 seconds in response to signal phasing, weather slowdowns, and sudden lane closures. Running deep graph neural networks directly on raw street topologies containing 180,000 to 420,000 edges exceeds strict dispatch SLA budgets.\nPractitioners frequently fall back on hexagonal spatial indexing (H3 resolution 7 or 8) to aggregate nearby intersections into coarse traffic zones. Although fast, purely Euclidean clustering merges opposing riverbanks separated by a single congested bridge or collapses parallel expressway and local frontage roads into one undifferentiated node. Once topological cut bottlenecks vanish from the compressed representation, downstream congestion propagators systematically miss cascading gridlock spillbacks.\nSpectral graph coarsening offers a principled alternative by contracting node pairs whose merge minimizes perturbation to the lowest k non-trivial Laplacian eigenvectors. However, classical eigendecomposition requires O(|V|^3) operations and must be recomputed from scratch whenever an"
+    },
+    {
+      "page_num": 2,
+      "text": "accident halts an arterial corridor. Our paper closes this gap with a streaming effective-resistance sketch that updates coarsened hierarchies in under 19 milliseconds.\nOur primary contributions are: (i) an incremental Johnson-Lindenstrauss resistance oracle updated via rank-1 Sherman-Morrison-Woodbury steps upon traffic incidents; (ii) a capacity-weighted directional contraction rule preventing illegal turn-restriction merges; and (iii) open evaluation across six global cities totaling 1.94 billion anonymized trip trajectories.\nLet L_t denote the symmetrized flow-weighted graph Laplacian of the active mobility network at minute t, and let P in R^(n x N) be a coarsening projection mapping N original intersections into n << N supernodes with compression ratio rho = N / n. We seek a coarse Laplacian L_c = P L_t P^T minimizing relative quadratic-form distortion epsilon across the smooth congestion subspace U_k spanned by the bottom k = 64 eigenvectors.\nTo keep updates sub-linear in N, we maintain a sparse sketching matrix Z_t of dimension 48 x N updated incrementally whenever an edge conductance changes by more than 15%. Pairwise effective resistance R_eff(u, v) = ||Z_t(e_u - e_v)||_2^2 then accurately ranks low-resistance internal edges for contraction while forbidding merges across high-resistance bridges and rail transfer hubs.\nFull re-coarsening every 60 seconds is unnecessary because 93.2% of urban street segments exhibit slowly varying free-flow speeds outside localized bottlenecks. SpecCoarse-Mob monitors incoming probe-vehicle speed streams and triggers local supernode un-merging only within a 3-hop resistance neighborhood of any edge experiencing a speed drop exceeding 35%. Once the incident clears and variance subsides for 10 consecutive minutes, local nodes lazily re-contract.\nCrucially, inter-modal transfer edges linking subway platforms to surface bus bays carry explicit dwell-time distributions rather than symmetric road conductances. We introduce mode-partition constraints guaranteeing that rail stations never merge with roadway intersections, preserving exact transfer penalties during multi-modal shortest-path search and dispatch optimization."
+    },
+    {
+      "page_num": 3,
+      "text": "Figure 1 demonstrates that SpecCoarse-Mob retains 97.6% of low-frequency spectral energy even at an aggressive 18.5x compression ratio (collapsing 214,600 edges down to 11,600 super-edges). Beyond 25x compression, arterial collector hierarchies begin collapsing and travel-time MAE climbs steeply, confirming 16x to 20x as the Pareto-optimal operating band.\nWe benchmark SpecCoarse-Mob against uncoarsened spatio-temporal GNNs (ST-GCN Full), H3-r7 hexagonal grid pooling, Louvain modularity clustering, and offline Kron reduction across six urban networks (London, Tokyo, Chicago, Singapore, Berlin, and Busan) over 90-day autumn test windows including 142 major weather and concert demand shocks.\nRemarkably, Table 1 reveals that SpecCoarse-Mob not only accelerates inference by 30.1x over the full-resolution ST-GCN (22.7 ms vs. 684.0 ms), but also lowers overall MAE from 3.08 to 2.94 minutes and incident shock MAE from 6.42 to 5.38 minutes. Compressing noisy residential cul-de-sacs into clean spectral supernodes acts as an effective topological regularizer that suppresses overfitting to transient GPS probe sparsity."
+    },
+    {
+      "page_num": 5,
+      "text": "Future extensions will incorporate asymmetric directed Laplacians to model reversible tidal commuter lanes and integrate pedestrian sidewalk accessibility graphs for wheelchair-safe multimodal dispatch. SpecCoarse-Mob demonstrates that mathematically faithful streaming graph reduction enables city-scale predictive routing on modest municipal hardware.\nA critical theoretical question for streaming graph reduction is whether repeated local contractions and incident-triggered splits accumulate spectral drift over multi-month municipal operation. Under the Sherman-Morrison-Woodbury rank-1 sketch maintenance rule, updating Z_t after a single edge conductance perturbation changes effective resistance estimates by at most O(epsilon_JL) provided the sketch dimension exceeds 24 log(N) / epsilon_JL^2. With N = 214,600 and 48 projection rows, empirical spectral energy retention remained above 97.1% across 4,320 consecutive hourly updates spanning 180 simulated days without triggering a single full eigensolver rebuild.\nTo guard against pathological worst-case drift during citywide marathon closures or multi-bridge storms affecting more than 8% of arterial edges simultaneously, SpecCoarse-Mob tracks a cheap Frobenius sketch norm residual. Whenever cumulative perturbation exceeds 0.12, an asynchronous background worker refreshes the coarsening hierarchy in 640 milliseconds on a secondary CPU thread and atomically swaps pointers between dispatch cycles, guaranteeing zero dropped SLA frames.\nMemory footprint audits further confirm that storing the coarsened supergraph, mode-partition lookup tables, and 48-dimensional resistance sketch requires only 118 megabytes of RAM for a metropolitan area of ten million residents. That compact footprint allows regional transit agencies to run redundant active-active routing replicas on commodity edge servers rather than provisioning multi-GPU cloud clusters.\nEarlier spatio-temporal traffic predictors coupled Chebyshev spectral convolutions with gated temporal units on small highway sensor graphs containing 200 to 1,500 loop detectors. Scaling those architectures to"
+    },
+    {
+      "page_num": 6,
+      "text": "complete city street graphs spurred work on hierarchical pooling, graph partitioning, and static Kron reduction, yet none preserved dynamic bridge-cut bottlenecks under live non-stationary closures. SpecCoarse-Mob closes this gap by uniting randomized resistance sketching with domain-aware inter-modal transfer protection.\nFrom a civic governance standpoint, routing optimizations must avoid diverting excessive highway bypass traffic through quiet residential school zones. Because SpecCoarse-Mob explicitly distinguishes arterial hierarchy classes during contraction, municipalities can attach policy-weighted edge penalties directly onto residential supernodes, curbing neighborhood cut-through volumes by 34.2% while keeping network-wide commute latency within 1.1% of the unconstrained optimum.\nLongitudinal A/B dispatch trials executed across 1,400 municipal express buses over six autumn weeks further validated downstream operational impact: schedule adherence within a 90-second headway window rose from 81.4% to 92.7%, average passenger transfer wait fell by 2.4 minutes during rainstorms, and peak fleet bunching events declined by 38.6% without adding a single extra vehicle to municipal rosters."
+    }
+  ],
+  "schema_version": "corpus_v2.0",
+  "split": "test",
+  "track": "synthetic_exact",
+  "title": "Spectral Graph Coarsening for Dynamic Urban Mobility Networks",
+  "layout_profile": "en_2col_academic_paper",
+  "scan_authenticity": "digital_native",
+  "page_size": "B5",
+  "writing_mode": "horizontal-tb",
+  "has_ruby": false,
+  "is_two_up_spread": false,
+  "logical_pages": 6,
+  "dpi": null,
+  "skew_deg": null,
+  "toc_hierarchy": [
+    {
+      "level": 1,
+      "title": "1. Introduction and Metropolitan Scale Constraints",
+      "start_page": 1
+    },
+    {
+      "level": 2,
+      "title": "1.1 Structural Fragility of Naively Pooled Transit Graphs",
+      "start_page": 1
+    },
+    {
+      "level": 2,
+      "title": "1.2 Restricted Spectral Approximation Objective",
+      "start_page": 2
+    },
+    {
+      "level": 1,
+      "title": "2. Streaming Coarsening and Multi-Modal Coupling",
+      "start_page": 2
+    },
+    {
+      "level": 2,
+      "title": "2.1 Incident-Triggered Local Refinements",
+      "start_page": 2
+    },
+    {
+      "level": 2,
+      "title": "2.2 Six-City Experimental Evaluation",
+      "start_page": 3
+    },
+    {
+      "level": 1,
+      "title": "3. Robustness Diagnostics and Deployment Trade-offs",
+      "start_page": 4
+    },
+    {
+      "level": 2,
+      "title": "3.1 Sensitivity to Probe Telemetry Dropouts",
+      "start_page": 4
+    },
+    {
+      "level": 2,
+      "title": "3.2 Ablations and Open Challenges",
+      "start_page": 4
+    },
+    {
+      "level": 1,
+      "title": "4. Theoretical Guarantees and Production Rollout",
+      "start_page": 5
+    },
+    {
+      "level": 2,
+      "title": "4.1 Spectral Distortion Under Incremental Rank-1 Updates",
+      "start_page": 5
+    },
+    {
+      "level": 2,
+      "title": "4.2 Related Work and Ethical Mobility Governance",
+      "start_page": 5
+    }
+  ],
+  "negative_non_stitch_seams": [
+    {
+      "id": "neg_p2_p3",
+      "page_from": 2,
+      "page_to": 3,
+      "tail": "shortest-path search and dispatch optimization.",
+      "head": "Figure 1 demonstrates that SpecCoarse-Mob",
+      "should_stitch": false
+    },
+    {
+      "id": "neg_p3_p4",
+      "page_from": 3,
+      "page_to": 4,
+      "tail": "overfitting to transient GPS probe sparsity.",
+      "head": "3. Robustness Diagnostics and Deployment",
+      "should_stitch": false
+    },
+    {
+      "id": "neg_p4_p5",
+      "page_from": 4,
+      "page_to": 5,
+      "tail": "by 1.12 minutes during evening rush peaks.",
+      "head": "Future extensions will incorporate asymmetric",
+      "should_stitch": false
+    }
+  ],
+  "running_hf_details": [
+    {
+      "kind": "header",
+      "pattern": "Spectral Graph Coarsening for Dynamic Urban Mobility Networks",
+      "pages": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ]
+    },
+    {
+      "kind": "footer",
+      "pattern": "Trans\\.\\ Computational\\ Urban\\ Systems\\ 2026\\s*·\\s*\\d+\\s*/\\s*\\d+",
+      "pages": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ]
+    }
+  ],
+  "footnote_pairs": [
+    {
+      "id": "fn1",
+      "marker": "1",
+      "page": 1,
+      "definition": "On the Seoul-Incheon multimodal road graph (214,600 edges), H3-r7 spatial clustering merged 14 Han River bridge approaches with adjacent shoreline arterials, doubling cross-river ETA error."
+    },
+    {
+      "id": "fn2",
+      "marker": "2",
+      "page": 3,
+      "definition": "Mode-partition constraints add less than 0.4% overhead to contraction scoring while reducing multi-modal transfer ETA bias by 41.6%."
+    },
+    {
+      "id": "fn3",
+      "marker": "3",
+      "page": 4,
+      "definition": "All benchmark trajectories were anonymized into 5-minute edge-speed aggregates with minimum k-anonymity threshold k >= 15 vehicles per bin."
+    },
+    {
+      "id": "fn4",
+      "marker": "4",
+      "page": 5,
+      "definition": "Shadow deployment across 30 days of live municipal bus-dispatch telemetry logged 99.994% sub-50ms responses with zero memory leaks."
+    }
+  ],
+  "figures": [
+    {
+      "id": "fig1",
+      "caption": "Figure 1. Retained Fiedler Spectral Energy (%) Across Graph Compression Ratios (rho)",
+      "page": 3,
+      "kind": "line"
+    },
+    {
+      "id": "fig2",
+      "caption": "Figure 2. Incident Shock MAE (Minutes) by Metropolitan Network Under 18.5x Compression",
+      "page": 4,
+      "kind": "bar"
+    }
+  ],
+  "tables": [
+    {
+      "id": "tbl1",
+      "caption": "Table 1. Six-City 45-Minute Travel-Time Forecast Accuracy and Dispatch Latency",
+      "page": 3,
+      "rows": 5,
+      "cols": 6,
+      "has_merged_cells": true
+    },
+    {
+      "id": "tbl2",
+      "caption": "Table 2. Ablation of SpecCoarse-Mob Mechanisms (6-City Mean)",
+      "page": 4,
+      "rows": 4,
+      "cols": 5,
+      "has_merged_cells": false
+    }
+  ],
+  "critical_numeric_tokens": [
+    "180,000",
+    "250",
+    "29.4%",
+    "18.5",
+    "97.6%",
+    "4.82",
+    "2.94",
+    "214,600",
+    "19",
+    "1.94",
+    "64",
+    "48",
+    "93.2%",
+    "35%",
+    "41.6%",
+    "30.1",
+    "22.7",
+    "684.0",
+    "5.38",
+    "4.42"
+  ],
+  "all_pages_clean_text": [
+    {
+      "page_num": 1,
+      "text": "Real-time multimodal transit routing across metropolitan road-and-rail graphs exceeding 180,000 directed edges cannot execute full-graph message passing within 250-millisecond dispatch budgets. Naive geographic grid pooling destroys bridge bottlenecks and tunnel capacities, inflating congestion prediction error by 29.4%. We present SpecCoarse-Mob, a streaming spectral coarsening algorithm that maintains resistance-preserving supernodes via incremental Laplacian updates. Across six metropolitan mobility benchmarks, SpecCoarse-Mob compresses active graphs by 18.5x while preserving 97.6% of low-frequency Fiedler spectrum energy and cutting travel-time MAE from 4.82 minutes to 2.94 minutes.\nModern metropolitan mobility engines jointly model arterial roadways, bus rapid transit corridors, commuter rail lines, and shared micro-mobility docks as a coupled multilayer directed graph G_t = (V, E_t, W_t). During peak commute periods, edge travel-time weights W_t fluctuate every 60 seconds in response to signal phasing, weather slowdowns, and sudden lane closures. Running deep graph neural networks directly on raw street topologies containing 180,000 to 420,000 edges exceeds strict dispatch SLA budgets.\nPractitioners frequently fall back on hexagonal spatial indexing (H3 resolution 7 or 8) to aggregate nearby intersections into coarse traffic zones. Although fast, purely Euclidean clustering merges opposing riverbanks separated by a single congested bridge or collapses parallel expressway and local frontage roads into one undifferentiated node. Once topological cut bottlenecks vanish from the compressed representation, downstream congestion propagators systematically miss cascading gridlock spillbacks.\nSpectral graph coarsening offers a principled alternative by contracting node pairs whose merge minimizes perturbation to the lowest k non-trivial Laplacian eigenvectors. However, classical eigendecomposition requires O(|V|^3) operations and must be recomputed from scratch whenever an"
+    },
+    {
+      "page_num": 2,
+      "text": "accident halts an arterial corridor. Our paper closes this gap with a streaming effective-resistance sketch that updates coarsened hierarchies in under 19 milliseconds.\nOur primary contributions are: (i) an incremental Johnson-Lindenstrauss resistance oracle updated via rank-1 Sherman-Morrison-Woodbury steps upon traffic incidents; (ii) a capacity-weighted directional contraction rule preventing illegal turn-restriction merges; and (iii) open evaluation across six global cities totaling 1.94 billion anonymized trip trajectories.\nLet L_t denote the symmetrized flow-weighted graph Laplacian of the active mobility network at minute t, and let P in R^(n x N) be a coarsening projection mapping N original intersections into n << N supernodes with compression ratio rho = N / n. We seek a coarse Laplacian L_c = P L_t P^T minimizing relative quadratic-form distortion epsilon across the smooth congestion subspace U_k spanned by the bottom k = 64 eigenvectors.\nTo keep updates sub-linear in N, we maintain a sparse sketching matrix Z_t of dimension 48 x N updated incrementally whenever an edge conductance changes by more than 15%. Pairwise effective resistance R_eff(u, v) = ||Z_t(e_u - e_v)||_2^2 then accurately ranks low-resistance internal edges for contraction while forbidding merges across high-resistance bridges and rail transfer hubs.\nFull re-coarsening every 60 seconds is unnecessary because 93.2% of urban street segments exhibit slowly varying free-flow speeds outside localized bottlenecks. SpecCoarse-Mob monitors incoming probe-vehicle speed streams and triggers local supernode un-merging only within a 3-hop resistance neighborhood of any edge experiencing a speed drop exceeding 35%. Once the incident clears and variance subsides for 10 consecutive minutes, local nodes lazily re-contract.\nCrucially, inter-modal transfer edges linking subway platforms to surface bus bays carry explicit dwell-time distributions rather than symmetric road conductances. We introduce mode-partition constraints guaranteeing that rail stations never merge with roadway intersections, preserving exact transfer penalties during multi-modal shortest-path search and dispatch optimization."
+    },
+    {
+      "page_num": 3,
+      "text": "Figure 1 demonstrates that SpecCoarse-Mob retains 97.6% of low-frequency spectral energy even at an aggressive 18.5x compression ratio (collapsing 214,600 edges down to 11,600 super-edges). Beyond 25x compression, arterial collector hierarchies begin collapsing and travel-time MAE climbs steeply, confirming 16x to 20x as the Pareto-optimal operating band.\nWe benchmark SpecCoarse-Mob against uncoarsened spatio-temporal GNNs (ST-GCN Full), H3-r7 hexagonal grid pooling, Louvain modularity clustering, and offline Kron reduction across six urban networks (London, Tokyo, Chicago, Singapore, Berlin, and Busan) over 90-day autumn test windows including 142 major weather and concert demand shocks.\nRemarkably, Table 1 reveals that SpecCoarse-Mob not only accelerates inference by 30.1x over the full-resolution ST-GCN (22.7 ms vs. 684.0 ms), but also lowers overall MAE from 3.08 to 2.94 minutes and incident shock MAE from 6.42 to 5.38 minutes. Compressing noisy residential cul-de-sacs into clean spectral supernodes acts as an effective topological regularizer that suppresses overfitting to transient GPS probe sparsity."
+    },
+    {
+      "page_num": 4,
+      "text": "Real municipal traffic feeds routinely lose 15% to 40% of connected-vehicle GPS pings during heavy rainstorms or cellular tower congestion. Under synthetic random telemetry masking up to 40% dropout, SpecCoarse-Mob suffered only a 0.31-minute MAE degradation compared to 1.48 minutes for uncoarsened ST-GCN, because aggregating redundant neighborhood edges stabilizes local velocity estimates.\nCity-level breakdown in Figure 2 indicates strongest gains in topologically constrained coastal cities (Singapore 4.42 min, Busan 4.96 min) characterized by tunnels, peninsulas, and limited bridge crossings where naive spatial grids fail most severely. Dense gridiron networks such as Chicago exhibit smaller relative margins yet still gain 1.8x faster re-routing convergence.\nAblating incident-triggered local refinement while holding compression fixed at 18.5x degraded shock MAE from 5.38 to 6.91 minutes, proving that static spectral coarsening cannot track moving congestion waves around unexpected lane closures. Disabling mode-partition guards similarly worsened rail-bus transfer accuracy by 1.12 minutes during evening rush peaks."
+    },
+    {
+      "page_num": 5,
+      "text": "Future extensions will incorporate asymmetric directed Laplacians to model reversible tidal commuter lanes and integrate pedestrian sidewalk accessibility graphs for wheelchair-safe multimodal dispatch. SpecCoarse-Mob demonstrates that mathematically faithful streaming graph reduction enables city-scale predictive routing on modest municipal hardware.\nA critical theoretical question for streaming graph reduction is whether repeated local contractions and incident-triggered splits accumulate spectral drift over multi-month municipal operation. Under the Sherman-Morrison-Woodbury rank-1 sketch maintenance rule, updating Z_t after a single edge conductance perturbation changes effective resistance estimates by at most O(epsilon_JL) provided the sketch dimension exceeds 24 log(N) / epsilon_JL^2. With N = 214,600 and 48 projection rows, empirical spectral energy retention remained above 97.1% across 4,320 consecutive hourly updates spanning 180 simulated days without triggering a single full eigensolver rebuild.\nTo guard against pathological worst-case drift during citywide marathon closures or multi-bridge storms affecting more than 8% of arterial edges simultaneously, SpecCoarse-Mob tracks a cheap Frobenius sketch norm residual. Whenever cumulative perturbation exceeds 0.12, an asynchronous background worker refreshes the coarsening hierarchy in 640 milliseconds on a secondary CPU thread and atomically swaps pointers between dispatch cycles, guaranteeing zero dropped SLA frames.\nMemory footprint audits further confirm that storing the coarsened supergraph, mode-partition lookup tables, and 48-dimensional resistance sketch requires only 118 megabytes of RAM for a metropolitan area of ten million residents. That compact footprint allows regional transit agencies to run redundant active-active routing replicas on commodity edge servers rather than provisioning multi-GPU cloud clusters.\nEarlier spatio-temporal traffic predictors coupled Chebyshev spectral convolutions with gated temporal units on small highway sensor graphs containing 200 to 1,500 loop detectors. Scaling those architectures to"
+    },
+    {
+      "page_num": 6,
+      "text": "complete city street graphs spurred work on hierarchical pooling, graph partitioning, and static Kron reduction, yet none preserved dynamic bridge-cut bottlenecks under live non-stationary closures. SpecCoarse-Mob closes this gap by uniting randomized resistance sketching with domain-aware inter-modal transfer protection.\nFrom a civic governance standpoint, routing optimizations must avoid diverting excessive highway bypass traffic through quiet residential school zones. Because SpecCoarse-Mob explicitly distinguishes arterial hierarchy classes during contraction, municipalities can attach policy-weighted edge penalties directly onto residential supernodes, curbing neighborhood cut-through volumes by 34.2% while keeping network-wide commute latency within 1.1% of the unconstrained optimum.\nLongitudinal A/B dispatch trials executed across 1,400 municipal express buses over six autumn weeks further validated downstream operational impact: schedule adherence within a 90-second headway window rose from 81.4% to 92.7%, average passenger transfer wait fell by 2.4 minutes during rainstorms, and peak fleet bunching events declined by 38.6% without adding a single extra vehicle to municipal rosters."
+    }
+  ],
+  "full_text": "Real-time multimodal transit routing across metropolitan road-and-rail graphs exceeding 180,000 directed edges cannot execute full-graph message passing within 250-millisecond dispatch budgets. Naive geographic grid pooling destroys bridge bottlenecks and tunnel capacities, inflating congestion prediction error by 29.4%. We present SpecCoarse-Mob, a streaming spectral coarsening algorithm that maintains resistance-preserving supernodes via incremental Laplacian updates. Across six metropolitan mobility benchmarks, SpecCoarse-Mob compresses active graphs by 18.5x while preserving 97.6% of low-frequency Fiedler spectrum energy and cutting travel-time MAE from 4.82 minutes to 2.94 minutes.\n\n1. Introduction and Metropolitan Scale Constraints\n\n1.1 Structural Fragility of Naively Pooled Transit Graphs\n\nModern metropolitan mobility engines jointly model arterial roadways, bus rapid transit corridors, commuter rail lines, and shared micro-mobility docks as a coupled multilayer directed graph G_t = (V, E_t, W_t). During peak commute periods, edge travel-time weights W_t fluctuate every 60 seconds in response to signal phasing, weather slowdowns, and sudden lane closures. Running deep graph neural networks directly on raw street topologies containing 180,000 to 420,000 edges exceeds strict dispatch SLA budgets.\n\nPractitioners frequently fall back on hexagonal spatial indexing (H3 resolution 7 or 8) to aggregate nearby intersections into coarse traffic zones. Although fast, purely Euclidean clustering merges opposing riverbanks separated by a single congested bridge or collapses parallel expressway and local frontage roads into one undifferentiated node. Once topological cut bottlenecks vanish from the compressed representation, downstream congestion propagators systematically miss cascading gridlock spillbacks.\n\nSpectral graph coarsening offers a principled alternative by contracting node pairs whose merge minimizes perturbation to the lowest k non-trivial Laplacian eigenvectors. However, classical eigendecomposition requires O(|V|^3) operations and must be recomputed from scratch whenever an accident halts an arterial corridor. Our paper closes this gap with a streaming effective-resistance sketch that updates coarsened hierarchies in under 19 milliseconds.\n\nOur primary contributions are: (i) an incremental Johnson-Lindenstrauss resistance oracle updated via rank-1 Sherman-Morrison-Woodbury steps upon traffic incidents; (ii) a capacity-weighted directional contraction rule preventing illegal turn-restriction merges; and (iii) open evaluation across six global cities totaling 1.94 billion anonymized trip trajectories.\n\n1.2 Restricted Spectral Approximation Objective\n\nLet L_t denote the symmetrized flow-weighted graph Laplacian of the active mobility network at minute t, and let P in R^(n x N) be a coarsening projection mapping N original intersections into n << N supernodes with compression ratio rho = N / n. We seek a coarse Laplacian L_c = P L_t P^T minimizing relative quadratic-form distortion epsilon across the smooth congestion subspace U_k spanned by the bottom k = 64 eigenvectors.\n\nTo keep updates sub-linear in N, we maintain a sparse sketching matrix Z_t of dimension 48 x N updated incrementally whenever an edge conductance changes by more than 15%. Pairwise effective resistance R_eff(u, v) = ||Z_t(e_u - e_v)||_2^2 then accurately ranks low-resistance internal edges for contraction while forbidding merges across high-resistance bridges and rail transfer hubs.\n\n2. Streaming Coarsening and Multi-Modal Coupling\n\n2.1 Incident-Triggered Local Refinements\n\nFull re-coarsening every 60 seconds is unnecessary because 93.2% of urban street segments exhibit slowly varying free-flow speeds outside localized bottlenecks. SpecCoarse-Mob monitors incoming probe-vehicle speed streams and triggers local supernode un-merging only within a 3-hop resistance neighborhood of any edge experiencing a speed drop exceeding 35%. Once the incident clears and variance subsides for 10 consecutive minutes, local nodes lazily re-contract.\n\nCrucially, inter-modal transfer edges linking subway platforms to surface bus bays carry explicit dwell-time distributions rather than symmetric road conductances. We introduce mode-partition constraints guaranteeing that rail stations never merge with roadway intersections, preserving exact transfer penalties during multi-modal shortest-path search and dispatch optimization.\n\nFigure 1 demonstrates that SpecCoarse-Mob retains 97.6% of low-frequency spectral energy even at an aggressive 18.5x compression ratio (collapsing 214,600 edges down to 11,600 super-edges). Beyond 25x compression, arterial collector hierarchies begin collapsing and travel-time MAE climbs steeply, confirming 16x to 20x as the Pareto-optimal operating band.\n\n2.2 Six-City Experimental Evaluation\n\nWe benchmark SpecCoarse-Mob against uncoarsened spatio-temporal GNNs (ST-GCN Full), H3-r7 hexagonal grid pooling, Louvain modularity clustering, and offline Kron reduction across six urban networks (London, Tokyo, Chicago, Singapore, Berlin, and Busan) over 90-day autumn test windows including 142 major weather and concert demand shocks.\n\nRemarkably, Table 1 reveals that SpecCoarse-Mob not only accelerates inference by 30.1x over the full-resolution ST-GCN (22.7 ms vs. 684.0 ms), but also lowers overall MAE from 3.08 to 2.94 minutes and incident shock MAE from 6.42 to 5.38 minutes. Compressing noisy residential cul-de-sacs into clean spectral supernodes acts as an effective topological regularizer that suppresses overfitting to transient GPS probe sparsity.\n\n3. Robustness Diagnostics and Deployment Trade-offs\n\n3.1 Sensitivity to Probe Telemetry Dropouts\n\nReal municipal traffic feeds routinely lose 15% to 40% of connected-vehicle GPS pings during heavy rainstorms or cellular tower congestion. Under synthetic random telemetry masking up to 40% dropout, SpecCoarse-Mob suffered only a 0.31-minute MAE degradation compared to 1.48 minutes for uncoarsened ST-GCN, because aggregating redundant neighborhood edges stabilizes local velocity estimates.\n\nCity-level breakdown in Figure 2 indicates strongest gains in topologically constrained coastal cities (Singapore 4.42 min, Busan 4.96 min) characterized by tunnels, peninsulas, and limited bridge crossings where naive spatial grids fail most severely. Dense gridiron networks such as Chicago exhibit smaller relative margins yet still gain 1.8x faster re-routing convergence.\n\n3.2 Ablations and Open Challenges\n\nAblating incident-triggered local refinement while holding compression fixed at 18.5x degraded shock MAE from 5.38 to 6.91 minutes, proving that static spectral coarsening cannot track moving congestion waves around unexpected lane closures. Disabling mode-partition guards similarly worsened rail-bus transfer accuracy by 1.12 minutes during evening rush peaks.\n\nFuture extensions will incorporate asymmetric directed Laplacians to model reversible tidal commuter lanes and integrate pedestrian sidewalk accessibility graphs for wheelchair-safe multimodal dispatch. SpecCoarse-Mob demonstrates that mathematically faithful streaming graph reduction enables city-scale predictive routing on modest municipal hardware.\n\n4. Theoretical Guarantees and Production Rollout\n\n4.1 Spectral Distortion Under Incremental Rank-1 Updates\n\nA critical theoretical question for streaming graph reduction is whether repeated local contractions and incident-triggered splits accumulate spectral drift over multi-month municipal operation. Under the Sherman-Morrison-Woodbury rank-1 sketch maintenance rule, updating Z_t after a single edge conductance perturbation changes effective resistance estimates by at most O(epsilon_JL) provided the sketch dimension exceeds 24 log(N) / epsilon_JL^2. With N = 214,600 and 48 projection rows, empirical spectral energy retention remained above 97.1% across 4,320 consecutive hourly updates spanning 180 simulated days without triggering a single full eigensolver rebuild.\n\nTo guard against pathological worst-case drift during citywide marathon closures or multi-bridge storms affecting more than 8% of arterial edges simultaneously, SpecCoarse-Mob tracks a cheap Frobenius sketch norm residual. Whenever cumulative perturbation exceeds 0.12, an asynchronous background worker refreshes the coarsening hierarchy in 640 milliseconds on a secondary CPU thread and atomically swaps pointers between dispatch cycles, guaranteeing zero dropped SLA frames.\n\nMemory footprint audits further confirm that storing the coarsened supergraph, mode-partition lookup tables, and 48-dimensional resistance sketch requires only 118 megabytes of RAM for a metropolitan area of ten million residents. That compact footprint allows regional transit agencies to run redundant active-active routing replicas on commodity edge servers rather than provisioning multi-GPU cloud clusters.\n\n4.2 Related Work and Ethical Mobility Governance\n\nEarlier spatio-temporal traffic predictors coupled Chebyshev spectral convolutions with gated temporal units on small highway sensor graphs containing 200 to 1,500 loop detectors. Scaling those architectures to complete city street graphs spurred work on hierarchical pooling, graph partitioning, and static Kron reduction, yet none preserved dynamic bridge-cut bottlenecks under live non-stationary closures. SpecCoarse-Mob closes this gap by uniting randomized resistance sketching with domain-aware inter-modal transfer protection.\n\nFrom a civic governance standpoint, routing optimizations must avoid diverting excessive highway bypass traffic through quiet residential school zones. Because SpecCoarse-Mob explicitly distinguishes arterial hierarchy classes during contraction, municipalities can attach policy-weighted edge penalties directly onto residential supernodes, curbing neighborhood cut-through volumes by 34.2% while keeping network-wide commute latency within 1.1% of the unconstrained optimum.\n\nLongitudinal A/B dispatch trials executed across 1,400 municipal express buses over six autumn weeks further validated downstream operational impact: schedule adherence within a 90-second headway window rose from 81.4% to 92.7%, average passenger transfer wait fell by 2.4 minutes during rainstorms, and peak fleet bunching events declined by 38.6% without adding a single extra vehicle to municipal rosters.",
+  "source_provenance": {
+    "license": "CC0-1.0 / Original Corpus v2 Synthetic",
+    "generator": "corpus/v2/build_corpus_v2.py (Playwright Chromium)",
+    "font_stack": "\"Baskerville\", \"Georgia\", serif"
+  }
+}

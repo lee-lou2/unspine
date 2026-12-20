@@ -1,0 +1,163 @@
+{
+  "book_id": "v2t_real_ja_ner_uncert",
+  "lang": "ja",
+  "pages": 12,
+  "is_scanned": false,
+  "expected_chapters": [
+    "はじめに",
+    "関連研究",
+    "データ拡張",
+    "実験設定"
+  ],
+  "running_hf_patterns": [
+    "自然言語処理",
+    "Vol\\.\\s*32\\s*No\\.\\s*3",
+    "September\\s+2025",
+    "橋本，上垣外，渡辺",
+    "データ拡張による固有表現抽出の不確実性推定",
+    "^\\s*\\d{1,3}\\s*$",
+    "Vol\\.\\ \\d+\\ No\\.\\ \\d+"
+  ],
+  "min_expected_figures": 2,
+  "min_expected_tables": 1,
+  "expected_footnotes": 0,
+  "sample_cross_page_seams": [
+    {
+      "id": "seam_p5_p6",
+      "page_from": 5,
+      "page_to": 6,
+      "tail": "出力は完全に較正されている (perfectly calibrated) と言える．NER の場",
+      "head": "合は，エンティティ E の予測確率を c(E)，正解エンティティタイプを yE ，予測エンティテ"
+    },
+    {
+      "id": "seam_p6_p7",
+      "page_from": 6,
+      "page_to": 7,
+      "tail": "えで 有効なエンティティ集合を L(x) とするように定義している．ただし，全てのスパン候補を列",
+      "head": "挙する方法は WikiAnn (Pan et al. 2017) などの短い系列を持つデータセッ"
+    },
+    {
+      "id": "seam_p11_p12",
+      "page_from": 11,
+      "page_to": 12,
+      "tail": "deberta-v3-base) (He et al. 2023) を，Hugging Face",
+      "head": "データセット & ドメイン OntoNotes 5.0 bc bn mz nw tc wb Mu"
+    }
+  ],
+  "reference_text_pages": [
+    {
+      "page_num": 1,
+      "text": "一般論文 Peer-Reviewed 橋本 航a ・上垣外英剛a ・渡辺 太郎a 本研究では，データ拡張が固有表現抽出 (Named Entity Recognition; NER) タスクに おける不確実性推定性能に与える影響を調査する．ヘルスケアや金融などの安全性 が極めて重要な領域で NER を活用するには，事前学習済み言語モデルを含むディー プニューラルネットワーク (Deep Neural Network; DNN) の予測の信頼性が高いこ とが必要不可欠である．しかし，DNN は誤較正を起こしやすいため，その適用範囲 は限定されている．さらに，既存の不確実性推定手法は複数回の確率的推論を必要 とするため計算コストが高いという問題がある．本研究では，NER のデータ拡張に より特にドメイン内設定で不確実性推定性能が改善されることがわかった．また， データ拡張サイズを大きくすることでさらに NER の不確実性推定性能が改善され， その傾向はデータ拡張によって生成された文のパープレキシティと関連しているこ とを示唆している．\nキーワード：データ拡張，固有表現抽出，不確実性推定，確信度較正 Uncertainty Estimation through Data Augmentation in Named Entity Recognition Wataru Hashimotoa , Hidetaka Kamigaitoa and Taro Watanabea This work investigates the impact of data augmentation on uncertainty estimation in Named Entity Recognition (NER) tasks. For the future advance of NER in safetycritical ﬁelds like healthcare and ﬁnance, it is essential to achieve accurate predictions with calibrated conﬁdence when applying Deep Neural Networks (DNNs), including Pre-trained Language Models, as a real-world application. However, DNNs are prone to miscalibration, which limits their applicability. Moreover, existing methods for calibration and uncertainty estimation are computational expensive. Our investigation in NER found that data augmentation improves calibration and uncertainty in crossgenre and cross-lingual setting, especially in-domain setting. We also observed that increasing the data augmentation size further improved the uncertainty estimation performance in NER. In addition, its tendency suggests that the improvement correlated with the perplexity of sentences generated through data augmentation methods.\na 奈良先端科学技術大学院大学, Nara Institute of Science and Technology 本論文は，言語処理学会 第 30 回年次大会 (NLP 2024) で発表した論文 (橋本 他 2024) および The 2024 Conference on Empirical Methods in Natural Language Processing (EMNLP 2024) で発表した論文 (Hashimoto et al. 2024) をもとに和訳および加筆・修正を行ったものである．\n(C) The Association for Natural Language Processing. Licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)."
+    },
+    {
+      "page_num": 4,
+      "text": "数の確率的予測を実行した上で得られるそれぞれの予測の確信度の平均やエントロピーを利用 する方法が挙げられる．Deep Ensemble (Lakshminarayanan et al. 2017) は，複数の DNN モデ ルを学習し，それら複数の確率的予測から確信度の平均やエントロピーを得る．MC Dropout (Gal and Ghahramani 2016) は，学習時と推論時の両方で Dropout (Srivastava et al. 2014) を適 用し，推論時に複数の出力をサンプリングし，確信度の平均やエントロピーを得る．これらは 画像分類をはじめとした多くの分類問題において，優れた不確実性推定性能を示すことが知ら れている (Ovadia et al. 2019; Immer et al. 2021)．一方で，これらは複数の確率的予測を必要と するため，大きなコストがかかり実用化が妨げられている3 ．\nもう一つの方法として，比較的軽量な手法である後処理アプローチが存在する．たとえば，温 度スケーリング (Guo et al. 2017) は，ロジットを定数で割ることによって確信度を補正する， 軽量でシンプルなベースラインである．しかし，NER タスク向けに適用した場合，各トークン の確信度を個別に調整することはできるものの，エンティティやその文脈を考慮した確信度の 調整方法ではない．\n2.3 データ拡張 データ拡張は，CV・NLP の領域において，特に低リソース設定での汎化性能を改善する目 的で幅広く使用されている．最近では，不確実性推定性能を改善するためのデータ拡張法に注 目が集まっている．テスト時拡張 (Ashukha et al. 2020) は，推論中に複数のサンプルを生成 し，予測を統合して予測の不確実性を推定する．MixUp (Zhang et al. 2018) は，2 つのサンプ ル間の線形補間により，ソフトラベル化し新しいサンプルを生成し訓練データ集合に追加する．\nMixUp については，どのような場合に確信度較正性能が改善するかが調査されている (Zhang et al. 2022)．AugMix (Hendrycks et al. 2020) では，複数のデータ拡張操作を組み合せることで 多様かつ元データと整合性のある画像を生成し，訓練データに追加してモデルを学習すること でロバスト性や不確実性推定性能が改善されたモデル予測を得る．テスト時拡張については推 論時に複数回の推論が必要である一方で，MixUp や AugMix では訓練時間は増えるものの推論 時間には影響がないため，効率的な不確実性推定手法である．\nNLP 領域では，テキスト分類における確信度較正に対するデータ拡張の影響が調査されてい るものの (Kim et al. 2023)，ドメイン内 (In-Domain; ID) 設定のみを対象としており，NER タス クおよびドメイン外 (Out-of-Domain; OOD) 設定の評価は対象となっていない．さらに，NER Neural Network（MC Dropout も Bayesian Neural Network とみなすことができる (Gal and Ghahramani 2016)）では，各推論を平均して品質の高い予測確率の分布を得るためには 10,000 回程度の十分 な回数の推論が必要であり，10 回程度では不十分であることが示唆されている (Kristiadi et al. 2022)．そのため， 十分な品質の不確実性を得るには，推論の並列計算が可能な設定でも推論コストは高いと想定される．同論文で は，Deep Ensemble ではより少ない推論回数で十分な品質となる傾向にあることが示唆されている．一方で，Deep Ensemble は複数個のモデルから推論結果を得る必要があるため，依然として実運用上のコストは高い．\n3 Bayesian"
+    },
+    {
+      "page_num": 7,
+      "text": "挙する方法は WikiAnn (Pan et al. 2017) などの短い系列を持つデータセットにおいて適してお り，長いトークン列を持つデータセットでは，計算対象となるスパンの数が爆発的に増大する ため，計算コストの観点で評価が困難である．\n以上より，本研究では 1 つ目の戦略に基づき，モデル予測によって得られたエンティティの みを確信度および不確実性の評価に用いる．具体的には，エンティティ E の確信度 c(E) を得 る場合，NER モデルにより抽出されたエンティティ E が入力系列中のトークン位置 s から e ま でのスパンに対応するとき c(E) = e ∏ l=s (l) (l) max p(yi | xi ) i (5) とする4 ．\nエンティティの不確実性 u(E) は，エンティティの確信度の定義 c(E) の負値とする． u(E) = −c(E) (6) 手法 本節では，不確実性推定における一般的な手法と，本研究で用いる NER のデータ拡張手法に ついて説明する．これらの手法を適用して得られたトークンレベルの確信度を，式 (5) および 式 (6) を用いてエンティティ単位の確信度および不確実性に変換して評価に用いる．\n4.1 既存手法 4.1.1 Softmax Response Softmax Response は，ベースモデルにおける Softmax 層の出力の最大値を確信度として扱う 単純なベースラインである．本論文では Baseline と表記する．\n4.1.2 温度スケーリング (Temperature Scaling; TS) 温度スケーリング (Guo et al. 2017) は，DNN によって出力された確信度を較正するための 後処理手法である．温度スケーリングでは，較正された確率を取得するために，ソフトマック 4 本研究では固有表現抽出モデルに条件付き確率場 (Conditional Random Field; CRF) 層が存在するモデルを利用 せずラベル確率がトークンごとで独立なため，スパンにおける予測確率はそれを構成するトークンのラベル確率の 積で記述できる．CRF を用いてラベル確率を独立としない場合は，Constrained Forward Backward アルゴリズ ムでスパンの確信度を得る必要がある (Jiang et al. 2022)．"
+    },
+    {
+      "page_num": 9,
+      "text": "図1 データ拡張元の文と，本研究で用いる Dai らの論文 (Dai and Adel 2020) で提案されたデータ拡張 手法を適用した後の文の例．変更された単語は緑で示されている．\nメータ p を持つ二項分布で決定され，選択されたトークンは学習データのラベルごとのトーク ン分布に基づき，同じラベルを持つ別のトークンにランダムに置換される．図 1 の例では，2 番 目と 8 番目のトークンが同じラベルからのトークンで置換されている．LwTR によって生成さ れたデータは，元のデータと同じラベル列を保持することになる．\n4.2.2 Mention Replacement (MR) Mention Replacement は，LwTR と異なり，文中のエンティティを同じエンティティタイプを 持つ別のエンティティで置換する (Dai and Adel 2020)．MR では，エンティティ単位で LwTR と同様に二項分布で置換対象のエンティティを選択する．図 1 の例では，2 番目のエンティティ が別の組織名で置換されている．エンティティは複数のトークンを持つことができるため，MR は元のラベル列を保持するとは限らない．\n4.2.3 Synonym Replacement (SR) Synonym Replacement は，トークンを WordNet (Miller 1995) の類義語に基づいて置換する 点を除いて LwTR と同様である．図 1 の例では，8 番目のトークンである “story” が類義語の “narrative” に置換されている．同義語は複数のトークンを持つことができるため，SR は元の ラベル列を保持するとは限らない．\n4.2.4 Masked Entity Language Modeling (MELM) MR のような単純なエンティティの置換に基づくデータ拡張では，文脈に合致しないエンティ ティを挿入してしまう可能性がある．Masked Entity Language Modeling では，まず事前学習済 みモデルを用いて，エンティティ部分がエンティティマーカーによってマスクされている文に 対してエンティティを予測する学習を行う (Zhou et al. 2022)．その後，その学習済みモデルを 用いて，マスクされたエンティティ領域に対してエンティティを予測することで，より文脈上適"
+    },
+    {
+      "page_num": 12,
+      "text": "データセット & ドメイン OntoNotes 5.0 bc bn mz nw tc wb MultiCoNER 英語 (EN) ドイツ語 (DE) スペイン語 (ES) ヒンディー語 (HI) 表1 Nent 訓練 開発 テスト 11,866 10,683 6,911 33,908 11,162 7,592 2,117 1,295 5,771 1,634 1,634 2,211 1,357 2,197 1,366 1,366 15,300 — — — — — — 10,000 10,000 10,000 10,000 使用したデータセットの統計量．表には，訓練，開発，テスト部分のエンティティタイプとデータ 数が示されている．MultiCoNER では，200,000 件のテストデータから 10,000 件をランダムにサン プリングして使用した．\ntransformers (Wolf et al. 2020) の事前学習済みモデルチェックポイントからの多言語エンコー ダとして使用し，系列ラベリングの枠組みで NER を行う．\n損失関数にはクロスエントロピーを用い，損失は線形スケジューラ (Goyal et al. 2017) を用 いた AdamW (Loshchilov and Hutter 2019) によって最小化される．バッチサイズは 32 で，最 大ノルム 1 で勾配クリップが適用される．初期の学習率は 1e − 5 に設定した．また，過適合を 避けるため，開発セットにおける F1 スコアが 5 回連続で改善されない場合は早期終了した．\nTS の温度パラメータについては，Optuna (Akiba et al. 2019) を用いて，100 回の試行で [0.001, 0.002, ..., 5.000] の範囲で開発セット損失に基づいて最適化した．さらに，開発セットを使用し て，データ拡張の置換強度を操作するための二項分布パラメータ p を [0.1, 0.2, ..., 0.8] の範囲 でグリッド探索によって最適化した．LS では，平滑化パラメータ ϵ を最適化するために [0.01, 0.05, 0.1, 0.2, 0.3] の範囲でグリッド探索を実施した．MELM では，微調整時のマスク率 η と生 成時のマスクパラメータ µ がハイパーパラメータである．著者らの論文 (Zhou et al. 2022) と 同様に，各ハイパーパラメータは [0.3, 0.5, 0.7] の範囲でグリッド探索して決定した．データ拡 張のすべてのハイパーパラメータは，表 2 に示されている．LwTR，MR，SR の実装について は既存実装を参照した5,6 ．また，MELM の実装では公式リポジトリを参照した7 ．データ拡張 に必要な元データは，断りのない限り元の訓練データから 50%サンプリングして実施した．\n5 https://github.com/boschresearch/data-augmentation-coling2020 6 https://github.com/kajyuuen/daaja 7 https://github.com/RandyZhouRan/MELM"
+    }
+  ],
+  "schema_version": "corpus_v2.0",
+  "split": "test",
+  "track": "real_public",
+  "title": "データ拡張による固有表現抽出の不確実性推定",
+  "layout_profile": "real_ja_nlp_journal",
+  "scan_authenticity": "digital_native",
+  "is_two_up_spread": false,
+  "logical_pages": 12,
+  "dpi": null,
+  "skew_deg": null,
+  "toc_hierarchy": [
+    {
+      "level": 1,
+      "title": "はじめに",
+      "start_page": 2
+    },
+    {
+      "level": 1,
+      "title": "関連研究",
+      "start_page": 3
+    },
+    {
+      "level": 1,
+      "title": "データ拡張",
+      "start_page": 1
+    },
+    {
+      "level": 1,
+      "title": "実験設定",
+      "start_page": 11
+    }
+  ],
+  "negative_non_stitch_seams": [
+    {
+      "id": "neg_p1_p2",
+      "page_from": 1,
+      "page_to": 2,
+      "tail": "(Hashimoto et al. 2024) をもとに和訳および加筆・修正を行ったものである．",
+      "head": "Key Words: Data Augmentation, Named Entity Recog",
+      "should_stitch": false
+    },
+    {
+      "id": "neg_p2_p3",
+      "page_from": 2,
+      "page_to": 3,
+      "tail": "デルからの予測された確信度 0.70 は，その入力に対して 70% の正解率となる必要が ある．",
+      "head": "でモデルを学習することで，モデルが入力に対してロバストになるため，不確実性推定の改善 につながる",
+      "should_stitch": false
+    },
+    {
+      "id": "neg_p3_p4",
+      "page_from": 3,
+      "page_to": 4,
+      "tail": "タの性質（ジャンルおよび言語）が同じであることをドメイン内，異なること をドメイン外として扱う．",
+      "head": "数の確率的予測を実行した上で得られるそれぞれの予測の確信度の平均やエントロピーを利用 する方法が",
+      "should_stitch": false
+    },
+    {
+      "id": "neg_p4_p5",
+      "page_from": 4,
+      "page_to": 5,
+      "tail": "emble は複数個のモデルから推論結果を得る必要があるため，依然として実運用上のコストは高い．",
+      "head": "におけるデータ拡張によって，特に低リソース設定での予測性能が向上することがわかってい る (Da",
+      "should_stitch": false
+    }
+  ],
+  "critical_numeric_tokens": [
+    "2022",
+    "2020",
+    "2017",
+    "2024",
+    "2021",
+    "10,000",
+    "2016",
+    "2023",
+    "2019",
+    "2015",
+    "4.0",
+    "2013",
+    "2018",
+    "0.8",
+    "5.0"
+  ],
+  "source_provenance": {
+    "publisher": "J-STAGE 自然言語処理 Vol.32 No.3 (jnlp/32/3/32_829)",
+    "license": "CC BY 4.0",
+    "landing_url": "https://www.jstage.jst.go.jp/article/jnlp/32/3/32_829/_article/-char/ja",
+    "raw_source_sha256": "74850f80b9d0f1372fd9f7efad5e5555eb608c7223d00840c3412cc50b32fbc6",
+    "slice_pages": [
+      1,
+      12
+    ],
+    "gt_method": "outlines_and_hf_stripped_digital_before_rasterization"
+  }
+}

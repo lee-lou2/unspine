@@ -1,0 +1,316 @@
+{
+  "book_id": "v2t_en_book_1col",
+  "lang": "en",
+  "pages": 11,
+  "is_scanned": false,
+  "expected_chapters": [
+    "Chapter 1: Raising the Limestone Transit Pier",
+    "Chapter 2: Chronometer Ovens and Thermal Compensation",
+    "Chapter 3: Photographic Plates of the Southern Milky Way",
+    "Chapter 4: Echoes from the Limestone Headland"
+  ],
+  "running_hf_patterns": [
+    "Letters from the Maritime Observatory at Cape Meridian",
+    "Observatory\\ Monograph\\ Series\\ ·\\ Vol\\.\\ IX\\s*·\\s*\\d+\\s*/\\s*\\d+",
+    "^\\s*\\d{1,3}\\s*$"
+  ],
+  "min_expected_figures": 0,
+  "min_expected_tables": 0,
+  "expected_footnotes": 4,
+  "sample_cross_page_seams": [
+    {
+      "id": "seam_p2_p3",
+      "page_from": 2,
+      "page_to": 3,
+      "tail": "stars to occultations along the lunar",
+      "head": "limb before coastal clouds rolled ashore."
+    },
+    {
+      "id": "seam_p5_p6",
+      "page_from": 5,
+      "page_to": 6,
+      "tail": "margin between clearing an unlit coral atoll",
+      "head": "and wrecking in darkness."
+    },
+    {
+      "id": "seam_p8_p9",
+      "page_from": 8,
+      "page_to": 9,
+      "tail": "time signals begin replacing coastal time-",
+      "head": "balls and larger silvered reflectors rise upon"
+    }
+  ],
+  "reference_text_pages": [
+    {
+      "page_num": 2,
+      "text": "We selected the eastern bluff of Cape Meridian in March 1894 not for its shelter—for the southwest trade wind howls uninterrupted across the headland nine months of the year—but because the exposed Devonian limestone rises directly from deep water free of industrial coal smoke. For a transit circle tasked with timing meridian passages to two hundredths of a second, clear sky transparency outweighs every domestic convenience.\nYet our first season with the six-inch brass transit telescope brought an unexpected puzzle. Whenever winter swells broke heavily against the submerged reefs four hundred yards below the lighthouse, the mercury trough used to determine the exact nadir shimmered with concentric ripples barely wider than a hair's breadth. Until we isolated the limestone pier by excavating an eighteen-inch air trench down to solid unfractured bedrock and surrounding the plinth with damp sandbags, not a single dependable zenith reflection could be logged during gale weeks.\nThe observatory dome itself was framed from seasoned Tasmanian eucalyptus ribs sheathed in painted copper panels, rolling smoothly upon sixteen cast-iron cannonballs turned true on a harbor lathe. Two assistants could rotate the twelve-ton hemisphere a full 360 degrees in seventy seconds using an endless hemp pulley, allowing us to swing swiftly from southern circumpolar stars to occultations along the lunar"
+    },
+    {
+      "page_num": 4,
+      "text": "At precisely twelve hours zero minutes zero seconds local mean time, an electrical pulse dispatched by our sidereal master clock released an electromagnetic catch, dropping the bright sphere twelve feet into a pneumatic leather buffer. Should a wire fault or gale wind delay the drop by even three tenths of a second, a blue-and-white checkered pennant broke out instantly from the signal yardarm warning navigators to disregard the drop and await a corrected signal at one o'clock.\nDuring fourteen years of uninterrupted service, the Cape Meridian time-ball missed its noon mark fewer than eleven times—seven owing to salt corrosion along the harbor telegraph insulators and four to lightning strikes during February squalls. Merchant masters bound around Cape Horn frequently sent crates of smoked tea and citrus up the cliff road in quiet gratitude for a signal that kept their longitude error within half a nautical mile after ninety days at sea."
+    },
+    {
+      "page_num": 6,
+      "text": "and wrecking in darkness.\nAmong the watchmakers whose instruments passed through our vault, a quiet rivalry developed over oil viscosity. Ordinary porpoise-jaw oil thickened sluggishly below forty-five degrees, introducing erratic pivot friction; an enterprising apprentice blended refined mineral fractions that held steady rates through three consecutive winter voyages without gumming a single jeweled bearing.\nThree hundred steps down the cliff path, bolted inside a stone masonry well connected to the open ocean through a narrow six-inch damping pipe, stood our self-registering Kelvin tide gauge. A hollow copper float suspended by fine platinum wire rose and fell smoothly with the ocean swell—the narrow intake pipe filtering out choppy five-second surface waves while faithfully admitting the slow twelve-hour-twenty-five-minute lunar tide.\nThrough a reduction gear train, the float drove an aniline-ink glass pen horizontally across a rotating brass drum wrapped in ruled foolscap paper turning one inch per hour. Over ten continuous years those crimson ink curves revealed not only the familiar spring and neap cycles, but faint twenty-two-minute harbor seiche oscillations triggered by distant submarine earthquakes across the Pacific basin."
+    },
+    {
+      "page_num": 9,
+      "text": "balls and larger silvered reflectors rise upon desert mountains, our limestone headland already feels like a relic of quieter brass-and-ink astronomy. Yet every cataloged star coordinate and crimson tide trace packed into our cedar vaults testifies to what patient, unhurried measurement can wrest from wind, salt, and starlight."
+    },
+    {
+      "page_num": 11,
+      "text": "On clear autumn evenings before my retirement, I liked to step outside the eucalyptus dome after closing the shutters and listen to the surf booming four hundred yards below the reef—the very same swell that once troubled our mercury horizon trough. The southern constellations wheeled steadily overhead, indifferent to copper domes, spider-silk reticles, or wireless masts.\nScience moves swiftly from brass levers to silicon arrays, yet its conscience never ages: record what the instrument truly showed, note every breeze or tremor that marred the night, and leave the ledger clean enough that a stranger born a hundred years hence can trust every decimal you inked."
+    }
+  ],
+  "schema_version": "corpus_v2.0",
+  "split": "test",
+  "track": "synthetic_exact",
+  "title": "Letters from the Maritime Observatory at Cape Meridian",
+  "layout_profile": "en_classic_book_1col",
+  "scan_authenticity": "digital_native",
+  "page_size": "A5",
+  "writing_mode": "horizontal-tb",
+  "has_ruby": false,
+  "is_two_up_spread": false,
+  "logical_pages": 11,
+  "dpi": null,
+  "skew_deg": null,
+  "toc_hierarchy": [
+    {
+      "level": 1,
+      "title": "Chapter 1: Raising the Limestone Transit Pier",
+      "start_page": 2
+    },
+    {
+      "level": 2,
+      "title": "I. Bedrock Vibrations and Surf",
+      "start_page": 2
+    },
+    {
+      "level": 2,
+      "title": "II. The Time-Ball Above the Customhouse",
+      "start_page": 3
+    },
+    {
+      "level": 1,
+      "title": "Chapter 2: Chronometer Ovens and Thermal Compensation",
+      "start_page": 5
+    },
+    {
+      "level": 2,
+      "title": "I. Testing Brass Springs Against the Tropics",
+      "start_page": 5
+    },
+    {
+      "level": 2,
+      "title": "II. Recording the Pulse of the Tides",
+      "start_page": 6
+    },
+    {
+      "level": 1,
+      "title": "Chapter 3: Photographic Plates of the Southern Milky Way",
+      "start_page": 8
+    },
+    {
+      "level": 2,
+      "title": "I. Glass Negatives and Silver Halide Patience",
+      "start_page": 8
+    },
+    {
+      "level": 1,
+      "title": "Chapter 4: Echoes from the Limestone Headland",
+      "start_page": 10
+    },
+    {
+      "level": 2,
+      "title": "I. Standard Time and the Quiet Retirement of the Ball",
+      "start_page": 10
+    },
+    {
+      "level": 2,
+      "title": "II. Keeping Faith With Careful Measurement",
+      "start_page": 11
+    }
+  ],
+  "negative_non_stitch_seams": [
+    {
+      "id": "neg_p3_p4",
+      "page_from": 3,
+      "page_to": 4,
+      "tail": "from every berth in the outer anchorage.",
+      "head": "At precisely twelve hours zero minutes zero",
+      "should_stitch": false
+    },
+    {
+      "id": "neg_p4_p5",
+      "page_from": 4,
+      "page_to": 5,
+      "tail": "half a nautical mile after ninety days at sea.",
+      "head": "Chapter 2: Chronometer Ovens and Thermal",
+      "should_stitch": false
+    },
+    {
+      "id": "neg_p6_p7",
+      "page_from": 6,
+      "page_to": 7,
+      "tail": "submarine earthquakes across the Pacific basin.",
+      "head": "When the great Valparaiso tremor struck in",
+      "should_stitch": false
+    },
+    {
+      "id": "neg_p7_p8",
+      "page_from": 7,
+      "page_to": 8,
+      "tail": "recorded in the Southern Hemisphere.",
+      "head": "Chapter 3: Photographic Plates of the Southern",
+      "should_stitch": false
+    },
+    {
+      "id": "neg_p9_p10",
+      "page_from": 9,
+      "page_to": 10,
+      "tail": "can wrest from wind, salt, and starlight.",
+      "head": "Chapter 4: Echoes from the Limestone Headland",
+      "should_stitch": false
+    },
+    {
+      "id": "neg_p10_p11",
+      "page_from": 10,
+      "page_to": 11,
+      "tail": "anchors for long-term coastal sea-level rise.",
+      "head": "II. Keeping Faith With Careful Measurement",
+      "should_stitch": false
+    }
+  ],
+  "running_hf_details": [
+    {
+      "kind": "header",
+      "pattern": "Letters from the Maritime Observatory at Cape Meridian",
+      "pages": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11
+      ]
+    },
+    {
+      "kind": "footer",
+      "pattern": "Observatory\\ Monograph\\ Series\\ ·\\ Vol\\.\\ IX\\s*·\\s*\\d+\\s*/\\s*\\d+",
+      "pages": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11
+      ]
+    }
+  ],
+  "footnote_pairs": [
+    {
+      "id": "fn1",
+      "marker": "1",
+      "page": 2,
+      "definition": "A mercury horizon trough reflects the illuminated crosshairs straight back into the eyepiece, establishing true vertical without mechanical plumb-line drift."
+    },
+    {
+      "id": "fn2",
+      "marker": "2",
+      "page": 5,
+      "definition": "The Riefler precision clock operated inside a sealed glass cylinder evacuated to 610 mmHg, eliminating barometric air-drag changes on the invar pendulum rod."
+    },
+    {
+      "id": "fn3",
+      "marker": "3",
+      "page": 8,
+      "definition": "Each 16-by-16-centimeter glass plate covered four square degrees of sky and recorded stars down to photographic magnitude 14.5."
+    },
+    {
+      "id": "fn4",
+      "marker": "4",
+      "page": 10,
+      "definition": "Cape Meridian's 612 southern astrographic plates were digitized at 10-micron resolution in 2019 to extend proper-motion baselines across a full century."
+    }
+  ],
+  "figures": [],
+  "tables": [],
+  "critical_numeric_tokens": [
+    "1894",
+    "18",
+    "16",
+    "360",
+    "70",
+    "9",
+    "40",
+    "11",
+    "48",
+    "610",
+    "1906",
+    "42",
+    "1901",
+    "1908",
+    "612",
+    "148,400",
+    "14.5"
+  ],
+  "all_pages_clean_text": [
+    {
+      "page_num": 2,
+      "text": "We selected the eastern bluff of Cape Meridian in March 1894 not for its shelter—for the southwest trade wind howls uninterrupted across the headland nine months of the year—but because the exposed Devonian limestone rises directly from deep water free of industrial coal smoke. For a transit circle tasked with timing meridian passages to two hundredths of a second, clear sky transparency outweighs every domestic convenience.\nYet our first season with the six-inch brass transit telescope brought an unexpected puzzle. Whenever winter swells broke heavily against the submerged reefs four hundred yards below the lighthouse, the mercury trough used to determine the exact nadir shimmered with concentric ripples barely wider than a hair's breadth. Until we isolated the limestone pier by excavating an eighteen-inch air trench down to solid unfractured bedrock and surrounding the plinth with damp sandbags, not a single dependable zenith reflection could be logged during gale weeks.\nThe observatory dome itself was framed from seasoned Tasmanian eucalyptus ribs sheathed in painted copper panels, rolling smoothly upon sixteen cast-iron cannonballs turned true on a harbor lathe. Two assistants could rotate the twelve-ton hemisphere a full 360 degrees in seventy seconds using an endless hemp pulley, allowing us to swing swiftly from southern circumpolar stars to occultations along the lunar"
+    },
+    {
+      "page_num": 3,
+      "text": "limb before coastal clouds rolled ashore.\nEvery evening at dusk the shutters parted with a dry metallic rumble that startled nesting petrels along the cliff ledge. Inside the unheated chamber, wearing sheepskin mittens with the right forefinger cut away for the chronograph key, I learned to count pendulum beats by ear alone while tracking bright star images drifting steadily across nine fine spider-silk vertical wires.\nThose spider threads—spun by garden orb-weavers collected each autumn and stretched taut across the brass micrometer frame with tiny drops of shellac—remained superior to any drawn platinum wire of the era. Measuring barely two microns in diameter, they bisected sixth-magnitude stars cleanly without obscuring the faint pinpoint of light at the decisive millisecond of transit.\nAstronomical precision meant little to the harbor unless merchant captains moored three miles away could calibrate their deck chronometers before weighing anchor. Twice daily, at five minutes before noon, a galvanized copper sphere five feet across painted vermilion red was winched slowly to the top of a forty-foot iron mast atop the customhouse turret, clearly visible through brass spyglasses from every berth in the outer anchorage."
+    },
+    {
+      "page_num": 4,
+      "text": "At precisely twelve hours zero minutes zero seconds local mean time, an electrical pulse dispatched by our sidereal master clock released an electromagnetic catch, dropping the bright sphere twelve feet into a pneumatic leather buffer. Should a wire fault or gale wind delay the drop by even three tenths of a second, a blue-and-white checkered pennant broke out instantly from the signal yardarm warning navigators to disregard the drop and await a corrected signal at one o'clock.\nDuring fourteen years of uninterrupted service, the Cape Meridian time-ball missed its noon mark fewer than eleven times—seven owing to salt corrosion along the harbor telegraph insulators and four to lightning strikes during February squalls. Merchant masters bound around Cape Horn frequently sent crates of smoked tea and citrus up the cliff road in quiet gratitude for a signal that kept their longitude error within half a nautical mile after ninety days at sea."
+    },
+    {
+      "page_num": 5,
+      "text": "No mechanical marine chronometer keeps perfectly uniform rate across the forty-degree thermal span separating sub-Antarctic latitudes from the equatorial doldrums. Even with bimetallic brass-and-steel split balance rims designed to shrink inward as heat softens the helical hairspring, subtle secondary errors of 0.4 to 1.2 seconds per day accumulate unless each timepiece receives an individualized thermal calibration curve.\nIn the basement vault beneath the transit room we constructed a cedar-lined thermal chamber warmed by circulating hot-water copper pipes and chilled during summer trials with blocks of ice hauled by mule cart from the mountain reservoirs. Forty-eight ship chronometers rested inside gimbaled mahogany boxes for twelve-week trials, cycled methodically across 40, 55, 70, 85, and 95 degrees Fahrenheit while our assistants recorded daily gains against the observatory's Riefler vacuum pendulum.\nEach captain departing Cape Meridian carried not merely a wound clock, but a hand-inked parchment certificate plotting quadratic rate coefficients against cabin temperature. When a schooner logged sixty days in the Indian Ocean, multiplying daily thermometer readings by those three tiny decimals often shaved twelve miles off her estimated landfall uncertainty—the margin between clearing an unlit coral atoll"
+    },
+    {
+      "page_num": 6,
+      "text": "and wrecking in darkness.\nAmong the watchmakers whose instruments passed through our vault, a quiet rivalry developed over oil viscosity. Ordinary porpoise-jaw oil thickened sluggishly below forty-five degrees, introducing erratic pivot friction; an enterprising apprentice blended refined mineral fractions that held steady rates through three consecutive winter voyages without gumming a single jeweled bearing.\nThree hundred steps down the cliff path, bolted inside a stone masonry well connected to the open ocean through a narrow six-inch damping pipe, stood our self-registering Kelvin tide gauge. A hollow copper float suspended by fine platinum wire rose and fell smoothly with the ocean swell—the narrow intake pipe filtering out choppy five-second surface waves while faithfully admitting the slow twelve-hour-twenty-five-minute lunar tide.\nThrough a reduction gear train, the float drove an aniline-ink glass pen horizontally across a rotating brass drum wrapped in ruled foolscap paper turning one inch per hour. Over ten continuous years those crimson ink curves revealed not only the familiar spring and neap cycles, but faint twenty-two-minute harbor seiche oscillations triggered by distant submarine earthquakes across the Pacific basin."
+    },
+    {
+      "page_num": 7,
+      "text": "When the great Valparaiso tremor struck in August 1906, our tide pen traced a violent forty-two-inch surge across the quiet midnight sheet nearly sixteen hours later—providing oceanographers with one of the earliest exact trans-oceanic tsunami velocity measurements recorded in the Southern Hemisphere."
+    },
+    {
+      "page_num": 8,
+      "text": "In 1901 the Admiralty supplied Cape Meridian with a thirteen-inch twin astrographic refractor intended for the international Carte du Ciel survey. Unlike visual micrometric observing, glass-plate celestial photography demanded motionless guiding over three-hour winter exposures while the clockwork equatorial drive tracked the earth's rotation across frigid night air.\nAny sudden temperature drop of four degrees contracted the brass lens cell enough to blur star disks from crisp two-arcsecond pinpoints into fuzzy comets, wasting an entire night's dry gelatin emulsion. My assistant Henrik Lind and I developed a focus-compensation scale engraved in half-millimeters along the drawtube, adjusting the plate holder between exposures by lantern light wrapped in ruby glass.\nBetween 1901 and 1908 we exposed, developed, washed in rainwater cisterns, and measured 612 acceptable southern sky plates cataloging 148,400 star positions and nineteen previously unrecorded open star clusters tucked behind the dark dust lanes of Carina. Measuring those glass negatives under a traveling microscope during overcast afternoons required as much endurance as the freezing midnight exposures themselves.\nNow, as wireless telegraph time signals begin replacing coastal time-"
+    },
+    {
+      "page_num": 9,
+      "text": "balls and larger silvered reflectors rise upon desert mountains, our limestone headland already feels like a relic of quieter brass-and-ink astronomy. Yet every cataloged star coordinate and crimson tide trace packed into our cedar vaults testifies to what patient, unhurried measurement can wrest from wind, salt, and starlight."
+    },
+    {
+      "page_num": 10,
+      "text": "By the winter of 1911, wireless spark-gap towers erected atop the naval dockyard began broadcasting rhythmic Greenwich time pips across twelve hundred miles of southern ocean at midnight and noon. Younger steamship officers adjusted their bridge chronometers while seated comfortably inside warm chartrooms, wearing vulcanite headphones instead of peering through spray-flecked spyglasses toward our crimson time-ball atop the customhouse turret.\nYet the harbor pilots petitioned the Port Authority to keep the visual drop running for another decade, arguing that small coastal ketches and timber coasters carried no wireless receivers and still trusted the noon flash of red copper against grey clouds. Only in November 1922, after twenty-eight years and more than ten thousand faithful drops, was the galvanized sphere lowered for the last time and preserved inside the Maritime Museum hall.\nCuriously, the longest-lived scientific treasure from our headland proved not to be the brass transit circle at all, but the unglamorous crimson paper rolls from our Kelvin tide well and the fragile silver-halide sky negatives packed inside cedar drawers. A century later, oceanographers comparing our 1895–1908 mean sea-level traces against modern radar altimetry recovered one of the Southern Hemisphere's cleanest benchmark anchors for long-term coastal sea-level rise."
+    },
+    {
+      "page_num": 11,
+      "text": "On clear autumn evenings before my retirement, I liked to step outside the eucalyptus dome after closing the shutters and listen to the surf booming four hundred yards below the reef—the very same swell that once troubled our mercury horizon trough. The southern constellations wheeled steadily overhead, indifferent to copper domes, spider-silk reticles, or wireless masts.\nScience moves swiftly from brass levers to silicon arrays, yet its conscience never ages: record what the instrument truly showed, note every breeze or tremor that marred the night, and leave the ledger clean enough that a stranger born a hundred years hence can trust every decimal you inked."
+    }
+  ],
+  "full_text": "Chapter 1: Raising the Limestone Transit Pier\n\nI. Bedrock Vibrations and Surf\n\nWe selected the eastern bluff of Cape Meridian in March 1894 not for its shelter—for the southwest trade wind howls uninterrupted across the headland nine months of the year—but because the exposed Devonian limestone rises directly from deep water free of industrial coal smoke. For a transit circle tasked with timing meridian passages to two hundredths of a second, clear sky transparency outweighs every domestic convenience.\n\nYet our first season with the six-inch brass transit telescope brought an unexpected puzzle. Whenever winter swells broke heavily against the submerged reefs four hundred yards below the lighthouse, the mercury trough used to determine the exact nadir shimmered with concentric ripples barely wider than a hair's breadth. Until we isolated the limestone pier by excavating an eighteen-inch air trench down to solid unfractured bedrock and surrounding the plinth with damp sandbags, not a single dependable zenith reflection could be logged during gale weeks.\n\nThe observatory dome itself was framed from seasoned Tasmanian eucalyptus ribs sheathed in painted copper panels, rolling smoothly upon sixteen cast-iron cannonballs turned true on a harbor lathe. Two assistants could rotate the twelve-ton hemisphere a full 360 degrees in seventy seconds using an endless hemp pulley, allowing us to swing swiftly from southern circumpolar stars to occultations along the lunar limb before coastal clouds rolled ashore.\n\nEvery evening at dusk the shutters parted with a dry metallic rumble that startled nesting petrels along the cliff ledge. Inside the unheated chamber, wearing sheepskin mittens with the right forefinger cut away for the chronograph key, I learned to count pendulum beats by ear alone while tracking bright star images drifting steadily across nine fine spider-silk vertical wires.\n\nThose spider threads—spun by garden orb-weavers collected each autumn and stretched taut across the brass micrometer frame with tiny drops of shellac—remained superior to any drawn platinum wire of the era. Measuring barely two microns in diameter, they bisected sixth-magnitude stars cleanly without obscuring the faint pinpoint of light at the decisive millisecond of transit.\n\nII. The Time-Ball Above the Customhouse\n\nAstronomical precision meant little to the harbor unless merchant captains moored three miles away could calibrate their deck chronometers before weighing anchor. Twice daily, at five minutes before noon, a galvanized copper sphere five feet across painted vermilion red was winched slowly to the top of a forty-foot iron mast atop the customhouse turret, clearly visible through brass spyglasses from every berth in the outer anchorage.\n\nAt precisely twelve hours zero minutes zero seconds local mean time, an electrical pulse dispatched by our sidereal master clock released an electromagnetic catch, dropping the bright sphere twelve feet into a pneumatic leather buffer. Should a wire fault or gale wind delay the drop by even three tenths of a second, a blue-and-white checkered pennant broke out instantly from the signal yardarm warning navigators to disregard the drop and await a corrected signal at one o'clock.\n\nDuring fourteen years of uninterrupted service, the Cape Meridian time-ball missed its noon mark fewer than eleven times—seven owing to salt corrosion along the harbor telegraph insulators and four to lightning strikes during February squalls. Merchant masters bound around Cape Horn frequently sent crates of smoked tea and citrus up the cliff road in quiet gratitude for a signal that kept their longitude error within half a nautical mile after ninety days at sea.\n\nChapter 2: Chronometer Ovens and Thermal Compensation\n\nI. Testing Brass Springs Against the Tropics\n\nNo mechanical marine chronometer keeps perfectly uniform rate across the forty-degree thermal span separating sub-Antarctic latitudes from the equatorial doldrums. Even with bimetallic brass-and-steel split balance rims designed to shrink inward as heat softens the helical hairspring, subtle secondary errors of 0.4 to 1.2 seconds per day accumulate unless each timepiece receives an individualized thermal calibration curve.\n\nIn the basement vault beneath the transit room we constructed a cedar-lined thermal chamber warmed by circulating hot-water copper pipes and chilled during summer trials with blocks of ice hauled by mule cart from the mountain reservoirs. Forty-eight ship chronometers rested inside gimbaled mahogany boxes for twelve-week trials, cycled methodically across 40, 55, 70, 85, and 95 degrees Fahrenheit while our assistants recorded daily gains against the observatory's Riefler vacuum pendulum.\n\nEach captain departing Cape Meridian carried not merely a wound clock, but a hand-inked parchment certificate plotting quadratic rate coefficients against cabin temperature. When a schooner logged sixty days in the Indian Ocean, multiplying daily thermometer readings by those three tiny decimals often shaved twelve miles off her estimated landfall uncertainty—the margin between clearing an unlit coral atoll and wrecking in darkness.\n\nAmong the watchmakers whose instruments passed through our vault, a quiet rivalry developed over oil viscosity. Ordinary porpoise-jaw oil thickened sluggishly below forty-five degrees, introducing erratic pivot friction; an enterprising apprentice blended refined mineral fractions that held steady rates through three consecutive winter voyages without gumming a single jeweled bearing.\n\nII. Recording the Pulse of the Tides\n\nThree hundred steps down the cliff path, bolted inside a stone masonry well connected to the open ocean through a narrow six-inch damping pipe, stood our self-registering Kelvin tide gauge. A hollow copper float suspended by fine platinum wire rose and fell smoothly with the ocean swell—the narrow intake pipe filtering out choppy five-second surface waves while faithfully admitting the slow twelve-hour-twenty-five-minute lunar tide.\n\nThrough a reduction gear train, the float drove an aniline-ink glass pen horizontally across a rotating brass drum wrapped in ruled foolscap paper turning one inch per hour. Over ten continuous years those crimson ink curves revealed not only the familiar spring and neap cycles, but faint twenty-two-minute harbor seiche oscillations triggered by distant submarine earthquakes across the Pacific basin.\n\nWhen the great Valparaiso tremor struck in August 1906, our tide pen traced a violent forty-two-inch surge across the quiet midnight sheet nearly sixteen hours later—providing oceanographers with one of the earliest exact trans-oceanic tsunami velocity measurements recorded in the Southern Hemisphere.\n\nChapter 3: Photographic Plates of the Southern Milky Way\n\nI. Glass Negatives and Silver Halide Patience\n\nIn 1901 the Admiralty supplied Cape Meridian with a thirteen-inch twin astrographic refractor intended for the international Carte du Ciel survey. Unlike visual micrometric observing, glass-plate celestial photography demanded motionless guiding over three-hour winter exposures while the clockwork equatorial drive tracked the earth's rotation across frigid night air.\n\nAny sudden temperature drop of four degrees contracted the brass lens cell enough to blur star disks from crisp two-arcsecond pinpoints into fuzzy comets, wasting an entire night's dry gelatin emulsion. My assistant Henrik Lind and I developed a focus-compensation scale engraved in half-millimeters along the drawtube, adjusting the plate holder between exposures by lantern light wrapped in ruby glass.\n\nBetween 1901 and 1908 we exposed, developed, washed in rainwater cisterns, and measured 612 acceptable southern sky plates cataloging 148,400 star positions and nineteen previously unrecorded open star clusters tucked behind the dark dust lanes of Carina. Measuring those glass negatives under a traveling microscope during overcast afternoons required as much endurance as the freezing midnight exposures themselves.\n\nNow, as wireless telegraph time signals begin replacing coastal time-balls and larger silvered reflectors rise upon desert mountains, our limestone headland already feels like a relic of quieter brass-and-ink astronomy. Yet every cataloged star coordinate and crimson tide trace packed into our cedar vaults testifies to what patient, unhurried measurement can wrest from wind, salt, and starlight.\n\nChapter 4: Echoes from the Limestone Headland\n\nI. Standard Time and the Quiet Retirement of the Ball\n\nBy the winter of 1911, wireless spark-gap towers erected atop the naval dockyard began broadcasting rhythmic Greenwich time pips across twelve hundred miles of southern ocean at midnight and noon. Younger steamship officers adjusted their bridge chronometers while seated comfortably inside warm chartrooms, wearing vulcanite headphones instead of peering through spray-flecked spyglasses toward our crimson time-ball atop the customhouse turret.\n\nYet the harbor pilots petitioned the Port Authority to keep the visual drop running for another decade, arguing that small coastal ketches and timber coasters carried no wireless receivers and still trusted the noon flash of red copper against grey clouds. Only in November 1922, after twenty-eight years and more than ten thousand faithful drops, was the galvanized sphere lowered for the last time and preserved inside the Maritime Museum hall.\n\nCuriously, the longest-lived scientific treasure from our headland proved not to be the brass transit circle at all, but the unglamorous crimson paper rolls from our Kelvin tide well and the fragile silver-halide sky negatives packed inside cedar drawers. A century later, oceanographers comparing our 1895–1908 mean sea-level traces against modern radar altimetry recovered one of the Southern Hemisphere's cleanest benchmark anchors for long-term coastal sea-level rise.\n\nII. Keeping Faith With Careful Measurement\n\nOn clear autumn evenings before my retirement, I liked to step outside the eucalyptus dome after closing the shutters and listen to the surf booming four hundred yards below the reef—the very same swell that once troubled our mercury horizon trough. The southern constellations wheeled steadily overhead, indifferent to copper domes, spider-silk reticles, or wireless masts.\n\nScience moves swiftly from brass levers to silicon arrays, yet its conscience never ages: record what the instrument truly showed, note every breeze or tremor that marred the night, and leave the ledger clean enough that a stranger born a hundred years hence can trust every decimal you inked.",
+  "source_provenance": {
+    "license": "CC0-1.0 / Original Corpus v2 Synthetic",
+    "generator": "corpus/v2/build_corpus_v2.py (Playwright Chromium)",
+    "font_stack": "\"Hoefler Text\", \"Baskerville\", \"Georgia\", serif"
+  }
+}

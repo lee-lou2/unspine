@@ -1,0 +1,280 @@
+{
+  "book_id": "v2t_en_degraded_scan",
+  "lang": "en",
+  "pages": 6,
+  "is_scanned": true,
+  "expected_chapters": [
+    "1. Diagnostic Keys for Wetland Cyperaceae",
+    "2. Peatland Bryophytes and Hydrochemical Gradients",
+    "3. Archival Herbarium Pressing and Voucher Standards",
+    "4. Hydrological Restoration and Fen Rewetting Trajectories",
+    "5. Seasonal Phenology Calendar and Field Ethics"
+  ],
+  "running_hf_patterns": [
+    "Compendium of Botanical Taxonomy in Temperate Wetlands",
+    "Wetland\\ Flora\\ Reference\\ ·\\ Vol\\.\\ II\\s*·\\s*\\d+\\s*/\\s*\\d+",
+    "^\\s*\\d{1,3}\\s*$"
+  ],
+  "min_expected_figures": 1,
+  "min_expected_tables": 2,
+  "expected_footnotes": 3,
+  "sample_cross_page_seams": [
+    {
+      "id": "seam_p2_p3",
+      "page_from": 2,
+      "page_to": 3,
+      "tail": "Restoration ecologists score wetland",
+      "head": "integrity using Floristic Quality Assessment"
+    }
+  ],
+  "reference_text_pages": [
+    {
+      "page_num": 2,
+      "text": "Accurate floristic surveys of temperate marshes and calcareous fens depend heavily on separating three superficially similar graminoid families: Cyperaceae (sedges), Juncaceae (rushes), and Poaceae (true grasses). While field botanists repeat the classic mnemonic that sedges have triangular solid stems and three-ranked leaves, reliable species-level identification requires inspecting microscopic floral perigynia under a 10x achromatic triplet hand lens.\nIn the hyper-diverse genus Carex—comprising over 2,000 recognized species worldwide and 164 obligate wetland taxa across northern temperate basins—each female achene is enclosed within a sac-like modified bract termed the perigynium. Diagnostic separation hinges on perigynium length (typically 2.2 to 7.8 millimeters), surface nervation density, beak bidentation depth, and whether stigmas occur in pairs (producing lenticular achenes) or threes (producing trigonous achenes).\nLeaf-sheath morphology provides essential secondary characters when fruiting spikes have shattered late in the season. In Carex stricta and allied tussock sedges, basal sheaths break apart into intricate ladder-like fibrillose networks (ladder-fibrillose fronts), whereas Carex lacustris displays wine-red septate-nodulose sheaths bearing conspicuous transverse cross-veins visible against bright daylight.\nRestoration ecologists score wetland"
+    },
+    {
+      "page_num": 3,
+      "text": "integrity using Floristic Quality Assessment (FQA), assigning each native plant a Coefficient of Conservatism (C) ranging from 0 (disturbance-tolerant generalists) to 10 (strict specialists confined to intact remnant peatlands). Multiplying mean C by the square root of native species richness yields the Floristic Quality Index (FQI), where values above 35.0 signify regionally irreplaceable wetland habitat.\nInvasive clones such as hybrid cattail (Typha x glauca) and non-native Phragmites australis drive rapid FQI collapse—from 42.6 down to 14.8 within eight years of hydrological ditching—by forming dense litter mats exceeding 18 centimeters thick that block germination of diminutive bog orchids and sundews.\nOmbrotrophic raised bogs derive 100% of their mineral nutrition from atmospheric precipitation, maintaining pore-water pH between 3.6 and 4.3 and electrical conductivity below 45 microsiemens per centimeter. Sphagnum mosses actively engineer this acidic sanctuary through polyuronic acid cell walls that exchange hydrogen ions for dissolved calcium and magnesium cations.\nMicro-habitat zonation unfolds across mere decimeters of vertical relief: Sphagnum cuspidatum floats submerged inside anoxic hollows, Sphagnum magellanicum builds mid-elevation lawns 15 to 25 centimeters above the summer water table, and Sphagnum fuscum caps dry rust-brown hummocks standing 45 centimeters high where decomposition slows to less than 0.08 millimeters per year.\nFigure 1 illustrates the sharp biogeochemical transition separating rainwater-fed bogs (pH 3.9) from groundwater-fed calcareous rich fens (pH 6.9 to 7.6), where brown Amblystegiaceae mosses replace Sphagnum and calcium-loving sedges such as Carex flava reach peak density."
+    },
+    {
+      "page_num": 4,
+      "text": "Because cold, waterlogged, acidic peat inhibits microbial nitrification, available inorganic nitrogen remains scarce. Vascular specialists including round-leaved sundew (Drosera rotundifolia), northern pitcher plant (Sarracenia purpurea), and bladderworts (Utricularia intermedia) supplement root uptake through arthropod capture, obtaining 32% to 68% of annual foliar nitrogen from invertebrate prey.\nLong-term atmospheric nitrogen deposition exceeding 10 kilograms N per hectare per year undermines this competitive niche, enabling tall Molinia grasses and birch saplings to shade out low-stature carnivorous rosettes within two decades.\nSubmerged macrophytes such as Potamogeton pondweeds and fine-leaved Utricularia collapse into featureless gelatinous lumps if placed directly between dry newsprint. Proper curation requires floating each freshly collected shoot inside a shallow white enamel tray filled with clean water, slipping rag-content herbarium mounting paper underneath, and lifting gently at a 20-degree angle so delicate submerged stipules spread naturally across the sheet.\nEvery permanent voucher label deposited in a regional herbarium must record decimal WGS84 coordinates to 0.0001-degree accuracy, substrate pH, associated dominant taxa within a 5-meter plot radius, collector number, and determination date. High-resolution archival specimens remain the irreplaceable physical anchor verifying taxonomic concepts across centuries of climate and land-use change."
+    },
+    {
+      "page_num": 5,
+      "text": "Twentieth-century agricultural drainage lowered summer water tables by 45 to 90 centimeters across nearly 68% of European and northern temperate peatlands, oxidizing centuries of stored peat carbon at rates of 18 to 32 metric tons CO2 equivalent per hectare annually. Restoration begins by installing stepped peat dams or interlocking recycled-plastic sheet-piling weirs spaced every 25 to 40 meters along sloping drainage ditches so hydraulic heads step down gradually without triggering gully washouts.\nContinuous piezometer transects monitored over twelve post-restoration years reveal a predictable three-stage botanical recovery trajectory. During years 1 to 3, pioneer soft rushes (Juncus effusus) and floating Sphagnum cuspidatum colonize flooded ditch pools; between years 4 and 8, sedge carpets of Carex rostrata and Eriophorum angustifolium stabilize fluctuating shorelines; and by years 9 to 12, hummock-forming Sphagnum papillosum re-establishes net peat accumulation of 1.4 to 2.2 millimeters per year.\nCalcareous rich fens pose an even subtler restoration challenge because groundwater discharge paths must remain rich in dissolved bicarbonate ions (> 140 mg/L CaCO3). Blocking surface ditches alone fails if deep regional aquifer pumping has reversed upward artesian seepage gradients; watershed-scale hydrogeological modeling is therefore mandatory before committing capital to fen rewetting.\nMorphological keys occasionally stall on sterile vegetative clones or hybrid swarms within Carex section Phacocystis. Complementary DNA barcoding using nuclear ITS and plastid matK-rbcL markers resolves 91.4% of temperate wetland sedge species unambiguously from a single 15-milligram silica-dried leaf tip, providing invaluable confirmation for environmental impact audits involving legally protected wetland flora."
+    },
+    {
+      "page_num": 6,
+      "text": "Crucially, molecular vouchers must always link directly to a pressed physical herbarium specimen bearing a unique catalog accession number; orphaned sequence records divorced from inspectable morphology cannot be re-evaluated when taxonomic concepts split or merge in future monographs.\nRepeated boot trampling across floating quaking mats compacts hollow peat pore spaces and opens bare mud channels favored by invasive weeds. Survey teams working inside high-C-value bogs restrict sampling to elevated wooden boardwalks or lightweight snowshoe-style bog boards that distribute surveyor weight below 120 grams per square centimeter, and sanitize rubber boots with 70% ethanol between watersheds to prevent transferring invasive seed fragments.\nThrough patient taxonomic rigor, clean voucher curation, and low-impact field stewardship, wetland botanists preserve both the living diversity of remnant peatlands and the long-term floristic baselines indispensable to twenty-first-century ecological restoration.\nRegional herbaria increasingly pair high-resolution 600-DPI flatbed specimen scans with structured Darwin Core occurrence exports so field teams can cross-check historic Carex and Sphagnum distributions directly against contemporary hydrological monitoring plots. When physical vouchers, hydrochemical logs, and open taxonomic keys remain tightly linked, even subtle climate-driven shifts in northern fen communities become immediately verifiable."
+    }
+  ],
+  "schema_version": "corpus_v2.0",
+  "split": "test",
+  "track": "synthetic_exact",
+  "title": "Compendium of Botanical Taxonomy in Temperate Wetlands",
+  "layout_profile": "en_degraded_2col_scan",
+  "scan_authenticity": "synthetic_rasterized_scan",
+  "page_size": "B5",
+  "writing_mode": "horizontal-tb",
+  "has_ruby": false,
+  "is_two_up_spread": false,
+  "logical_pages": 6,
+  "dpi": 195,
+  "skew_deg": 1.4,
+  "toc_hierarchy": [
+    {
+      "level": 1,
+      "title": "1. Diagnostic Keys for Wetland Cyperaceae",
+      "start_page": 2
+    },
+    {
+      "level": 2,
+      "title": "1.1 Distinguishing Sedges, Rushes, and True Grasses",
+      "start_page": 2
+    },
+    {
+      "level": 2,
+      "title": "1.2 Aquatic Indicator Coefficients (C-Values)",
+      "start_page": 2
+    },
+    {
+      "level": 1,
+      "title": "2. Peatland Bryophytes and Hydrochemical Gradients",
+      "start_page": 3
+    },
+    {
+      "level": 2,
+      "title": "2.1 Sphagnum Micro-Topography and Acidification",
+      "start_page": 3
+    },
+    {
+      "level": 2,
+      "title": "2.2 Carnivorous Flora and Nitrogen Limitation",
+      "start_page": 4
+    },
+    {
+      "level": 1,
+      "title": "3. Archival Herbarium Pressing and Voucher Standards",
+      "start_page": 4
+    },
+    {
+      "level": 2,
+      "title": "3.1 Pressing Aquatic Specimens Without Maceration",
+      "start_page": 4
+    },
+    {
+      "level": 1,
+      "title": "4. Hydrological Restoration and Fen Rewetting Trajectories",
+      "start_page": 5
+    },
+    {
+      "level": 2,
+      "title": "4.1 Ditch Blocking and Water-Table Recovery Curves",
+      "start_page": 5
+    },
+    {
+      "level": 2,
+      "title": "4.2 Molecular Barcoding for Cryptic Carex Complexes",
+      "start_page": 5
+    },
+    {
+      "level": 1,
+      "title": "5. Seasonal Phenology Calendar and Field Ethics",
+      "start_page": 6
+    },
+    {
+      "level": 2,
+      "title": "5.1 Non-Destructive Transect Surveying in Fragile Bogs",
+      "start_page": 6
+    }
+  ],
+  "negative_non_stitch_seams": [
+    {
+      "id": "neg_p3_p4",
+      "page_from": 3,
+      "page_to": 4,
+      "tail": "sedges such as Carex flava reach peak density.",
+      "head": "2.2 Carnivorous Flora and Nitrogen Limitation",
+      "should_stitch": false
+    },
+    {
+      "id": "neg_p4_p5",
+      "page_from": 4,
+      "page_to": 5,
+      "tail": "centuries of climate and land-use change.",
+      "head": "4. Hydrological Restoration and Fen Rewetting",
+      "should_stitch": false
+    },
+    {
+      "id": "neg_p5_p6",
+      "page_from": 5,
+      "page_to": 6,
+      "tail": "involving legally protected wetland flora.",
+      "head": "Crucially, molecular vouchers must always link",
+      "should_stitch": false
+    }
+  ],
+  "running_hf_details": [
+    {
+      "kind": "header",
+      "pattern": "Compendium of Botanical Taxonomy in Temperate Wetlands",
+      "pages": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ]
+    },
+    {
+      "kind": "footer",
+      "pattern": "Wetland\\ Flora\\ Reference\\ ·\\ Vol\\.\\ II\\s*·\\s*\\d+\\s*/\\s*\\d+",
+      "pages": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ]
+    }
+  ],
+  "footnote_pairs": [
+    {
+      "id": "fn1",
+      "marker": "1",
+      "page": 2,
+      "definition": "Immature perigynia collected prior to mid-June frequently shrink upon pressing and yield misleading width-to-length ratios; collect mature fruiting culms whenever possible."
+    },
+    {
+      "id": "fn2",
+      "marker": "2",
+      "page": 3,
+      "definition": "Hyaline water-storage cells reinforced by spiral fibrils allow living Sphagnum mats to retain 18 to 26 times their dry weight in rainwater."
+    },
+    {
+      "id": "fn3",
+      "marker": "3",
+      "page": 5,
+      "definition": "Blocking ditches without stripping nutrient-enriched upper topsoil (15–20 cm) on formerly fertilized pastures can provoke transient methane pulses and Cattail dominance."
+    }
+  ],
+  "figures": [
+    {
+      "id": "fig1",
+      "caption": "Figure 1. Mean Pore-Water pH Across Five Temperate Wetland Hydrochemical Classes",
+      "page": 3,
+      "kind": "bar"
+    }
+  ],
+  "tables": [
+    {
+      "id": "tbl1",
+      "caption": "Table 1. Primary Structural Characters Separating Temperate Wetland Graminoid Families",
+      "page": 2,
+      "rows": 4,
+      "cols": 4,
+      "has_merged_cells": false
+    },
+    {
+      "id": "tbl2",
+      "caption": "Table 2. Recommended Drying Temperatures and Blotter Change Intervals by Plant Guild",
+      "page": 4,
+      "rows": 4,
+      "cols": 5,
+      "has_merged_cells": false
+    }
+  ],
+  "critical_numeric_tokens": [
+    "2,000",
+    "164",
+    "2.2",
+    "7.8",
+    "35.0",
+    "42.6",
+    "14.8",
+    "18",
+    "3.6",
+    "4.3",
+    "45",
+    "0.08",
+    "26",
+    "6.9",
+    "7.6",
+    "32%",
+    "68%",
+    "10",
+    "20",
+    "0.0001"
+  ],
+  "all_pages_clean_text": [
+    {
+      "page_num": 2,
+      "text": "Accurate floristic surveys of temperate marshes and calcareous fens depend heavily on separating three superficially similar graminoid families: Cyperaceae (sedges), Juncaceae (rushes), and Poaceae (true grasses). While field botanists repeat the classic mnemonic that sedges have triangular solid stems and three-ranked leaves, reliable species-level identification requires inspecting microscopic floral perigynia under a 10x achromatic triplet hand lens.\nIn the hyper-diverse genus Carex—comprising over 2,000 recognized species worldwide and 164 obligate wetland taxa across northern temperate basins—each female achene is enclosed within a sac-like modified bract termed the perigynium. Diagnostic separation hinges on perigynium length (typically 2.2 to 7.8 millimeters), surface nervation density, beak bidentation depth, and whether stigmas occur in pairs (producing lenticular achenes) or threes (producing trigonous achenes).\nLeaf-sheath morphology provides essential secondary characters when fruiting spikes have shattered late in the season. In Carex stricta and allied tussock sedges, basal sheaths break apart into intricate ladder-like fibrillose networks (ladder-fibrillose fronts), whereas Carex lacustris displays wine-red septate-nodulose sheaths bearing conspicuous transverse cross-veins visible against bright daylight.\nRestoration ecologists score wetland"
+    },
+    {
+      "page_num": 3,
+      "text": "integrity using Floristic Quality Assessment (FQA), assigning each native plant a Coefficient of Conservatism (C) ranging from 0 (disturbance-tolerant generalists) to 10 (strict specialists confined to intact remnant peatlands). Multiplying mean C by the square root of native species richness yields the Floristic Quality Index (FQI), where values above 35.0 signify regionally irreplaceable wetland habitat.\nInvasive clones such as hybrid cattail (Typha x glauca) and non-native Phragmites australis drive rapid FQI collapse—from 42.6 down to 14.8 within eight years of hydrological ditching—by forming dense litter mats exceeding 18 centimeters thick that block germination of diminutive bog orchids and sundews.\nOmbrotrophic raised bogs derive 100% of their mineral nutrition from atmospheric precipitation, maintaining pore-water pH between 3.6 and 4.3 and electrical conductivity below 45 microsiemens per centimeter. Sphagnum mosses actively engineer this acidic sanctuary through polyuronic acid cell walls that exchange hydrogen ions for dissolved calcium and magnesium cations.\nMicro-habitat zonation unfolds across mere decimeters of vertical relief: Sphagnum cuspidatum floats submerged inside anoxic hollows, Sphagnum magellanicum builds mid-elevation lawns 15 to 25 centimeters above the summer water table, and Sphagnum fuscum caps dry rust-brown hummocks standing 45 centimeters high where decomposition slows to less than 0.08 millimeters per year.\nFigure 1 illustrates the sharp biogeochemical transition separating rainwater-fed bogs (pH 3.9) from groundwater-fed calcareous rich fens (pH 6.9 to 7.6), where brown Amblystegiaceae mosses replace Sphagnum and calcium-loving sedges such as Carex flava reach peak density."
+    },
+    {
+      "page_num": 4,
+      "text": "Because cold, waterlogged, acidic peat inhibits microbial nitrification, available inorganic nitrogen remains scarce. Vascular specialists including round-leaved sundew (Drosera rotundifolia), northern pitcher plant (Sarracenia purpurea), and bladderworts (Utricularia intermedia) supplement root uptake through arthropod capture, obtaining 32% to 68% of annual foliar nitrogen from invertebrate prey.\nLong-term atmospheric nitrogen deposition exceeding 10 kilograms N per hectare per year undermines this competitive niche, enabling tall Molinia grasses and birch saplings to shade out low-stature carnivorous rosettes within two decades.\nSubmerged macrophytes such as Potamogeton pondweeds and fine-leaved Utricularia collapse into featureless gelatinous lumps if placed directly between dry newsprint. Proper curation requires floating each freshly collected shoot inside a shallow white enamel tray filled with clean water, slipping rag-content herbarium mounting paper underneath, and lifting gently at a 20-degree angle so delicate submerged stipules spread naturally across the sheet.\nEvery permanent voucher label deposited in a regional herbarium must record decimal WGS84 coordinates to 0.0001-degree accuracy, substrate pH, associated dominant taxa within a 5-meter plot radius, collector number, and determination date. High-resolution archival specimens remain the irreplaceable physical anchor verifying taxonomic concepts across centuries of climate and land-use change."
+    },
+    {
+      "page_num": 5,
+      "text": "Twentieth-century agricultural drainage lowered summer water tables by 45 to 90 centimeters across nearly 68% of European and northern temperate peatlands, oxidizing centuries of stored peat carbon at rates of 18 to 32 metric tons CO2 equivalent per hectare annually. Restoration begins by installing stepped peat dams or interlocking recycled-plastic sheet-piling weirs spaced every 25 to 40 meters along sloping drainage ditches so hydraulic heads step down gradually without triggering gully washouts.\nContinuous piezometer transects monitored over twelve post-restoration years reveal a predictable three-stage botanical recovery trajectory. During years 1 to 3, pioneer soft rushes (Juncus effusus) and floating Sphagnum cuspidatum colonize flooded ditch pools; between years 4 and 8, sedge carpets of Carex rostrata and Eriophorum angustifolium stabilize fluctuating shorelines; and by years 9 to 12, hummock-forming Sphagnum papillosum re-establishes net peat accumulation of 1.4 to 2.2 millimeters per year.\nCalcareous rich fens pose an even subtler restoration challenge because groundwater discharge paths must remain rich in dissolved bicarbonate ions (> 140 mg/L CaCO3). Blocking surface ditches alone fails if deep regional aquifer pumping has reversed upward artesian seepage gradients; watershed-scale hydrogeological modeling is therefore mandatory before committing capital to fen rewetting.\nMorphological keys occasionally stall on sterile vegetative clones or hybrid swarms within Carex section Phacocystis. Complementary DNA barcoding using nuclear ITS and plastid matK-rbcL markers resolves 91.4% of temperate wetland sedge species unambiguously from a single 15-milligram silica-dried leaf tip, providing invaluable confirmation for environmental impact audits involving legally protected wetland flora."
+    },
+    {
+      "page_num": 6,
+      "text": "Crucially, molecular vouchers must always link directly to a pressed physical herbarium specimen bearing a unique catalog accession number; orphaned sequence records divorced from inspectable morphology cannot be re-evaluated when taxonomic concepts split or merge in future monographs.\nRepeated boot trampling across floating quaking mats compacts hollow peat pore spaces and opens bare mud channels favored by invasive weeds. Survey teams working inside high-C-value bogs restrict sampling to elevated wooden boardwalks or lightweight snowshoe-style bog boards that distribute surveyor weight below 120 grams per square centimeter, and sanitize rubber boots with 70% ethanol between watersheds to prevent transferring invasive seed fragments.\nThrough patient taxonomic rigor, clean voucher curation, and low-impact field stewardship, wetland botanists preserve both the living diversity of remnant peatlands and the long-term floristic baselines indispensable to twenty-first-century ecological restoration.\nRegional herbaria increasingly pair high-resolution 600-DPI flatbed specimen scans with structured Darwin Core occurrence exports so field teams can cross-check historic Carex and Sphagnum distributions directly against contemporary hydrological monitoring plots. When physical vouchers, hydrochemical logs, and open taxonomic keys remain tightly linked, even subtle climate-driven shifts in northern fen communities become immediately verifiable."
+    }
+  ],
+  "full_text": "1. Diagnostic Keys for Wetland Cyperaceae\n\n1.1 Distinguishing Sedges, Rushes, and True Grasses\n\nAccurate floristic surveys of temperate marshes and calcareous fens depend heavily on separating three superficially similar graminoid families: Cyperaceae (sedges), Juncaceae (rushes), and Poaceae (true grasses). While field botanists repeat the classic mnemonic that sedges have triangular solid stems and three-ranked leaves, reliable species-level identification requires inspecting microscopic floral perigynia under a 10x achromatic triplet hand lens.\n\nIn the hyper-diverse genus Carex—comprising over 2,000 recognized species worldwide and 164 obligate wetland taxa across northern temperate basins—each female achene is enclosed within a sac-like modified bract termed the perigynium. Diagnostic separation hinges on perigynium length (typically 2.2 to 7.8 millimeters), surface nervation density, beak bidentation depth, and whether stigmas occur in pairs (producing lenticular achenes) or threes (producing trigonous achenes).\n\nLeaf-sheath morphology provides essential secondary characters when fruiting spikes have shattered late in the season. In Carex stricta and allied tussock sedges, basal sheaths break apart into intricate ladder-like fibrillose networks (ladder-fibrillose fronts), whereas Carex lacustris displays wine-red septate-nodulose sheaths bearing conspicuous transverse cross-veins visible against bright daylight.\n\n1.2 Aquatic Indicator Coefficients (C-Values)\n\nRestoration ecologists score wetland integrity using Floristic Quality Assessment (FQA), assigning each native plant a Coefficient of Conservatism (C) ranging from 0 (disturbance-tolerant generalists) to 10 (strict specialists confined to intact remnant peatlands). Multiplying mean C by the square root of native species richness yields the Floristic Quality Index (FQI), where values above 35.0 signify regionally irreplaceable wetland habitat.\n\nInvasive clones such as hybrid cattail (Typha x glauca) and non-native Phragmites australis drive rapid FQI collapse—from 42.6 down to 14.8 within eight years of hydrological ditching—by forming dense litter mats exceeding 18 centimeters thick that block germination of diminutive bog orchids and sundews.\n\n2. Peatland Bryophytes and Hydrochemical Gradients\n\n2.1 Sphagnum Micro-Topography and Acidification\n\nOmbrotrophic raised bogs derive 100% of their mineral nutrition from atmospheric precipitation, maintaining pore-water pH between 3.6 and 4.3 and electrical conductivity below 45 microsiemens per centimeter. Sphagnum mosses actively engineer this acidic sanctuary through polyuronic acid cell walls that exchange hydrogen ions for dissolved calcium and magnesium cations.\n\nMicro-habitat zonation unfolds across mere decimeters of vertical relief: Sphagnum cuspidatum floats submerged inside anoxic hollows, Sphagnum magellanicum builds mid-elevation lawns 15 to 25 centimeters above the summer water table, and Sphagnum fuscum caps dry rust-brown hummocks standing 45 centimeters high where decomposition slows to less than 0.08 millimeters per year.\n\nFigure 1 illustrates the sharp biogeochemical transition separating rainwater-fed bogs (pH 3.9) from groundwater-fed calcareous rich fens (pH 6.9 to 7.6), where brown Amblystegiaceae mosses replace Sphagnum and calcium-loving sedges such as Carex flava reach peak density.\n\n2.2 Carnivorous Flora and Nitrogen Limitation\n\nBecause cold, waterlogged, acidic peat inhibits microbial nitrification, available inorganic nitrogen remains scarce. Vascular specialists including round-leaved sundew (Drosera rotundifolia), northern pitcher plant (Sarracenia purpurea), and bladderworts (Utricularia intermedia) supplement root uptake through arthropod capture, obtaining 32% to 68% of annual foliar nitrogen from invertebrate prey.\n\nLong-term atmospheric nitrogen deposition exceeding 10 kilograms N per hectare per year undermines this competitive niche, enabling tall Molinia grasses and birch saplings to shade out low-stature carnivorous rosettes within two decades.\n\n3. Archival Herbarium Pressing and Voucher Standards\n\n3.1 Pressing Aquatic Specimens Without Maceration\n\nSubmerged macrophytes such as Potamogeton pondweeds and fine-leaved Utricularia collapse into featureless gelatinous lumps if placed directly between dry newsprint. Proper curation requires floating each freshly collected shoot inside a shallow white enamel tray filled with clean water, slipping rag-content herbarium mounting paper underneath, and lifting gently at a 20-degree angle so delicate submerged stipules spread naturally across the sheet.\n\nEvery permanent voucher label deposited in a regional herbarium must record decimal WGS84 coordinates to 0.0001-degree accuracy, substrate pH, associated dominant taxa within a 5-meter plot radius, collector number, and determination date. High-resolution archival specimens remain the irreplaceable physical anchor verifying taxonomic concepts across centuries of climate and land-use change.\n\n4. Hydrological Restoration and Fen Rewetting Trajectories\n\n4.1 Ditch Blocking and Water-Table Recovery Curves\n\nTwentieth-century agricultural drainage lowered summer water tables by 45 to 90 centimeters across nearly 68% of European and northern temperate peatlands, oxidizing centuries of stored peat carbon at rates of 18 to 32 metric tons CO2 equivalent per hectare annually. Restoration begins by installing stepped peat dams or interlocking recycled-plastic sheet-piling weirs spaced every 25 to 40 meters along sloping drainage ditches so hydraulic heads step down gradually without triggering gully washouts.\n\nContinuous piezometer transects monitored over twelve post-restoration years reveal a predictable three-stage botanical recovery trajectory. During years 1 to 3, pioneer soft rushes (Juncus effusus) and floating Sphagnum cuspidatum colonize flooded ditch pools; between years 4 and 8, sedge carpets of Carex rostrata and Eriophorum angustifolium stabilize fluctuating shorelines; and by years 9 to 12, hummock-forming Sphagnum papillosum re-establishes net peat accumulation of 1.4 to 2.2 millimeters per year.\n\nCalcareous rich fens pose an even subtler restoration challenge because groundwater discharge paths must remain rich in dissolved bicarbonate ions (> 140 mg/L CaCO3). Blocking surface ditches alone fails if deep regional aquifer pumping has reversed upward artesian seepage gradients; watershed-scale hydrogeological modeling is therefore mandatory before committing capital to fen rewetting.\n\n4.2 Molecular Barcoding for Cryptic Carex Complexes\n\nMorphological keys occasionally stall on sterile vegetative clones or hybrid swarms within Carex section Phacocystis. Complementary DNA barcoding using nuclear ITS and plastid matK-rbcL markers resolves 91.4% of temperate wetland sedge species unambiguously from a single 15-milligram silica-dried leaf tip, providing invaluable confirmation for environmental impact audits involving legally protected wetland flora.\n\nCrucially, molecular vouchers must always link directly to a pressed physical herbarium specimen bearing a unique catalog accession number; orphaned sequence records divorced from inspectable morphology cannot be re-evaluated when taxonomic concepts split or merge in future monographs.\n\n5. Seasonal Phenology Calendar and Field Ethics\n\n5.1 Non-Destructive Transect Surveying in Fragile Bogs\n\nRepeated boot trampling across floating quaking mats compacts hollow peat pore spaces and opens bare mud channels favored by invasive weeds. Survey teams working inside high-C-value bogs restrict sampling to elevated wooden boardwalks or lightweight snowshoe-style bog boards that distribute surveyor weight below 120 grams per square centimeter, and sanitize rubber boots with 70% ethanol between watersheds to prevent transferring invasive seed fragments.\n\nThrough patient taxonomic rigor, clean voucher curation, and low-impact field stewardship, wetland botanists preserve both the living diversity of remnant peatlands and the long-term floristic baselines indispensable to twenty-first-century ecological restoration.\n\nRegional herbaria increasingly pair high-resolution 600-DPI flatbed specimen scans with structured Darwin Core occurrence exports so field teams can cross-check historic Carex and Sphagnum distributions directly against contemporary hydrological monitoring plots. When physical vouchers, hydrochemical logs, and open taxonomic keys remain tightly linked, even subtle climate-driven shifts in northern fen communities become immediately verifiable.",
+  "source_provenance": {
+    "license": "CC0-1.0 / Original Corpus v2 Synthetic",
+    "generator": "corpus/v2/build_corpus_v2.py (Playwright Chromium)",
+    "font_stack": "\"PT Serif\", \"Georgia\", serif"
+  }
+}
