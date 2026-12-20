@@ -53,6 +53,28 @@ pub struct VlmPageOutcome {
     pub downgraded_params: Vec<String>,
 }
 
+/// Request payload for a text-only structured JSON chat completion via `OpenAiVlmClient`.
+#[derive(Debug, Clone)]
+pub struct TextJsonRequest {
+    pub system_prompt: String,
+    pub user_prompt: String,
+    pub max_tokens: u32,
+    pub reasoning_effort: Option<String>,
+    pub temperature: f32,
+    pub stage: String,
+}
+
+/// Raw validated outcome from a text-only structured JSON chat completion.
+#[derive(Debug, Clone)]
+pub struct TextJsonOutcome {
+    pub raw_content: String,
+    pub finish_reason: String,
+    pub cost: CostEntry,
+    pub used_model: String,
+    pub used_reasoning_effort: Option<String>,
+    pub downgraded_params: Vec<String>,
+}
+
 #[async_trait]
 pub trait VlmProvider: Send + Sync {
     async fn transcribe_page(&self, req: VlmPageRequest) -> Result<VlmPageOutcome, AppError>;
@@ -245,21 +267,51 @@ impl OpenAiVlmClient {
         }
         body
     }
-}
 
-#[async_trait]
-impl VlmProvider for OpenAiVlmClient {
-    async fn transcribe_page(&self, req: VlmPageRequest) -> Result<VlmPageOutcome, AppError> {
+    fn build_text_json_body(
+        &self,
+        req: &TextJsonRequest,
+        compat: CompatFlags,
+        effort_override: Option<&str>,
+    ) -> Value {
+        let mut body = json!({
+            "model": self.cfg.model,
+            "messages": [
+                { "role": "system", "content": req.system_prompt },
+                { "role": "user", "content": req.user_prompt }
+            ],
+            "max_tokens": req.max_tokens,
+        });
+
+        if compat.send_temperature {
+            body["temperature"] = json!(req.temperature);
+        }
+        if compat.send_reasoning_effort
+            && let Some(eff) = effort_override
+            && !eff.trim().is_empty()
+        {
+            body["reasoning_effort"] = json!(eff.trim());
+        }
+        if compat.send_response_format {
+            body["response_format"] = json!({ "type": "json_object" });
+        }
+        body
+    }
+
+    async fn send_with_compat_downgrade<F>(
+        &self,
+        effort: Option<&str>,
+        build_body: F,
+    ) -> Result<(String, Option<String>, Vec<String>), AppError>
+    where
+        F: Fn(CompatFlags, Option<&str>) -> Value,
+    {
         let url = self.endpoint("/chat/completions");
-        let effort = req
-            .reasoning_effort
-            .as_deref()
-            .or(self.cfg.reasoning_effort.as_deref());
         let mut downgraded_params = Vec::new();
 
         for attempt in 0..3u8 {
             let compat = *self.compat.read().await;
-            let body = self.build_request_body(&req, compat, effort);
+            let body = build_body(compat, effort);
 
             let mut http_req = self.http.post(&url).json(&body);
             if let Some(key) = self.cfg.api_key.as_deref()
@@ -306,25 +358,60 @@ impl VlmProvider for OpenAiVlmClient {
             } else {
                 None
             };
-            let stage = if req.is_supervisor {
-                "vlm_supervisor"
-            } else if req.tile_label.is_some() {
-                "vlm_tile"
-            } else {
-                "vlm_primary"
-            };
-            return parse_chat_completion_response(
-                &raw_body,
-                &self.cfg,
-                stage,
-                used_effort,
-                downgraded_params,
-            );
+            return Ok((raw_body, used_effort, downgraded_params));
         }
 
         Err(AppError::Transient(
             "VLM capability downgrade retries exhausted".into(),
         ))
+    }
+
+    /// Execute a single text-only structured JSON chat completion reusing the client's
+    /// HTTP pool, capability auto-downgrade, Untrusted-200 guards, and repetition-loop detection.
+    pub async fn complete_text_json(
+        &self,
+        req: &TextJsonRequest,
+    ) -> Result<TextJsonOutcome, AppError> {
+        let effort = req
+            .reasoning_effort
+            .as_deref()
+            .or(self.cfg.reasoning_effort.as_deref());
+        let (raw_body, used_effort, downgraded_params) = self
+            .send_with_compat_downgrade(effort, |compat, eff| {
+                self.build_text_json_body(req, compat, eff)
+            })
+            .await?;
+        parse_text_json_response(
+            &raw_body,
+            &self.cfg,
+            &req.stage,
+            used_effort,
+            downgraded_params,
+        )
+    }
+}
+
+#[async_trait]
+impl VlmProvider for OpenAiVlmClient {
+    async fn transcribe_page(&self, req: VlmPageRequest) -> Result<VlmPageOutcome, AppError> {
+        let effort = req
+            .reasoning_effort
+            .as_deref()
+            .or(self.cfg.reasoning_effort.as_deref());
+        let (raw_body, used_effort, downgraded_params) = self
+            .send_with_compat_downgrade(effort, |compat, eff| {
+                self.build_request_body(&req, compat, eff)
+            })
+            .await?;
+
+        let stage = if req.is_supervisor {
+            "vlm_supervisor"
+        } else if req.tile_label.is_some() {
+            "vlm_tile"
+        } else {
+            "vlm_primary"
+        };
+        parse_chat_completion_response(&raw_body, &self.cfg, stage, used_effort, downgraded_params)
     }
 
     async fn probe(&self) -> Result<String, AppError> {
@@ -448,14 +535,14 @@ struct CompletionDetails {
 }
 
 /// Parse an OpenAI Chat Completions JSON response enforcing the **Untrusted-200 Rule**
-/// and repetition-loop detection.
-pub fn parse_chat_completion_response(
+/// and repetition-loop detection for text-only JSON tasks.
+pub fn parse_text_json_response(
     raw_body: &str,
     cfg: &VisionConfig,
     stage: &str,
     used_reasoning_effort: Option<String>,
     downgraded_params: Vec<String>,
-) -> Result<VlmPageOutcome, AppError> {
+) -> Result<TextJsonOutcome, AppError> {
     let parsed: ChatCompletionResp =
         serde_json::from_str(raw_body).map_err(|e| AppError::VlmInvalidOutput {
             kind: "invalid_json".into(),
@@ -504,8 +591,7 @@ pub fn parse_chat_completion_response(
     let finish_reason = choice.finish_reason.unwrap_or_default();
     let content = extract_message_text(choice.message.content);
 
-    // Untrusted-200 Rule: never accept truncated or empty content as a valid blank page,
-    // while ALWAYS preserving the billed token cost on the returned error!
+    // Untrusted-200 Rule: never accept truncated or empty content, preserving billed cost.
     if finish_reason == "length" || content.trim().is_empty() {
         return Err(AppError::TokenBudgetExhausted {
             reasoning_tokens,
@@ -517,30 +603,56 @@ pub fn parse_chat_completion_response(
     if detect_repetition_loop(&content) {
         return Err(AppError::VlmInvalidOutput {
             kind: "repetition_loop".into(),
-            message: "repetition loop detected in VLM output".into(),
+            message: "repetition loop detected in completion output".into(),
             billed_cost: Some(Box::new(cost)),
         });
     }
 
-    let transcription = match parse_transcription_json(&content) {
-        Ok(tx) => tx,
-        Err(err) => {
-            return Err(AppError::VlmInvalidOutput {
-                kind: "invalid_json".into(),
-                message: err.to_string(),
-                billed_cost: Some(Box::new(cost)),
-            });
-        }
-    };
-
-    Ok(VlmPageOutcome {
+    Ok(TextJsonOutcome {
         raw_content: content,
-        transcription,
         finish_reason,
         cost,
         used_model,
         used_reasoning_effort,
         downgraded_params,
+    })
+}
+
+/// Parse an OpenAI Chat Completions JSON response enforcing the **Untrusted-200 Rule**
+/// and repetition-loop detection.
+pub fn parse_chat_completion_response(
+    raw_body: &str,
+    cfg: &VisionConfig,
+    stage: &str,
+    used_reasoning_effort: Option<String>,
+    downgraded_params: Vec<String>,
+) -> Result<VlmPageOutcome, AppError> {
+    let raw = parse_text_json_response(
+        raw_body,
+        cfg,
+        stage,
+        used_reasoning_effort,
+        downgraded_params,
+    )?;
+    let transcription = match parse_transcription_json(&raw.raw_content) {
+        Ok(tx) => tx,
+        Err(err) => {
+            return Err(AppError::VlmInvalidOutput {
+                kind: "invalid_json".into(),
+                message: err.to_string(),
+                billed_cost: Some(Box::new(raw.cost)),
+            });
+        }
+    };
+
+    Ok(VlmPageOutcome {
+        raw_content: raw.raw_content,
+        transcription,
+        finish_reason: raw.finish_reason,
+        cost: raw.cost,
+        used_model: raw.used_model,
+        used_reasoning_effort: raw.used_reasoning_effort,
+        downgraded_params: raw.downgraded_params,
     })
 }
 

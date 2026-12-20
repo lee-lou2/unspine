@@ -8,8 +8,8 @@ pub mod schema;
 pub mod som;
 
 pub use client::{
-    OpenAiVlmClient, VlmPageOutcome, VlmPageRequest, VlmProvider, detect_repetition_loop,
-    parse_chat_completion_response,
+    OpenAiVlmClient, TextJsonOutcome, TextJsonRequest, VlmPageOutcome, VlmPageRequest, VlmProvider,
+    detect_repetition_loop, parse_chat_completion_response, parse_text_json_response,
 };
 pub use context::{
     BookContextSeed, MAX_HEADING_STACK_DEPTH, MAX_ROLLING_TAIL_CHARS, MAX_RUNNING_HF_HINTS,

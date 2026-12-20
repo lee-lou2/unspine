@@ -16,6 +16,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{Mutex, RwLock, Semaphore, broadcast};
 use tracing::instrument::WithSubscriber;
+use unspine_ai::book_editor::{
+    BookEditorTelemetry, SeamAction, resolve_book_editor_config, run_book_editor,
+};
 use unspine_ai::cache::DiskCache;
 use unspine_ai::decisions::planner::{
     PagePlanner, is_full_page_scan_box, is_scanned_or_image_page,
@@ -97,18 +100,22 @@ fn render_concurrency_permits() -> usize {
         .clamp(1, 16)
 }
 
-/// Opt-in pipeline mode configuration (`E2-NODEC`).
+/// Opt-in pipeline mode configuration (`E2-NODEC` + `E3-DSL`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct PipelineOptions {
     /// Bypass Decisions planning & Tier-1 verification; run VLM-First chunk-parallel rolling state.
     #[serde(default)]
     pub vlm_first: bool,
+    /// Book-level editor DSL mode (`None` / `"off"` = disabled; `"same"`, `"spark"`, `"wonder"`, or explicit model ID).
+    #[serde(default)]
+    pub book_editor: Option<String>,
 }
 
 impl From<&AppConfig> for PipelineOptions {
     fn from(cfg: &AppConfig) -> Self {
         Self {
             vlm_first: cfg.vlm_first,
+            book_editor: None,
         }
     }
 }
@@ -126,6 +133,8 @@ pub struct ConvertTelemetry {
     pub cached_tokens: u64,
     pub total_cost_usd: f64,
     pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub book_editor: Option<BookEditorTelemetry>,
 }
 
 /// Public CLI entry point converting a single PDF file to a validated EPUB 3.3 file.
@@ -266,6 +275,25 @@ pub async fn convert_inputs_to_epub_with_telemetry(
     config: &AppConfig,
     replay_mode: bool,
 ) -> Result<(VerifyReport, ConvertTelemetry), AppError> {
+    convert_inputs_to_epub_with_options(
+        inputs,
+        output_epub,
+        config,
+        replay_mode,
+        &PipelineOptions::default(),
+    )
+    .await
+}
+
+/// Convert one PDF, one image, multiple images, or an image directory into a validated EPUB 3.3 book
+/// with opt-in `PipelineOptions` (e.g., `--book-editor`).
+pub async fn convert_inputs_to_epub_with_options(
+    inputs: &[PathBuf],
+    output_epub: &Path,
+    config: &AppConfig,
+    replay_mode: bool,
+    options: &PipelineOptions,
+) -> Result<(VerifyReport, ConvertTelemetry), AppError> {
     let (filename, pdf_bytes) = load_inputs_as_pdf_bytes(inputs).await?;
 
     let engine = PipelineEngine::new(config.clone())?;
@@ -274,13 +302,16 @@ pub async fn convert_inputs_to_epub_with_telemetry(
         ulid::Ulid::generate().to_string().to_ascii_lowercase()
     );
     let mode = if replay_mode { "replay" } else { "live" };
-    let job = engine.create_job(
+    let job = engine.create_job_with_options(
         job_id.clone(),
         None,
         filename,
         pdf_bytes,
         false,
         mode.into(),
+        config.clone(),
+        None,
+        options.clone(),
     )?;
     engine
         .jobs
@@ -342,6 +373,7 @@ struct JobMutable {
     degraded: Vec<DegradedPage>,
     crop_cache: HashMap<String, Vec<u8>>,
     crop_order: Vec<String>,
+    seam_overrides: HashMap<(u32, u32), SeamAction>,
 }
 
 struct JobState {
@@ -353,6 +385,7 @@ struct JobState {
     dry_run: bool,
     mode: String,
     config: AppConfig,
+    options: PipelineOptions,
     started_at: Instant,
     paused: AtomicBool,
     paused_since_ms: AtomicI64,
@@ -424,25 +457,6 @@ impl PipelineEngine {
         }
     }
 
-    fn create_job(
-        &self,
-        job_id: String,
-        batch_id: Option<String>,
-        filename: String,
-        pdf_bytes: Vec<u8>,
-        dry_run: bool,
-        mode: String,
-    ) -> Result<Arc<JobState>, AppError> {
-        let cfg = self
-            .config
-            .try_read()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-        self.create_job_with_config(
-            job_id, batch_id, filename, pdf_bytes, dry_run, mode, cfg, None,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn create_job_with_config(
         &self,
@@ -454,6 +468,32 @@ impl PipelineEngine {
         mode: String,
         config: AppConfig,
         owner_token: Option<String>,
+    ) -> Result<Arc<JobState>, AppError> {
+        self.create_job_with_options(
+            job_id,
+            batch_id,
+            filename,
+            pdf_bytes,
+            dry_run,
+            mode,
+            config,
+            owner_token,
+            PipelineOptions::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_job_with_options(
+        &self,
+        job_id: String,
+        batch_id: Option<String>,
+        filename: String,
+        pdf_bytes: Vec<u8>,
+        dry_run: bool,
+        mode: String,
+        config: AppConfig,
+        owner_token: Option<String>,
+        options: PipelineOptions,
     ) -> Result<Arc<JobState>, AppError> {
         if !has_pdf_magic_in_head(&pdf_bytes) {
             return Err(AppError::InvalidPdf(format!(
@@ -499,6 +539,7 @@ impl PipelineEngine {
             dry_run,
             mode,
             config,
+            options,
             started_at: Instant::now(),
             paused: AtomicBool::new(false),
             paused_since_ms: AtomicI64::new(0),
@@ -539,6 +580,7 @@ impl PipelineEngine {
                 degraded: Vec::new(),
                 crop_cache: HashMap::new(),
                 crop_order: Vec::new(),
+                seam_overrides: HashMap::new(),
             }),
         });
         Ok(state)
@@ -1179,6 +1221,90 @@ impl PipelineEngine {
             );
         }
 
+        // Opt-in decoupled Book-Level Editor DSL (disabled with zero change when `book_editor` is None/"off").
+        let mut book_editor_telemetry: Option<BookEditorTelemetry> = None;
+        let mut book_editor_caveats: Vec<String> = Vec::new();
+        let mut book_editor_seam_overrides: HashMap<(u32, u32), SeamAction> = HashMap::new();
+        if let Some(editor_cfg) =
+            resolve_book_editor_config(job.options.book_editor.as_deref(), &cfg.vision)
+        {
+            if is_replay {
+                book_editor_caveats.push("book_editor skipped in offline replay mode".into());
+            } else if !editor_cfg
+                .api_key
+                .as_deref()
+                .is_some_and(|k| !k.trim().is_empty())
+            {
+                tracing::warn!(
+                    job_id = %job.job_id,
+                    model = %editor_cfg.model,
+                    "book_editor requested but vision api_key is missing; skipping"
+                );
+                book_editor_caveats
+                    .push("book_editor skipped: vision API key not configured".into());
+            } else {
+                match OpenAiVlmClient::new(editor_cfg.clone()) {
+                    Ok(editor_client) => {
+                        let editor_title = metadata
+                            .title
+                            .clone()
+                            .filter(|t| !t.trim().is_empty())
+                            .unwrap_or_else(|| {
+                                Path::new(&job.filename)
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("Untitled")
+                                    .to_string()
+                            });
+                        let editor_cache = self.cache_for_job(&job);
+                        let res = run_book_editor(
+                            &editor_client,
+                            Some(&editor_cache),
+                            &editor_title,
+                            dominant_lang,
+                            &metadata.outline,
+                            &mut ordered_drafts,
+                            &signals_list,
+                        )
+                        .await;
+                        if let Some(cost) = res.cost_to_record {
+                            record_cost(&job, &tier_cost_acc, CostBucket::Planning, cost).await;
+                        }
+                        if res.telemetry.rolled_back {
+                            let reason = res
+                                .telemetry
+                                .rollback_reason
+                                .as_deref()
+                                .unwrap_or("unknown");
+                            tracing::warn!(
+                                job_id = %job.job_id,
+                                model = %res.telemetry.model,
+                                reason = %reason,
+                                invariance = res.telemetry.invariance_score,
+                                "book_editor rolled back atomically; keeping pre-DSL drafts"
+                            );
+                            book_editor_caveats
+                                .push(format!("book_editor rolled back atomically: {reason}"));
+                        } else {
+                            book_editor_seam_overrides = res.seam_overrides;
+                        }
+                        book_editor_telemetry = Some(res.telemetry);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            job_id = %job.job_id,
+                            error_code = classify_app_error(&err).as_str(),
+                            "book_editor client init failed; keeping pre-DSL drafts"
+                        );
+                        book_editor_caveats.push(format!(
+                            "book_editor skipped: client init failed ({})",
+                            classify_app_error(&err).as_str()
+                        ));
+                    }
+                }
+            }
+        }
+
         // In legacy replay mode, deterministically attach one realistic HITL review item on page 1
         // (or first figure page). In `--vlm-first` mode, keep deterministic hard-failure-only gating.
         let mut replay_reviews_to_emit: Vec<ReviewItem> = Vec::new();
@@ -1199,6 +1325,7 @@ impl PipelineEngine {
         {
             let mut inner = job.inner.lock().await;
             inner.source_to_logical = source_to_logical.clone();
+            inner.seam_overrides = book_editor_seam_overrides.clone();
             for plan in &ordered_plans {
                 inner.plans.insert(plan.page_num, plan.clone());
             }
@@ -1236,6 +1363,8 @@ impl PipelineEngine {
         let (ir, summaries, degraded, tier_costs, ledger_snap) = {
             let inner = job.inner.lock().await;
             let assets: Vec<AssetEntry> = inner.assets.values().cloned().collect();
+            let seam_overrides_ref =
+                (!inner.seam_overrides.is_empty()).then_some(&inner.seam_overrides);
             let ir = assemble_book_ir_with_map(
                 &job.job_id,
                 &job.filename,
@@ -1245,6 +1374,7 @@ impl PipelineEngine {
                 assets,
                 &cfg,
                 Some(&source_to_logical),
+                seam_overrides_ref,
             );
             (
                 ir,
@@ -1292,11 +1422,13 @@ impl PipelineEngine {
         );
         let final_disclosures = collect_page_disclosures(&ordered_drafts);
         apply_report_disclosures(&mut report, &final_disclosures);
-        let telemetry = build_convert_telemetry(
+        report.caveats.extend(book_editor_caveats);
+        let mut telemetry = build_convert_telemetry(
             &ordered_drafts,
             &ledger_snap,
             job_start.elapsed().as_millis() as u64,
         );
+        telemetry.book_editor = book_editor_telemetry;
         if let Ok(mut report_val) = serde_json::to_value(&report)
             && let Some(obj) = report_val.as_object_mut()
             && let Ok(tel_val) = serde_json::to_value(&telemetry)
@@ -1445,6 +1577,8 @@ impl PipelineEngine {
             let assets: Vec<AssetEntry> = inner.assets.values().cloned().collect();
             let dominant_lang = detect_book_language(&inner.signals);
             let src_map = (!inner.source_to_logical.is_empty()).then_some(&inner.source_to_logical);
+            let seam_overrides_ref =
+                (!inner.seam_overrides.is_empty()).then_some(&inner.seam_overrides);
             let ir = assemble_book_ir_with_map(
                 &job.job_id,
                 &job.filename,
@@ -1454,6 +1588,7 @@ impl PipelineEngine {
                 assets,
                 &cfg,
                 src_map,
+                seam_overrides_ref,
             );
             let degraded_now = collect_degraded_pages(&drafts);
             (
@@ -6808,6 +6943,7 @@ fn assemble_book_ir(
         assets,
         cfg,
         None,
+        None,
     )
 }
 
@@ -6821,6 +6957,7 @@ fn assemble_book_ir_with_map(
     assets: Vec<AssetEntry>,
     cfg: &AppConfig,
     source_to_logical: Option<&HashMap<u32, u32>>,
+    seam_overrides: Option<&HashMap<(u32, u32), SeamAction>>,
 ) -> BookIr {
     let draft_pages: HashSet<u32> = drafts.iter().map(|d| d.page_num).collect();
     let collect_outline_level = |max_level: u8| -> HashMap<u32, String> {
@@ -6953,6 +7090,7 @@ fn assemble_book_ir_with_map(
         });
     };
 
+    let mut prev_draft_page: Option<u32> = None;
     for draft in drafts {
         let outline_title = if use_pdf_outline {
             outline_starts.get(&draft.page_num).cloned()
@@ -7125,13 +7263,29 @@ fn assemble_book_ir_with_map(
                         Block::PageBreak { .. } | Block::Figure { .. } | Block::Table { .. }
                     )
                 })
-                && let Block::Paragraph {
+            {
+                let prev_src_page =
+                    prev_draft_page.unwrap_or_else(|| cur_blocks[prev_para_idx].source_page());
+                let seam_override =
+                    seam_overrides.and_then(|m| m.get(&(prev_src_page, draft.page_num)).copied());
+                if seam_override == Some(SeamAction::KeepSeparate) {
+                    cur_blocks.push(blk);
+                    continue;
+                }
+                let force_merge = seam_override == Some(SeamAction::Merge);
+                let Block::Paragraph {
                     content: prev_content,
                     human_locked,
                     ..
                 } = &mut cur_blocks[prev_para_idx]
-                && !*human_locked
-            {
+                else {
+                    cur_blocks.push(blk);
+                    continue;
+                };
+                if *human_locked {
+                    cur_blocks.push(blk);
+                    continue;
+                }
                 let prev_txt = prev_content
                     .iter()
                     .map(Inline::plain_text)
@@ -7160,7 +7314,7 @@ fn assemble_book_ir_with_map(
                             stitched_this_page = true;
                             continue;
                         }
-                        if !ends_with_terminal_punct(prev_trim) {
+                        if force_merge || !ends_with_terminal_punct(prev_trim) {
                             prev_content.extend(trimmed_content);
                         } else {
                             let mut new_blk = blk.clone();
@@ -7175,11 +7329,11 @@ fn assemble_book_ir_with_map(
                     SeamDupAction::Keep => {}
                 }
 
-                // NEVER stitch across pages after terminal sentence punctuation (even if
-                // `draft.continues_prev_page` was noisy!).
+                // NEVER stitch across pages after terminal sentence punctuation unless explicitly
+                // overridden by Book Editor DSL `SetSeam::Merge`.
                 let can_stitch = !prev_trim.is_empty()
                     && !next_trim.is_empty()
-                    && !ends_with_terminal_punct(prev_trim);
+                    && (force_merge || !ends_with_terminal_punct(prev_trim));
                 let deterministic_stitch = can_stitch
                     && prev_trim.chars().count() >= 20
                     && !prev_trim.ends_with([':', '：', '…'])
@@ -7193,7 +7347,8 @@ fn assemble_book_ir_with_map(
                                         '「' | '『' | '（' | '(' | '[' | '【' | '•' | '·' | '※'
                                     ))
                         }));
-                if can_stitch && (draft.continues_prev_page || deterministic_stitch) {
+                if can_stitch && (force_merge || draft.continues_prev_page || deterministic_stitch)
+                {
                     if prev_trim.ends_with(['-', '\u{00AD}', '\u{2010}'])
                         && let Some(Inline::Text { text }) = prev_content.last_mut()
                     {
@@ -7216,6 +7371,7 @@ fn assemble_book_ir_with_map(
             }
             cur_blocks.push(blk);
         }
+        prev_draft_page = Some(draft.page_num);
     }
 
     flush_chapter(
@@ -13690,5 +13846,83 @@ mod tests {
         assert_eq!(inner.reviews.len(), 0);
         drop(inner);
         mock_handle.abort();
+    }
+
+    #[test]
+    fn book_editor_seam_overrides_and_default_options_contract() {
+        // Default options keep book_editor off and omit telemetry field from JSON.
+        let opts: PipelineOptions = serde_json::from_str("{}").unwrap();
+        assert_eq!(opts.book_editor, None);
+        let tel_json = serde_json::to_string(&ConvertTelemetry::default()).unwrap();
+        assert!(!tel_json.contains("book_editor"), "{tel_json}");
+
+        let mk_p_draft = |page: u32, text: &str| PageDraft {
+            page_num: page,
+            revision: 1,
+            route: PageRoute::VlmAnchored,
+            anchor_trust: AnchorTrust::High,
+            verify_state: PageVerifyState::Verified,
+            human_locked: false,
+            writing_direction: WritingDirection::LtrHorizontal,
+            printed_folio: Some(page.to_string()),
+            is_chapter_break: false,
+            continues_prev_page: false,
+            continues_next_page: false,
+            blocks: vec![Block::Paragraph {
+                id: format!("p{page}_b1"),
+                content: vec![Inline::Text { text: text.into() }],
+                source_page: page,
+                origin: OriginTier::VlmPrimary,
+                human_locked: false,
+            }],
+            slot_accounting: Vec::new(),
+            dropped_elements: Vec::new(),
+            anchor_discrepancies: Vec::new(),
+            degraded: None,
+        };
+
+        let drafts = vec![
+            mk_p_draft(1, "Opening sentence ending with a period."),
+            mk_p_draft(2, "continuing lowercase sentence fragment"),
+            mk_p_draft(3, "should stay separate from page two."),
+        ];
+        let meta = unspine_core::PdfMetadata {
+            title: Some("Seam Override Test".into()),
+            page_count: 3,
+            ..Default::default()
+        };
+        let cfg = AppConfig::default();
+
+        // Force 1->2 Merge (overriding terminal period) and 2->3 KeepSeparate (overriding lowercase).
+        let mut overrides = HashMap::new();
+        overrides.insert((1, 2), SeamAction::Merge);
+        overrides.insert((2, 3), SeamAction::KeepSeparate);
+
+        let ir = assemble_book_ir_with_map(
+            "job_seam",
+            "seam.pdf",
+            &meta,
+            LangTag::En,
+            &drafts,
+            Vec::new(),
+            &cfg,
+            None,
+            Some(&overrides),
+        );
+        let paras: Vec<String> = ir.chapters[0]
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Paragraph { .. } => Some(b.plain_text()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            paras.len(),
+            2,
+            "expected 1+2 merged and 3 separate: {paras:?}"
+        );
+        assert!(paras[0].contains("period. continuing lowercase"));
+        assert_eq!(paras[1], "should stay separate from page two.");
     }
 }

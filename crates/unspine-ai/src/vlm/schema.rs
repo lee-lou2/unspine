@@ -816,7 +816,7 @@ pub fn parse_transcription_json(raw: &str) -> Result<PageTranscriptionV1, AppErr
     )))
 }
 
-fn strip_markdown_fence(s: &str) -> &str {
+pub(crate) fn strip_markdown_fence(s: &str) -> &str {
     let Some(rest) = s.strip_prefix("```") else {
         return s;
     };
@@ -831,7 +831,7 @@ fn strip_markdown_fence(s: &str) -> &str {
     }
 }
 
-fn extract_outermost_json_object(s: &str) -> Option<&str> {
+pub(crate) fn extract_outermost_json_object(s: &str) -> Option<&str> {
     let start = s.find('{')?;
     let bytes = s.as_bytes();
     let mut depth: usize = 0;
@@ -1001,7 +1001,7 @@ fn looks_like_latex_cmd(after_backslash: &[char]) -> bool {
     )
 }
 
-fn strip_trailing_commas(s: &str) -> String {
+pub(crate) fn strip_trailing_commas(s: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());
     let mut in_str = false;
@@ -1043,7 +1043,7 @@ fn strip_trailing_commas(s: &str) -> String {
     out
 }
 
-fn extract_first_to_last_brace(s: &str) -> Option<&str> {
+pub(crate) fn extract_first_to_last_brace(s: &str) -> Option<&str> {
     let start = s.find('{')?;
     let end = s.rfind('}')?;
     (end >= start).then_some(&s[start..=end])
@@ -1102,7 +1102,7 @@ fn looks_like_object_member_ahead(chars: &[char], start: usize) -> bool {
 /// - Drops premature object `}` inside an array when immediately followed by `"key":`.
 /// - When `close_mismatched_array` is `true`, recovers mistyped `}` used where `]` belonged
 ///   to close an inner array inside an object (`}}}` -> `]}` or `}}]` -> `]}`).
-fn repair_bracket_balance(input: &str, close_mismatched_array: bool) -> String {
+pub(crate) fn repair_bracket_balance(input: &str, close_mismatched_array: bool) -> String {
     let chars: Vec<char> = input.chars().collect();
     let len = chars.len();
     let mut out = String::with_capacity(input.len());
@@ -1228,7 +1228,7 @@ enum JsonLastToken {
 /// Runs ONLY after strict JSON parsing fails. Never mutates characters inside JSON string
 /// literals, never inserts commas where a `:` is expected after an object key, and is an exact
 /// no-op on valid JSON. Recovers VLM syntax glitches such as `{"ruby":[...]} "next"` and `}{`.
-fn repair_missing_commas(input: &str) -> String {
+pub(crate) fn repair_missing_commas(input: &str) -> String {
     let chars: Vec<char> = input.chars().collect();
     let len = chars.len();
     let mut out = String::with_capacity(input.len() + 32);
