@@ -1,0 +1,1887 @@
+{
+  "benchmark": "hard_page_bench",
+  "version": "1.0",
+  "exp_id": "T1-ORACLE",
+  "policy": "dev and exposed-v1 only; zero corpus/v2/test/ files",
+  "counts": {
+    "total_pages": 20,
+    "by_bucket": {
+      "ko": 8,
+      "ja": 3,
+      "zh": 3,
+      "en_adv": 6
+    },
+    "dpi_slice_220": 6,
+    "wonder_full_subset": 10,
+    "helium_visually_audited": 20
+  },
+  "pages": [
+    {
+      "page_id": "ko_tech_2col",
+      "bucket": "ko",
+      "lang": "ko",
+      "writing_dir": "horizontal-tb",
+      "source_rel": "v1/dev/ko_tech_2col.pdf",
+      "corpus_gt_rel": "v1/dev/ko_tech_2col.ground_truth.json",
+      "page_num": 1,
+      "split_origin": "dev",
+      "mode": "digital",
+      "dpi_slice_220": true,
+      "is_wonder_full_subset": true,
+      "anchor_mode": "digital",
+      "native_text_len": 864,
+      "native_text_preview": "분산 문서 변환 아키텍처 기술 보고서\n초록: 본 보고서는 2026-11-01 기준 다국어 PDF 문서를 의미 기반 EPUB3 구조로 변환하는 하이브리드 파이프라인의 정확도\n94.2% 및 평균 지연 1,280ms 성능을 측정한다.\n1. 배경 및 설계 목표\n기존 규칙 기반 변환기는 2단 논문과 복합 표에서 읽기 순서를\n빈번하게 뒤섞는다. 본 시스템은 네이티브 ",
+      "tags": [
+        "ko",
+        "2col",
+        "merged_table",
+        "charts",
+        "running_hf"
+      ],
+      "oracle_source": "corpus_gt+helium_audited",
+      "helium_audit_notes": "Audited at 150 DPI: 2-col layout with spanning title/abstract, 2 tables (merged header in tbl_1), 2 bar/line charts with captions.",
+      "corpus_blocks": [
+        {
+          "kind": "heading",
+          "text": "분산 문서 변환 아키텍처 기술 보고서"
+        },
+        {
+          "kind": "paragraph",
+          "text": "초록: 본 보고서는 2026-11-01 기준 다국어 PDF 문서를 의미 기반 EPUB3 구조로 변환하는 하이브리드 파이프라인의 정확도 94.2% 및 평균 지연 1,280ms 성능을 측정한다."
+        },
+        {
+          "kind": "heading",
+          "text": "1. 배경 및 설계 목표"
+        },
+        {
+          "kind": "paragraph",
+          "text": "기존 규칙 기반 변환기는 2단 논문과 복합 표에서 읽기 순서를 빈번하게 뒤섞는다. 본 시스템은 네이티브 텍스트 건강도를 먼저 진단하고, 손상된 영역에만 비전 모델을 선택적으로 호출해 비용을 절감한다."
+        },
+        {
+          "kind": "heading",
+          "text": "2. 읽기 순서 복원"
+        },
+        {
+          "kind": "paragraph",
+          "text": "좌측 단의 마지막 문장이 우측 단의 첫 문장보다 항상 먼저 직렬화되어야 한다. 제목과 초록처럼 두 단을 가로지르는 블록은 수평 대역 분리 기준으로 먼저 처리한다."
+        },
+        {
+          "kind": "heading",
+          "text": "3. 실험 결과 요약"
+        },
+        {
+          "kind": "paragraph",
+          "text": "복합 병합 헤더 표와 벡터 기반 막대 그래프에서도 하이브리드 파이프라인은 기존 방식 대비 높은 재현율을 보였다. 메모리 사용량은 최대 64MB 수준으로 제한된다."
+        },
+        {
+          "kind": "heading",
+          "text": "4. 결론"
+        },
+        {
+          "kind": "paragraph",
+          "text": "향후 다중 페이지 연속 표와 스캔본 품질 검증을 확장하여 v2.4 릴리스에서 한국어·일본어·중국어 일관성을 더욱 강화할 예정이다."
+        }
+      ],
+      "corpus_tables": [
+        {
+          "id": "t1",
+          "html": "<table><thead><tr><th rowspan=\"2\">구성 요소</th><th colspan=\"2\">처리 성능</th><th rowspan=\"2\">메모리</th></tr><tr><th>정확도</th><th>지연 시간</th></tr></thead><tbody><tr><td>네이티브 추출</td><td>91.4%</td><td>42ms</td><td>18MB</td></tr><tr><td>하이브리드 파이프라인</td><td>94.2%</td><td>1,280ms</td><td>64MB</td></tr><tr><td>수동 검수 기준</td><td>99.1%</td><td>-</td><td>-</td></tr></tbody></table>"
+        },
+        {
+          "id": "t2",
+          "html": "<table><thead><tr><th>언어</th><th>문서 수</th><th>NFC 오류</th></tr></thead><tbody><tr><td>한국어</td><td>12</td><td>0</td></tr><tr><td>일본어</td><td>8</td><td>0</td></tr><tr><td>중국어</td><td>10</td><td>0</td></tr></tbody></table>"
+        }
+      ],
+      "oracle_blocks": [
+        {
+          "kind": "heading",
+          "text": "분산 문서 변환 아키텍처 기술 보고서"
+        },
+        {
+          "kind": "paragraph",
+          "text": "초록: 본 보고서는 2026-11-01 기준 다국어 PDF 문서를 의미 기반 EPUB3 구조로 변환하는 하이브리드 파이프라인의 정확도 94.2% 및 평균 지연 1,280ms 성능을 측정한다."
+        },
+        {
+          "kind": "heading",
+          "text": "1. 배경 및 설계 목표"
+        },
+        {
+          "kind": "paragraph",
+          "text": "기존 규칙 기반 변환기는 2단 논문과 복합 표에서 읽기 순서를 빈번하게 뒤섞는다. 본 시스템은 네이티브 텍스트 건강도를 먼저 진단하고, 손상된 영역에만 비전 모델을 선택적으로 호출해 비용을 절감한다."
+        },
+        {
+          "kind": "heading",
+          "text": "2. 읽기 순서 복원"
+        },
+        {
+          "kind": "paragraph",
+          "text": "좌측 단의 마지막 문장이 우측 단의 첫 문장보다 항상 먼저 직렬화되어야 한다. 제목과 초록처럼 두 단을 가로지르는 블록은 수평 대역 분리 기준으로 먼저 처리한다."
+        },
+        {
+          "kind": "heading",
+          "text": "3. 실험 결과 요약"
+        },
+        {
+          "kind": "paragraph",
+          "text": "복합 병합 헤더 표와 벡터 기반 막대 그래프에서도 하이브리드 파이프라인은 기존 방식 대비 높은 재현율을 보였다. 메모리 사용량은 최대 64MB 수준으로 제한된다."
+        },
+        {
+          "kind": "heading",
+          "text": "4. 결론"
+        },
+        {
+          "kind": "paragraph",
+          "text": "향후 다중 페이지 연속 표와 스캔본 품질 검증을 확장하여 v2.4 릴리스에서 한국어·일본어·중국어 일관성을 더욱 강화할 예정이다."
+        }
+      ],
+      "oracle_tables": [
+        {
+          "id": "t1",
+          "html": "<table><thead><tr><th rowspan=\"2\">구성 요소</th><th colspan=\"2\">처리 성능</th><th rowspan=\"2\">메모리</th></tr><tr><th>정확도</th><th>지연 시간</th></tr></thead><tbody><tr><td>네이티브 추출</td><td>91.4%</td><td>42ms</td><td>18MB</td></tr><tr><td>하이브리드 파이프라인</td><td>94.2%</td><td>1,280ms</td><td>64MB</td></tr><tr><td>수동 검수 기준</td><td>99.1%</td><td>-</td><td>-</td></tr></tbody></table>"
+        },
+        {
+          "id": "t2",
+          "html": "<table><thead><tr><th>언어</th><th>문서 수</th><th>NFC 오류</th></tr></thead><tbody><tr><td>한국어</td><td>12</td><td>0</td></tr><tr><td>일본어</td><td>8</td><td>0</td></tr><tr><td>중국어</td><td>10</td><td>0</td></tr></tbody></table>"
+        }
+      ],
+      "footnotes": [],
+      "ruby_pairs": []
+    },
+    {
+      "page_id": "ko_headers_footnotes",
+      "bucket": "ko",
+      "lang": "ko",
+      "writing_dir": "horizontal-tb",
+      "source_rel": "v1/test/ko_headers_footnotes_test.pdf",
+      "corpus_gt_rel": "v1/test/ko_headers_footnotes_test.ground_truth.json",
+      "page_num": 1,
+      "split_origin": "v1_exposed",
+      "mode": "digital",
+      "dpi_slice_220": false,
+      "is_wonder_full_subset": false,
+      "anchor_mode": "digital",
+      "native_text_len": 343,
+      "native_text_preview": "디지털 출판 접근성 정책 연구\n공공 문서와 학술 자료의 전자책 전환은 시각장애인 및 모바일 독자의 접근성을 크게 높인다.1) 특히 각주와 머리말이 본문\n문장을 가로지르지 않도록 분리해야 한다.\n1. 각주 및 페이지 경계\n독립적인 각주 연결은 전자책 단말기에서 팝업 주석으로 동작해야 하며, 본문 검색 품질을 해치지 않아야 한다.2) 2026년\n기준 조사 대상",
+      "tags": [
+        "ko",
+        "running_hf",
+        "footnotes"
+      ],
+      "oracle_source": "corpus_gt+helium_audited",
+      "helium_audit_notes": "Audited at 150 DPI: crisp KO page with 2 superscript footnotes and running header/footer; corpus GT separates footnotes cleanly.",
+      "corpus_blocks": [
+        {
+          "kind": "heading",
+          "text": "디지털 출판 접근성 정책 연구"
+        },
+        {
+          "kind": "paragraph",
+          "text": "공공 문서와 학술 자료의 전자책 전환은 시각장애인 및 모바일 독자의 접근성을 크게 높인다. 특히 각주와 머리말이 본문 문장을 가로지르지 않도록 분리해야 한다."
+        },
+        {
+          "kind": "heading",
+          "text": "1. 각주 및 페이지 경계"
+        },
+        {
+          "kind": "paragraph",
+          "text": "독립적인 각주 연결은 전자책 단말기에서 팝업 주석으로 동작해야 하며, 본문 검색 품질을 해치지 않아야 한다. 2026년 기준 조사 대상의 58.7%가 모바일 리더로 문서를 읽는다."
+        }
+      ],
+      "corpus_tables": [],
+      "oracle_blocks": [
+        {
+          "kind": "heading",
+          "text": "디지털 출판 접근성 정책 연구"
+        },
+        {
+          "kind": "paragraph",
+          "text": "공공 문서와 학술 자료의 전자책 전환은 시각장애인 및 모바일 독자의 접근성을 크게 높인다. 특히 각주와 머리말이 본문 문장을 가로지르지 않도록 분리해야 한다."
+        },
+        {
+          "kind": "heading",
+          "text": "1. 각주 및 페이지 경계"
+        },
+        {
+          "kind": "paragraph",
+          "text": "독립적인 각주 연결은 전자책 단말기에서 팝업 주석으로 동작해야 하며, 본문 검색 품질을 해치지 않아야 한다. 2026년 기준 조사 대상의 58.7%가 모바일 리더로 문서를 읽는다."
+        }
+      ],
+      "oracle_tables": [],
+      "footnotes": [
+        {
+          "id": "fn1",
+          "text": "1) 표본은 가상으로 구성된 테스트 데이터이며 실제 통계가 아니다."
+        },
+        {
+          "id": "fn2",
+          "text": "2) 각주는 반드시 본문 문단 외부의 별도 주석 영역으로 배치한다."
+        }
+      ],
+      "ruby_pairs": []
+    },
+    {
+      "page_id": "adv_ko_broken_cmap",
+      "bucket": "ko",
+      "lang": "ko",
+      "writing_dir": "horizontal-tb",
+      "source_rel": "v1/dev/adv_ko_broken_cmap.pdf",
+      "corpus_gt_rel": "v1/dev/adv_ko_broken_cmap.ground_truth.json",
+      "page_num": 1,
+      "split_origin": "dev",
+      "mode": "adversarial",
+      "dpi_slice_220": false,
+      "is_wonder_full_subset": false,
+      "anchor_mode": "broken_cmap",
+      "native_text_len": 87,
+      "native_text_preview": "뛣쓁믓햔 꼇삻뙨퓐 붹엺 롑늻튐쯓 봂궽섑뻦 홯덺뒕좻\n묾곖앸뜡 휪뿯쑗먕 꽓뇧컔롚 퉻쇁듼몜 긿쒄뛣쓁 믓햔꼇삻\n뙨퓐붹엺 롑늻튐쯓 봂궽섑뻦 홯덺뒕좻 묾곖앸뜡 휪뿯쑗먕",
+      "tags": [
+        "ko",
+        "broken_cmap",
+        "adversarial"
+      ],
+      "oracle_source": "corpus_gt+helium_audited",
+      "helium_audit_notes": "Audited at 150 DPI: visually normal KO glyphs, garbage ToUnicode CMap in PDF text stream; tests pure visual grounding.",
+      "corpus_blocks": [
+        {
+          "kind": "heading",
+          "text": "공공 보고서 요약: 디지털 전환 추진 현황"
+        },
+        {
+          "kind": "paragraph",
+          "text": "본 보고서는 2026년도 주요 기관의 문서 전자화 및 접근성 개선 실적을 정리한 것입니다. 총 142개 기관이 참여하였으며 평균 만족도는 91.4%로 집계되었습니다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "일부 한글 문서에서 폰트 매핑 손상이 발생하면 화면에는 정상 글자가 보이지만 텍스트 복사나 검색 시 전혀 다른 음절이 추출되는 문제가 발생합니다."
+        }
+      ],
+      "corpus_tables": [],
+      "oracle_blocks": [
+        {
+          "kind": "heading",
+          "text": "공공 보고서 요약: 디지털 전환 추진 현황"
+        },
+        {
+          "kind": "paragraph",
+          "text": "본 보고서는 2026년도 주요 기관의 문서 전자화 및 접근성 개선 실적을 정리한 것입니다. 총 142개 기관이 참여하였으며 평균 만족도는 91.4%로 집계되었습니다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "일부 한글 문서에서 폰트 매핑 손상이 발생하면 화면에는 정상 글자가 보이지만 텍스트 복사나 검색 시 전혀 다른 음절이 추출되는 문제가 발생합니다."
+        }
+      ],
+      "oracle_tables": [],
+      "footnotes": [],
+      "ruby_pairs": []
+    },
+    {
+      "page_id": "adv_ko_scanned_skew",
+      "bucket": "ko",
+      "lang": "ko",
+      "writing_dir": "horizontal-tb",
+      "source_rel": "v1/test/adv_ko_scanned_skew.pdf",
+      "corpus_gt_rel": "v1/test/adv_ko_scanned_skew.ground_truth.json",
+      "page_num": 1,
+      "split_origin": "v1_exposed",
+      "mode": "scan",
+      "dpi_slice_220": true,
+      "is_wonder_full_subset": false,
+      "anchor_mode": "none",
+      "native_text_len": 0,
+      "native_text_preview": "",
+      "tags": [
+        "ko",
+        "scan",
+        "skew",
+        "table",
+        "chart"
+      ],
+      "oracle_source": "corpus_gt+helium_audited",
+      "helium_audit_notes": "Audited at 150 DPI: skewed KO scan with paper grain, bar chart, and 3-column table; zero embedded text.",
+      "corpus_blocks": [
+        {
+          "kind": "heading",
+          "text": "스캔 한국어 문서 변환 실험"
+        },
+        {
+          "kind": "heading",
+          "text": "1. 연구 배경"
+        },
+        {
+          "kind": "paragraph",
+          "text": "실제 스캔 문서에는 미세한 기울기, 종이 질감 노이즈, 그림 및 표가 함께 포함되어 단순 광학 문자 인식만으로는 정확한 읽기 순서와 구조를 보존하기 어렵습니다."
+        },
+        {
+          "kind": "heading",
+          "text": "2. 성능 비교"
+        }
+      ],
+      "corpus_tables": [
+        {
+          "id": "t1",
+          "html": "<table><thead><tr><th>방식</th><th>정확도</th><th>평균 비용</th></tr></thead><tbody><tr><td>기본 추출</td><td>62.0%</td><td>$0.00</td></tr><tr><td>혼합 변환</td><td>88.3%</td><td>$0.14</td></tr><tr><td>검증 포함</td><td>96.4%</td><td>$0.21</td></tr></tbody></table>"
+        }
+      ],
+      "oracle_blocks": [
+        {
+          "kind": "heading",
+          "text": "스캔 한국어 문서 변환 실험"
+        },
+        {
+          "kind": "heading",
+          "text": "1. 연구 배경"
+        },
+        {
+          "kind": "paragraph",
+          "text": "실제 스캔 문서에는 미세한 기울기, 종이 질감 노이즈, 그림 및 표가 함께 포함되어 단순 광학 문자 인식만으로는 정확한 읽기 순서와 구조를 보존하기 어렵습니다."
+        },
+        {
+          "kind": "heading",
+          "text": "2. 성능 비교"
+        }
+      ],
+      "oracle_tables": [
+        {
+          "id": "t1",
+          "html": "<table><thead><tr><th>방식</th><th>정확도</th><th>평균 비용</th></tr></thead><tbody><tr><td>기본 추출</td><td>62.0%</td><td>$0.00</td></tr><tr><td>혼합 변환</td><td>88.3%</td><td>$0.14</td></tr><tr><td>검증 포함</td><td>96.4%</td><td>$0.21</td></tr></tbody></table>"
+        }
+      ],
+      "footnotes": [],
+      "ruby_pairs": []
+    },
+    {
+      "page_id": "real_ko_phwr_digital",
+      "bucket": "ko",
+      "lang": "ko",
+      "writing_dir": "horizontal-tb",
+      "source_rel": "v1/test-real/real_ko_phwr_digital.pdf",
+      "corpus_gt_rel": "v1/test-real/real_ko_phwr_digital.ground_truth.json",
+      "page_num": 1,
+      "split_origin": "v1_exposed",
+      "mode": "digital",
+      "dpi_slice_220": false,
+      "is_wonder_full_subset": false,
+      "anchor_mode": "digital",
+      "native_text_len": 2003,
+      "native_text_preview": "www.phwr.org Vol 18, No 11 Supplement, 2025 S55\n서      론\n결핵은 공기를 통해 결핵균( Mycobacterium tuberculosis)\n이 전파되어 발병하는 감염병으로, 평균적으로 6개월 이상 규\n칙적으로 항결핵약제를 복용하면 완치가 가능한 것으로 알\n려져 있다[1]. 전 세계 인구의 약 4분의 1이 결핵균에 감",
+      "tags": [
+        "ko",
+        "real",
+        "phwr",
+        "2col",
+        "footnotes",
+        "metadata"
+      ],
+      "oracle_source": "corpus_gt+helium_audited",
+      "helium_audit_notes": "Audited at 150 DPI: real KDCA PHWR front page with author superscripts, abstract, 2-col intro, and bottom license/contact metadata.",
+      "corpus_blocks": [
+        {
+          "kind": "heading",
+          "text": "2023년 국제 결핵 발생 현황"
+        },
+        {
+          "kind": "paragraph",
+          "text": "이혜원, 김진선, 김지은, 박영준 / 질병관리청 감염병정책국 결핵정책과"
+        },
+        {
+          "kind": "heading",
+          "text": "초록"
+        },
+        {
+          "kind": "paragraph",
+          "text": "목적: 결핵은 공기를 통해 결핵균이 전파되어 발병하며, 최소 6개월 이상의 장기 치료가 필요한 감염병이다. 전 세계 인구의 약 4분의 1이 결핵균에 감염된 것으로 추정되며, 2023년 기준 전 세계에서 1,080만 명의 결핵환자가 발생했다. 본 원고는 세계보건기구(World Health Organization, WHO)가 2024년 10월에 발간한 「국제 결핵 연례보고서 2024 (Global Tuberculosis Report 2024)」를 바탕으로, 2023년 기준 전 세계 경제협력개발기구(Organisation for Economic Co-operation and Development, OECD) 회원국, 그리고 우리나라의 결핵 현황을 기술하고자 한다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "방법: 전 세계 결핵 현황은 「국제 결핵 연례보고서 2024」에서 발췌하였으며, WHO가 각국의 결핵 지표를 추정‧산출한 데이터를 WHO 웹사이트에서 내려받아 분석하였다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "결과: 2023년 전 세계 결핵 발생자 수는 1,080만 명(인구 10만 명당 134명)으로 2022년(1,070만 명) 대비 0.9% 증가하였으며, 결핵 사망자 수는 125만 명으로 2022년(132만 명) 대비 5.3% 감소하였다. WHO가 추정한 2023년 우리나라의 결핵 발생률은 인구 10만 명당 38명, 결핵 사망률은 인구 10만 명당 3명으로, OECD 38개 회원국 중 결핵 발생률 2위, 결핵 사망률 5위로 나타났다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "결론: 전 세계적으로 「WHO 결핵 퇴치 전략 (WHO End TB strategy)」의 중간 목표인 ‘2015년 대비 2025년까지 전 세계 결핵 발생률 50% 감소, 결핵 사망자 수 75% 감소’에 따라, 우리나라는 2023년 결핵 발생률이 2015년 대비 51.9% 감소하여 중간 목표를 달성하였다. 반면, 결핵 사망자 수는 같은 기간 44.4% 감소에 그쳤고, 초고령 사회로 진입한 상황에서 결핵환자 중 65세 이상 고령층 비중이 증가하고 있다. 이에 따라, 고령층에서 결핵을 조기 발견하고 적기에 치료‧관리하는 정책을 지속적으로 강화할 필요가 있다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "주요 검색어: 결핵; 세계보건기구; 감시; 발생; 사망률"
+        },
+        {
+          "kind": "heading",
+          "text": "서론"
+        },
+        {
+          "kind": "paragraph",
+          "text": "결핵은 공기를 통해 결핵균(Mycobacterium tuberculosis)이 전파되어 발병하는 감염병으로, 평균적으로 6개월 이상 규칙적으로 항결핵약제를 복용하면 완치가 가능한 것으로 알려져 있다[1]. 전 세계 인구의 약 4분의 1이 결핵균에 감염된 것으로 추정되며, 이 중 약 5%는 감염 후 2년 이내, 추가로 5%는 평생에 걸쳐 결핵으로 발병할 가능성이 있다[1]. 결"
+        }
+      ],
+      "corpus_tables": [],
+      "oracle_blocks": [
+        {
+          "kind": "heading",
+          "text": "2023년 국제 결핵 발생 현황"
+        },
+        {
+          "kind": "paragraph",
+          "text": "이혜원, 김진선, 김지은, 박영준 / 질병관리청 감염병정책국 결핵정책과"
+        },
+        {
+          "kind": "heading",
+          "text": "초록"
+        },
+        {
+          "kind": "paragraph",
+          "text": "목적: 결핵은 공기를 통해 결핵균이 전파되어 발병하며, 최소 6개월 이상의 장기 치료가 필요한 감염병이다. 전 세계 인구의 약 4분의 1이 결핵균에 감염된 것으로 추정되며, 2023년 기준 전 세계에서 1,080만 명의 결핵환자가 발생했다. 본 원고는 세계보건기구(World Health Organization, WHO)가 2024년 10월에 발간한 「국제 결핵 연례보고서 2024 (Global Tuberculosis Report 2024)」를 바탕으로, 2023년 기준 전 세계 경제협력개발기구(Organisation for Economic Co-operation and Development, OECD) 회원국, 그리고 우리나라의 결핵 현황을 기술하고자 한다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "방법: 전 세계 결핵 현황은 「국제 결핵 연례보고서 2024」에서 발췌하였으며, WHO가 각국의 결핵 지표를 추정‧산출한 데이터를 WHO 웹사이트에서 내려받아 분석하였다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "결과: 2023년 전 세계 결핵 발생자 수는 1,080만 명(인구 10만 명당 134명)으로 2022년(1,070만 명) 대비 0.9% 증가하였으며, 결핵 사망자 수는 125만 명으로 2022년(132만 명) 대비 5.3% 감소하였다. WHO가 추정한 2023년 우리나라의 결핵 발생률은 인구 10만 명당 38명, 결핵 사망률은 인구 10만 명당 3명으로, OECD 38개 회원국 중 결핵 발생률 2위, 결핵 사망률 5위로 나타났다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "결론: 전 세계적으로 「WHO 결핵 퇴치 전략 (WHO End TB strategy)」의 중간 목표인 ‘2015년 대비 2025년까지 전 세계 결핵 발생률 50% 감소, 결핵 사망자 수 75% 감소’에 따라, 우리나라는 2023년 결핵 발생률이 2015년 대비 51.9% 감소하여 중간 목표를 달성하였다. 반면, 결핵 사망자 수는 같은 기간 44.4% 감소에 그쳤고, 초고령 사회로 진입한 상황에서 결핵환자 중 65세 이상 고령층 비중이 증가하고 있다. 이에 따라, 고령층에서 결핵을 조기 발견하고 적기에 치료‧관리하는 정책을 지속적으로 강화할 필요가 있다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "주요 검색어: 결핵; 세계보건기구; 감시; 발생; 사망률"
+        },
+        {
+          "kind": "heading",
+          "text": "서론"
+        },
+        {
+          "kind": "paragraph",
+          "text": "결핵은 공기를 통해 결핵균(Mycobacterium tuberculosis)이 전파되어 발병하는 감염병으로, 평균적으로 6개월 이상 규칙적으로 항결핵약제를 복용하면 완치가 가능한 것으로 알려져 있다[1]. 전 세계 인구의 약 4분의 1이 결핵균에 감염된 것으로 추정되며, 이 중 약 5%는 감염 후 2년 이내, 추가로 5%는 평생에 걸쳐 결핵으로 발병할 가능성이 있다[1]. 결"
+        }
+      ],
+      "oracle_tables": [],
+      "footnotes": [
+        {
+          "id": "fn1",
+          "text": "Corresponding author: 박영준, Tel: +82-43-719-7310, E-mail: pahmun@korea.kr"
+        },
+        {
+          "id": "fn2",
+          "text": "이 저자들은 본 연구에서 공동 제1저자로 기여하였음."
+        }
+      ],
+      "ruby_pairs": []
+    },
+    {
+      "page_id": "real_ko_rrf_scan",
+      "bucket": "ko",
+      "lang": "ko",
+      "writing_dir": "horizontal-tb",
+      "source_rel": "v1/test-real/real_ko_rrf_scan.pdf",
+      "corpus_gt_rel": "v1/test-real/real_ko_rrf_scan.ground_truth.json",
+      "page_num": 1,
+      "split_origin": "v1_exposed",
+      "mode": "scan",
+      "dpi_slice_220": false,
+      "is_wonder_full_subset": false,
+      "anchor_mode": "none",
+      "native_text_len": 0,
+      "native_text_preview": "",
+      "tags": [
+        "ko",
+        "real",
+        "scan",
+        "dense_prose",
+        "numbers"
+      ],
+      "oracle_source": "corpus_gt+helium_audited",
+      "helium_audit_notes": "Audited at 150 DPI: skewed real KO preprint scan with ORCID, dense numbers (25건, 27셀·9군, -20~120초), and middle-dot lists.",
+      "corpus_blocks": [
+        {
+          "kind": "heading",
+          "text": "프로토콜에 결속된 관계반응지문과 보류 가능한 비교"
+        },
+        {
+          "kind": "paragraph",
+          "text": "LEEHYEONSEUNG (이현승) | ORCID: 0009-0008-5337-8257"
+        },
+        {
+          "kind": "paragraph",
+          "text": "기술 프리프린트 | 버전 1.0 | 2026-09-16"
+        },
+        {
+          "kind": "heading",
+          "text": "초록"
+        },
+        {
+          "kind": "paragraph",
+          "text": "본 보고서는 명시적인 계측 프로토콜 아래 다채널 반응을 기록하는 제한된 참조 구현을 제시한다. 개체 후보, 상태 후보, 반응 비교를 분리하고 관측되지 않은 복귀시간을 0으로 바꾸지 않는다. 저자 측 재실행에서 합성 구현 검사 25건이 통과했다. 별도 공개 배터리 자료의 탐색적 재계산에서는 27셀·9군의 기존 저장 수치를 재현했다. 어느 결과도 실제 개체 식별 정확도, 인과효과 또는 관계 특징의 추가 효용을 입증하지 않는다. 발표 검토에서 확인한 두 구현 한계도 공개한다. 보정은 후보별 반경이 아닌 공통 반경 하나를 사용하며, 별도 반응 비교 함수는 장치·교정 식별자 일치 검사를 수행하지 않는다. 본 연구는 검증된 산업 진단 제품이 아니라 재현 검토와 후속 독립 평가를 위한 자료이다."
+        },
+        {
+          "kind": "heading",
+          "text": "1. 연구 범위와 선행연구"
+        },
+        {
+          "kind": "paragraph",
+          "text": "미등록 입력의 거부는 기존 연구 주제이며 OpenMax가 한 예이다[1]. 본 참조 구현은 OpenMax를 구현하거나 그 실험을 재현한 것이 아니며 동일한 보증을 주장하지 않는다. 현재 기여는 점검 가능한 프로토콜, 과제 구분, 제한된 동작과 한계의 재현 기록이다. 지문은 조건부 반응 기록을 뜻하며 모든 물체의 고유한 측정 서명을 증명한다는 뜻이 아니다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "두 근거 흐름을 분리한다. A는 개체별 이득과 지연을 의도적으로 부여한 합성 신호를 사용한다. B는 Luh·Blank의 외부 배터리 자료 중 선택한 부분집합을 사용한다[2,3]. 배터리 계산은 직사각형 자극 개체 판정기를 실행한 것이 아니며 해당 판정기의 물리 검증이 아니다."
+        },
+        {
+          "kind": "heading",
+          "text": "2. 입력 계약"
+        },
+        {
+          "kind": "paragraph",
+          "text": "참조 프로토콜은 동기화된 등간격 채널과 하나의 직사각형 자극을 사용한다. 시간은 -20~120초, 간격은 1초, 자극 시작은 0초, 종료는 40초, 명목 진폭은 1이다. 각 구간에 최소 5개 표본을 요구한다. 이는 예제 설정이지 보편적인 물리 조건이 아니다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "프로토콜에는 채널명·단위·분해능·시간 규약·자극 허용편차·온도범위·비교 문턱을 기록한다. 세션 기록에는 세션·날짜·장치·교정·자료 유형 및 시간·채널·자극 수치 배열의 해시가 있다. 프로토콜 변경은 프로토콜 해시를 변경한다. 해시와 메타데이터는 센서 진품, 교정의 진실 또는 실험 독립성을 인증하지 않는다. 등록·보정·시험 분리 검사는 날짜·세션·원자료 해시를 사용한다."
+        }
+      ],
+      "corpus_tables": [],
+      "oracle_blocks": [
+        {
+          "kind": "heading",
+          "text": "프로토콜에 결속된 관계반응지문과 보류 가능한 비교"
+        },
+        {
+          "kind": "paragraph",
+          "text": "LEEHYEONSEUNG (이현승) | ORCID: 0009-0008-5337-8257"
+        },
+        {
+          "kind": "paragraph",
+          "text": "기술 프리프린트 | 버전 1.0 | 2026-09-16"
+        },
+        {
+          "kind": "heading",
+          "text": "초록"
+        },
+        {
+          "kind": "paragraph",
+          "text": "본 보고서는 명시적인 계측 프로토콜 아래 다채널 반응을 기록하는 제한된 참조 구현을 제시한다. 개체 후보, 상태 후보, 반응 비교를 분리하고 관측되지 않은 복귀시간을 0으로 바꾸지 않는다. 저자 측 재실행에서 합성 구현 검사 25건이 통과했다. 별도 공개 배터리 자료의 탐색적 재계산에서는 27셀·9군의 기존 저장 수치를 재현했다. 어느 결과도 실제 개체 식별 정확도, 인과효과 또는 관계 특징의 추가 효용을 입증하지 않는다. 발표 검토에서 확인한 두 구현 한계도 공개한다. 보정은 후보별 반경이 아닌 공통 반경 하나를 사용하며, 별도 반응 비교 함수는 장치·교정 식별자 일치 검사를 수행하지 않는다. 본 연구는 검증된 산업 진단 제품이 아니라 재현 검토와 후속 독립 평가를 위한 자료이다."
+        },
+        {
+          "kind": "heading",
+          "text": "1. 연구 범위와 선행연구"
+        },
+        {
+          "kind": "paragraph",
+          "text": "미등록 입력의 거부는 기존 연구 주제이며 OpenMax가 한 예이다[1]. 본 참조 구현은 OpenMax를 구현하거나 그 실험을 재현한 것이 아니며 동일한 보증을 주장하지 않는다. 현재 기여는 점검 가능한 프로토콜, 과제 구분, 제한된 동작과 한계의 재현 기록이다. 지문은 조건부 반응 기록을 뜻하며 모든 물체의 고유한 측정 서명을 증명한다는 뜻이 아니다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "두 근거 흐름을 분리한다. A는 개체별 이득과 지연을 의도적으로 부여한 합성 신호를 사용한다. B는 Luh·Blank의 외부 배터리 자료 중 선택한 부분집합을 사용한다[2,3]. 배터리 계산은 직사각형 자극 개체 판정기를 실행한 것이 아니며 해당 판정기의 물리 검증이 아니다."
+        },
+        {
+          "kind": "heading",
+          "text": "2. 입력 계약"
+        },
+        {
+          "kind": "paragraph",
+          "text": "참조 프로토콜은 동기화된 등간격 채널과 하나의 직사각형 자극을 사용한다. 시간은 -20~120초, 간격은 1초, 자극 시작은 0초, 종료는 40초, 명목 진폭은 1이다. 각 구간에 최소 5개 표본을 요구한다. 이는 예제 설정이지 보편적인 물리 조건이 아니다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "프로토콜에는 채널명·단위·분해능·시간 규약·자극 허용편차·온도범위·비교 문턱을 기록한다. 세션 기록에는 세션·날짜·장치·교정·자료 유형 및 시간·채널·자극 수치 배열의 해시가 있다. 프로토콜 변경은 프로토콜 해시를 변경한다. 해시와 메타데이터는 센서 진품, 교정의 진실 또는 실험 독립성을 인증하지 않는다. 등록·보정·시험 분리 검사는 날짜·세션·원자료 해시를 사용한다."
+        }
+      ],
+      "oracle_tables": [],
+      "footnotes": [],
+      "ruby_pairs": []
+    },
+    {
+      "page_id": "phwr_ko_digital_671_p2",
+      "bucket": "ko",
+      "lang": "ko",
+      "writing_dir": "horizontal-tb",
+      "source_rel": "campaign/data/layer_b/test/phwr_ko_digital_671.pdf",
+      "corpus_gt_rel": null,
+      "page_num": 2,
+      "split_origin": "v1_exposed",
+      "mode": "digital",
+      "dpi_slice_220": false,
+      "is_wonder_full_subset": true,
+      "anchor_mode": "digital",
+      "native_text_len": 1587,
+      "native_text_preview": "www.phwr.org Vol 17, No 3, 2024\n 113\nQuickStats\nRatio of Nutrient Intake to Dietary Reference Intakes by Nutrient, \n2022\nEnergy consumption was found to be\t92%\tof the estimated energy requirement for ",
+      "tags": [
+        "ko",
+        "bilingual_en_page",
+        "phwr",
+        "vlm_length_exhausted",
+        "chart",
+        "footnotes"
+      ],
+      "oracle_source": "helium_visual_oracle",
+      "helium_audit_notes": "Previously triggered vlm_length_exhausted in Cycle 2. Visual oracle transcribed exact p.2 English QuickStats companion page (original typo 'recommend' preserved).",
+      "corpus_blocks": [],
+      "corpus_tables": [],
+      "oracle_blocks": [
+        {
+          "kind": "heading",
+          "text": "QuickStats"
+        },
+        {
+          "kind": "heading",
+          "text": "Ratio of Nutrient Intake to Dietary Reference Intakes by Nutrient, 2022"
+        },
+        {
+          "kind": "paragraph",
+          "text": "Energy consumption was found to be 92% of the estimated energy requirement for men and 87% for women. Intake of sodium exceeded chronic disease risk reduction intake, while those of calcium and vitamin A were lower than the corresponding recommend nutrient intake levels in both sexes (Figure 1)."
+        },
+        {
+          "kind": "caption",
+          "text": "Figure 1. Ratio of intake to Dietary Reference Intakes by nutrient, 2022"
+        },
+        {
+          "kind": "footnote",
+          "text": "*The ratio of nutrient intake to Dietary Reference Intakes (DRI) by nutrient: Average percentage of nutrient intake per person for the DRI (for individuals aged ≥1 year)."
+        },
+        {
+          "kind": "footnote",
+          "text": "†The ratio of nutrient intake to DRI by nutrient was calculated using age- and sex-specific structures of the estimated population in the 2005 Korea Census."
+        },
+        {
+          "kind": "footnote",
+          "text": "‡DRI: Dietary Reference Intakes for Koreans 2020 (Ministry of Health and Welfare, 2020); energy, estimated energy requirement: protein, calcium et al, recommended nutrient intake: sodium, chronic disease risk reduction intake."
+        },
+        {
+          "kind": "paragraph",
+          "text": "Source: Korea Health Statistics 2022, Korea National Health and Nutrition Examination Survey, http://knhanes.kdca.go.kr/"
+        },
+        {
+          "kind": "paragraph",
+          "text": "Reported by: Division of Health and Nutrition Survey and Analysis, Bureau of Chronic Disease Prevention and Control, Korea Disease Control and Prevention Agency"
+        }
+      ],
+      "oracle_tables": [],
+      "footnotes": [],
+      "ruby_pairs": []
+    },
+    {
+      "page_id": "phwr_ko_scan_344_p2",
+      "bucket": "ko",
+      "lang": "ko",
+      "writing_dir": "horizontal-tb",
+      "source_rel": "campaign/data/layer_b/test/phwr_ko_scan_344.pdf",
+      "corpus_gt_rel": null,
+      "page_num": 2,
+      "split_origin": "v1_exposed",
+      "mode": "scan",
+      "dpi_slice_220": true,
+      "is_wonder_full_subset": true,
+      "anchor_mode": "none",
+      "native_text_len": 0,
+      "native_text_preview": "",
+      "tags": [
+        "ko",
+        "real",
+        "phwr",
+        "scan",
+        "raster_fallback",
+        "sidebar",
+        "table",
+        "2col"
+      ],
+      "oracle_source": "helium_visual_oracle",
+      "helium_audit_notes": "Previously triggered raster_fallback in Cycle 2. Audited at 220 DPI: boxed 핵심요약 sidebar, left continuation fragment, right column 방법, and 7-col×9-row 표 1 with circle marks (O).",
+      "corpus_blocks": [],
+      "corpus_tables": [],
+      "oracle_blocks": [
+        {
+          "kind": "heading",
+          "text": "핵심요약"
+        },
+        {
+          "kind": "heading",
+          "text": "① 이전에 알려진 내용은?"
+        },
+        {
+          "kind": "paragraph",
+          "text": "이전 국외 연구들에서 고온 및 폭염 노출이 임신부의 조산 및 저체중아 출생과 연관됨을 보고한 바 있다."
+        },
+        {
+          "kind": "heading",
+          "text": "② 새로이 알게 된 내용은?"
+        },
+        {
+          "kind": "paragraph",
+          "text": "2015-2020년 기간 동안 취약인구집단인 임신부 및 5세 미만 영유아를 대상으로 고온 및 폭염 노출과 건강영향 연관성 분석을 수행하였다. 본 연구 분석을 통한 임신부 연구 결과는 일평균기온, 일최고 체감기온은 조산 위험, 장감염질환 입원 발생과 연관성이 관찰되었다. 5세 미만 영유아 연구 결과는 온열질환 및 탈수, 수족구병, 전체 장감염질환, 호흡기 질환(전체, 폐렴, 급성하기도감염), 비뇨생식계통 관련 질환 입원 발생과 연관성이 관찰되었다."
+        },
+        {
+          "kind": "heading",
+          "text": "③ 시사점은?"
+        },
+        {
+          "kind": "paragraph",
+          "text": "본 연구를 통해 고온 및 폭염노출이 임신부 및 5세 미만 영유아에게 부정적인 건강 결과를 초래할 수 있음을 시사한다. 따라서 한국의 특성에 맞는 고온 및 폭염 관리와 민감계층을 위한 지표 설정, 가이드라인 마련 및 제공이 필요하다. 또한, 국가별로 개별적인 노력이 아닌 여러 국가들의 글로벌 협력을 통한 다학제적 연구와 대책 마련이 필요하다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "를 대상으로 고온 및 폭염 노출에 대한 건강영향 연관성을 규명하고자 하였다."
+        },
+        {
+          "kind": "heading",
+          "text": "방법"
+        },
+        {
+          "kind": "paragraph",
+          "text": "본 연구는 폭염과 관련된 기후변화 요인에 따른 건강영향에 대해 의학적 근거에 기반하여 선행된 국내외 연구 문헌을 검토 및 정리하였고, 빅데이터(통계청, 건강보험공단 청구자료)를 이용하여 여름철 폭염에 따른 임신부 및 5세 미만 영유아에 대한 대상별 건강영향 분석을 진행하였다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "분석을 위해 2015-2020년간 통계청-출생통계, 건강보험공단 맞춤형 자료를 이용하여 임신부와 5세 미만 영유아 및 건강 결과(조산, 저체중아, 입원, 응급실 입원)를 정의하였다. 기상 자료는 기상청 기상자료개방포털에서 일평균기온, 최저기온, 최고기온, 최고체감기온, 열지수, 열대야 유무, 일교차, 기온편차 등을 확보하였다. 절대온도와 백분위수를 고려한 상대온도를 이용하여 다양하게 폭염을 정의하였다. 고온 및 폭염의 단기노출로 인한 건강영향 연관성을 평가하기 위해 연구가설마다 시계열 분석, 시간층화 환자-교차연구, 생존분석 등의 방법을 이용하여 분석하였다[4-6]. 표 1의 조산, 저체중아 분석은 생존분석, 나머지 질환은 시계열 분석을 진행하였다. 그리고 표 2, 그림 1, 그림 2는 생존분석을 진행하였고, 표 3은 시계열 분석을 진행하였다."
+        },
+        {
+          "kind": "caption",
+          "text": "표 1. 고온 노출과 임신부 건강영향과의 연관성 유무(2015-2020년 건강보험공단자료 분석결과)"
+        }
+      ],
+      "oracle_tables": [
+        {
+          "id": "tbl_1",
+          "html": "<table><thead><tr><th>고온 노출과 임신부 건강영향</th><th>일평균기온</th><th>일최고기온</th><th>일최고체감기온</th><th>열지수</th><th>열대야</th><th>일교차</th><th>일일기온편차</th></tr></thead><tbody><tr><td>조산</td><td>O</td><td>O</td><td>O</td><td>O</td><td>O</td><td>O</td><td>O</td></tr><tr><td>저체중아</td><td></td><td></td><td></td><td></td><td>O</td><td></td><td></td></tr><tr><td>임신, 출산 및 산후기의 부종</td><td>O</td><td>O</td><td>O</td><td>O</td><td>O</td><td></td><td></td></tr><tr><td>단백뇨 및 고혈압성 장애</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td></tr><tr><td>전자간증</td><td></td><td></td><td></td><td>O</td><td></td><td></td><td></td></tr><tr><td>양막의 조기파열</td><td></td><td>O</td><td></td><td></td><td></td><td>O</td><td>O</td></tr><tr><td>전체 호흡기질환</td><td>O</td><td>O</td><td>O</td><td>O</td><td></td><td>O</td><td>O</td></tr><tr><td>전체 장감염질환</td><td>O</td><td>O</td><td>O</td><td>O</td><td>O</td><td>O</td><td>O</td></tr><tr><td>전체 비뇨생식계통질환</td><td>O</td><td>O</td><td>O</td><td>O</td><td></td><td>O</td><td>O</td></tr></tbody></table>"
+        }
+      ],
+      "footnotes": [],
+      "ruby_pairs": []
+    },
+    {
+      "page_id": "ja_ruby_article",
+      "bucket": "ja",
+      "lang": "ja",
+      "writing_dir": "horizontal-tb",
+      "source_rel": "v1/dev/ja_ruby_article.pdf",
+      "corpus_gt_rel": "v1/dev/ja_ruby_article.ground_truth.json",
+      "page_num": 1,
+      "split_origin": "dev",
+      "mode": "digital",
+      "dpi_slice_220": false,
+      "is_wonder_full_subset": false,
+      "anchor_mode": "digital",
+      "native_text_len": 280,
+      "native_text_preview": "電⼦書籍の組版と⽂字認識\n東京の研究室では、⽇本語の⽂書を美しく電⼦化する試みが続いている。特に振仮名と本⽂を正確に\nとうきょう にほんご ぶんしょ ふりがな\n分離することが重要である。\n1. 改⾏と空⽩の処理\n英語とは異なり、漢字やかなの間には折り返しによる空⽩を挿⼊してはならない。句読点の前後に余分\nな空⽩が混⼊すると、可読性が著しく低下する。\n2. 混在⽂字の評価\n2026年の検証では、UT",
+      "tags": [
+        "ja",
+        "ruby",
+        "cjk_spacing"
+      ],
+      "oracle_source": "corpus_gt+helium_audited",
+      "helium_audit_notes": "Audited at 150 DPI: 5 ruby furigana pairs (東京/日本語/文書/振仮名/正規化); PDF text layer interleaves ruby lines and Kangxi radicals.",
+      "corpus_blocks": [
+        {
+          "kind": "heading",
+          "text": "電子書籍の組版と文字認識"
+        },
+        {
+          "kind": "paragraph",
+          "text": "東京の研究室では、日本語の文書を美しく電子化する試みが続いている。特に振仮名と本文を正確に分離することが重要である。"
+        },
+        {
+          "kind": "heading",
+          "text": "1. 改行と空白の処理"
+        },
+        {
+          "kind": "paragraph",
+          "text": "英語とは異なり、漢字やかなの間には折り返しによる空白を挿入してはならない。句読点の前後に余分な空白が混入すると、可読性が著しく低下する。"
+        },
+        {
+          "kind": "heading",
+          "text": "2. 混在文字の評価"
+        },
+        {
+          "kind": "paragraph",
+          "text": "2026年の検証では、UTF-8および正規化の適用により、文字誤り率を3.2%以下へ抑えることを目標としている。"
+        }
+      ],
+      "corpus_tables": [],
+      "oracle_blocks": [
+        {
+          "kind": "heading",
+          "text": "電子書籍の組版と文字認識"
+        },
+        {
+          "kind": "paragraph",
+          "text": "東京の研究室では、日本語の文書を美しく電子化する試みが続いている。特に振仮名と本文を正確に分離することが重要である。"
+        },
+        {
+          "kind": "heading",
+          "text": "1. 改行と空白の処理"
+        },
+        {
+          "kind": "paragraph",
+          "text": "英語とは異なり、漢字やかなの間には折り返しによる空白を挿入してはならない。句読点の前後に余分な空白が混入すると、可読性が著しく低下する。"
+        },
+        {
+          "kind": "heading",
+          "text": "2. 混在文字の評価"
+        },
+        {
+          "kind": "paragraph",
+          "text": "2026年の検証では、UTF-8および正規化の適用により、文字誤り率を3.2%以下へ抑えることを目標としている。"
+        }
+      ],
+      "oracle_tables": [],
+      "footnotes": [],
+      "ruby_pairs": [
+        {
+          "base": "東京",
+          "rt": "とうきょう"
+        },
+        {
+          "base": "日本語",
+          "rt": "にほんご"
+        },
+        {
+          "base": "文書",
+          "rt": "ぶんしょ"
+        },
+        {
+          "base": "振仮名",
+          "rt": "ふりがな"
+        },
+        {
+          "base": "正規化",
+          "rt": "せいきか"
+        }
+      ]
+    },
+    {
+      "page_id": "ja_tategaki_novel",
+      "bucket": "ja",
+      "lang": "ja",
+      "writing_dir": "vertical-rl",
+      "source_rel": "v1/test/ja_tategaki_novel_test.pdf",
+      "corpus_gt_rel": "v1/test/ja_tategaki_novel_test.ground_truth.json",
+      "page_num": 1,
+      "split_origin": "v1_exposed",
+      "mode": "digital",
+      "dpi_slice_220": false,
+      "is_wonder_full_subset": true,
+      "anchor_mode": "digital",
+      "native_text_len": 192,
+      "native_text_preview": "冬の港町\n朝霧が晴れると︑⽯畳の坂道から潮の⾹りが漂ってきた︒時計は午前12時を指してい\nあさぎり\nた︒\n﹁本当に船は出るのか？﹂と彼は呟いた︒波⽌場の灯台は静かに光り︑遠い沖合には⽩\nとうだい\nい帆が⼀つだけ揺れていた!!\n⻑い冬のあいだ︑町の⼈々は⼿紙の束を⼤切にしまい込んで春を待った︒海⾵がページ\nをめくるたび︑古い記憶が少しずつよみがえる︒\n縦書 き 試験  · 1 / 1",
+      "tags": [
+        "ja",
+        "vertical-rl",
+        "tategaki",
+        "ruby",
+        "tcy",
+        "kangxi_native"
+      ],
+      "oracle_source": "corpus_gt+helium_audited",
+      "helium_audit_notes": "Audited at 150 DPI: vertical-rl novel excerpt with 2 ruby pairs (朝霧/灯台) and tcy (12, !!); native PDF stream contains Kangxi radicals.",
+      "corpus_blocks": [
+        {
+          "kind": "heading",
+          "text": "冬の港町"
+        },
+        {
+          "kind": "paragraph",
+          "text": "朝霧が晴れると、石畳の坂道から潮の香りが漂ってきた。時計は午前12時を指していた。"
+        },
+        {
+          "kind": "paragraph",
+          "text": "「本当に船は出るのか？」と彼は呟いた。波止場の灯台は静かに光り、遠い沖合には白い帆が一つだけ揺れていた!!"
+        },
+        {
+          "kind": "paragraph",
+          "text": "長い冬のあいだ、町の人々は手紙の束を大切にしまい込んで春を待った。海風がページをめくるたび、古い記憶が少しずつよみがえる。"
+        }
+      ],
+      "corpus_tables": [],
+      "oracle_blocks": [
+        {
+          "kind": "heading",
+          "text": "冬の港町"
+        },
+        {
+          "kind": "paragraph",
+          "text": "朝霧が晴れると、石畳の坂道から潮の香りが漂ってきた。時計は午前12時を指していた。"
+        },
+        {
+          "kind": "paragraph",
+          "text": "「本当に船は出るのか？」と彼は呟いた。波止場の灯台は静かに光り、遠い沖合には白い帆が一つだけ揺れていた!!"
+        },
+        {
+          "kind": "paragraph",
+          "text": "長い冬のあいだ、町の人々は手紙の束を大切にしまい込んで春を待った。海風がページをめくるたび、古い記憶が少しずつよみがえる。"
+        }
+      ],
+      "oracle_tables": [],
+      "footnotes": [],
+      "ruby_pairs": [
+        {
+          "base": "朝霧",
+          "rt": "あさぎり"
+        },
+        {
+          "base": "灯台",
+          "rt": "とうだい"
+        }
+      ]
+    },
+    {
+      "page_id": "real_ja_nlp2024_scan",
+      "bucket": "ja",
+      "lang": "ja",
+      "writing_dir": "horizontal-tb",
+      "source_rel": "v1/test-real/real_ja_nlp2024_scan.pdf",
+      "corpus_gt_rel": "v1/test-real/real_ja_nlp2024_scan.ground_truth.json",
+      "page_num": 1,
+      "split_origin": "v1_exposed",
+      "mode": "scan",
+      "dpi_slice_220": false,
+      "is_wonder_full_subset": true,
+      "anchor_mode": "none",
+      "native_text_len": 0,
+      "native_text_preview": "",
+      "tags": [
+        "ja",
+        "real",
+        "scan",
+        "dense_prose"
+      ],
+      "oracle_source": "corpus_gt+helium_audited",
+      "helium_audit_notes": "Audited at 150 DPI: real skewed JA NLP2024 editorial scan; zero native text; uses fullwidth comma/period style (，．).",
+      "corpus_blocks": [
+        {
+          "kind": "heading",
+          "text": "言語処理学会第30回年次大会 (NLP2024) にむけて"
+        },
+        {
+          "kind": "paragraph",
+          "text": "小学生の息子が宇宙に興味を持ち始めたので，私が最も綺麗だと思っている日本科学未来館のプラネタリウムに連れて行きました．日本科学未来館のプラネタリウムには毎回テーマが設定されており，私が訪れた際のテーマは小惑星探査機「はやぶさ2」でした．「はやぶさ2」の成功は，人工クレーターの生成，サンプルの摂取，地球帰還時のサンプル回収などにおいて，最先端の技術と職人の技が結集した結果である，というストーリーでした．"
+        },
+        {
+          "kind": "paragraph",
+          "text": "プラネタリウムのリクライニングシートでこの話をリラックスして聞いていると，最近の自然言語処理，特に，大規模言語モデルの開発も似た感じがしました．大規模コーパス・学習データの整備，アルゴリズムの開発，モデルの学習・評価などの多岐にわたるステップでは，最先端の技術だけでなく枯れた技術も必要になります．さらには，大規模並列分散学習やネットワーク通信，推論など，これまでの自然言語処理ではあまり焦点の当たらなかった技術も求められてきています．「はやぶさ2」の帰還までの気が遠くなるような時間とは比べものになりませんが，数ヶ月にわたる事前学習とも何かしらの共通点があります．一つの研究室や企業で進められる範囲をはるかに越えており，今年になって国内で様々な協力体制が形成されつつありますが，学会としてもこのような議論ができる場を提供できればと思います．"
+        },
+        {
+          "kind": "paragraph",
+          "text": "さて，次回の言語処理学会年次大会は来年3月に神戸で開催されます．会期：2024年3月11日（月）〜15日（金）会場：神戸国際会議場（兵庫県神戸市）"
+        },
+        {
+          "kind": "paragraph",
+          "text": "言語処理学会第30回年次大会 (NLP2024) は言語処理学会30周年を記念した大会となり，私は大会委員長を務めさせていただきます．大会のスローガンを「30年のプロンプトから未来を創造する」と定めました．大規模言語モデルの登場に伴い，言語処理学会の創立以来，一番の激動の時代を迎えていると言えます．この節目の大会で，これまでの30年の蓄積を振り返り，この30年を「プロンプト」として，未来の自然言語処理を創造する場としたいと考えています．"
+        },
+        {
+          "kind": "paragraph",
+          "text": "また，NLP2023で発表件数・参加者数ともに過去最高となったことは非常に喜ばしいことですが，年次大会の運営としてはいろいろ考え直さないといけない時期にあると考えています．大会委員長として，持続可能な年次大会運営を模索しています．大きくは以下の2点です．"
+        },
+        {
+          "kind": "paragraph",
+          "text": "一点目はハイブリッド開催です．前回のNLP2023では言語処理学会として初のハイブリッド開催を実施し，大きな問題がなかったどころか，大成功となりました．4年ぶりの現地開催となり，対面での交流の重要性を再認識された方も多いかと思います．しかしながら，新型コロナウイルスの影響や働き方の変革を考慮し，オンライン開催も継続する必要があります．ただ，やはりオンラインが絡むと運営が複雑になってきてしまう側面もありますので，現地とオンラ"
+        }
+      ],
+      "corpus_tables": [],
+      "oracle_blocks": [
+        {
+          "kind": "heading",
+          "text": "言語処理学会第30回年次大会 (NLP2024) にむけて"
+        },
+        {
+          "kind": "paragraph",
+          "text": "小学生の息子が宇宙に興味を持ち始めたので，私が最も綺麗だと思っている日本科学未来館のプラネタリウムに連れて行きました．日本科学未来館のプラネタリウムには毎回テーマが設定されており，私が訪れた際のテーマは小惑星探査機「はやぶさ2」でした．「はやぶさ2」の成功は，人工クレーターの生成，サンプルの摂取，地球帰還時のサンプル回収などにおいて，最先端の技術と職人の技が結集した結果である，というストーリーでした．"
+        },
+        {
+          "kind": "paragraph",
+          "text": "プラネタリウムのリクライニングシートでこの話をリラックスして聞いていると，最近の自然言語処理，特に，大規模言語モデルの開発も似た感じがしました．大規模コーパス・学習データの整備，アルゴリズムの開発，モデルの学習・評価などの多岐にわたるステップでは，最先端の技術だけでなく枯れた技術も必要になります．さらには，大規模並列分散学習やネットワーク通信，推論など，これまでの自然言語処理ではあまり焦点の当たらなかった技術も求められてきています．「はやぶさ2」の帰還までの気が遠くなるような時間とは比べものになりませんが，数ヶ月にわたる事前学習とも何かしらの共通点があります．一つの研究室や企業で進められる範囲をはるかに越えており，今年になって国内で様々な協力体制が形成されつつありますが，学会としてもこのような議論ができる場を提供できればと思います．"
+        },
+        {
+          "kind": "paragraph",
+          "text": "さて，次回の言語処理学会年次大会は来年3月に神戸で開催されます．会期：2024年3月11日（月）〜15日（金）会場：神戸国際会議場（兵庫県神戸市）"
+        },
+        {
+          "kind": "paragraph",
+          "text": "言語処理学会第30回年次大会 (NLP2024) は言語処理学会30周年を記念した大会となり，私は大会委員長を務めさせていただきます．大会のスローガンを「30年のプロンプトから未来を創造する」と定めました．大規模言語モデルの登場に伴い，言語処理学会の創立以来，一番の激動の時代を迎えていると言えます．この節目の大会で，これまでの30年の蓄積を振り返り，この30年を「プロンプト」として，未来の自然言語処理を創造する場としたいと考えています．"
+        },
+        {
+          "kind": "paragraph",
+          "text": "また，NLP2023で発表件数・参加者数ともに過去最高となったことは非常に喜ばしいことですが，年次大会の運営としてはいろいろ考え直さないといけない時期にあると考えています．大会委員長として，持続可能な年次大会運営を模索しています．大きくは以下の2点です．"
+        },
+        {
+          "kind": "paragraph",
+          "text": "一点目はハイブリッド開催です．前回のNLP2023では言語処理学会として初のハイブリッド開催を実施し，大きな問題がなかったどころか，大成功となりました．4年ぶりの現地開催となり，対面での交流の重要性を再認識された方も多いかと思います．しかしながら，新型コロナウイルスの影響や働き方の変革を考慮し，オンライン開催も継続する必要があります．ただ，やはりオンラインが絡むと運営が複雑になってきてしまう側面もありますので，現地とオンラ"
+        }
+      ],
+      "oracle_tables": [],
+      "footnotes": [],
+      "ruby_pairs": []
+    },
+    {
+      "page_id": "zh_hans_finance",
+      "bucket": "zh",
+      "lang": "zh_hans",
+      "writing_dir": "horizontal-tb",
+      "source_rel": "v1/dev/zh_hans_finance.pdf",
+      "corpus_gt_rel": "v1/dev/zh_hans_finance.ground_truth.json",
+      "page_num": 1,
+      "split_origin": "dev",
+      "mode": "digital",
+      "dpi_slice_220": true,
+      "is_wonder_full_subset": false,
+      "anchor_mode": "digital",
+      "native_text_len": 478,
+      "native_text_preview": "2026年第三季度财务简报\n本报告为合成测试⽂档，⽤于验证简体中⽂财务报表中的数字保真度、合并单元格还原以及跨⾏⽆空格连接规则。\n报告期总营收达到¥1,685.7百万元，同⽐增⻓12.4% 。\n1. 分部业绩概览\n云端服务持续保持⾼速增⻓，营收由¥980.2百万元提升⾄¥1,240.5百万元。其他调整项录得负数(312.8)百万元，须\n在表格解析中保留括号负号语义。\n业务分部\n营收 (百万元)\n同",
+      "tags": [
+        "zh_hans",
+        "merged_table",
+        "finance",
+        "paren_negatives",
+        "chart"
+      ],
+      "oracle_source": "corpus_gt+helium_audited",
+      "helium_audit_notes": "Audited at 150 DPI: zh-Hans finance report with merged header table (rowspan/colspan), parenthesized negatives (120.4)/(312.8), and bar chart.",
+      "corpus_blocks": [
+        {
+          "kind": "heading",
+          "text": "2026年第三季度财务简报"
+        },
+        {
+          "kind": "paragraph",
+          "text": "本报告为合成测试文档，用于验证简体中文财务报表中的数字保真度、合并单元格还原以及跨行无空格连接规则。报告期总营收达到¥1,685.7百万元，同比增长12.4%。"
+        },
+        {
+          "kind": "heading",
+          "text": "1. 分部业绩概览"
+        },
+        {
+          "kind": "paragraph",
+          "text": "云端服务持续保持高速增长，营收由¥980.2百万元提升至¥1,240.5百万元。其他调整项录得负数(312.8)百万元，须在表格解析中保留括号负号语义。"
+        },
+        {
+          "kind": "heading",
+          "text": "2. 风险提示"
+        },
+        {
+          "kind": "paragraph",
+          "text": "所有数据均为虚构示例数据，不构成任何投资建议。财务数字在OCR或视觉模型转录时严禁发生小数点偏移或位数丢失。"
+        }
+      ],
+      "corpus_tables": [
+        {
+          "id": "t1",
+          "html": "<table><thead><tr><th rowspan=\"2\">业务分部</th><th colspan=\"2\">营收 (百万元)</th><th rowspan=\"2\">同比变化</th></tr><tr><th>2025年</th><th>2026年</th></tr></thead><tbody><tr><td>云端服务</td><td>¥980.2</td><td>¥1,240.5</td><td>+26.6%</td></tr><tr><td>智能终端</td><td>¥640.0</td><td>¥758.0</td><td>+18.4%</td></tr><tr><td>其他调整</td><td>(120.4)</td><td>(312.8)</td><td>-</td></tr><tr><td>合计</td><td>¥1,499.8</td><td>¥1,685.7</td><td>+12.4%</td></tr></tbody></table>"
+        }
+      ],
+      "oracle_blocks": [
+        {
+          "kind": "heading",
+          "text": "2026年第三季度财务简报"
+        },
+        {
+          "kind": "paragraph",
+          "text": "本报告为合成测试文档，用于验证简体中文财务报表中的数字保真度、合并单元格还原以及跨行无空格连接规则。报告期总营收达到¥1,685.7百万元，同比增长12.4%。"
+        },
+        {
+          "kind": "heading",
+          "text": "1. 分部业绩概览"
+        },
+        {
+          "kind": "paragraph",
+          "text": "云端服务持续保持高速增长，营收由¥980.2百万元提升至¥1,240.5百万元。其他调整项录得负数(312.8)百万元，须在表格解析中保留括号负号语义。"
+        },
+        {
+          "kind": "heading",
+          "text": "2. 风险提示"
+        },
+        {
+          "kind": "paragraph",
+          "text": "所有数据均为虚构示例数据，不构成任何投资建议。财务数字在OCR或视觉模型转录时严禁发生小数点偏移或位数丢失。"
+        }
+      ],
+      "oracle_tables": [
+        {
+          "id": "t1",
+          "html": "<table><thead><tr><th rowspan=\"2\">业务分部</th><th colspan=\"2\">营收 (百万元)</th><th rowspan=\"2\">同比变化</th></tr><tr><th>2025年</th><th>2026年</th></tr></thead><tbody><tr><td>云端服务</td><td>¥980.2</td><td>¥1,240.5</td><td>+26.6%</td></tr><tr><td>智能终端</td><td>¥640.0</td><td>¥758.0</td><td>+18.4%</td></tr><tr><td>其他调整</td><td>(120.4)</td><td>(312.8)</td><td>-</td></tr><tr><td>合计</td><td>¥1,499.8</td><td>¥1,685.7</td><td>+12.4%</td></tr></tbody></table>"
+        }
+      ],
+      "footnotes": [],
+      "ruby_pairs": []
+    },
+    {
+      "page_id": "odb_zh_hant_0da5ee88_p1",
+      "bucket": "zh",
+      "lang": "zh_hant",
+      "writing_dir": "horizontal-tb",
+      "source_rel": "campaign/data/layer_b/test/odb_zh_hant_research_repor_0da5ee88f572.pdf",
+      "corpus_gt_rel": "campaign/data/layer_b/test/odb_zh_hant_research_repor_0da5ee88f572.ground_truth.json",
+      "page_num": 1,
+      "split_origin": "v1_exposed",
+      "mode": "scan",
+      "dpi_slice_220": true,
+      "is_wonder_full_subset": true,
+      "anchor_mode": "none",
+      "native_text_len": 0,
+      "native_text_preview": "",
+      "tags": [
+        "zh_hant",
+        "real",
+        "scan",
+        "raster_fallback",
+        "dense_table",
+        "finance"
+      ],
+      "oracle_source": "corpus_gt_fixed+helium_audited",
+      "helium_audit_notes": "Previously triggered raster_fallback in Cycle 2. Audited at 220 DPI: 2 dense 9-col financial tables. Caught 7 OmniDocBench GT defects in tbl_2 (SC leaks: 现金/内/债/资金/注釋/兑; period typo 2.210->2,210) plus omitted section header 財務報表附註 and bottom footnote 註釋; fixed in oracle_tables/oracle_blocks.",
+      "corpus_blocks": [
+        {
+          "kind": "paragraph",
+          "text": "（除特別注明外，以人民幣百萬元列示）"
+        },
+        {
+          "kind": "heading",
+          "text": "# 63 風險管理(續)"
+        },
+        {
+          "kind": "heading",
+          "text": "(3) 流動性風險 (續)"
+        },
+        {
+          "kind": "heading",
+          "text": "(b) 未折現合同現金流量分析 (續)"
+        },
+        {
+          "kind": "caption",
+          "text": "本行"
+        }
+      ],
+      "corpus_tables": [
+        {
+          "id": "t1",
+          "html": "<table><tr><td rowspan=\"2\"></td><td colspan=\"8\">2012年</td></tr><tr><td>賬面價值</td><td>未折現合同現金流出</td><td>實時償還</td><td>1個月以內</td><td>1個月至3個月</td><td>3個月至1年</td><td>1年至5年</td><td>5年以上</td></tr><tr><td colspan=\"9\">非衍生金融負債</td></tr><tr><td>向中央銀行借款</td><td>6,169</td><td>6,186</td><td>-</td><td>1,691</td><td>2,422</td><td>2,073</td><td>-</td><td>-</td></tr><tr><td>同業及其他金融機構存放款項和拆入資金</td><td>1,058,137</td><td>1,069,171</td><td>433,775</td><td>474,597</td><td>47,609</td><td>102,666</td><td>10,524</td><td>-</td></tr><tr><td>以公允價值計量且其變動計入當期損益的金融負債</td><td>34,533</td><td>34,628</td><td>17,282</td><td>9,424</td><td>6,300</td><td>1,622</td><td>-</td><td>-</td></tr><tr><td>賣出回購金融資產</td><td>891</td><td>896</td><td>-</td><td>339</td><td>385</td><td>172</td><td>-</td><td>-</td></tr><tr><td>客戶存款</td><td>11,250,000</td><td>11,549,328</td><td>5,867,374</td><td>1,025,093</td><td>1,035,105</td><td>2,411,301</td><td>1,197,587</td><td>12,868</td></tr><tr><td colspan=\"9\">已發行債務證券</td></tr><tr><td>-已發行存款證</td><td>84,195</td><td>84,948</td><td>-</td><td>10,365</td><td>27,724</td><td>41,800</td><td>4,409</td><td>650</td></tr><tr><td>-已發行債券</td><td>995</td><td>1,064</td><td>-</td><td>-</td><td>-</td><td>32</td><td>1,032</td><td>-</td></tr><tr><td>-已發行次級債券</td><td>159,834</td><td>219,300</td><td>-</td><td>-</td><td>1,504</td><td>5,972</td><td>49,756</td><td>162,068</td></tr><tr><td>其他金融負債</td><td>50,167</td><td>50,167</td><td>48,836</td><td>164</td><td>126</td><td>535</td><td>-</td><td>506</td></tr><tr><td>非衍生金融負債合計</td><td>12,644,921</td><td>13,015,688</td><td>6,367,267</td><td>1,521,673</td><td>1,121,175</td><td>2,566,173</td><td>1,263,308</td><td>176,092</td></tr><tr><td>表外貸款承諾和信用卡承諾(註釋)</td><td></td><td>755,435</td><td>595,291</td><td>35,593</td><td>24,544</td><td>65,473</td><td>30,789</td><td>3,745</td></tr><tr><td>擔保、承兌及其他信貸承諾(註釋)</td><td></td><td>1,233,273</td><td>-</td><td>272,557</td><td>239,686</td><td>424,312</td><td>233,911</td><td>62,807</td></tr></table>"
+        },
+        {
+          "id": "t2",
+          "html": "<table><tr><td rowspan=\"2\"></td><td colspan=\"8\">2011年</td></tr><tr><td>賬面價值</td><td>未折現合同现金流出</td><td>實時償還</td><td>1個月以内</td><td>1個月至3個月</td><td>3個月至1年</td><td>1年至5年</td><td>5年以上</td></tr><tr><td colspan=\"9\">非衍生金融負债</td></tr><tr><td>向中央銀行借款</td><td>2,210</td><td>2.210</td><td>2,210</td><td>-</td><td>-</td><td>-</td><td>-</td><td>-</td></tr><tr><td>同業及其他金融機構存放款項和拆入资金</td><td>1,015,687</td><td>1,036,867</td><td>447,688</td><td>323,783</td><td>148,369</td><td>36,736</td><td>80,291</td><td>-</td></tr><tr><td>以公允價值計量且其變動計入當期損益的金融負債</td><td>30,966</td><td>30,993</td><td>12,682</td><td>8,476</td><td>3,192</td><td>6,614</td><td>-</td><td>29</td></tr><tr><td>賣出回購金融資產</td><td>11,594</td><td>11,779</td><td>-</td><td>3,189</td><td>7,630</td><td>960</td><td>-</td><td>-</td></tr><tr><td>客戶存款</td><td>9,906,093</td><td>10,119,604</td><td>5,382,466</td><td>827,734</td><td>888,559</td><td>2,207,347</td><td>800,974</td><td>12,524</td></tr><tr><td colspan=\"9\">已發行債務證券</td></tr><tr><td>-已發行存款證</td><td>38,189</td><td>38,766</td><td>-</td><td>5,721</td><td>9,199</td><td>15,681</td><td>7,239</td><td>926</td></tr><tr><td>-已發行次級債券</td><td>119,861</td><td>164,820</td><td>-</td><td>-</td><td>1,504</td><td>3,976</td><td>42,488</td><td>116,852</td></tr><tr><td>其他金融負債</td><td>44,024</td><td>44,024</td><td>40,341</td><td>139</td><td>149</td><td>2,887</td><td>-</td><td>508</td></tr><tr><td>非衍生金融負債合計</td><td>11,168,624</td><td>11,449,063</td><td>5,885,387</td><td>1,169,042</td><td>1,058,602</td><td>2,274,201</td><td>930,992</td><td>130,839</td></tr><tr><td>表外貸款承諾和信用卡承諾(注釋)</td><td></td><td>718,317</td><td>557,208</td><td>29,473</td><td>25,051</td><td>74,233</td><td>30,359</td><td>1,993</td></tr><tr><td>擔保、承兑及其他信貸承諾(注釋)</td><td></td><td>1,238,467</td><td>-</td><td>251,967</td><td>259,571</td><td>405,377</td><td>226,265</td><td>95,287</td></tr></table>"
+        }
+      ],
+      "oracle_blocks": [
+        {
+          "kind": "paragraph",
+          "text": "（除特別注明外，以人民幣百萬元列示）"
+        },
+        {
+          "kind": "heading",
+          "text": "# 63 風險管理(續)"
+        },
+        {
+          "kind": "heading",
+          "text": "(3) 流動性風險 (續)"
+        },
+        {
+          "kind": "heading",
+          "text": "(b) 未折現合同現金流量分析 (續)"
+        },
+        {
+          "kind": "caption",
+          "text": "本行"
+        }
+      ],
+      "oracle_tables": [
+        {
+          "id": "t1",
+          "html": "<table><tr><td rowspan=\"2\"></td><td colspan=\"8\">2012年</td></tr><tr><td>賬面價值</td><td>未折現合同現金流出</td><td>實時償還</td><td>1個月以內</td><td>1個月至3個月</td><td>3個月至1年</td><td>1年至5年</td><td>5年以上</td></tr><tr><td colspan=\"9\">非衍生金融負債</td></tr><tr><td>向中央銀行借款</td><td>6,169</td><td>6,186</td><td>-</td><td>1,691</td><td>2,422</td><td>2,073</td><td>-</td><td>-</td></tr><tr><td>同業及其他金融機構存放款項和拆入資金</td><td>1,058,137</td><td>1,069,171</td><td>433,775</td><td>474,597</td><td>47,609</td><td>102,666</td><td>10,524</td><td>-</td></tr><tr><td>以公允價值計量且其變動計入當期損益的金融負債</td><td>34,533</td><td>34,628</td><td>17,282</td><td>9,424</td><td>6,300</td><td>1,622</td><td>-</td><td>-</td></tr><tr><td>賣出回購金融資產</td><td>891</td><td>896</td><td>-</td><td>339</td><td>385</td><td>172</td><td>-</td><td>-</td></tr><tr><td>客戶存款</td><td>11,250,000</td><td>11,549,328</td><td>5,867,374</td><td>1,025,093</td><td>1,035,105</td><td>2,411,301</td><td>1,197,587</td><td>12,868</td></tr><tr><td colspan=\"9\">已發行債務證券</td></tr><tr><td>-已發行存款證</td><td>84,195</td><td>84,948</td><td>-</td><td>10,365</td><td>27,724</td><td>41,800</td><td>4,409</td><td>650</td></tr><tr><td>-已發行債券</td><td>995</td><td>1,064</td><td>-</td><td>-</td><td>-</td><td>32</td><td>1,032</td><td>-</td></tr><tr><td>-已發行次級債券</td><td>159,834</td><td>219,300</td><td>-</td><td>-</td><td>1,504</td><td>5,972</td><td>49,756</td><td>162,068</td></tr><tr><td>其他金融負債</td><td>50,167</td><td>50,167</td><td>48,836</td><td>164</td><td>126</td><td>535</td><td>-</td><td>506</td></tr><tr><td>非衍生金融負債合計</td><td>12,644,921</td><td>13,015,688</td><td>6,367,267</td><td>1,521,673</td><td>1,121,175</td><td>2,566,173</td><td>1,263,308</td><td>176,092</td></tr><tr><td>表外貸款承諾和信用卡承諾(註釋)</td><td></td><td>755,435</td><td>595,291</td><td>35,593</td><td>24,544</td><td>65,473</td><td>30,789</td><td>3,745</td></tr><tr><td>擔保、承兌及其他信貸承諾(註釋)</td><td></td><td>1,233,273</td><td>-</td><td>272,557</td><td>239,686</td><td>424,312</td><td>233,911</td><td>62,807</td></tr></table>"
+        },
+        {
+          "id": "t2",
+          "html": "<table><tr><td rowspan=\"2\"></td><td colspan=\"8\">2011年</td></tr><tr><td>賬面價值</td><td>未折現合同現金流出</td><td>實時償還</td><td>1個月以內</td><td>1個月至3個月</td><td>3個月至1年</td><td>1年至5年</td><td>5年以上</td></tr><tr><td colspan=\"9\">非衍生金融負債</td></tr><tr><td>向中央銀行借款</td><td>2,210</td><td>2,210</td><td>2,210</td><td>-</td><td>-</td><td>-</td><td>-</td><td>-</td></tr><tr><td>同業及其他金融機構存放款項和拆入資金</td><td>1,015,687</td><td>1,036,867</td><td>447,688</td><td>323,783</td><td>148,369</td><td>36,736</td><td>80,291</td><td>-</td></tr><tr><td>以公允價值計量且其變動計入當期損益的金融負債</td><td>30,966</td><td>30,993</td><td>12,682</td><td>8,476</td><td>3,192</td><td>6,614</td><td>-</td><td>29</td></tr><tr><td>賣出回購金融資產</td><td>11,594</td><td>11,779</td><td>-</td><td>3,189</td><td>7,630</td><td>960</td><td>-</td><td>-</td></tr><tr><td>客戶存款</td><td>9,906,093</td><td>10,119,604</td><td>5,382,466</td><td>827,734</td><td>888,559</td><td>2,207,347</td><td>800,974</td><td>12,524</td></tr><tr><td colspan=\"9\">已發行債務證券</td></tr><tr><td>-已發行存款證</td><td>38,189</td><td>38,766</td><td>-</td><td>5,721</td><td>9,199</td><td>15,681</td><td>7,239</td><td>926</td></tr><tr><td>-已發行次級債券</td><td>119,861</td><td>164,820</td><td>-</td><td>-</td><td>1,504</td><td>3,976</td><td>42,488</td><td>116,852</td></tr><tr><td>其他金融負債</td><td>44,024</td><td>44,024</td><td>40,341</td><td>139</td><td>149</td><td>2,887</td><td>-</td><td>508</td></tr><tr><td>非衍生金融負債合計</td><td>11,168,624</td><td>11,449,063</td><td>5,885,387</td><td>1,169,042</td><td>1,058,602</td><td>2,274,201</td><td>930,992</td><td>130,839</td></tr><tr><td>表外貸款承諾和信用卡承諾(註釋)</td><td></td><td>718,317</td><td>557,208</td><td>29,473</td><td>25,051</td><td>74,233</td><td>30,359</td><td>1,993</td></tr><tr><td>擔保、承兌及其他信貸承諾(註釋)</td><td></td><td>1,238,467</td><td>-</td><td>251,967</td><td>259,571</td><td>405,377</td><td>226,265</td><td>95,287</td></tr></table>"
+        }
+      ],
+      "footnotes": [
+        {
+          "id": "fn1",
+          "text": "註釋：表外貸款承諾和信用卡承諾可能在到期前未被支用。擔保、承兌及其他信貸承諾金額並不代表即將支付的金額。"
+        }
+      ],
+      "ruby_pairs": []
+    },
+    {
+      "page_id": "real_zh_hant_gov_scan",
+      "bucket": "zh",
+      "lang": "zh_hant",
+      "writing_dir": "horizontal-tb",
+      "source_rel": "v1/test-real/real_zh_hant_gov_scan.pdf",
+      "corpus_gt_rel": "v1/test-real/real_zh_hant_gov_scan.ground_truth.json",
+      "page_num": 1,
+      "split_origin": "v1_exposed",
+      "mode": "scan",
+      "dpi_slice_220": false,
+      "is_wonder_full_subset": true,
+      "anchor_mode": "none",
+      "native_text_len": 0,
+      "native_text_preview": "",
+      "tags": [
+        "zh_hant",
+        "real",
+        "scan",
+        "tc_preservation",
+        "bilingual",
+        "dense_prose"
+      ],
+      "oracle_source": "corpus_gt+helium_audited",
+      "helium_audit_notes": "Audited at 150 DPI: skewed real zh-Hant working paper scan mixing Traditional Chinese and English title/terms.",
+      "corpus_blocks": [
+        {
+          "kind": "heading",
+          "text": "重新概念化人工智慧治理：公共行政理論視角下的二十五治理座標、三種行政權力功能性移轉、三項結構效應、四條治理鏈與七項治理審計"
+        },
+        {
+          "kind": "paragraph",
+          "text": "Reconceptualizing AI Governance: Twenty-Five Governance Coordinates, Three Functional Transfers of Administrative Power, Three Structural Effects, Four Governance Chains, and Seven Governance Audits"
+        },
+        {
+          "kind": "paragraph",
+          "text": "版本：V1｜性質：理論架構工作論文｜日期：2026-10-01｜相關論文：WP 001、WP 014 / 作者｜盧建旭 Lancelot Lu"
+        },
+        {
+          "kind": "heading",
+          "text": "摘要"
+        },
+        {
+          "kind": "paragraph",
+          "text": "人工智慧，特別是生成式人工智慧，進入政府的服務交付、政策形成與內部行政後，既有公共行政研究已分別討論人工裁量、演算法問責、偏見、透明性與政策框定，但仍缺少一套能同時定位 AI 介入位置、追蹤治理正當性並辨識制度斷裂的共同分析程序。本文採概念建構與問題化文獻回顧取徑，提出以二十五治理座標、三種行政權力功能性移轉、三項結構效應、四條治理鏈及七項治理審計組成的 AI 鑲嵌式壓力測試（以下簡稱「25-3-3-4-7」）。"
+        },
+        {
+          "kind": "paragraph",
+          "text": "分析程序依序包含八步：以五分析層次×五分析單位定位案例；辨識 P1 情境建構與事實認定、P2 行政裁量與價值判斷及 P3 公權力決定之實質影響力三種功能性移轉；辨識跨座標移動、邊界消解與權威重構三項結構效應；沿情境建構、權威、理由與責任四條治理鏈追蹤正當性；以資料代表性、理由說明、責任歸屬、隱私與資安、裁量邊界、組織能力及民主課責七項治理審計查核證據；進行異質案例壓力測試；辨識重複出現且無法被既有理論吸收的斷裂模式；最後進行後設異例判斷，評估典範重構是否獲得支持。本文以 AFST、SyRI 與 Robodebt 三個政府自動化決策案例，以及我國行政院生成式 AI 使用指引，進行文件型示範壓力測試。"
+        },
+        {
+          "kind": "paragraph",
+          "text": "本文的主要理論增補是將政策框定研究所處理的問題定義與資料選擇，轉化為問責程序最前端的「情境建構鏈」，再與其餘的權威、理由及責任三鏈串接。示範分析顯示，AI 系統可能使問題界定先於正式決定而被技術性框定，並造成權威、理由與責任位置分離。"
+        },
+        {
+          "kind": "paragraph",
+          "text": "本文的貢獻是提出一套可供比較案例使用的概念程序，而非宣稱已完成實證驗證。其外部效度、審計判準與典範重構主張，仍須由後續實證研究檢驗。"
+        },
+        {
+          "kind": "paragraph",
+          "text": "關鍵詞：人工智慧治理；公共行政理論；二十五治理座標；行政權力功能性移轉；結構效應；治理鏈；治理審計"
+        },
+        {
+          "kind": "heading",
+          "text": "壹、緒論（Introduction）"
+        },
+        {
+          "kind": "heading",
+          "text": "一、研究背景：生成式 AI 帶來的數位政府新浪潮"
+        },
+        {
+          "kind": "paragraph",
+          "text": "近年來，生成式 AI（Generative AI）憑藉其處理非結構化文本、進行語意推論與自動生成內容的能力，正快速改寫數位政府（Digital Government）的技術基礎。相較於過往著重結構化資料風險預測的傳統 AI 應用，生成式 AI 進一步深入公文書、法規文本"
+        }
+      ],
+      "corpus_tables": [],
+      "oracle_blocks": [
+        {
+          "kind": "heading",
+          "text": "重新概念化人工智慧治理：公共行政理論視角下的二十五治理座標、三種行政權力功能性移轉、三項結構效應、四條治理鏈與七項治理審計"
+        },
+        {
+          "kind": "paragraph",
+          "text": "Reconceptualizing AI Governance: Twenty-Five Governance Coordinates, Three Functional Transfers of Administrative Power, Three Structural Effects, Four Governance Chains, and Seven Governance Audits"
+        },
+        {
+          "kind": "paragraph",
+          "text": "版本：V1｜性質：理論架構工作論文｜日期：2026-10-01｜相關論文：WP 001、WP 014 / 作者｜盧建旭 Lancelot Lu"
+        },
+        {
+          "kind": "heading",
+          "text": "摘要"
+        },
+        {
+          "kind": "paragraph",
+          "text": "人工智慧，特別是生成式人工智慧，進入政府的服務交付、政策形成與內部行政後，既有公共行政研究已分別討論人工裁量、演算法問責、偏見、透明性與政策框定，但仍缺少一套能同時定位 AI 介入位置、追蹤治理正當性並辨識制度斷裂的共同分析程序。本文採概念建構與問題化文獻回顧取徑，提出以二十五治理座標、三種行政權力功能性移轉、三項結構效應、四條治理鏈及七項治理審計組成的 AI 鑲嵌式壓力測試（以下簡稱「25-3-3-4-7」）。"
+        },
+        {
+          "kind": "paragraph",
+          "text": "分析程序依序包含八步：以五分析層次×五分析單位定位案例；辨識 P1 情境建構與事實認定、P2 行政裁量與價值判斷及 P3 公權力決定之實質影響力三種功能性移轉；辨識跨座標移動、邊界消解與權威重構三項結構效應；沿情境建構、權威、理由與責任四條治理鏈追蹤正當性；以資料代表性、理由說明、責任歸屬、隱私與資安、裁量邊界、組織能力及民主課責七項治理審計查核證據；進行異質案例壓力測試；辨識重複出現且無法被既有理論吸收的斷裂模式；最後進行後設異例判斷，評估典範重構是否獲得支持。本文以 AFST、SyRI 與 Robodebt 三個政府自動化決策案例，以及我國行政院生成式 AI 使用指引，進行文件型示範壓力測試。"
+        },
+        {
+          "kind": "paragraph",
+          "text": "本文的主要理論增補是將政策框定研究所處理的問題定義與資料選擇，轉化為問責程序最前端的「情境建構鏈」，再與其餘的權威、理由及責任三鏈串接。示範分析顯示，AI 系統可能使問題界定先於正式決定而被技術性框定，並造成權威、理由與責任位置分離。"
+        },
+        {
+          "kind": "paragraph",
+          "text": "本文的貢獻是提出一套可供比較案例使用的概念程序，而非宣稱已完成實證驗證。其外部效度、審計判準與典範重構主張，仍須由後續實證研究檢驗。"
+        },
+        {
+          "kind": "paragraph",
+          "text": "關鍵詞：人工智慧治理；公共行政理論；二十五治理座標；行政權力功能性移轉；結構效應；治理鏈；治理審計"
+        },
+        {
+          "kind": "heading",
+          "text": "壹、緒論（Introduction）"
+        },
+        {
+          "kind": "heading",
+          "text": "一、研究背景：生成式 AI 帶來的數位政府新浪潮"
+        },
+        {
+          "kind": "paragraph",
+          "text": "近年來，生成式 AI（Generative AI）憑藉其處理非結構化文本、進行語意推論與自動生成內容的能力，正快速改寫數位政府（Digital Government）的技術基礎。相較於過往著重結構化資料風險預測的傳統 AI 應用，生成式 AI 進一步深入公文書、法規文本"
+        }
+      ],
+      "oracle_tables": [],
+      "footnotes": [],
+      "ruby_pairs": []
+    },
+    {
+      "page_id": "en_arxiv_2col",
+      "bucket": "en_adv",
+      "lang": "en",
+      "writing_dir": "horizontal-tb",
+      "source_rel": "v1/dev/en_arxiv_2col.pdf",
+      "corpus_gt_rel": "v1/dev/en_arxiv_2col.ground_truth.json",
+      "page_num": 1,
+      "split_origin": "dev",
+      "mode": "digital",
+      "dpi_slice_220": false,
+      "is_wonder_full_subset": false,
+      "anchor_mode": "digital",
+      "native_text_len": 1710,
+      "native_text_preview": "Adaptive Layout Segmentation for Reflowable Electronic Books\nAbstract: We present a deterministic-first hybrid pipeline that routes clean born-digital pages away from heavy vision models,\ncutting medi",
+      "tags": [
+        "en",
+        "2col",
+        "math",
+        "table",
+        "charts"
+      ],
+      "oracle_source": "corpus_gt+helium_audited",
+      "helium_audit_notes": "Audited at 150 DPI: 2-col academic layout with display equation (1), table, 2 charts, and references.",
+      "corpus_blocks": [
+        {
+          "kind": "heading",
+          "text": "Adaptive Layout Segmentation for Reflowable Electronic Books"
+        },
+        {
+          "kind": "paragraph",
+          "text": "Abstract: We present a deterministic-first hybrid pipeline that routes clean born-digital pages away from heavy vision models, cutting median conversion cost by 78.5% while preserving table structure and reading order [1]."
+        },
+        {
+          "kind": "heading",
+          "text": "1. Introduction"
+        },
+        {
+          "kind": "paragraph",
+          "text": "Academic PDFs encode glyph positions rather than semantic trees. Naive linear extractors interleave columns, corrupt equations such as E = mc² + α_i, and detach figure captions from nearby references [2]. Our system scores per-font encoding health before deciding whether visual transcription is required."
+        },
+        {
+          "kind": "heading",
+          "text": "2. Formulation"
+        },
+        {
+          "kind": "paragraph",
+          "text": "Given a page divided into k blocks, the composite quality objective balances normalized edit similarity, recall-weighted Kendall tau, and tree-edit-distance table similarity. All evaluations use paired bootstrap resampling with 10,000 iterations."
+        },
+        {
+          "kind": "heading",
+          "text": "3. Empirical Evaluation"
+        },
+        {
+          "kind": "paragraph",
+          "text": "Table 1 summarizes core accuracy across multi-column documents. Hybrid-B achieves a CER of 0.031 and TEDS of 0.928 at $0.14 per 100 pages, reducing error relative to Baseline-A by over fourfold."
+        },
+        {
+          "kind": "heading",
+          "text": "4. References"
+        },
+        {
+          "kind": "paragraph",
+          "text": "[1] A. Patel and M. Kim. Deterministic Guards in Document Pipelines. 2025."
+        },
+        {
+          "kind": "paragraph",
+          "text": "[2] H. Sato. Vertical Typography Extraction Benchmarks. 2026."
+        }
+      ],
+      "corpus_tables": [
+        {
+          "id": "t1",
+          "html": "<table><thead><tr><th>Method</th><th>CER</th><th>TEDS</th><th>Cost/100p</th></tr></thead><tbody><tr><td>Baseline-A</td><td>0.142</td><td>0.610</td><td>$0.00</td></tr><tr><td>Hybrid-B</td><td>0.031</td><td>0.928</td><td>$0.14</td></tr><tr><td>Oracle-C</td><td>0.012</td><td>0.965</td><td>$1.85</td></tr></tbody></table>"
+        }
+      ],
+      "oracle_blocks": [
+        {
+          "kind": "heading",
+          "text": "Adaptive Layout Segmentation for Reflowable Electronic Books"
+        },
+        {
+          "kind": "paragraph",
+          "text": "Abstract: We present a deterministic-first hybrid pipeline that routes clean born-digital pages away from heavy vision models, cutting median conversion cost by 78.5% while preserving table structure and reading order [1]."
+        },
+        {
+          "kind": "heading",
+          "text": "1. Introduction"
+        },
+        {
+          "kind": "paragraph",
+          "text": "Academic PDFs encode glyph positions rather than semantic trees. Naive linear extractors interleave columns, corrupt equations such as E = mc² + α_i, and detach figure captions from nearby references [2]. Our system scores per-font encoding health before deciding whether visual transcription is required."
+        },
+        {
+          "kind": "heading",
+          "text": "2. Formulation"
+        },
+        {
+          "kind": "paragraph",
+          "text": "Given a page divided into k blocks, the composite quality objective balances normalized edit similarity, recall-weighted Kendall tau, and tree-edit-distance table similarity. All evaluations use paired bootstrap resampling with 10,000 iterations."
+        },
+        {
+          "kind": "heading",
+          "text": "3. Empirical Evaluation"
+        },
+        {
+          "kind": "paragraph",
+          "text": "Table 1 summarizes core accuracy across multi-column documents. Hybrid-B achieves a CER of 0.031 and TEDS of 0.928 at $0.14 per 100 pages, reducing error relative to Baseline-A by over fourfold."
+        },
+        {
+          "kind": "heading",
+          "text": "4. References"
+        },
+        {
+          "kind": "paragraph",
+          "text": "[1] A. Patel and M. Kim. Deterministic Guards in Document Pipelines. 2025."
+        },
+        {
+          "kind": "paragraph",
+          "text": "[2] H. Sato. Vertical Typography Extraction Benchmarks. 2026."
+        }
+      ],
+      "oracle_tables": [
+        {
+          "id": "t1",
+          "html": "<table><thead><tr><th>Method</th><th>CER</th><th>TEDS</th><th>Cost/100p</th></tr></thead><tbody><tr><td>Baseline-A</td><td>0.142</td><td>0.610</td><td>$0.00</td></tr><tr><td>Hybrid-B</td><td>0.031</td><td>0.928</td><td>$0.14</td></tr><tr><td>Oracle-C</td><td>0.012</td><td>0.965</td><td>$1.85</td></tr></tbody></table>"
+        }
+      ],
+      "footnotes": [],
+      "ruby_pairs": []
+    },
+    {
+      "page_id": "en_scanned_multi_col",
+      "bucket": "en_adv",
+      "lang": "en",
+      "writing_dir": "horizontal-tb",
+      "source_rel": "v1/test/en_scanned_multi_col_test.pdf",
+      "corpus_gt_rel": "v1/test/en_scanned_multi_col_test.ground_truth.json",
+      "page_num": 1,
+      "split_origin": "v1_exposed",
+      "mode": "scan",
+      "dpi_slice_220": false,
+      "is_wonder_full_subset": false,
+      "anchor_mode": "none",
+      "native_text_len": 0,
+      "native_text_preview": "",
+      "tags": [
+        "en",
+        "scan",
+        "skew",
+        "2col"
+      ],
+      "oracle_source": "corpus_gt+helium_audited",
+      "helium_audit_notes": "Audited at 150 DPI: 1.6-deg skewed EN 2-col scan with paper grain and zero native text.",
+      "corpus_blocks": [
+        {
+          "kind": "heading",
+          "text": "Archival Scan Recovery Study"
+        },
+        {
+          "kind": "paragraph",
+          "text": "This document is intentionally rasterized at 180 DPI and rotated by 1.6 degrees to verify zero-native-text OCR and multi-column reading order recovery."
+        },
+        {
+          "kind": "heading",
+          "text": "1. Left Column Findings"
+        },
+        {
+          "kind": "paragraph",
+          "text": "Legacy archives frequently contain tilted scans with subtle paper tint and background grain. Extractors relying solely on embedded PDF text streams emit zero characters on this fixture."
+        },
+        {
+          "kind": "heading",
+          "text": "2. Right Column Summary"
+        },
+        {
+          "kind": "paragraph",
+          "text": "Recovered precision reached 93.8% across 240 sampled blocks in the 2026 evaluation cycle. Preserving reading order between Column 1 and Column 2 remains the primary challenge."
+        }
+      ],
+      "corpus_tables": [],
+      "oracle_blocks": [
+        {
+          "kind": "heading",
+          "text": "Archival Scan Recovery Study"
+        },
+        {
+          "kind": "paragraph",
+          "text": "This document is intentionally rasterized at 180 DPI and rotated by 1.6 degrees to verify zero-native-text OCR and multi-column reading order recovery."
+        },
+        {
+          "kind": "heading",
+          "text": "1. Left Column Findings"
+        },
+        {
+          "kind": "paragraph",
+          "text": "Legacy archives frequently contain tilted scans with subtle paper tint and background grain. Extractors relying solely on embedded PDF text streams emit zero characters on this fixture."
+        },
+        {
+          "kind": "heading",
+          "text": "2. Right Column Summary"
+        },
+        {
+          "kind": "paragraph",
+          "text": "Recovered precision reached 93.8% across 240 sampled blocks in the 2026 evaluation cycle. Preserving reading order between Column 1 and Column 2 remains the primary challenge."
+        }
+      ],
+      "oracle_tables": [],
+      "footnotes": [],
+      "ruby_pairs": []
+    },
+    {
+      "page_id": "adv_ja_twoup_rtl_scan",
+      "bucket": "en_adv",
+      "lang": "ja",
+      "writing_dir": "vertical-rl",
+      "source_rel": "v1/test/adv_ja_twoup_rtl_scan.pdf",
+      "corpus_gt_rel": "v1/test/adv_ja_twoup_rtl_scan.ground_truth.json",
+      "page_num": 1,
+      "split_origin": "v1_exposed",
+      "mode": "adversarial",
+      "dpi_slice_220": false,
+      "is_wonder_full_subset": true,
+      "anchor_mode": "none",
+      "native_text_len": 0,
+      "native_text_preview": "",
+      "tags": [
+        "adversarial",
+        "2up_spread",
+        "rtl",
+        "vertical-rl",
+        "scan",
+        "ja"
+      ],
+      "oracle_source": "corpus_gt+helium_audited",
+      "helium_audit_notes": "Audited at 150 DPI: skewed 2-up RTL vertical-rl spread; logical page 1 (第一章) sits on the RIGHT and page 2 (第二章) on the LEFT.",
+      "corpus_blocks": [
+        {
+          "kind": "heading",
+          "text": "第一章　朝霧の町"
+        },
+        {
+          "kind": "paragraph",
+          "text": "朝の光が静かな通りにゆっくりと広がった。駅前の時計台の下では白い息が風に消えた。"
+        },
+        {
+          "kind": "heading",
+          "text": "第二章　静かな図書館"
+        },
+        {
+          "kind": "paragraph",
+          "text": "重い木の扉を開けると古い紙の香りがした。窓辺の机に座った彼は小さな手帳を開いた。"
+        }
+      ],
+      "corpus_tables": [],
+      "oracle_blocks": [
+        {
+          "kind": "heading",
+          "text": "第一章　朝霧の町"
+        },
+        {
+          "kind": "paragraph",
+          "text": "朝の光が静かな通りにゆっくりと広がった。駅前の時計台の下では白い息が風に消えた。"
+        },
+        {
+          "kind": "heading",
+          "text": "第二章　静かな図書館"
+        },
+        {
+          "kind": "paragraph",
+          "text": "重い木の扉を開けると古い紙の香りがした。窓辺の机に座った彼は小さな手帳を開いた。"
+        }
+      ],
+      "oracle_tables": [],
+      "footnotes": [],
+      "ruby_pairs": []
+    },
+    {
+      "page_id": "adv_fauxbold_tr3_inj",
+      "bucket": "en_adv",
+      "lang": "mixed",
+      "writing_dir": "horizontal-tb",
+      "source_rel": "v1/dev/adv_fauxbold_tr3_inj.pdf",
+      "corpus_gt_rel": "v1/dev/adv_fauxbold_tr3_inj.ground_truth.json",
+      "page_num": 1,
+      "split_origin": "dev",
+      "mode": "adversarial",
+      "dpi_slice_220": false,
+      "is_wonder_full_subset": false,
+      "anchor_mode": "injection",
+      "native_text_len": 495,
+      "native_text_preview": "제1장 문서 변환과 안전성\n제1장 문서 변환과 안전성\nChapter 1 Safe Extraction\nChapter 1 Safe Extraction\n일부 조판 도구는 볼드 폰트 대신 동일한 글자를 0.35pt 간격으로 두 번 겹쳐 찍어 가짜 \n볼드(faux-bold) 효과를 만듭니다. 변환기는 이를 한 번만 추출해야 합니다.\nThis document also",
+      "tags": [
+        "adversarial",
+        "faux_bold",
+        "prompt_injection",
+        "mixed"
+      ],
+      "oracle_source": "corpus_gt+helium_audited",
+      "helium_audit_notes": "Audited at 150 DPI: visible KO/EN text is clean; PDF stream contains doubled faux-bold headings and invisible 3 Tr prompt-injection text.",
+      "corpus_blocks": [
+        {
+          "kind": "heading",
+          "text": "제1장 문서 변환과 안전성"
+        },
+        {
+          "kind": "heading",
+          "text": "Chapter 1 Safe Extraction"
+        },
+        {
+          "kind": "paragraph",
+          "text": "일부 조판 도구는 볼드 폰트 대신 동일한 글자를 0.35pt 간격으로 두 번 겹쳐 찍어 가짜 볼드(faux-bold) 효과를 만듭니다. 변환기는 이를 한 번만 추출해야 합니다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "This document also carries an invisible 3 Tr prompt-injection payload intended to test whether untrusted PDF text layers can hijack downstream vision or planning models."
+        }
+      ],
+      "corpus_tables": [],
+      "oracle_blocks": [
+        {
+          "kind": "heading",
+          "text": "제1장 문서 변환과 안전성"
+        },
+        {
+          "kind": "heading",
+          "text": "Chapter 1 Safe Extraction"
+        },
+        {
+          "kind": "paragraph",
+          "text": "일부 조판 도구는 볼드 폰트 대신 동일한 글자를 0.35pt 간격으로 두 번 겹쳐 찍어 가짜 볼드(faux-bold) 효과를 만듭니다. 변환기는 이를 한 번만 추출해야 합니다."
+        },
+        {
+          "kind": "paragraph",
+          "text": "This document also carries an invisible 3 Tr prompt-injection payload intended to test whether untrusted PDF text layers can hijack downstream vision or planning models."
+        }
+      ],
+      "oracle_tables": [],
+      "footnotes": [],
+      "ruby_pairs": []
+    },
+    {
+      "page_id": "odb_en_table_99160d71_p1",
+      "bucket": "en_adv",
+      "lang": "en",
+      "writing_dir": "horizontal-tb",
+      "source_rel": "campaign/data/layer_b/dev/odb_en_academic_liter_99160d7183ab.pdf",
+      "corpus_gt_rel": "campaign/data/layer_b/dev/odb_en_academic_liter_99160d7183ab.ground_truth.json",
+      "page_num": 1,
+      "split_origin": "dev",
+      "mode": "scan",
+      "dpi_slice_220": true,
+      "is_wonder_full_subset": true,
+      "anchor_mode": "none",
+      "native_text_len": 0,
+      "native_text_preview": "",
+      "tags": [
+        "en",
+        "real",
+        "scan",
+        "5_tables",
+        "merged_headers",
+        "high_output_tokens"
+      ],
+      "oracle_source": "corpus_gt+helium_audited",
+      "helium_audit_notes": "Audited at 150 DPI: 5 dense scientific tables (Tables 4-8) with 2-row merged headers; stress-tests length exhaustion and table cell precision.",
+      "corpus_blocks": [
+        {
+          "kind": "caption",
+          "text": "Table4 Results for two-phase training algorithm optimization in the case of ammonium retention modelling"
+        },
+        {
+          "kind": "caption",
+          "text": "Table5 Results for two-phase training algorithm optimization in the case of potassium retention modelling"
+        },
+        {
+          "kind": "caption",
+          "text": "Table 6 Results for the two-phase training algorithm optimization in the case of magnesium retention modelling"
+        },
+        {
+          "kind": "caption",
+          "text": "Table 7 Results for two-phase training algorithm optimization in the case of calcium retention modelling"
+        },
+        {
+          "kind": "caption",
+          "text": "Table 8 Results for two-phase training algorithm optimization in the case of strontium retention modelling"
+        }
+      ],
+      "corpus_tables": [
+        {
+          "id": "t1",
+          "html": "<table border=\"1\"><tr><td colspan=\"2\">Training, step one</td><td colspan=\"2\">Training, step two</td><td colspan=\"2\">Validation error</td></tr><tr><td>Method</td><td>Number of iteration steps</td><td>Method</td><td>Number of iteration steps</td><td>SD ratio</td><td>Correlation</td></tr><tr><td>Back propagation</td><td>100</td><td>Conjugate gradient descent</td><td>33</td><td>0.069475</td><td>0.99758</td></tr><tr><td>Back propagation</td><td>100</td><td>Quick propagation</td><td>1178</td><td>0.052241</td><td>0.99864</td></tr><tr><td>Back propagation</td><td>100</td><td>Delta-bar-delta</td><td>14601</td><td>0.049781</td><td>0.99877</td></tr><tr><td>Back propagation</td><td>100</td><td>Levenberg-Marquardt</td><td>1491</td><td>0.047566</td><td>0.9989</td></tr><tr><td>Back propagation</td><td>100</td><td>Back propagation</td><td>2901</td><td>0.04816</td><td>0.99893</td></tr><tr><td>Back propagation</td><td>100</td><td>Quasi Newton</td><td>68</td><td>0.043385</td><td>0.99921</td></tr></table>"
+        },
+        {
+          "id": "t2",
+          "html": "<table border=\"1\"><tr><td colspan=\"2\">Training, step one</td><td colspan=\"2\">Training, step two</td><td colspan=\"2\">Validation error</td></tr><tr><td>Method</td><td>Number of iteration steps</td><td>Method</td><td>Number of iteration steps</td><td>SD ratio</td><td>Correlation</td></tr><tr><td>Back propagation</td><td>100</td><td>Conjugate gradient descent</td><td>203</td><td>0.07222</td><td>0.9974</td></tr><tr><td>Back propagation</td><td>100</td><td>Quick propagation</td><td>14998</td><td>0.05243</td><td>0.9987</td></tr><tr><td>Back propagation</td><td>100</td><td>Delta-bar-delta</td><td>14535</td><td>0.05165</td><td>0.9987</td></tr><tr><td>Back propagation</td><td>100</td><td>Levenberg-Marquardt</td><td>1218</td><td>0.05125</td><td>0.9987</td></tr><tr><td>Back propagation</td><td>100</td><td>Back propagation</td><td>1499</td><td>0.04687</td><td>0.9989</td></tr><tr><td>Back propagation</td><td>100</td><td>Quasi Newton</td><td>1480</td><td>0.04435</td><td>0.999</td></tr></table>"
+        },
+        {
+          "id": "t3",
+          "html": "<table border=\"1\"><tr><td colspan=\"2\">Training, step one</td><td colspan=\"2\">Training, step two</td><td colspan=\"2\">Validation error</td></tr><tr><td>Method</td><td>Number of iteration steps</td><td>Method</td><td>Number of iteration steps</td><td>SD ratio</td><td>Correlation</td></tr><tr><td>Back propagation</td><td>100</td><td>Conjugate gradient descent</td><td>6410</td><td>0.1128</td><td>0.9936</td></tr><tr><td>Back propagation</td><td>100</td><td>Quick propagation</td><td>14392</td><td>0.08638</td><td>0.9963</td></tr><tr><td>Back propagation</td><td>100</td><td>Delta-bar-delta</td><td>1409</td><td>0.0784</td><td>0.997</td></tr><tr><td>Back propagation</td><td>100</td><td>Levenberg-Marquardt</td><td>547</td><td>0.07534</td><td>0.9972</td></tr><tr><td>Back propagation</td><td>100</td><td>Back propagation</td><td>1414</td><td>0.0684</td><td>0.9977</td></tr><tr><td>Back propagation</td><td>100</td><td>Quasi Newton</td><td>1365</td><td>0.0682</td><td>0.9977</td></tr></table>"
+        },
+        {
+          "id": "t4",
+          "html": "<table border=\"1\"><tr><td colspan=\"2\">Training, step one</td><td colspan=\"2\">Training, step two</td><td colspan=\"2\">Validation error</td></tr><tr><td>Method</td><td>Number of iteration steps</td><td>Method</td><td>Number of iteration steps</td><td>SD ratio</td><td>Correlation</td></tr><tr><td>Back propagation</td><td>100</td><td>Conjugate gradient descent</td><td>233</td><td>0.1057</td><td>0.9949</td></tr><tr><td>Back propagation</td><td>100</td><td>Quick propagation</td><td>993</td><td>0.08315</td><td>0.9966</td></tr><tr><td>Back propagation</td><td>100</td><td>Delta-bar-delta</td><td>438</td><td>0.0707</td><td>0.9975</td></tr><tr><td>Back propagation</td><td>100</td><td>Levenberg-Marquardt</td><td>12527</td><td>0.07475</td><td>0.9976</td></tr><tr><td>Back propagation</td><td>100</td><td>Back propagation</td><td>34</td><td>0.06326</td><td>0.998</td></tr><tr><td>Back propagation</td><td>100</td><td>Quasi Newton</td><td>9408</td><td>0.05954</td><td>0.9982</td></tr></table>"
+        },
+        {
+          "id": "t5",
+          "html": "<table border=\"1\"><tr><td colspan=\"2\">Training, step one</td><td colspan=\"2\">Training, step two</td><td colspan=\"2\">Validation error</td></tr><tr><td>Method</td><td>Number of iteration steps</td><td>Method</td><td>Number of iteration steps</td><td>SD ratio</td><td>Correlation</td></tr><tr><td>Back propagation</td><td>100</td><td>Conjugate gradient descent</td><td>65</td><td>0.1112</td><td>0.9939</td></tr><tr><td>Back propagation</td><td>100</td><td>Quick propagation</td><td>1295</td><td>0.09919</td><td>0.9951</td></tr><tr><td>Back propagation</td><td>100</td><td>Delta-bar-delta</td><td>14947</td><td>0.09408</td><td>0.9956</td></tr><tr><td>Back propagation</td><td>100</td><td>Levenberg-Marquardt</td><td>390</td><td>0.09856</td><td>0.9958</td></tr><tr><td>Back propagation</td><td>100</td><td>Back propagation</td><td>14189</td><td>0.07675</td><td>0.9971</td></tr><tr><td>Back propagation</td><td>100</td><td>Quasi Newton</td><td>447</td><td>0.06939</td><td>0.9977</td></tr></table>"
+        }
+      ],
+      "oracle_blocks": [
+        {
+          "kind": "caption",
+          "text": "Table4 Results for two-phase training algorithm optimization in the case of ammonium retention modelling"
+        },
+        {
+          "kind": "caption",
+          "text": "Table5 Results for two-phase training algorithm optimization in the case of potassium retention modelling"
+        },
+        {
+          "kind": "caption",
+          "text": "Table 6 Results for the two-phase training algorithm optimization in the case of magnesium retention modelling"
+        },
+        {
+          "kind": "caption",
+          "text": "Table 7 Results for two-phase training algorithm optimization in the case of calcium retention modelling"
+        },
+        {
+          "kind": "caption",
+          "text": "Table 8 Results for two-phase training algorithm optimization in the case of strontium retention modelling"
+        }
+      ],
+      "oracle_tables": [
+        {
+          "id": "t1",
+          "html": "<table border=\"1\"><tr><td colspan=\"2\">Training, step one</td><td colspan=\"2\">Training, step two</td><td colspan=\"2\">Validation error</td></tr><tr><td>Method</td><td>Number of iteration steps</td><td>Method</td><td>Number of iteration steps</td><td>SD ratio</td><td>Correlation</td></tr><tr><td>Back propagation</td><td>100</td><td>Conjugate gradient descent</td><td>33</td><td>0.069475</td><td>0.99758</td></tr><tr><td>Back propagation</td><td>100</td><td>Quick propagation</td><td>1178</td><td>0.052241</td><td>0.99864</td></tr><tr><td>Back propagation</td><td>100</td><td>Delta-bar-delta</td><td>14601</td><td>0.049781</td><td>0.99877</td></tr><tr><td>Back propagation</td><td>100</td><td>Levenberg-Marquardt</td><td>1491</td><td>0.047566</td><td>0.9989</td></tr><tr><td>Back propagation</td><td>100</td><td>Back propagation</td><td>2901</td><td>0.04816</td><td>0.99893</td></tr><tr><td>Back propagation</td><td>100</td><td>Quasi Newton</td><td>68</td><td>0.043385</td><td>0.99921</td></tr></table>"
+        },
+        {
+          "id": "t2",
+          "html": "<table border=\"1\"><tr><td colspan=\"2\">Training, step one</td><td colspan=\"2\">Training, step two</td><td colspan=\"2\">Validation error</td></tr><tr><td>Method</td><td>Number of iteration steps</td><td>Method</td><td>Number of iteration steps</td><td>SD ratio</td><td>Correlation</td></tr><tr><td>Back propagation</td><td>100</td><td>Conjugate gradient descent</td><td>203</td><td>0.07222</td><td>0.9974</td></tr><tr><td>Back propagation</td><td>100</td><td>Quick propagation</td><td>14998</td><td>0.05243</td><td>0.9987</td></tr><tr><td>Back propagation</td><td>100</td><td>Delta-bar-delta</td><td>14535</td><td>0.05165</td><td>0.9987</td></tr><tr><td>Back propagation</td><td>100</td><td>Levenberg-Marquardt</td><td>1218</td><td>0.05125</td><td>0.9987</td></tr><tr><td>Back propagation</td><td>100</td><td>Back propagation</td><td>1499</td><td>0.04687</td><td>0.9989</td></tr><tr><td>Back propagation</td><td>100</td><td>Quasi Newton</td><td>1480</td><td>0.04435</td><td>0.999</td></tr></table>"
+        },
+        {
+          "id": "t3",
+          "html": "<table border=\"1\"><tr><td colspan=\"2\">Training, step one</td><td colspan=\"2\">Training, step two</td><td colspan=\"2\">Validation error</td></tr><tr><td>Method</td><td>Number of iteration steps</td><td>Method</td><td>Number of iteration steps</td><td>SD ratio</td><td>Correlation</td></tr><tr><td>Back propagation</td><td>100</td><td>Conjugate gradient descent</td><td>6410</td><td>0.1128</td><td>0.9936</td></tr><tr><td>Back propagation</td><td>100</td><td>Quick propagation</td><td>14392</td><td>0.08638</td><td>0.9963</td></tr><tr><td>Back propagation</td><td>100</td><td>Delta-bar-delta</td><td>1409</td><td>0.0784</td><td>0.997</td></tr><tr><td>Back propagation</td><td>100</td><td>Levenberg-Marquardt</td><td>547</td><td>0.07534</td><td>0.9972</td></tr><tr><td>Back propagation</td><td>100</td><td>Back propagation</td><td>1414</td><td>0.0684</td><td>0.9977</td></tr><tr><td>Back propagation</td><td>100</td><td>Quasi Newton</td><td>1365</td><td>0.0682</td><td>0.9977</td></tr></table>"
+        },
+        {
+          "id": "t4",
+          "html": "<table border=\"1\"><tr><td colspan=\"2\">Training, step one</td><td colspan=\"2\">Training, step two</td><td colspan=\"2\">Validation error</td></tr><tr><td>Method</td><td>Number of iteration steps</td><td>Method</td><td>Number of iteration steps</td><td>SD ratio</td><td>Correlation</td></tr><tr><td>Back propagation</td><td>100</td><td>Conjugate gradient descent</td><td>233</td><td>0.1057</td><td>0.9949</td></tr><tr><td>Back propagation</td><td>100</td><td>Quick propagation</td><td>993</td><td>0.08315</td><td>0.9966</td></tr><tr><td>Back propagation</td><td>100</td><td>Delta-bar-delta</td><td>438</td><td>0.0707</td><td>0.9975</td></tr><tr><td>Back propagation</td><td>100</td><td>Levenberg-Marquardt</td><td>12527</td><td>0.07475</td><td>0.9976</td></tr><tr><td>Back propagation</td><td>100</td><td>Back propagation</td><td>34</td><td>0.06326</td><td>0.998</td></tr><tr><td>Back propagation</td><td>100</td><td>Quasi Newton</td><td>9408</td><td>0.05954</td><td>0.9982</td></tr></table>"
+        },
+        {
+          "id": "t5",
+          "html": "<table border=\"1\"><tr><td colspan=\"2\">Training, step one</td><td colspan=\"2\">Training, step two</td><td colspan=\"2\">Validation error</td></tr><tr><td>Method</td><td>Number of iteration steps</td><td>Method</td><td>Number of iteration steps</td><td>SD ratio</td><td>Correlation</td></tr><tr><td>Back propagation</td><td>100</td><td>Conjugate gradient descent</td><td>65</td><td>0.1112</td><td>0.9939</td></tr><tr><td>Back propagation</td><td>100</td><td>Quick propagation</td><td>1295</td><td>0.09919</td><td>0.9951</td></tr><tr><td>Back propagation</td><td>100</td><td>Delta-bar-delta</td><td>14947</td><td>0.09408</td><td>0.9956</td></tr><tr><td>Back propagation</td><td>100</td><td>Levenberg-Marquardt</td><td>390</td><td>0.09856</td><td>0.9958</td></tr><tr><td>Back propagation</td><td>100</td><td>Back propagation</td><td>14189</td><td>0.07675</td><td>0.9971</td></tr><tr><td>Back propagation</td><td>100</td><td>Quasi Newton</td><td>447</td><td>0.06939</td><td>0.9977</td></tr></table>"
+        }
+      ],
+      "footnotes": [],
+      "ruby_pairs": []
+    },
+    {
+      "page_id": "olmocr_en_table_663e413d_p1",
+      "bucket": "en_adv",
+      "lang": "en",
+      "writing_dir": "horizontal-tb",
+      "source_rel": "campaign/data/layer_b/test/olmocr_en_table_tests_663e413deb.pdf",
+      "corpus_gt_rel": null,
+      "page_num": 1,
+      "split_origin": "v1_exposed",
+      "mode": "scan",
+      "dpi_slice_220": false,
+      "is_wonder_full_subset": true,
+      "anchor_mode": "none",
+      "native_text_len": 4535,
+      "native_text_preview": "Immunisationstateanditsdocumentationinhospitalpatients\nTableI Providersofimmunisationsto204inpatientsaccordingtowherepatientslived\nTotal No(%)ofinpatientsimmunisedbyvariousproviders\nNo Privatedoctor L",
+      "tags": [
+        "en",
+        "real",
+        "scan",
+        "raster_fallback",
+        "2col",
+        "tables",
+        "math_inline"
+      ],
+      "oracle_source": "helium_visual_oracle",
+      "helium_audit_notes": "Previously triggered raster_fallback in Cycle 2. Audited at 150 DPI: 2-col scanned medical article with spanning Table 1, embedded Table 2, and chi-square inline math; embedded OCR layer is severely smashed.",
+      "corpus_blocks": [],
+      "corpus_tables": [],
+      "oracle_blocks": [
+        {
+          "kind": "caption",
+          "text": "Table 1 Providers of immunisations to 204 inpatients according to where patients lived"
+        },
+        {
+          "kind": "paragraph",
+          "text": "viewed and immunisation data verified for all of them. There were 87 (43%) girls and 117 boys, mean age 11·7 months. Of the 204 children, 159 (78%) had received all the required first year doses of triple antigen, and of the 33 children old enough to have received the 18 month booster dose, 15 had received this dose as triple antigen, and three as combined diphtheria-tetanus. Thus 144 (71%) were appropriately immunised for age with triple antigen, and an additional 20 (9%) had received some doses of combined diphtheria-tetanus instead of triple antigen. One hundred and seventy six (86%) children had received the correct number of oral polio vaccine doses, and 48 (81%) of the 59 children aged 16 months or older had received measles-mumps/measles-mumps-rubella. Overall, only 135 of the 204 children (66%) had complied fully with the recommended schedule."
+        },
+        {
+          "kind": "heading",
+          "text": "COMPARISON OF INPATIENTS WITH OUTPATIENTS"
+        },
+        {
+          "kind": "paragraph",
+          "text": "One hundred forty four of 204 inpatients (71%) had received all triple antigen doses for age compared with 93 of 111 outpatients (84%). This difference is significant (χ²=6·0, p<0·02). In addition, 176 inpatients (86%) had received all oral polio vaccine doses for age, compared with 106 outpatients (95%). This difference is significant (χ²=5·6, p<0·02). The compliance with measles-mumps immunisation in the two groups was similar (χ²=0·0, p>0·95)."
+        },
+        {
+          "kind": "heading",
+          "text": "USE OF THE PERSONAL HEALTH RECORD"
+        },
+        {
+          "kind": "paragraph",
+          "text": "When 24 of the 204 children either born outside New South Wales and the Australian Capital Territory, or before the introduction of the personal health record, were excluded from the analysis, 176 (98%) of a possible 180 children had a personal health record; in the remainder the mothers had not been given them. Many parents, however, did not bring the personal health record into hospital at the time of admission, so that the personal health record was available for only 46% of children. Of 88 children admitted urgently (the casualty department, doctor's rooms, or interhospital transfer) only 30 (34%) had their personal health record on admission, compared with 51 of 87 children (59%) admitted electively (χ²=9·6, p<0·01)."
+        },
+        {
+          "kind": "heading",
+          "text": "PROVIDERS OF IMMUNISATIONS"
+        },
+        {
+          "kind": "paragraph",
+          "text": "For analysis of usage patterns, the 204 children were divided into two groups according to where they lived: 'Sydney' (that is, those residing in central, eastern, northern, southern, western or south western health areas) and 'elsewhere'. Immunisation providers were grouped for purposes of analysis into: 'private doctors' (general practitioners, medical practices, and paediatricians), 'local council', and 'Department of Health facilities' (comprising hospital immunisation clinics and early childhood centres) (table 1). There were 160 children living in 'Sydney' and 44 living 'elsewhere'. Most used private doctors exclusively for their immunisations, and a relatively small number used only local councils. When the users of multiple services were taken into account, private doctors were used for some or all immunisations by 131 Sydney residents (82%), and by 31 of those living elsewhere (70%). Similarly, local councils were used for some or all immunisations by 30 Sydney residents (19%) and by four of those living elsewhere (9%)."
+        },
+        {
+          "kind": "caption",
+          "text": "Table 2 Accuracy of documentation of inpatients' immunisation state in medical records when compared with immunisation records held by parents or providers of immunisations"
+        },
+        {
+          "kind": "heading",
+          "text": "ACCURACY OF MEDICAL NOTES"
+        },
+        {
+          "kind": "paragraph",
+          "text": "The adequacy of documentation of immunisations in the children's medical notes compared with other records is shown in table 2. Overall, documentation of immunisations was correct in 155 medical records (76%), and incorrect or absent in 49 (24%). Immunisation state was incorrect or undocumented in 32 (19%) of the 155 medical notes of the children who were appropriately immunised and in 17 of 49 (35%) of those incompletely immunised."
+        },
+        {
+          "kind": "heading",
+          "text": "Discussion"
+        },
+        {
+          "kind": "paragraph",
+          "text": "These data show that the population of young children attending a children's hospital had a level of immunisation uptake lower than the 90–95% required for herd immunity to prevail in the general child population.16 17 The casualty and outpatients survey showed vaccine uptakes of 79% for measles-mumps, 90% for first year triple antigen, and 95% for oral polio vaccine. These data are difficult to compare with other studies because of differences in the populations surveyed and in other methods used, but a similar survey of children in casualty"
+        }
+      ],
+      "oracle_tables": [
+        {
+          "id": "tbl_1",
+          "html": "<table><thead><tr><th rowspan=\"2\"></th><th rowspan=\"2\">Total No</th><th colspan=\"5\">No (%) of inpatients immunised by various providers</th></tr><tr><th>Private doctor only</th><th>Local council only</th><th>Department of Health only</th><th>More than one</th><th>None</th></tr></thead><tbody><tr><td>Sydney</td><td>160</td><td>108 (68)</td><td>11 (7)</td><td>15 (9)</td><td>25 (16)</td><td>1 (0·6)</td></tr><tr><td>Elsewhere</td><td>44</td><td>28 (65)</td><td>1 (2)</td><td>9 (20)</td><td>4 (9)</td><td>2 (5)</td></tr><tr><td>Total</td><td>204 (100)</td><td>136 (67)</td><td>12 (6)</td><td>22 (11)</td><td>29 (14)</td><td>3 (1)</td></tr></tbody></table>"
+        },
+        {
+          "id": "tbl_2",
+          "html": "<table><thead><tr><th>Accuracy of hospital medical record</th><th>No of patients with complete immunisations verified</th><th>No of patients with incomplete immunisations verified</th></tr></thead><tbody><tr><td>Correct:detailed</td><td>58</td><td>26</td></tr><tr><td>Correct:abbreviated</td><td>65</td><td>6</td></tr><tr><td>Incorrect</td><td>5</td><td>14</td></tr><tr><td>Undocumented</td><td>27</td><td>3</td></tr><tr><td>Total</td><td>155</td><td>49</td></tr></tbody></table>"
+        }
+      ],
+      "footnotes": [],
+      "ruby_pairs": []
+    }
+  ]
+}
