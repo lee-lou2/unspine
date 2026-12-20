@@ -40,6 +40,10 @@ const I18N = {
     bookReady: "Ready to read",
     verifiedBadge: "EPUB 3.3 Verified",
     rasterFallbackNotice: (n) => `${n} page(s) included as original image`,
+    textLayerFallbackNotice: (n) => `${n} page(s) fell back to PDF text layer`,
+    mixedFallbackNotice: (r, tx) => `${r} image fallback · ${tx} text-layer fallback`,
+    blankSkippedNote: (n) => `${n} blank page(s) skipped`,
+    intentionalRasterNote: (n) => `${n} image page(s) preserved`,
     viewReport: "Report",
     qualityLabel: "Quality",
     pagesLabel: "Pages",
@@ -183,6 +187,10 @@ const I18N = {
     bookReady: "EPUB 준비 완료",
     verifiedBadge: "EPUB 3.3 검증 완료",
     rasterFallbackNotice: (n) => `${n}쪽은 원본 이미지로 포함됨 (텍스트 추출 불가)`,
+    textLayerFallbackNotice: (n) => `${n}쪽은 PDF 원문 텍스트 레이어로 대체됨`,
+    mixedFallbackNotice: (r, tx) => `원본 이미지 ${r}쪽 · 텍스트 레이어 대체 ${tx}쪽`,
+    blankSkippedNote: (n) => `빈 쪽 ${n}쪽 건너뜀`,
+    intentionalRasterNote: (n) => `표지·그림 ${n}쪽 원판 유지`,
     viewReport: "상세 리포트",
     qualityLabel: "품질",
     pagesLabel: "쪽",
@@ -843,8 +851,21 @@ function connectGlobalSse() {
         } else if (name === "job_completed") {
           snap.status = "completed";
           snap.epub_ready = true;
-          if (parsed.payload.report?.structure_proxy_score != null) {
-            snap.structure_proxy_score = parsed.payload.report.structure_proxy_score;
+          const rep = parsed.payload.report;
+          if (rep?.structure_proxy_score != null) {
+            snap.structure_proxy_score = rep.structure_proxy_score;
+          }
+          if (Array.isArray(rep?.degraded_raster_pages)) {
+            snap.degraded_raster_pages = rep.degraded_raster_pages;
+          }
+          if (Array.isArray(rep?.intentional_raster_pages)) {
+            snap.intentional_raster_pages = rep.intentional_raster_pages;
+          }
+          if (Array.isArray(rep?.blank_skipped_pages)) {
+            snap.blank_skipped_pages = rep.blank_skipped_pages;
+          }
+          if (Array.isArray(rep?.text_layer_fallback_pages)) {
+            snap.text_layer_fallback_pages = rep.text_layer_fallback_pages;
           }
         } else if (name === "job_failed") {
           snap.status = "failed";
@@ -923,6 +944,7 @@ async function selectJob(jobId) {
     if (fresh.status === "completed") {
       loadReport(jobId).then((r) => {
         if (fresh.epub_ready) showCompletionSeal(r);
+        updateJobControls();
       }).catch(() => {});
     }
   } catch (err) {
@@ -1184,6 +1206,9 @@ function handleJobEvent(ev) {
           snap.structure_proxy_score = pl.report.structure_proxy_score;
         }
         snap.degraded_raster_pages = getDegradedRasterPages(snap, pl.report);
+        snap.intentional_raster_pages = getIntentionalRasterPages(snap, pl.report);
+        snap.blank_skipped_pages = getBlankSkippedPages(snap, pl.report);
+        snap.text_layer_fallback_pages = getTextLayerFallbackPages(snap, pl.report);
       }
       state.latestReport = pl.report || null;
       if (snap?.epub_ready) {
@@ -1600,34 +1625,99 @@ async function loadSelectedChapter() {
   }
 }
 
-function getDegradedRasterPages(snap, report) {
-  const pages = new Set();
-  if (Array.isArray(snap?.degraded_raster_pages)) {
-    for (const n of snap.degraded_raster_pages) pages.add(Number(n));
+function normalizePageNums(list) {
+  if (!Array.isArray(list)) return [];
+  const out = new Set();
+  for (const n of list) {
+    const v = Number(n);
+    if (Number.isFinite(v) && v > 0) out.add(v);
   }
-  if (Array.isArray(report?.pages)) {
-    for (const p of report.pages) {
-      if (p?.state === "fallback_raster" && p.page_num != null) pages.add(Number(p.page_num));
+  return Array.from(out).sort((a, b) => a - b);
+}
+
+function getDegradedRasterPages(snap, report) {
+  // Prefer canonical logical page lists from finalized report/snapshot so 2-up spread
+  // physical SSE page keys are never mixed with remapped logical page numbers.
+  if (Array.isArray(report?.degraded_raster_pages)) {
+    return normalizePageNums(report.degraded_raster_pages);
+  }
+  if (
+    Array.isArray(snap?.degraded_raster_pages) &&
+    (snap.status === "completed" || snap.degraded_raster_pages.length > 0)
+  ) {
+    return normalizePageNums(snap.degraded_raster_pages);
+  }
+  if (report) {
+    const pages = [];
+    if (Array.isArray(report.pages)) {
+      for (const p of report.pages) {
+        if (p?.state === "fallback_raster" && p.page_num != null) pages.push(Number(p.page_num));
+      }
+    }
+    if (Array.isArray(report.degraded_pages)) {
+      for (const d of report.degraded_pages) {
+        if (
+          d?.page_num != null &&
+          (d.reason === "raster_fallback" || String(d.detail || "").includes("FixedLayoutRaster"))
+        ) {
+          pages.push(Number(d.page_num));
+        }
+      }
+    }
+    return normalizePageNums(pages);
+  }
+  // While streaming before finalization, count ONLY explicit fallback_raster pages —
+  // never intentional fixed_layout_raster cover/artwork pages.
+  const livePages = [];
+  for (const [pageNum, p] of state.pages.entries()) {
+    if (p?.verifyState === "fallback_raster") {
+      livePages.push(Number(pageNum));
     }
   }
+  return normalizePageNums(livePages);
+}
+
+function getIntentionalRasterPages(snap, report) {
+  if (Array.isArray(report?.intentional_raster_pages)) {
+    return normalizePageNums(report.intentional_raster_pages);
+  }
+  if (Array.isArray(snap?.intentional_raster_pages)) {
+    return normalizePageNums(snap.intentional_raster_pages);
+  }
+  return [];
+}
+
+function getBlankSkippedPages(snap, report) {
+  if (Array.isArray(report?.blank_skipped_pages)) {
+    return normalizePageNums(report.blank_skipped_pages);
+  }
+  if (Array.isArray(snap?.blank_skipped_pages)) {
+    return normalizePageNums(snap.blank_skipped_pages);
+  }
+  return [];
+}
+
+function getTextLayerFallbackPages(snap, report) {
+  if (Array.isArray(report?.text_layer_fallback_pages)) {
+    return normalizePageNums(report.text_layer_fallback_pages);
+  }
+  if (Array.isArray(snap?.text_layer_fallback_pages)) {
+    return normalizePageNums(snap.text_layer_fallback_pages);
+  }
   if (Array.isArray(report?.degraded_pages)) {
+    const pages = [];
     for (const d of report.degraded_pages) {
       if (
         d?.page_num != null &&
-        (d.reason === "raster_fallback" || String(d.detail || "").includes("FixedLayoutRaster"))
+        String(d.detail || "").includes("NativeFastPath") &&
+        ["budget_cap_fallback", "provider_unavailable", "vlm_length_exhausted"].includes(d.reason)
       ) {
-        pages.add(Number(d.page_num));
+        pages.push(Number(d.page_num));
       }
     }
+    return normalizePageNums(pages);
   }
-  for (const [pageNum, p] of state.pages.entries()) {
-    if (p?.route === "fixed_layout_raster" || p?.verifyState === "fallback_raster") {
-      pages.add(Number(pageNum));
-    }
-  }
-  return Array.from(pages)
-    .filter((n) => Number.isFinite(n) && n > 0)
-    .sort((a, b) => a - b);
+  return [];
 }
 
 // --- Topbar Job Controls, Filmstrip & Telemetry ---
@@ -1658,14 +1748,21 @@ function updateJobControls() {
   const isWorking = !isWaitingReview && (snap.status === "running" || snap.status === "queued" || snap.status === "paused");
   const isCompleted = snap.status === "completed" && snap.epub_ready && pendingRev === 0;
   const rasterPages = getDegradedRasterPages(snap, state.latestReport);
+  const textFallbackPages = getTextLayerFallbackPages(snap, state.latestReport);
 
   ctrlGroup.hidden = !isWorking;
   topReviewPill.hidden = !(isWaitingReview && pendingRev > 0);
   verifiedPill.hidden = !isCompleted;
 
-  if (isCompleted && rasterPages.length > 0) {
+  if (isCompleted && (rasterPages.length > 0 || textFallbackPages.length > 0)) {
     verifiedPill.classList.add("is-warning");
-    $("verifiedPillText").textContent = t("rasterFallbackNotice")(rasterPages.length);
+    if (rasterPages.length > 0 && textFallbackPages.length > 0) {
+      $("verifiedPillText").textContent = t("mixedFallbackNotice")(rasterPages.length, textFallbackPages.length);
+    } else if (rasterPages.length > 0) {
+      $("verifiedPillText").textContent = t("rasterFallbackNotice")(rasterPages.length);
+    } else {
+      $("verifiedPillText").textContent = t("textLayerFallbackNotice")(textFallbackPages.length);
+    }
   } else {
     verifiedPill.classList.remove("is-warning");
     $("verifiedPillText").textContent = t("verifiedBadge");
@@ -1777,14 +1874,38 @@ function showCompletionSeal(report) {
   const seal = $("completionSeal");
   const snap = state.jobs.get(state.activeJobId);
   const rasterPages = getDegradedRasterPages(snap, report);
+  const textFallbackPages = getTextLayerFallbackPages(snap, report);
+  const blankPages = getBlankSkippedPages(snap, report);
+  const intentionalRasterPages = getIntentionalRasterPages(snap, report);
   const parts = [];
-  if (rasterPages.length > 0) {
+  if (rasterPages.length > 0 && textFallbackPages.length > 0) {
+    seal.classList.add("is-warning");
+    $("sealTitle").textContent = t("mixedFallbackNotice")(rasterPages.length, textFallbackPages.length);
+    parts.push(`img p.${rasterPages.join(", ")}`, `txt p.${textFallbackPages.join(", ")}`);
+  } else if (rasterPages.length > 0) {
     seal.classList.add("is-warning");
     $("sealTitle").textContent = t("rasterFallbackNotice")(rasterPages.length);
     parts.push(`p.${rasterPages.join(", ")}`);
+  } else if (textFallbackPages.length > 0) {
+    seal.classList.add("is-warning");
+    $("sealTitle").textContent = t("textLayerFallbackNotice")(textFallbackPages.length);
+    parts.push(`p.${textFallbackPages.join(", ")}`);
   } else {
     seal.classList.remove("is-warning");
     $("sealTitle").textContent = t("bookReady");
+  }
+  const infoBadge = $("sealInfoBadge");
+  if (infoBadge) {
+    if (blankPages.length > 0) {
+      infoBadge.textContent = t("blankSkippedNote")(blankPages.length);
+      infoBadge.title = `p.${blankPages.join(", ")}`;
+      infoBadge.hidden = false;
+    } else {
+      infoBadge.hidden = true;
+    }
+  }
+  if (intentionalRasterPages.length > 0) {
+    parts.push(t("intentionalRasterNote")(intentionalRasterPages.length));
   }
   if (report?.structure_proxy_score != null) {
     parts.push(`${t("qualityLabel")} ${formatProxyScore(report.structure_proxy_score)}`);
@@ -2157,8 +2278,26 @@ async function openReportDrawer() {
   $("reportBody").textContent = state.lang === "ko" ? "리포트를 불러오는 중…" : "Loading report…";
   try {
     const r = await loadReport(state.activeJobId);
+    const snap = state.jobs.get(state.activeJobId);
     const ko = state.lang === "ko";
     const epubStatus = r.epubcheck_status?.status || "unknown";
+    const degradedRaster = getDegradedRasterPages(snap, r);
+    const textFallback = getTextLayerFallbackPages(snap, r);
+    const intentionalRaster = getIntentionalRasterPages(snap, r);
+    const blankSkipped = getBlankSkippedPages(snap, r);
+    const disclosureRows = [];
+    if (degradedRaster.length > 0) {
+      disclosureRows.push(`<div class="report-kv"><span>${ko ? "원본 이미지 폴백 (텍스트 추출 불가)" : "Degraded raster fallback"}</span><span class="badge badge-warn mono">p.${escapeHtml(degradedRaster.join(", "))}</span></div>`);
+    }
+    if (textFallback.length > 0) {
+      disclosureRows.push(`<div class="report-kv"><span>${ko ? "PDF 원문 텍스트 레이어 대체" : "PDF text-layer fallback"}</span><span class="badge badge-warn mono">p.${escapeHtml(textFallback.join(", "))}</span></div>`);
+    }
+    if (intentionalRaster.length > 0) {
+      disclosureRows.push(`<div class="report-kv"><span>${ko ? "표지·그림 원판 유지" : "Intentional image pages"}</span><span class="badge badge-neutral mono">p.${escapeHtml(intentionalRaster.join(", "))}</span></div>`);
+    }
+    if (blankSkipped.length > 0) {
+      disclosureRows.push(`<div class="report-kv"><span>${ko ? "빈 쪽 건너뜀" : "Blank pages skipped"}</span><span class="badge badge-neutral mono">p.${escapeHtml(blankSkipped.join(", "))}</span></div>`);
+    }
     const degraded = (r.degraded_pages || [])
       .map((d) => `<div class="report-kv"><span>${ko ? `${d.page_num}쪽` : `p.${d.page_num}`} (${escapeHtml(d.reason)})</span><span>${escapeHtml(d.detail)}</span></div>`)
       .join("");
@@ -2178,6 +2317,7 @@ async function openReportDrawer() {
         <div class="report-kv"><span>${ko ? "내장 Tier-A 검증" : "Tier-A validator"}</span><strong>${r.epub_tier_a_passed ? (ko ? "통과" : "Passed") : (ko ? "실패" : "Failed")}</strong></div>
         <div class="report-kv"><span>W3C EPUBCheck</span><span class="mono">${escapeHtml(epubStatus)}</span></div>
       </div>
+      ${disclosureRows.length ? `<div class="report-card"><h3>${ko ? "페이지 처리 내역" : "Page Handling Summary"}</h3>${disclosureRows.join("")}</div>` : ""}
       <div class="report-card">
         <h3>${ko ? "비용 내역 (USD)" : "Cost Breakdown (USD)"}</h3>
         <div class="report-kv"><span>${ko ? "레이아웃 분석" : "Planning"}</span><span class="mono">$${(r.cost_by_tier_usd?.planning_usd || 0).toFixed(4)}</span></div>

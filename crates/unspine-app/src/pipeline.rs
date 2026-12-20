@@ -71,7 +71,10 @@ use crate::engine_api::{
     ChapterSummary, ConfigPatch, ConnectionTestResult, EngineHandle, JobUploadOptions,
     ResolveReviewOutcome, SampleInfo, UploadedPdf,
 };
-use crate::server::guard::{AdmissionGuard, count_pdf_pages_fast};
+use crate::server::guard::{
+    AdmissionGuard, UPLOAD_DECODE_PERMIT_TIMEOUT, UPLOAD_DECODE_SEMAPHORE, count_pdf_pages_fast,
+    run_blocking_with_decode_permit,
+};
 use crate::server::telemetry::{
     EscalationCounts, StageLatenciesMs, TelemetryErrorCode, TelemetryJobStatus,
     build_job_telemetry, classify_app_error, emit_job_telemetry,
@@ -129,7 +132,13 @@ pub async fn convert_pdf_to_epub_with_telemetry(
     config: &AppConfig,
     replay_mode: bool,
 ) -> Result<(VerifyReport, ConvertTelemetry), AppError> {
-    convert_inputs_to_epub_with_telemetry(&[input_path.to_path_buf()], output_epub, config, replay_mode).await
+    convert_inputs_to_epub_with_telemetry(
+        &[input_path.to_path_buf()],
+        output_epub,
+        config,
+        replay_mode,
+    )
+    .await
 }
 
 /// Load a PDF or pack one or more raster images (or directories of images) into PDF bytes.
@@ -149,11 +158,10 @@ pub async fn load_inputs_as_pdf_bytes(inputs: &[PathBuf]) -> Result<(String, Vec
         }
         if is_supported_image_magic(&raw) {
             let name_for_pack = filename.clone();
-            let pdf_bytes = tokio::task::spawn_blocking(move || {
-                pack_images_to_pdf(&[(name_for_pack, raw)])
-            })
-            .await
-            .map_err(|e| AppError::Other(format!("image pack task failed: {e}")))??;
+            let pdf_bytes =
+                tokio::task::spawn_blocking(move || pack_images_to_pdf(&[(name_for_pack, raw)]))
+                    .await
+                    .map_err(|e| AppError::Other(format!("image pack task failed: {e}")))??;
             return Ok((filename, pdf_bytes));
         }
         return Err(AppError::InvalidPdf(format!(
@@ -457,7 +465,9 @@ impl PipelineEngine {
             epub_ready: false,
             error: None,
             degraded_raster_pages: Vec::new(),
+            intentional_raster_pages: Vec::new(),
             blank_skipped_pages: Vec::new(),
+            text_layer_fallback_pages: Vec::new(),
             created_at_ms: now,
             updated_at_ms: now,
         };
@@ -1070,9 +1080,9 @@ impl PipelineEngine {
                 }
             }
             inner.snapshot.pending_reviews = count_pending_reviews(&inner.reviews);
-            let (raster_pages, blank_pages) = collect_page_disclosures(&ordered_drafts);
-            inner.snapshot.degraded_raster_pages = raster_pages;
-            inner.snapshot.blank_skipped_pages = blank_pages;
+            inner.degraded = collect_degraded_pages(&ordered_drafts);
+            let disclosures = collect_page_disclosures(&ordered_drafts);
+            apply_page_disclosures(&mut inner.snapshot, &disclosures);
         }
         for item in replay_reviews_to_emit {
             let lp = item.page_num;
@@ -1137,7 +1147,7 @@ impl PipelineEngine {
         job.stage_pack_ms
             .store(pack_start.elapsed().as_millis() as u64, Ordering::Relaxed);
 
-        let report = run_tier3_book_audit(
+        let mut report = run_tier3_book_audit(
             &job.job_id,
             &ir,
             &summaries,
@@ -1146,6 +1156,8 @@ impl PipelineEngine {
             epubcheck_status,
             tier_costs,
         );
+        let final_disclosures = collect_page_disclosures(&ordered_drafts);
+        apply_report_disclosures(&mut report, &final_disclosures);
         let telemetry = build_convert_telemetry(
             &ordered_drafts,
             &ledger_snap,
@@ -1177,10 +1189,9 @@ impl PipelineEngine {
             inner.snapshot.structure_proxy_score = Some(report.structure_proxy_score);
             inner.snapshot.cost_usd = report.cost_by_tier_usd.total_usd;
             inner.snapshot.pending_reviews = count_pending_reviews(&inner.reviews);
-            let (raster_pages, blank_pages) =
-                collect_page_disclosures(&inner.drafts.values().cloned().collect::<Vec<_>>());
-            inner.snapshot.degraded_raster_pages = raster_pages;
-            inner.snapshot.blank_skipped_pages = blank_pages;
+            let draft_vec: Vec<PageDraft> = inner.drafts.values().cloned().collect();
+            let disclosures = collect_page_disclosures(&draft_vec);
+            apply_page_disclosures(&mut inner.snapshot, &disclosures);
             inner.snapshot.status =
                 if inner.snapshot.pending_reviews > 0 && cfg.hitl_mode != HitlMode::Auto {
                     JobStatus::WaitingReview
@@ -1310,10 +1321,11 @@ impl PipelineEngine {
                 &cfg,
                 src_map,
             );
+            let degraded_now = collect_degraded_pages(&drafts);
             (
                 ir,
                 inner.summaries.values().cloned().collect::<Vec<_>>(),
-                inner.degraded.clone(),
+                degraded_now,
                 inner.tier_costs.clone(),
             )
         };
@@ -1345,25 +1357,26 @@ impl PipelineEngine {
         let chapter_count = ir.chapters.len();
         let asset_count = ir.assets.len();
 
-        let report = run_tier3_book_audit(
+        let mut report = run_tier3_book_audit(
             &job.job_id,
             &ir,
             &summaries,
-            degraded,
+            degraded.clone(),
             validation.valid,
             EpubCheckStatus::SkippedNotInstalled,
             tier_costs,
         );
 
         let mut inner = job.inner.lock().await;
+        let draft_vec: Vec<PageDraft> = inner.drafts.values().cloned().collect();
+        let disclosures = collect_page_disclosures(&draft_vec);
+        apply_report_disclosures(&mut report, &disclosures);
+        inner.degraded = degraded;
         inner.ir = Some(ir);
         inner.report = Some(report);
         inner.snapshot.epub_ready = true;
         inner.snapshot.pending_reviews = count_pending_reviews(&inner.reviews);
-        let (raster_pages, blank_pages) =
-            collect_page_disclosures(&inner.drafts.values().cloned().collect::<Vec<_>>());
-        inner.snapshot.degraded_raster_pages = raster_pages;
-        inner.snapshot.blank_skipped_pages = blank_pages;
+        apply_page_disclosures(&mut inner.snapshot, &disclosures);
         if inner.snapshot.status == JobStatus::WaitingReview && inner.snapshot.pending_reviews == 0
         {
             inner.snapshot.status = JobStatus::Completed;
@@ -1386,6 +1399,54 @@ impl PipelineEngine {
         .await;
 
         Ok(updated_chapter_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_until_idle(&self) {
+        self.guard.wait_until_idle().await;
+    }
+}
+
+/// Ensures admitted slots and daily counters are rolled back both on explicit validation
+/// failures and if the caller's async upload future is dropped/cancelled mid-validation.
+struct AdmissionRollbackGuard {
+    guard: Arc<AdmissionGuard>,
+    job_ids: Vec<String>,
+    armed: bool,
+}
+
+impl AdmissionRollbackGuard {
+    fn new(guard: Arc<AdmissionGuard>, job_ids: Vec<String>) -> Self {
+        Self {
+            guard,
+            job_ids,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    async fn rollback_now(&mut self) {
+        if self.armed {
+            self.armed = false;
+            self.guard.rollback_admitted_jobs(&self.job_ids).await;
+        }
+    }
+}
+
+impl Drop for AdmissionRollbackGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let guard = Arc::clone(&self.guard);
+            let ids = std::mem::take(&mut self.job_ids);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    guard.rollback_admitted_jobs(&ids).await;
+                });
+            }
+        }
     }
 }
 
@@ -1455,15 +1516,6 @@ impl EngineHandle for PipelineEngine {
                     cfg.server.max_upload_mb
                 )));
             }
-            if cfg.server.max_pages_per_pdf > 0 {
-                let pages = count_pdf_pages_fast(&f.bytes)?;
-                if pages > cfg.server.max_pages_per_pdf {
-                    return Err(AppError::InvalidPdf(format!(
-                        "'{}' has {pages} pages, exceeding the {} page limit",
-                        f.filename, cfg.server.max_pages_per_pdf
-                    )));
-                }
-            }
         }
         let job_ids: Vec<String> = files
             .iter()
@@ -1475,11 +1527,52 @@ impl EngineHandle for PipelineEngine {
             })
             .collect();
         let should_admit = !dry_run || cfg.server.public_mode;
-        if should_admit {
+        let mut rollback_guard = if should_admit {
             self.guard
                 .try_admit_jobs_with_options(&cfg.server, client_ip, &job_ids, !dry_run)
                 .await?;
-        }
+            Some(AdmissionRollbackGuard::new(
+                Arc::clone(&self.guard),
+                job_ids.clone(),
+            ))
+        } else {
+            None
+        };
+        // Validate PDF structure & page count AFTER admission, inside `spawn_blocking`
+        // holding an owned permit from the shared decode semaphore so unauthenticated/over-quota
+        // requests can never burn CPU/RAM or stall async Tokio workers before rejection.
+        let files = if cfg.server.max_pages_per_pdf > 0 {
+            let max_pages = cfg.server.max_pages_per_pdf;
+            let validated = run_blocking_with_decode_permit(
+                &UPLOAD_DECODE_SEMAPHORE,
+                UPLOAD_DECODE_PERMIT_TIMEOUT,
+                "server_busy: Server is currently validating uploaded PDFs. Please retry shortly.",
+                move || {
+                    for f in &files {
+                        let pages = count_pdf_pages_fast(&f.bytes)?;
+                        if pages > max_pages {
+                            return Err(AppError::InvalidPdf(format!(
+                                "'{}' has {pages} pages, exceeding the {} page limit",
+                                f.filename, max_pages
+                            )));
+                        }
+                    }
+                    Ok(files)
+                },
+            )
+            .await;
+            match validated {
+                Ok(Ok(validated_files)) => validated_files,
+                Ok(Err(err)) | Err(err) => {
+                    if let Some(ref mut rg) = rollback_guard {
+                        rg.rollback_now().await;
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            files
+        };
         let batch_id = format!(
             "batch_{}",
             ulid::Ulid::generate().to_string().to_ascii_lowercase()
@@ -1500,13 +1593,16 @@ impl EngineHandle for PipelineEngine {
             ) {
                 Ok(j) => j,
                 Err(err) => {
-                    if should_admit {
-                        self.guard.rollback_admitted_jobs(&job_ids).await;
+                    if let Some(ref mut rg) = rollback_guard {
+                        rg.rollback_now().await;
                     }
                     return Err(err);
                 }
             };
             created_jobs.push(job);
+        }
+        if let Some(ref mut rg) = rollback_guard {
+            rg.disarm();
         }
         for job in created_jobs {
             jobs.push(self.register_and_spawn(job).await);
@@ -1780,9 +1876,9 @@ impl EngineHandle for PipelineEngine {
                 message: "pause_disabled_in_public_mode: Pausing conversions is disabled in public deployment mode.".into(),
             });
         }
-        let _ = job
-            .paused_since_ms
-            .compare_exchange(0, now_ms(), Ordering::SeqCst, Ordering::SeqCst);
+        let _ =
+            job.paused_since_ms
+                .compare_exchange(0, now_ms(), Ordering::SeqCst, Ordering::SeqCst);
         job.paused.store(true, Ordering::SeqCst);
         let mut inner = job.inner.lock().await;
         if inner.snapshot.status == JobStatus::Running {
@@ -3863,14 +3959,6 @@ async fn process_physical_page(
 
         dedup_page_figures(&mut draft);
 
-        if let Some(reason) = draft.degraded.clone() {
-            ctx.job.inner.lock().await.degraded.push(DegradedPage {
-                page_num: lp,
-                reason,
-                detail: format!("route={:?}", draft.route),
-            });
-        }
-
         // 2e. Live HTML preview fragment via single-renderer `unspine_epub::render`.
         let preview_assets = {
             let inner = ctx.job.inner.lock().await;
@@ -4032,7 +4120,9 @@ async fn process_physical_page(
 
         let proxy_score = compute_proxy_score(&checks);
         let all_passed = checks.iter().all(|c| c.passed);
-        draft.verify_state = if draft.degraded == Some(DegradedReason::RasterFallback) {
+        draft.verify_state = if draft.degraded == Some(DegradedReason::RasterFallback)
+            || (draft.route == PageRoute::FixedLayoutRaster && draft.degraded.is_some())
+        {
             PageVerifyState::FallbackRaster
         } else if draft.degraded.is_some() {
             PageVerifyState::Degraded
@@ -4416,15 +4506,14 @@ async fn wait_while_paused_or_cancelled_with_limit(
             return Ok(());
         }
         let now = now_ms();
-        let started_ms = match job.paused_since_ms.compare_exchange(
-            0,
-            now,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        ) {
-            Ok(_) => now,
-            Err(existing) => existing,
-        };
+        let started_ms =
+            match job
+                .paused_since_ms
+                .compare_exchange(0, now, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => now,
+                Err(existing) => existing,
+            };
         if now.saturating_sub(started_ms) >= max_pause_ms {
             job.cancelled.store(true, Ordering::SeqCst);
             job.paused.store(false, Ordering::SeqCst);
@@ -4468,26 +4557,73 @@ fn enforce_blank_page_ink_guard(plan: &mut PagePlan, visually_blank: bool) {
     }
 }
 
-/// Collect sorted logical page numbers that landed in raster fallback (`degraded_raster_pages`)
-/// or were skipped as blank (`blank_skipped_pages`) for explicit `JobSnapshot` disclosure.
-fn collect_page_disclosures(drafts: &[PageDraft]) -> (Vec<u32>, Vec<u32>) {
-    let mut raster = Vec::new();
-    let mut blank = Vec::new();
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct PageDisclosures {
+    degraded_raster_pages: Vec<u32>,
+    intentional_raster_pages: Vec<u32>,
+    blank_skipped_pages: Vec<u32>,
+    text_layer_fallback_pages: Vec<u32>,
+}
+
+/// Collect sorted, deduplicated logical page numbers for each disclosure category:
+/// - `degraded_raster_pages`: pages that fell back to raster image because VLM failed/timed out/budget-hit
+/// - `intentional_raster_pages`: cover/artwork pages intentionally routed to `FixedLayoutRaster` without error
+/// - `blank_skipped_pages`: visually blank pages skipped via `SkipBlank`
+/// - `text_layer_fallback_pages`: VLM-routed pages that fell back to raw PDF text layer due to budget/provider/length degradation
+fn collect_page_disclosures(drafts: &[PageDraft]) -> PageDisclosures {
+    let mut out = PageDisclosures::default();
     for d in drafts {
-        if d.route == PageRoute::FixedLayoutRaster
-            || d.verify_state == PageVerifyState::FallbackRaster
+        let is_degraded_raster = d.verify_state == PageVerifyState::FallbackRaster
             || matches!(d.degraded, Some(DegradedReason::RasterFallback))
-        {
-            raster.push(d.page_num);
+            || (d.route == PageRoute::FixedLayoutRaster && d.degraded.is_some());
+        if is_degraded_raster {
+            out.degraded_raster_pages.push(d.page_num);
+        } else if d.route == PageRoute::FixedLayoutRaster {
+            out.intentional_raster_pages.push(d.page_num);
         } else if d.route == PageRoute::SkipBlank {
-            blank.push(d.page_num);
+            out.blank_skipped_pages.push(d.page_num);
+        } else if d.route == PageRoute::NativeFastPath && d.degraded.is_some() {
+            out.text_layer_fallback_pages.push(d.page_num);
         }
     }
-    raster.sort_unstable();
-    raster.dedup();
-    blank.sort_unstable();
-    blank.dedup();
-    (raster, blank)
+    out.degraded_raster_pages.sort_unstable();
+    out.degraded_raster_pages.dedup();
+    out.intentional_raster_pages.sort_unstable();
+    out.intentional_raster_pages.dedup();
+    out.blank_skipped_pages.sort_unstable();
+    out.blank_skipped_pages.dedup();
+    out.text_layer_fallback_pages.sort_unstable();
+    out.text_layer_fallback_pages.dedup();
+    out
+}
+
+fn collect_degraded_pages(drafts: &[PageDraft]) -> Vec<DegradedPage> {
+    let mut out: Vec<DegradedPage> = drafts
+        .iter()
+        .filter_map(|d| {
+            d.degraded.clone().map(|reason| DegradedPage {
+                page_num: d.page_num,
+                reason,
+                detail: format!("route={:?}", d.route),
+            })
+        })
+        .collect();
+    out.sort_by_key(|d| d.page_num);
+    out
+}
+
+fn apply_page_disclosures(snapshot: &mut JobSnapshot, d: &PageDisclosures) {
+    snapshot.degraded_raster_pages = d.degraded_raster_pages.clone();
+    snapshot.intentional_raster_pages = d.intentional_raster_pages.clone();
+    snapshot.blank_skipped_pages = d.blank_skipped_pages.clone();
+    snapshot.text_layer_fallback_pages = d.text_layer_fallback_pages.clone();
+}
+
+fn apply_report_disclosures(report: &mut VerifyReport, d: &PageDisclosures) {
+    report.degraded_raster_pages = d.degraded_raster_pages.clone();
+    report.intentional_raster_pages = d.intentional_raster_pages.clone();
+    report.blank_skipped_pages = d.blank_skipped_pages.clone();
+    report.text_layer_fallback_pages = d.text_layer_fallback_pages.clone();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10012,11 +10148,8 @@ mod tests {
         }
 
         let encode_page_img = |fmt: ImageFormat| -> Vec<u8> {
-            let img = DynamicImage::ImageRgb8(RgbImage::from_pixel(
-                827,
-                1169,
-                Rgb([252, 252, 250]),
-            ));
+            let img =
+                DynamicImage::ImageRgb8(RgbImage::from_pixel(827, 1169, Rgb([252, 252, 250])));
             let mut cur = Cursor::new(Vec::new());
             img.write_to(&mut cur, fmt).expect("encode image");
             cur.into_inner()
@@ -10095,8 +10228,13 @@ mod tests {
                 checks.iter().all(|c| c.passed),
                 "{name} Tier 0 checks must all pass: {checks:?}"
             );
-            let reviews =
-                build_review_items("job_test", &draft, &checks, &plan.regions, HitlMode::AskOnUncertain);
+            let reviews = build_review_items(
+                "job_test",
+                &draft,
+                &checks,
+                &plan.regions,
+                HitlMode::AskOnUncertain,
+            );
             assert!(
                 reviews.is_empty(),
                 "{name} must produce 0 HITL reviews, got {reviews:?}"
@@ -10121,8 +10259,8 @@ mod tests {
             ],
         };
         let png_bytes = encode_page_img(ImageFormat::Png);
-        let pdf_bytes = pack_images_to_pdf(&[("scan_with_fig.png".into(), png_bytes.clone())])
-            .expect("pack");
+        let pdf_bytes =
+            pack_images_to_pdf(&[("scan_with_fig.png".into(), png_bytes.clone())]).expect("pack");
         let tmp = tempfile::NamedTempFile::new().expect("tempfile");
         std::fs::write(tmp.path(), &pdf_bytes).expect("write pdf");
         let (_, signals) = inspect_pdf(tmp.path()).expect("inspect");
@@ -11142,7 +11280,12 @@ mod tests {
         let job_id = "job_pause_deadline".to_string();
         engine
             .guard
-            .try_admit_jobs_with_options(&cfg.server, "203.0.113.10", std::slice::from_ref(&job_id), true)
+            .try_admit_jobs_with_options(
+                &cfg.server,
+                "203.0.113.10",
+                std::slice::from_ref(&job_id),
+                true,
+            )
             .await
             .expect("admit paused job");
         assert_eq!(engine.guard.status_snapshot().await.1, 1);
@@ -11159,7 +11302,11 @@ mod tests {
                 None,
             )
             .expect("create job");
-        engine.jobs.write().await.insert(job_id.clone(), Arc::clone(&job));
+        engine
+            .jobs
+            .write()
+            .await
+            .insert(job_id.clone(), Arc::clone(&job));
         {
             let mut inner = job.inner.lock().await;
             inner.snapshot.status = JobStatus::Running;
@@ -11188,7 +11335,12 @@ mod tests {
         let job2_id = "job_pause_ttl".to_string();
         engine
             .guard
-            .try_admit_jobs_with_options(&cfg.server, "203.0.113.11", std::slice::from_ref(&job2_id), true)
+            .try_admit_jobs_with_options(
+                &cfg.server,
+                "203.0.113.11",
+                std::slice::from_ref(&job2_id),
+                true,
+            )
             .await
             .expect("admit ttl paused job");
         assert_eq!(engine.guard.status_snapshot().await.1, 1);
@@ -11206,7 +11358,11 @@ mod tests {
             )
             .expect("create job2");
         let job2_dir = job2.job_dir.clone();
-        engine.jobs.write().await.insert(job2_id.clone(), Arc::clone(&job2));
+        engine
+            .jobs
+            .write()
+            .await
+            .insert(job2_id.clone(), Arc::clone(&job2));
         {
             let mut inner = job2.inner.lock().await;
             inner.snapshot.status = JobStatus::Paused;
@@ -11318,7 +11474,11 @@ mod tests {
                 None,
             )
             .expect("create job");
-        engine.jobs.write().await.insert(job_id.clone(), Arc::clone(&job));
+        engine
+            .jobs
+            .write()
+            .await
+            .insert(job_id.clone(), Arc::clone(&job));
 
         engine.run_job(Arc::clone(&job)).await.expect("run_job");
 
@@ -11332,7 +11492,10 @@ mod tests {
                     + (out as f64 / 1_000_000.0) * cfg.vision.output_usd_per_1m
             })
             .sum();
-        assert!(expected_usd > 0.04, "expected non-trivial cost: {expected_usd}");
+        assert!(
+            expected_usd > 0.04,
+            "expected non-trivial cost: {expected_usd}"
+        );
 
         let (ledger_usd, snap_usd, degraded_raster_pages, repair_reasons) = {
             let inner = job.inner.lock().await;
@@ -11407,37 +11570,122 @@ mod tests {
         enforce_blank_page_ink_guard(&mut plan, true);
         assert_eq!(plan.route, PageRoute::SkipBlank);
 
-        // Snapshot disclosure helper collects both FixedLayoutRaster and SkipBlank pages.
-        let mk_draft = |page_num: u32, route: PageRoute, degraded: Option<DegradedReason>| PageDraft {
-            page_num,
-            revision: 1,
-            route,
-            anchor_trust: AnchorTrust::None,
-            verify_state: if degraded == Some(DegradedReason::RasterFallback) {
-                PageVerifyState::FallbackRaster
-            } else {
-                PageVerifyState::Verified
-            },
-            human_locked: false,
-            writing_direction: WritingDirection::LtrHorizontal,
-            printed_folio: None,
-            is_chapter_break: false,
-            continues_prev_page: false,
-            continues_next_page: false,
-            blocks: Vec::new(),
-            slot_accounting: Vec::new(),
-            dropped_elements: Vec::new(),
-            anchor_discrepancies: Vec::new(),
-            degraded,
-        };
+        // Snapshot disclosure helper separates degraded raster fallbacks, intentional image pages,
+        // skipped blank pages, and degraded raw text-layer fallbacks cleanly.
+        let mk_draft =
+            |page_num: u32, route: PageRoute, degraded: Option<DegradedReason>| PageDraft {
+                page_num,
+                revision: 1,
+                route,
+                anchor_trust: AnchorTrust::None,
+                verify_state: if degraded == Some(DegradedReason::RasterFallback)
+                    || (route == PageRoute::FixedLayoutRaster && degraded.is_some())
+                {
+                    PageVerifyState::FallbackRaster
+                } else if degraded.is_some() {
+                    PageVerifyState::Degraded
+                } else {
+                    PageVerifyState::Verified
+                },
+                human_locked: false,
+                writing_direction: WritingDirection::LtrHorizontal,
+                printed_folio: None,
+                is_chapter_break: false,
+                continues_prev_page: false,
+                continues_next_page: false,
+                blocks: Vec::new(),
+                slot_accounting: Vec::new(),
+                dropped_elements: Vec::new(),
+                anchor_discrepancies: Vec::new(),
+                degraded,
+            };
         let drafts = vec![
             mk_draft(1, PageRoute::NativeFastPath, None),
-            mk_draft(2, PageRoute::FixedLayoutRaster, Some(DegradedReason::RasterFallback)),
+            mk_draft(
+                2,
+                PageRoute::FixedLayoutRaster,
+                Some(DegradedReason::RasterFallback),
+            ),
             mk_draft(3, PageRoute::SkipBlank, None),
             mk_draft(4, PageRoute::FixedLayoutRaster, None),
+            mk_draft(
+                5,
+                PageRoute::FixedLayoutRaster,
+                Some(DegradedReason::BudgetCapFallback),
+            ),
+            mk_draft(
+                6,
+                PageRoute::NativeFastPath,
+                Some(DegradedReason::BudgetCapFallback),
+            ),
+            mk_draft(
+                7,
+                PageRoute::NativeFastPath,
+                Some(DegradedReason::ProviderUnavailable),
+            ),
         ];
-        let (raster, blank) = collect_page_disclosures(&drafts);
-        assert_eq!(raster, vec![2, 4]);
-        assert_eq!(blank, vec![3]);
+        let disclosures = collect_page_disclosures(&drafts);
+        assert_eq!(disclosures.degraded_raster_pages, vec![2, 5]);
+        assert_eq!(disclosures.intentional_raster_pages, vec![4]);
+        assert_eq!(disclosures.blank_skipped_pages, vec![3]);
+        assert_eq!(disclosures.text_layer_fallback_pages, vec![6, 7]);
+    }
+
+    #[tokio::test]
+    async fn p1_3_text_layer_fallback_disclosed_in_snapshot_and_report() {
+        // Build a 1-page native PDF with text that forces VlmAnchored (preset=MaxAccuracy,
+        // no VLM provider -> falls back to raw PDF text layer with ProviderUnavailable).
+        let pdf_bytes = build_minimal_fallback_pdf(
+            "Quarterly Financial Summary: Revenue rose 14.5% across 42 regional offices in 2026.",
+        );
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = AppConfig::default();
+        cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
+        cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
+        cfg.decisions.provider = DecisionsProviderKind::None;
+        cfg.preset = Preset::MaxAccuracy;
+        cfg.hitl_mode = HitlMode::Auto;
+        cfg.vision.api_key.take();
+
+        let engine = PipelineEngine::new(cfg.clone()).expect("engine");
+        let job_id = "job_p1_3_text_fallback".to_string();
+        let job = engine
+            .create_job_with_config(
+                job_id.clone(),
+                None,
+                "text_fallback.pdf".into(),
+                pdf_bytes,
+                false,
+                "live".into(),
+                cfg,
+                None,
+            )
+            .expect("create job");
+        engine
+            .jobs
+            .write()
+            .await
+            .insert(job_id.clone(), Arc::clone(&job));
+        engine.run_job(Arc::clone(&job)).await.expect("run_job");
+
+        let (snap, rep) = {
+            let inner = job.inner.lock().await;
+            (
+                inner.snapshot.clone(),
+                inner.report.clone().expect("report"),
+            )
+        };
+        assert_eq!(
+            snap.text_layer_fallback_pages,
+            vec![1],
+            "snapshot must explicitly disclose text_layer_fallback_pages"
+        );
+        assert_eq!(
+            rep.text_layer_fallback_pages,
+            vec![1],
+            "report must explicitly disclose text_layer_fallback_pages"
+        );
+        assert!(snap.degraded_raster_pages.is_empty());
+        assert!(rep.degraded_raster_pages.is_empty());
     }
 }

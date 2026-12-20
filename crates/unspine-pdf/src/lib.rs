@@ -1005,7 +1005,7 @@ end end";
     fn test_matches_plain_fallback_tr3_suppresses_injection_preserves_visible() {
         let mk_entry = |tr_mode: u8, hint: &str| crate::inspect::StreamTextEntry {
             bbox: NormBox::try_new(0.1, 0.15, 0.1, 0.5).expect("box"),
-            font_key: b"F1".to_vec(),
+            font_key: 1,
             size_pt: 12.0,
             tr_mode,
             fill_alpha: 1.0,

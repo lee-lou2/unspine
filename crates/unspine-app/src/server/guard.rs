@@ -5,14 +5,56 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use axum::http::HeaderMap;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify, Semaphore};
 use unspine_core::{AppError, ServerConfig};
 use uuid::Uuid;
+
+/// Process-wide bound on concurrent heavy upload decode/parse tasks (image packing
+/// and PDF page counting) so simultaneous large uploads cannot OOM the container.
+pub(crate) static UPLOAD_DECODE_SEMAPHORE: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(2)));
+pub(crate) const UPLOAD_DECODE_PERMIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Acquire an owned permit from `semaphore` and move it INSIDE `tokio::task::spawn_blocking`
+/// so aborting or dropping the caller's async future (e.g. HTTP client disconnect) cannot
+/// release the permit before the blocking thread finishes its work.
+pub(crate) async fn run_blocking_with_decode_permit<F, T>(
+    semaphore: &Arc<Semaphore>,
+    timeout: Duration,
+    busy_message: &'static str,
+    f: F,
+) -> Result<T, AppError>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let permit = match tokio::time::timeout(timeout, Arc::clone(semaphore).acquire_owned()).await {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(_)) => {
+            return Err(AppError::Other("upload decode limiter unavailable".into()));
+        }
+        Err(_) => {
+            return Err(AppError::RateLimited {
+                status: 429,
+                retry_after_secs: Some(15),
+                message: busy_message.into(),
+            });
+        }
+    };
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        f()
+    })
+    .await
+    .map_err(|err| AppError::Other(format!("upload decode task failed: {err}")))
+}
 
 tokio::task_local! {
     /// Per-request canonical client IP passed into `PipelineEngine::submit_sample_with_owner`
@@ -103,6 +145,8 @@ struct DailyBudgetFile {
     spent_usd: f64,
     #[serde(default)]
     ip_jobs: HashMap<String, u32>,
+    #[serde(default)]
+    ip_free_jobs: HashMap<String, u32>,
 }
 
 #[derive(Debug)]
@@ -112,7 +156,9 @@ struct GuardState {
     daily_spent_usd: f64,
     daily_reserved_usd: f64,
     ip_daily_jobs: HashMap<String, u32>,
-    active_by_job: HashMap<String, String>,
+    ip_daily_free_jobs: HashMap<String, u32>,
+    /// `job_id` -> `(client_ip, is_free_tier)` so rollback decrements the matching daily counter.
+    active_by_job: HashMap<String, (String, bool)>,
     active_by_ip: HashMap<String, HashSet<String>>,
 }
 
@@ -142,6 +188,7 @@ fn hash_client_ip(day_salt: &[u8; 32], client_ip: &str) -> String {
 pub struct AdmissionGuard {
     state: Mutex<GuardState>,
     budget_file: PathBuf,
+    idle_notify: Notify,
 }
 
 impl AdmissionGuard {
@@ -150,6 +197,7 @@ impl AdmissionGuard {
         let budget_file = data_dir.join("daily_budget.json");
         let mut daily_spent_usd = 0.0;
         let mut ip_daily_jobs = HashMap::new();
+        let mut ip_daily_free_jobs = HashMap::new();
         if let Ok(raw) = std::fs::read_to_string(&budget_file)
             && let Ok(parsed) = serde_json::from_str::<DailyBudgetFile>(&raw)
             && parsed.utc_day == today
@@ -161,6 +209,11 @@ impl AdmissionGuard {
                 .into_iter()
                 .filter(|(k, _)| k.starts_with("h_"))
                 .collect();
+            ip_daily_free_jobs = parsed
+                .ip_free_jobs
+                .into_iter()
+                .filter(|(k, _)| k.starts_with("h_"))
+                .collect();
         }
         Self {
             state: Mutex::new(GuardState {
@@ -169,10 +222,12 @@ impl AdmissionGuard {
                 daily_spent_usd,
                 daily_reserved_usd: 0.0,
                 ip_daily_jobs,
+                ip_daily_free_jobs,
                 active_by_job: HashMap::new(),
                 active_by_ip: HashMap::new(),
             }),
             budget_file,
+            idle_notify: Notify::new(),
         }
     }
 
@@ -184,6 +239,7 @@ impl AdmissionGuard {
             st.daily_spent_usd = 0.0;
             st.daily_reserved_usd = 0.0;
             st.ip_daily_jobs.clear();
+            st.ip_daily_free_jobs.clear();
             self.persist_locked(st);
         }
     }
@@ -196,6 +252,7 @@ impl AdmissionGuard {
             utc_day: st.utc_day.clone(),
             spent_usd: st.daily_spent_usd,
             ip_jobs: st.ip_daily_jobs.clone(),
+            ip_free_jobs: st.ip_daily_free_jobs.clone(),
         };
         if let Ok(bytes) = serde_json::to_vec_pretty(&payload) {
             let tmp = self.budget_file.with_extension("json.tmp");
@@ -212,6 +269,7 @@ impl AdmissionGuard {
         requested_jobs: usize,
         check_budget: bool,
     ) -> Result<(), AppError> {
+        let is_free = !check_budget;
         if check_budget
             && cfg.daily_budget_usd > 0.0
             && st.daily_spent_usd + st.daily_reserved_usd >= cfg.daily_budget_usd
@@ -254,18 +312,35 @@ impl AdmissionGuard {
             });
         }
 
-        let ip_today = st.ip_daily_jobs.get(ip_key).copied().unwrap_or(0);
-        if cfg.ip_max_jobs_per_day > 0
-            && ip_today.saturating_add(requested_jobs as u32) > cfg.ip_max_jobs_per_day
-        {
-            return Err(AppError::RateLimited {
-                status: 429,
-                retry_after_secs: Some(60),
-                message: format!(
-                    "ip_daily_limit: Daily conversion limit reached ({ip_today}/{} jobs today). Resets at 00:00 UTC.",
-                    cfg.ip_max_jobs_per_day
-                ),
-            });
+        if is_free {
+            let ip_free_today = st.ip_daily_free_jobs.get(ip_key).copied().unwrap_or(0);
+            if cfg.ip_max_free_jobs_per_day > 0
+                && ip_free_today.saturating_add(requested_jobs as u32)
+                    > cfg.ip_max_free_jobs_per_day
+            {
+                return Err(AppError::RateLimited {
+                    status: 429,
+                    retry_after_secs: Some(60),
+                    message: format!(
+                        "ip_free_daily_limit: Daily sample/preview limit reached ({ip_free_today}/{} jobs today). Resets at 00:00 UTC.",
+                        cfg.ip_max_free_jobs_per_day
+                    ),
+                });
+            }
+        } else {
+            let ip_today = st.ip_daily_jobs.get(ip_key).copied().unwrap_or(0);
+            if cfg.ip_max_jobs_per_day > 0
+                && ip_today.saturating_add(requested_jobs as u32) > cfg.ip_max_jobs_per_day
+            {
+                return Err(AppError::RateLimited {
+                    status: 429,
+                    retry_after_secs: Some(60),
+                    message: format!(
+                        "ip_daily_limit: Daily conversion limit reached ({ip_today}/{} jobs today). Resets at 00:00 UTC.",
+                        cfg.ip_max_jobs_per_day
+                    ),
+                });
+            }
         }
 
         Ok(())
@@ -299,9 +374,9 @@ impl AdmissionGuard {
             .await
     }
 
-    /// Atomically verify admission limits (optionally skipping monetary daily-budget check for
-    /// zero-cost dry-run/replay jobs while STILL enforcing concurrency and per-IP quotas) and
-    /// register all `job_ids` under one mutex lock (no TOCTOU race).
+    /// Atomically verify admission limits (using the separate free daily quota and skipping
+    /// monetary budget when `check_budget == false` for zero-cost dry-run/replay jobs while STILL
+    /// enforcing concurrency limits) and register all `job_ids` under one mutex lock.
     pub async fn try_admit_jobs_with_options(
         &self,
         cfg: &ServerConfig,
@@ -309,17 +384,23 @@ impl AdmissionGuard {
         job_ids: &[String],
         check_budget: bool,
     ) -> Result<(), AppError> {
+        let is_free = !check_budget;
         let mut st = self.state.lock().await;
         self.rollover_if_needed(&mut st);
         let ip_key = hash_client_ip(&st.day_salt, client_ip);
         Self::check_admission_locked(&st, cfg, &ip_key, job_ids.len(), check_budget)?;
         for job_id in job_ids {
-            st.active_by_job.insert(job_id.clone(), ip_key.clone());
+            st.active_by_job
+                .insert(job_id.clone(), (ip_key.clone(), is_free));
             st.active_by_ip
                 .entry(ip_key.clone())
                 .or_default()
                 .insert(job_id.clone());
-            *st.ip_daily_jobs.entry(ip_key.clone()).or_insert(0) += 1;
+            if is_free {
+                *st.ip_daily_free_jobs.entry(ip_key.clone()).or_insert(0) += 1;
+            } else {
+                *st.ip_daily_jobs.entry(ip_key.clone()).or_insert(0) += 1;
+            }
         }
         self.persist_locked(&st);
         Ok(())
@@ -343,21 +424,31 @@ impl AdmissionGuard {
         let mut st = self.state.lock().await;
         let mut changed = false;
         for job_id in job_ids {
-            if let Some(ip) = st.active_by_job.remove(job_id) {
+            if let Some((ip, is_free)) = st.active_by_job.remove(job_id) {
                 if let Some(set) = st.active_by_ip.get_mut(&ip) {
                     set.remove(job_id);
                     if set.is_empty() {
                         st.active_by_ip.remove(&ip);
                     }
                 }
-                if let Some(cnt) = st.ip_daily_jobs.get_mut(&ip) {
+                let counter_map = if is_free {
+                    &mut st.ip_daily_free_jobs
+                } else {
+                    &mut st.ip_daily_jobs
+                };
+                if let Some(cnt) = counter_map.get_mut(&ip) {
                     *cnt = cnt.saturating_sub(1);
                 }
                 changed = true;
             }
         }
+        let now_idle = st.active_by_job.is_empty();
         if changed {
             self.persist_locked(&st);
+        }
+        drop(st);
+        if now_idle {
+            self.idle_notify.notify_waiters();
         }
     }
 
@@ -366,7 +457,8 @@ impl AdmissionGuard {
         let mut st = self.state.lock().await;
         self.rollover_if_needed(&mut st);
         let ip_key = hash_client_ip(&st.day_salt, client_ip);
-        st.active_by_job.insert(job_id.to_string(), ip_key.clone());
+        st.active_by_job
+            .insert(job_id.to_string(), (ip_key.clone(), false));
         st.active_by_ip
             .entry(ip_key.clone())
             .or_default()
@@ -377,13 +469,35 @@ impl AdmissionGuard {
 
     pub async fn finish_active_job(&self, job_id: &str) {
         let mut st = self.state.lock().await;
-        if let Some(ip) = st.active_by_job.remove(job_id)
+        if let Some((ip, _)) = st.active_by_job.remove(job_id)
             && let Some(set) = st.active_by_ip.get_mut(&ip)
         {
             set.remove(job_id);
             if set.is_empty() {
                 st.active_by_ip.remove(&ip);
             }
+        }
+        let now_idle = st.active_by_job.is_empty();
+        drop(st);
+        if now_idle {
+            self.idle_notify.notify_waiters();
+        }
+    }
+
+    /// Deterministically wait until zero jobs remain active in the guard (zero sleep polling).
+    #[cfg(test)]
+    pub async fn wait_until_idle(&self) {
+        loop {
+            let notified = self.idle_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let st = self.state.lock().await;
+                if st.active_by_job.is_empty() {
+                    return;
+                }
+            }
+            notified.await;
         }
     }
 
@@ -698,5 +812,141 @@ mod tests {
         assert!(conc_err.to_string().contains("ip_concurrency_limit"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn p1_3_free_daily_quota_isolated_from_paid_quota_and_enforces_concurrency() {
+        let tmp = std::env::temp_dir().join(format!(
+            "unspine_free_quota_{}",
+            ulid::Ulid::generate().to_string().to_ascii_lowercase()
+        ));
+        let guard = AdmissionGuard::new(&tmp);
+        let cfg = ServerConfig {
+            daily_budget_usd: 3.0,
+            max_concurrent_jobs: 2,
+            ip_max_concurrent_jobs: 1,
+            ip_max_jobs_per_day: 5,
+            ip_max_free_jobs_per_day: 20,
+            ..ServerConfig::default()
+        };
+        let ip = "203.0.113.88";
+
+        // 1. Run 20 zero-cost jobs (samples / dry_run): all 20 succeed and do NOT burn paid quota.
+        for i in 0..20u32 {
+            let id = format!("free_{i}");
+            guard
+                .try_admit_jobs_with_options(&cfg, ip, std::slice::from_ref(&id), false)
+                .await
+                .unwrap_or_else(|e| panic!("free job {i} should succeed: {e}"));
+            // Concurrent second free job still rejected by ip_concurrency_limit.
+            if i == 0 {
+                let conc = guard
+                    .try_admit_jobs_with_options(&cfg, ip, &["free_conc".into()], false)
+                    .await
+                    .expect_err("concurrent free job must hit ip_concurrency_limit");
+                assert!(conc.to_string().contains("ip_concurrency_limit"));
+            }
+            guard.finish_active_job(&id).await;
+        }
+
+        // 2. 21st zero-cost job hits ip_free_daily_limit (20/20).
+        let free_cap_err = guard
+            .try_admit_jobs_with_options(&cfg, ip, &["free_20".into()], false)
+            .await
+            .expect_err("21st free job must hit ip_free_daily_limit");
+        assert!(
+            free_cap_err.to_string().contains("ip_free_daily_limit"),
+            "{free_cap_err}"
+        );
+
+        // 3. All 5 paid conversions for the same IP are STILL completely untouched!
+        for i in 0..5u32 {
+            let id = format!("paid_{i}");
+            guard
+                .try_admit_jobs_with_options(&cfg, ip, std::slice::from_ref(&id), true)
+                .await
+                .unwrap_or_else(|e| panic!("paid job {i} must remain untouched: {e}"));
+            guard.finish_active_job(&id).await;
+        }
+        let paid_cap_err = guard
+            .try_admit_jobs_with_options(&cfg, ip, &["paid_5".into()], true)
+            .await
+            .expect_err("6th paid job must hit ip_daily_limit");
+        assert!(
+            paid_cap_err.to_string().contains("ip_daily_limit"),
+            "{paid_cap_err}"
+        );
+
+        // 4. Rollback on free job decrements free counter only.
+        let ip2 = "203.0.113.89";
+        let cfg_small = ServerConfig {
+            ip_max_free_jobs_per_day: 1,
+            ip_max_jobs_per_day: 1,
+            ..cfg
+        };
+        guard
+            .try_admit_jobs_with_options(&cfg_small, ip2, &["free_rb".into()], false)
+            .await
+            .expect("admit free_rb");
+        guard.rollback_admitted_jobs(&["free_rb".into()]).await;
+        guard
+            .try_admit_jobs_with_options(&cfg_small, ip2, &["free_after_rb".into()], false)
+            .await
+            .expect("free quota restored after rollback");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn p1_3_client_abort_retains_decode_semaphore_until_blocking_finishes() {
+        let sem = Arc::new(Semaphore::new(1));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let sem_for_task = Arc::clone(&sem);
+        let handler_task = tokio::spawn(async move {
+            let _ = run_blocking_with_decode_permit(
+                &sem_for_task,
+                Duration::from_secs(5),
+                "busy",
+                move || {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    let _ = done_tx.send(());
+                },
+            )
+            .await;
+        });
+
+        // Wait until the blocking thread is actively running inside `spawn_blocking`.
+        entered_rx.await.expect("blocking task entered");
+        assert_eq!(sem.available_permits(), 0);
+
+        // Simulate HTTP client disconnect: abort the async handler task!
+        handler_task.abort();
+        let _ = handler_task.await;
+
+        // Permit MUST remain held while the detached blocking work is still running!
+        assert_eq!(
+            sem.available_permits(),
+            0,
+            "aborting async handler must NOT release owned decode permit early"
+        );
+        assert!(
+            Arc::clone(&sem).try_acquire_owned().is_err(),
+            "second decode must stay blocked until first blocking thread finishes"
+        );
+
+        // Now allow the blocking work to finish and verify permit is released cleanly.
+        release_tx.send(()).expect("release blocking thread");
+        done_rx.await.expect("blocking thread completed");
+        // Yield briefly until the `spawn_blocking` closure exits and drops `_permit`.
+        let permit = tokio::time::timeout(Duration::from_secs(5), Arc::clone(&sem).acquire_owned())
+            .await
+            .expect("permit released after blocking task completes")
+            .expect("semaphore open");
+        drop(permit);
+        assert_eq!(sem.available_permits(), 1);
     }
 }

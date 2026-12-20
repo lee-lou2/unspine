@@ -332,7 +332,9 @@ mod tests {
                 epub_ready: false,
                 error: None,
                 degraded_raster_pages: Vec::new(),
+                intentional_raster_pages: Vec::new(),
                 blank_skipped_pages: Vec::new(),
+                text_layer_fallback_pages: Vec::new(),
                 created_at_ms: 1000,
                 updated_at_ms: 2000,
             }
@@ -608,6 +610,10 @@ mod tests {
                 epub_tier_a_passed: true,
                 epubcheck_status: EpubCheckStatus::SkippedNotInstalled,
                 degraded_pages: vec![],
+                degraded_raster_pages: vec![],
+                intentional_raster_pages: vec![],
+                blank_skipped_pages: vec![],
+                text_layer_fallback_pages: vec![],
                 cost_by_tier_usd: TierCostBreakdown::default(),
                 caveats: vec![],
             })
@@ -1308,7 +1314,10 @@ mod tests {
         .into_bytes();
         req.extend_from_slice(&body);
         let resp = raw_request_bytes(addr, &req).await;
-        assert!(resp.starts_with("HTTP/1.1 201 Created"), "single png failed: {resp}");
+        assert!(
+            resp.starts_with("HTTP/1.1 201 Created"),
+            "single png failed: {resp}"
+        );
         let parsed: serde_json::Value =
             serde_json::from_str(&resp[resp.find("\r\n\r\n").unwrap() + 4..]).unwrap();
         assert_eq!(parsed["jobs"].as_array().unwrap().len(), 1);
@@ -1342,11 +1351,17 @@ mod tests {
         .into_bytes();
         req2.extend_from_slice(&body2);
         let resp2 = raw_request_bytes(addr, &req2).await;
-        assert!(resp2.starts_with("HTTP/1.1 201 Created"), "multi image failed: {resp2}");
+        assert!(
+            resp2.starts_with("HTTP/1.1 201 Created"),
+            "multi image failed: {resp2}"
+        );
         let parsed2: serde_json::Value =
             serde_json::from_str(&resp2[resp2.find("\r\n\r\n").unwrap() + 4..]).unwrap();
         assert_eq!(parsed2["jobs"].as_array().unwrap().len(), 1);
-        assert_eq!(parsed2["jobs"][0]["filename"].as_str(), Some("page_1_3p.img"));
+        assert_eq!(
+            parsed2["jobs"][0]["filename"].as_str(),
+            Some("page_1_3p.img")
+        );
         let multi_job_id = parsed2["jobs"][0]["job_id"].as_str().unwrap();
 
         // Wait briefly for dry_run inspection to count all 3 packed pages
@@ -1367,7 +1382,10 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(total_pages, 3, "expected 3 pages packed from 3 uploaded images");
+        assert_eq!(
+            total_pages, 3,
+            "expected 3 pages packed from 3 uploaded images"
+        );
 
         handle.abort();
     }
@@ -1423,7 +1441,10 @@ mod tests {
             let _ = axum::serve(listener, router).await;
         });
 
-        for (dims, label) in [((30_000, 30_000), "30000x30000"), ((9_000, 9_000), "9000x9000")] {
+        for (dims, label) in [
+            ((30_000, 30_000), "30000x30000"),
+            ((9_000, 9_000), "9000x9000"),
+        ] {
             let bomb_png = build_header_only_png(dims.0, dims.1);
             let boundary = "----unspineBombBoundary";
             let mut body = Vec::new();
@@ -1557,7 +1578,9 @@ mod tests {
         );
 
         // Verify embedded Web Studio JS hides #jobPauseBtn in public mode and includes
-        // explicit amber disclosure text for degraded_raster_pages.
+        // explicit disclosures for degraded_raster_pages, intentional_raster_pages,
+        // blank_skipped_pages, and text_layer_fallback_pages (without counting intentional
+        // cover/artwork fixed_layout_raster pages as degraded).
         let app_js = raw_request(
             addr,
             "GET /app.js HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
@@ -1566,8 +1589,17 @@ mod tests {
         assert!(app_js.starts_with("HTTP/1.1 200 OK"));
         assert!(app_js.contains("pauseBtn.hidden = isPublicMode()"));
         assert!(app_js.contains("degraded_raster_pages"));
+        assert!(app_js.contains("intentional_raster_pages"));
+        assert!(app_js.contains("blank_skipped_pages"));
+        assert!(app_js.contains("text_layer_fallback_pages"));
         assert!(app_js.contains("쪽은 원본 이미지로 포함됨 (텍스트 추출 불가)"));
         assert!(app_js.contains("page(s) included as original image"));
+        assert!(app_js.contains("빈 쪽 ${n}쪽 건너뜀"));
+        assert!(app_js.contains("PDF 원문 텍스트 레이어로 대체됨"));
+        assert!(
+            !app_js.contains(r#"p?.route === "fixed_layout_raster""#),
+            "intentional fixed_layout_raster pages must never be counted as degraded in app.js"
+        );
 
         handle.abort();
     }
@@ -1580,6 +1612,7 @@ mod tests {
         cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
         cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
         cfg.server.ip_max_jobs_per_day = 1;
+        cfg.server.ip_max_free_jobs_per_day = 1;
         cfg.server.ip_max_concurrent_jobs = 1;
         cfg.server.max_concurrent_jobs = 2;
         cfg.server.daily_budget_usd = 0.001;
@@ -1614,22 +1647,27 @@ mod tests {
             req
         };
 
-        // 1. First dry_run=true upload in public_mode succeeds and consumes the IP's 1/1 daily quota.
+        // 1. First dry_run=true upload in public_mode succeeds and consumes the IP's 1/1 FREE daily quota.
         let r1 = raw_request_bytes(addr, &make_pdf_upload("?dry_run=true")).await;
-        assert!(r1.starts_with("HTTP/1.1 201 Created"), "1st dry_run failed: {r1}");
+        assert!(
+            r1.starts_with("HTTP/1.1 201 Created"),
+            "1st dry_run failed: {r1}"
+        );
 
-        // Wait briefly for dry_run to finish so concurrency slot is free and daily quota (1/1) is what blocks next calls.
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        // Deterministically wait for dry_run completion via Notify (no flaky sleep).
+        tokio::time::timeout(std::time::Duration::from_secs(10), engine.wait_until_idle())
+            .await
+            .expect("dry_run job finished deterministically");
 
-        // 2. Second dry_run=true upload from the same IP MUST be rejected with 429 (cannot bypass AdmissionGuard!).
+        // 2. Second dry_run=true upload from the same IP MUST be rejected with 429 (ip_free_daily_limit).
         let r2 = raw_request_bytes(addr, &make_pdf_upload("?dry_run=true")).await;
         assert!(
             r2.starts_with("HTTP/1.1 429 Too Many Requests"),
             "2nd dry_run in public_mode must return 429, got: {r2}"
         );
-        assert!(r2.contains("ip_daily_limit"), "{r2}");
+        assert!(r2.contains("ip_free_daily_limit"), "{r2}");
 
-        // 3. Replay sample from the same IP MUST also be rejected with 429 in public_mode!
+        // 3. Replay sample from the same IP MUST also be rejected with 429 (shares free daily quota).
         let sample_body = r#"{"sample_id":"ko-novel-essay","mode":"replay"}"#;
         let sample_req = format!(
             "POST /api/jobs/sample HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sample_body}",
@@ -1638,10 +1676,22 @@ mod tests {
         let r_sample = raw_request(addr, &sample_req).await;
         assert!(
             r_sample.starts_with("HTTP/1.1 429 Too Many Requests"),
-            "replay sample over quota in public_mode must return 429, got: {r_sample}"
+            "replay sample over free quota in public_mode must return 429, got: {r_sample}"
         );
+        assert!(r_sample.contains("ip_free_daily_limit"), "{r_sample}");
 
-        // 4. Image upload (even a header-only bomb PNG!) MUST be rejected with 429 BEFORE image decoding runs!
+        // 4. Paid daily quota (1/1) is STILL untouched by free dry_run/sample jobs!
+        let r_paid = raw_request_bytes(addr, &make_pdf_upload("")).await;
+        assert!(
+            r_paid.starts_with("HTTP/1.1 201 Created"),
+            "paid job must not be burned by prior free dry_run quota: {r_paid}"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(10), engine.wait_until_idle())
+            .await
+            .expect("paid job finished deterministically");
+
+        // 5. Image upload over paid quota (even a header-only bomb PNG!) MUST be rejected with 429
+        // BEFORE image decoding runs!
         let bomb_png = build_header_only_png(30_000, 30_000);
         let boundary = "----unspineB2Img";
         let mut img_body = Vec::new();
@@ -1662,29 +1712,40 @@ mod tests {
         let r_img = raw_request_bytes(addr, &img_req).await;
         assert!(
             r_img.starts_with("HTTP/1.1 429 Too Many Requests"),
-            "image upload over quota must fail with 429 BEFORE decoding image, got: {r_img}"
+            "image upload over paid quota must fail with 429 BEFORE decoding image, got: {r_img}"
         );
+        assert!(r_img.contains("ip_daily_limit"), "{r_img}");
 
         handle.abort();
 
-        // 5. Dedicated replay-sample admission check: 1st replay sample succeeds (201), 2nd replay sample returns 429!
+        // 6. Dedicated replay-sample admission check: 1st replay sample succeeds (201), 2nd returns 429!
         let tmp2 = tempfile::tempdir().expect("tempdir2");
         let mut cfg2 = unspine_core::AppConfig::default();
         cfg2.server.public_mode = true;
         cfg2.server.data_dir = tmp2.path().join("jobs").to_string_lossy().into_owned();
         cfg2.cache_dir = tmp2.path().join("cache").to_string_lossy().into_owned();
-        cfg2.server.ip_max_jobs_per_day = 1;
+        cfg2.server.ip_max_jobs_per_day = 5;
+        cfg2.server.ip_max_free_jobs_per_day = 1;
         cfg2.server.ip_max_concurrent_jobs = 1;
         let engine2 = crate::pipeline::PipelineEngine::new(cfg2).expect("engine2");
         let listener2 = TcpListener::bind("127.0.0.1:0").await.expect("bind2");
         let addr2 = listener2.local_addr().expect("local_addr2");
-        let router2 = build_router(engine2);
+        let router2 = build_router(Arc::clone(&engine2) as Arc<dyn EngineHandle>);
         let handle2 = tokio::spawn(async move {
             let _ = axum::serve(listener2, router2).await;
         });
 
         let s1 = raw_request(addr2, &sample_req).await;
-        assert!(s1.starts_with("HTTP/1.1 201 Created"), "1st replay failed: {s1}");
+        assert!(
+            s1.starts_with("HTTP/1.1 201 Created"),
+            "1st replay failed: {s1}"
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            engine2.wait_until_idle(),
+        )
+        .await
+        .expect("replay finished deterministically");
         let s2 = raw_request(addr2, &sample_req).await;
         assert!(
             s2.starts_with("HTTP/1.1 429 Too Many Requests"),
@@ -1692,5 +1753,114 @@ mod tests {
         );
 
         handle2.abort();
+    }
+
+    fn build_n_page_pdf(pages: usize) -> Vec<u8> {
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            32,
+            32,
+            image::Rgb([245, 245, 240]),
+        ));
+        let mut cur = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut cur, image::ImageFormat::Png)
+            .expect("encode tiny png");
+        let png = cur.into_inner();
+        let imgs: Vec<(String, Vec<u8>)> = (1..=pages)
+            .map(|i| (format!("page_{i}.png"), png.clone()))
+            .collect();
+        unspine_pdf::image_pack::pack_images_to_pdf(&imgs).expect("pack n-page pdf")
+    }
+
+    #[tokio::test]
+    async fn p1_3_pdf_admission_runs_before_page_count_and_rolls_back_on_invalid_or_overlimit_pdf()
+    {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = unspine_core::AppConfig::default();
+        cfg.server.public_mode = true;
+        cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
+        cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
+        cfg.server.ip_max_jobs_per_day = 1;
+        cfg.server.ip_max_concurrent_jobs = 1;
+        cfg.server.max_concurrent_jobs = 2;
+        cfg.server.max_pages_per_pdf = 1;
+        cfg.decisions.provider = DecisionsProviderKind::None;
+
+        let engine = crate::pipeline::PipelineEngine::new(cfg).expect("engine");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let router = build_router(Arc::clone(&engine) as Arc<dyn EngineHandle>);
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let make_upload = |filename: &str, bytes: &[u8]| {
+            let boundary = "----unspineP13PdfBoundary";
+            let mut body = Vec::new();
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"files[]\"; filename=\"{filename}\"\r\nContent-Type: application/pdf\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(bytes);
+            body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+            let mut req = format!(
+                "POST /api/jobs HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            req.extend_from_slice(&body);
+            req
+        };
+
+        let corrupt_pdf = b"%PDF-1.4\nthis is corrupted garbage without valid xref or pages";
+        let two_page_pdf = build_n_page_pdf(2);
+        let one_page_pdf = build_n_page_pdf(1);
+
+        // 1. Corrupt PDF fails with 400 invalid_pdf and MUST roll back admitted slot & daily count.
+        let r_corrupt = raw_request_bytes(addr, &make_upload("corrupt.pdf", corrupt_pdf)).await;
+        assert!(
+            r_corrupt.starts_with("HTTP/1.1 400 Bad Request") && r_corrupt.contains("invalid_pdf"),
+            "corrupt PDF must return 400 invalid_pdf, got: {r_corrupt}"
+        );
+        assert_eq!(engine.get_config().await.limits.active_jobs, 0);
+
+        // 2. Over-page-limit PDF (2 > max_pages_per_pdf=1) fails with 400 invalid_pdf and MUST roll back!
+        let r_over = raw_request_bytes(addr, &make_upload("too_long.pdf", &two_page_pdf)).await;
+        assert!(
+            r_over.starts_with("HTTP/1.1 400 Bad Request")
+                && r_over.contains("exceeding the 1 page limit"),
+            "over-limit PDF must return 400 invalid_pdf, got: {r_over}"
+        );
+        assert_eq!(engine.get_config().await.limits.active_jobs, 0);
+
+        // 3. Valid 1-page PDF succeeds with 201 Created (proving rollbacks preserved the 1/1 daily quota!).
+        let r_ok = raw_request_bytes(addr, &make_upload("ok.pdf", &one_page_pdf)).await;
+        assert!(
+            r_ok.starts_with("HTTP/1.1 201 Created"),
+            "valid 1-page PDF must succeed after prior rollbacks, got: {r_ok}"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(10), engine.wait_until_idle())
+            .await
+            .expect("1-page job finished deterministically");
+
+        // 4. Now IP daily quota (1/1) is exhausted: BOTH corrupt PDF and over-limit 2-page PDF
+        // MUST return 429 Too Many Requests BEFORE count_pdf_pages_fast runs (never 400)!
+        let r_corrupt_after =
+            raw_request_bytes(addr, &make_upload("corrupt2.pdf", corrupt_pdf)).await;
+        assert!(
+            r_corrupt_after.starts_with("HTTP/1.1 429 Too Many Requests")
+                && r_corrupt_after.contains("ip_daily_limit"),
+            "over-quota corrupt PDF must fail admission (429) BEFORE PDF parse, got: {r_corrupt_after}"
+        );
+        let r_over_after =
+            raw_request_bytes(addr, &make_upload("too_long2.pdf", &two_page_pdf)).await;
+        assert!(
+            r_over_after.starts_with("HTTP/1.1 429 Too Many Requests")
+                && r_over_after.contains("ip_daily_limit"),
+            "over-quota 2-page PDF must fail admission (429) BEFORE page count, got: {r_over_after}"
+        );
+
+        handle.abort();
     }
 }

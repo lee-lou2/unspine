@@ -146,6 +146,9 @@ fn default_daily_budget_usd() -> f64 {
 fn default_ip_max_jobs_per_day() -> u32 {
     10
 }
+fn default_ip_max_free_jobs_per_day() -> u32 {
+    20
+}
 fn default_ip_max_concurrent_jobs() -> u32 {
     1
 }
@@ -182,6 +185,9 @@ pub struct ServerConfig {
     /// Maximum conversion jobs accepted per client IP per UTC day (`0` = unlimited).
     #[serde(default = "default_ip_max_jobs_per_day")]
     pub ip_max_jobs_per_day: u32,
+    /// Maximum zero-cost (sample replay / dry-run) jobs accepted per client IP per UTC day (`0` = unlimited).
+    #[serde(default = "default_ip_max_free_jobs_per_day")]
+    pub ip_max_free_jobs_per_day: u32,
     /// Maximum simultaneous active jobs per client IP (`0` = unlimited).
     #[serde(default = "default_ip_max_concurrent_jobs")]
     pub ip_max_concurrent_jobs: u32,
@@ -293,6 +299,7 @@ impl Default for ServerConfig {
             max_cost_usd_cap: default_max_cost_usd_cap(),
             daily_budget_usd: default_daily_budget_usd(),
             ip_max_jobs_per_day: default_ip_max_jobs_per_day(),
+            ip_max_free_jobs_per_day: default_ip_max_free_jobs_per_day(),
             ip_max_concurrent_jobs: default_ip_max_concurrent_jobs(),
             max_concurrent_jobs: default_max_concurrent_jobs(),
             max_upload_mb: default_max_upload_mb(),
@@ -540,6 +547,15 @@ impl AppConfig {
         {
             self.server.ip_max_jobs_per_day = n;
         }
+        if let Ok(v) = std::env::var("UNSPINE_MAX_FREE_JOBS_PER_IP_PER_DAY")
+            && let Ok(n) = v.parse::<u32>()
+        {
+            self.server.ip_max_free_jobs_per_day = n;
+        } else if let Ok(v) = std::env::var("UNSPINE_IP_MAX_FREE_JOBS_PER_DAY")
+            && let Ok(n) = v.parse::<u32>()
+        {
+            self.server.ip_max_free_jobs_per_day = n;
+        }
         if let Ok(v) = std::env::var("UNSPINE_IP_MAX_CONCURRENT_JOBS")
             && let Ok(n) = v.parse::<u32>()
         {
@@ -665,6 +681,7 @@ impl AppConfig {
                 max_concurrent_jobs: self.server.max_concurrent_jobs,
                 active_jobs: 0,
                 ip_max_jobs_per_day: self.server.ip_max_jobs_per_day,
+                ip_max_free_jobs_per_day: self.server.ip_max_free_jobs_per_day,
                 ip_max_concurrent_jobs: self.server.ip_max_concurrent_jobs,
                 max_upload_mb: self.server.max_upload_mb,
                 max_pages_per_pdf: self.server.max_pages_per_pdf,
@@ -730,6 +747,8 @@ pub struct SafeLimitsView {
     pub max_concurrent_jobs: u32,
     pub active_jobs: u32,
     pub ip_max_jobs_per_day: u32,
+    #[serde(default = "default_ip_max_free_jobs_per_day")]
+    pub ip_max_free_jobs_per_day: u32,
     pub ip_max_concurrent_jobs: u32,
     pub max_upload_mb: u64,
     pub max_pages_per_pdf: u32,
@@ -777,6 +796,8 @@ mod tests {
             "UNSPINE_PDFINFO_TIMEOUT_SECS",
             "UNSPINE_IP_MAX_JOBS_PER_DAY",
             "UNSPINE_MAX_JOBS_PER_IP_PER_DAY",
+            "UNSPINE_MAX_FREE_JOBS_PER_IP_PER_DAY",
+            "UNSPINE_IP_MAX_FREE_JOBS_PER_DAY",
             "UNSPINE_MAX_PAUSE_SECS",
         ];
         let saved: Vec<(&str, Option<String>)> =
@@ -791,6 +812,8 @@ mod tests {
             std::env::set_var("UNSPINE_PDFINFO_TIMEOUT_SECS", "25");
             std::env::remove_var("UNSPINE_IP_MAX_JOBS_PER_DAY");
             std::env::set_var("UNSPINE_MAX_JOBS_PER_IP_PER_DAY", "7");
+            std::env::remove_var("UNSPINE_IP_MAX_FREE_JOBS_PER_DAY");
+            std::env::set_var("UNSPINE_MAX_FREE_JOBS_PER_IP_PER_DAY", "35");
             std::env::set_var("UNSPINE_MAX_PAUSE_SECS", "45");
         }
         let mut cfg = AppConfig::default();
@@ -798,6 +821,7 @@ mod tests {
         assert_eq!(cfg.pdftotext_timeout_secs, 20);
         assert_eq!(cfg.pdfinfo_timeout_secs, 15);
         assert_eq!(cfg.server.max_pause_secs, 300);
+        assert_eq!(cfg.server.ip_max_free_jobs_per_day, 20);
         cfg.apply_env();
         assert_eq!(cfg.vision.timeout_secs, 75);
         assert_eq!(cfg.decisions.timeout_secs, 20);
@@ -805,6 +829,7 @@ mod tests {
         assert_eq!(cfg.pdftotext_timeout_secs, 35);
         assert_eq!(cfg.pdfinfo_timeout_secs, 25);
         assert_eq!(cfg.server.ip_max_jobs_per_day, 7);
+        assert_eq!(cfg.server.ip_max_free_jobs_per_day, 35);
         assert_eq!(cfg.server.max_pause_secs, 45);
 
         // Primary env var takes precedence over fallback alias.
