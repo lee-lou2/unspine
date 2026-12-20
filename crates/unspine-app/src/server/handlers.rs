@@ -487,6 +487,7 @@ pub(crate) async fn submit_jobs(
         let packed = tokio::task::spawn_blocking(move || pack_images_to_pdf(&image_files)).await;
         let pdf_bytes = match packed {
             Ok(Ok(bytes)) => bytes,
+            Ok(Err(AppError::InvalidPdf(msg))) => return bad_request("invalid_file", msg),
             Ok(Err(err)) => return ApiError(err).into_response(),
             Err(err) => {
                 return ApiError(AppError::Other(format!(

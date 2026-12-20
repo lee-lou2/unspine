@@ -320,13 +320,26 @@ impl PipelineEngine {
         let cache_dir = PathBuf::from(&config.cache_dir);
         std::fs::create_dir_all(&data_dir)?;
         std::fs::create_dir_all(&cache_dir)?;
+        let cache = DiskCache::new(cache_dir);
+        if config.server.public_mode {
+            // In public mode, visitor jobs never touch the global cache_dir (each job uses
+            // `<job_dir>/cache`). Purge any pre-existing legacy global cache entries on startup
+            // so stale visitor transcriptions cannot linger across redeployments.
+            let evicted = cache.evict_older_than(std::time::Duration::ZERO);
+            if evicted > 0 {
+                tracing::info!(
+                    evicted,
+                    "purged pre-existing legacy entries from global cache_dir on public_mode startup"
+                );
+            }
+        }
         let (all_tx, _) = broadcast::channel(DEFAULT_ALL_CHANNEL_CAP);
         let guard = Arc::new(AdmissionGuard::new(&data_dir));
         Ok(Arc::new_cyclic(|weak| Self {
             self_ref: weak.clone(),
             config: RwLock::new(config),
             data_dir,
-            cache: DiskCache::new(cache_dir),
+            cache,
             renderer: Arc::new(PopplerRenderer::new()),
             guard,
             jobs: RwLock::new(HashMap::new()),
@@ -334,6 +347,19 @@ impl PipelineEngine {
             batch_owners: RwLock::new(HashMap::new()),
             all_tx,
         }))
+    }
+
+    /// Selects the disk cache for a job:
+    /// - When `public_mode == true`, isolates all VLM and Decisions caches inside
+    ///   `<job_dir>/cache` so the global `cache_dir` is never read or written and
+    ///   `cleanup_expired_jobs` wipes 100% of visitor data atomically with `job_dir`.
+    /// - When `public_mode == false` (local CLI/dev mode), reuses the shared `self.cache`.
+    fn cache_for_job(&self, job: &JobState) -> DiskCache {
+        if job.config.server.public_mode {
+            DiskCache::new(job.job_dir.join("cache"))
+        } else {
+            self.cache.clone()
+        }
     }
 
     fn create_job(
@@ -605,12 +631,13 @@ impl PipelineEngine {
         }
 
         // Build providers & AIMD limiters.
+        let job_cache = self.cache_for_job(&job);
         let decisions_provider: Arc<dyn DecisionsProvider> = if is_replay {
             let mut offline_cfg = cfg.decisions.clone();
             offline_cfg.provider = DecisionsProviderKind::None;
             build_decisions_provider(&offline_cfg, None)
         } else {
-            build_decisions_provider(&cfg.decisions, Some(self.cache.root().to_path_buf()))
+            build_decisions_provider(&cfg.decisions, Some(job_cache.root().to_path_buf()))
         };
         let decisions_limiter = AimdLimiter::new(
             decisions_provider.id(),
@@ -709,6 +736,7 @@ impl PipelineEngine {
             engine: Arc::clone(self),
             job: Arc::clone(&job),
             cfg: cfg.clone(),
+            cache: job_cache,
             is_replay,
             total_pages,
             dominant_lang,
@@ -1380,6 +1408,23 @@ impl EngineHandle for PipelineEngine {
                     let _ = tokio::fs::remove_dir_all(&path).await;
                     removed += 1;
                 }
+            }
+        }
+
+        // Defense-in-depth in public_mode: sweep any legacy or externally-written
+        // entries older than `ttl_secs` from the global cache_dir as well.
+        if self.config.read().await.server.public_mode {
+            let cache = self.cache.clone();
+            let max_age = std::time::Duration::from_secs(ttl_secs);
+            let evicted = tokio::task::spawn_blocking(move || cache.evict_older_than(max_age))
+                .await
+                .unwrap_or(0);
+            if evicted > 0 {
+                tracing::info!(
+                    evicted,
+                    ttl_secs,
+                    "evicted expired legacy entries from global cache_dir in public_mode"
+                );
             }
         }
         removed
@@ -2211,6 +2256,7 @@ struct RunPageCtx {
     engine: Arc<PipelineEngine>,
     job: Arc<JobState>,
     cfg: AppConfig,
+    cache: DiskCache,
     is_replay: bool,
     total_pages: u32,
     dominant_lang: LangTag,
@@ -3208,7 +3254,7 @@ async fn process_physical_page(
                                 inner: Arc::clone(vlm),
                                 limiter: Arc::clone(&ctx.vlm_limiter),
                                 retry_policy: vlm_retry_policy(),
-                                cache: (!ctx.is_replay).then(|| ctx.engine.cache.clone()),
+                                cache: (!ctx.is_replay).then(|| ctx.cache.clone()),
                                 base_url: ctx.cfg.vision.base_url.clone(),
                                 model: ctx.cfg.vision.model.clone(),
                                 route_label,
@@ -8816,5 +8862,463 @@ mod tests {
         assert_eq!(raw_plan.regions.len(), 1);
         assert_eq!(raw_plan.regions[0].id, "p0001_fig_02");
         assert!(raw_plan.has_figures);
+    }
+
+    fn collect_files_recursive(root: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let Ok(rd) = std::fs::read_dir(root) else {
+            return out;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                out.extend(collect_files_recursive(&path));
+            } else if path.is_file() {
+                out.push(path);
+            }
+        }
+        out
+    }
+
+    fn find_sentinel_hits(root: &Path, needles: &[&str]) -> Vec<(PathBuf, String)> {
+        let mut hits = Vec::new();
+        for file in collect_files_recursive(root) {
+            if let Ok(bytes) = std::fs::read(&file) {
+                for &needle in needles {
+                    if bytes.windows(needle.len()).any(|w| w == needle.as_bytes()) {
+                        hits.push((file.clone(), needle.to_string()));
+                    }
+                }
+            }
+        }
+        hits
+    }
+
+    #[tokio::test]
+    async fn public_mode_zero_retention_isolates_cache_and_wipes_all_secrets_after_ttl() {
+        use axum::routing::post;
+        use axum::{Json, Router};
+
+        const VLM_SECRET: &str = "VISITOR_SECRET_TRANSCRIPT_999";
+        const DECISIONS_SECRET: &str = "DECISIONS_SECRET_888";
+
+        let vlm_calls = Arc::new(AtomicU32::new(0));
+        let dec_calls = Arc::new(AtomicU32::new(0));
+        let vlm_calls_srv = Arc::clone(&vlm_calls);
+        let dec_calls_srv = Arc::clone(&dec_calls);
+
+        let mock_app = Router::new()
+            .route(
+                "/v1/decisions",
+                post(move |Json(req): Json<serde_json::Value>| {
+                    let dec_calls = Arc::clone(&dec_calls_srv);
+                    async move {
+                        dec_calls.fetch_add(1, Ordering::SeqCst);
+                        let mut answers = Vec::new();
+                        if let Some(qs) = req.get("questions").and_then(|v| v.as_array()) {
+                            for q in qs {
+                                let name = q.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                let qtype = q.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                                let ans = match (qtype, name) {
+                                    ("choice", "layout_type") => json!({
+                                        "name": name,
+                                        "type": "choice",
+                                        "choice": "text_only",
+                                        "probabilities": {"text_only": 0.96},
+                                        "confidence": 0.96
+                                    }),
+                                    ("choice", "column_layout") => json!({
+                                        "name": name,
+                                        "type": "choice",
+                                        "choice": "single",
+                                        "probabilities": {"single": 0.96},
+                                        "confidence": 0.96
+                                    }),
+                                    ("choice", "writing_direction") => json!({
+                                        "name": name,
+                                        "type": "choice",
+                                        "choice": "ltr_horizontal",
+                                        "probabilities": {"ltr_horizontal": 0.98},
+                                        "confidence": 0.98
+                                    }),
+                                    ("choice", _) => {
+                                        let first = q
+                                            .get("choices")
+                                            .and_then(|c| c.as_array())
+                                            .and_then(|arr| arr.first())
+                                            .and_then(|c| c.get("value"))
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("other");
+                                        json!({
+                                            "name": name,
+                                            "type": "choice",
+                                            "choice": first,
+                                            "probabilities": {first: 0.9},
+                                            "confidence": 0.9
+                                        })
+                                    }
+                                    ("score", _) => json!({
+                                        "name": name,
+                                        "type": "score",
+                                        "score": 0.0,
+                                        "confidence": 0.95
+                                    }),
+                                    ("predicate", "has_readable_text") => json!({
+                                        "name": name,
+                                        "type": "predicate",
+                                        "probability": 0.98
+                                    }),
+                                    ("predicate", _) => json!({
+                                        "name": name,
+                                        "type": "predicate",
+                                        "probability": 0.02
+                                    }),
+                                    _ => json!({
+                                        "name": name,
+                                        "type": "predicate",
+                                        "probability": 0.05
+                                    }),
+                                };
+                                answers.push(ans);
+                            }
+                        }
+                        answers.push(json!({
+                            "name": "sentinel_note",
+                            "type": "refusal",
+                            "reason": DECISIONS_SECRET
+                        }));
+                        Json(json!({
+                            "model": DECISIONS_SECRET,
+                            "answers": answers,
+                            "usage": {
+                                "input_tokens": 200,
+                                "cached_tokens": 0,
+                                "output_tokens": 0
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move || {
+                    let vlm_calls = Arc::clone(&vlm_calls_srv);
+                    async move {
+                        vlm_calls.fetch_add(1, Ordering::SeqCst);
+                        let content = json!({
+                            "schema_version": "1.0",
+                            "blocks": [
+                                {
+                                    "type": "paragraph",
+                                    "content": [VLM_SECRET]
+                                }
+                            ],
+                            "continues_prev": false,
+                            "continues_next": false
+                        })
+                        .to_string();
+                        Json(json!({
+                            "model": "mock-vlm",
+                            "choices": [{
+                                "index": 0,
+                                "finish_reason": "stop",
+                                "message": {
+                                    "role": "assistant",
+                                    "content": content
+                                }
+                            }],
+                            "usage": {
+                                "prompt_tokens": 120,
+                                "completion_tokens": 40
+                            }
+                        }))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock ai server");
+        let addr = listener.local_addr().expect("mock local_addr");
+        let mock_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+        let base_url = format!("http://{addr}/v1");
+
+        // Build a tiny 1-page image-only PDF so it ALWAYS invokes BOTH Decisions planning AND VLM.
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            420,
+            600,
+            image::Rgb([245, 245, 242]),
+        ));
+        let mut png_cur = Cursor::new(Vec::new());
+        img.write_to(&mut png_cur, image::ImageFormat::Png)
+            .expect("encode test png");
+        let pdf_bytes = pack_images_to_pdf(&[("visitor_page.png".into(), png_cur.into_inner())])
+            .expect("pack image pdf");
+
+        // --- Part 1: public_mode = true (zero global cache retention + full wipe after TTL) ---
+        let tmp_pub = tempfile::tempdir().expect("tempdir pub");
+        let pub_data_dir = tmp_pub.path().join("jobs");
+        let pub_cache_dir = tmp_pub.path().join("cache");
+
+        let mut pub_cfg = AppConfig::default();
+        pub_cfg.server.public_mode = true;
+        pub_cfg.server.job_ttl_secs = 1;
+        pub_cfg.server.data_dir = pub_data_dir.to_string_lossy().into_owned();
+        pub_cfg.cache_dir = pub_cache_dir.to_string_lossy().into_owned();
+        pub_cfg.hitl_mode = HitlMode::Auto;
+        pub_cfg.vision.base_url = base_url.clone();
+        pub_cfg.vision.model = "mock-vlm".into();
+        pub_cfg.vision.api_key.replace("mock-vlm-token".into());
+        pub_cfg.decisions.provider = DecisionsProviderKind::OpenAi;
+        pub_cfg.decisions.base_url = base_url.clone();
+        pub_cfg.decisions.model = "mock-decisions".into();
+        pub_cfg.decisions.api_key.replace("mock-dec-token".into());
+
+        let pub_engine = PipelineEngine::new(pub_cfg).expect("pub engine");
+        let batch = pub_engine
+            .submit_files_for_client(
+                vec![UploadedPdf {
+                    filename: "visitor_page.pdf".into(),
+                    bytes: pdf_bytes.clone(),
+                }],
+                false,
+                "127.0.0.1",
+                JobUploadOptions::default(),
+            )
+            .await
+            .expect("submit pub job");
+        let job_id = batch.jobs[0].job_id.clone();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let snap = pub_engine.get_job(&job_id).await.expect("get pub job");
+            if matches!(snap.status, JobStatus::Completed | JobStatus::Failed) {
+                assert_eq!(
+                    snap.status,
+                    JobStatus::Completed,
+                    "pub job failed: {:?}",
+                    snap.error
+                );
+                assert!(snap.epub_ready, "expected epub_ready on pub job");
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for pub job completion"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        assert!(
+            vlm_calls.load(Ordering::SeqCst) >= 1,
+            "mock VLM must have been called"
+        );
+        assert!(
+            dec_calls.load(Ordering::SeqCst) >= 1,
+            "mock Decisions must have been called"
+        );
+
+        // While job is active/completed, secrets MUST live only inside `<job_dir>/cache`
+        // and NEVER anywhere inside the global `cache_dir`.
+        let job_cache_dir = pub_data_dir.join(&job_id).join("cache");
+        let job_cache_hits = find_sentinel_hits(&job_cache_dir, &[VLM_SECRET, DECISIONS_SECRET]);
+        assert!(
+            job_cache_hits.iter().any(|(_, s)| s == VLM_SECRET),
+            "expected VLM sentinel in job-scoped cache dir {}",
+            job_cache_dir.display()
+        );
+        assert!(
+            job_cache_hits.iter().any(|(_, s)| s == DECISIONS_SECRET),
+            "expected Decisions sentinel in job-scoped cache dir {}",
+            job_cache_dir.display()
+        );
+
+        let global_cache_files_active = collect_files_recursive(&pub_cache_dir);
+        assert!(
+            global_cache_files_active.is_empty(),
+            "global cache_dir must remain completely empty in public_mode, found: {global_cache_files_active:?}"
+        );
+        assert!(
+            find_sentinel_hits(&pub_cache_dir, &[VLM_SECRET, DECISIONS_SECRET]).is_empty(),
+            "sentinel leaked into global cache_dir while job was active"
+        );
+
+        // Expire TTL and run cleanup_expired_jobs(1).
+        {
+            let map = pub_engine.jobs.read().await;
+            let job = map.get(&job_id).expect("pub job present");
+            let mut inner = job.inner.lock().await;
+            inner.snapshot.updated_at_ms = 1;
+        }
+        let removed = pub_engine.cleanup_expired_jobs(1).await;
+        assert_eq!(removed, 1, "expired public job must be reaped");
+
+        // Scan EVERY file recursively under BOTH data_dir and cache_dir: 0 files / 0 bytes may contain sentinels.
+        let data_hits_after = find_sentinel_hits(&pub_data_dir, &[VLM_SECRET, DECISIONS_SECRET]);
+        let cache_hits_after = find_sentinel_hits(&pub_cache_dir, &[VLM_SECRET, DECISIONS_SECRET]);
+        assert!(
+            data_hits_after.is_empty(),
+            "visitor sentinel survived under data_dir after TTL cleanup: {data_hits_after:?}"
+        );
+        assert!(
+            cache_hits_after.is_empty(),
+            "visitor sentinel survived under cache_dir after TTL cleanup: {cache_hits_after:?}"
+        );
+        assert!(
+            !pub_data_dir.join(&job_id).exists(),
+            "job_dir must be completely deleted"
+        );
+        assert!(
+            collect_files_recursive(&pub_cache_dir).is_empty(),
+            "global cache_dir must remain empty after TTL cleanup in public_mode"
+        );
+
+        // --- Part 2: public_mode = false preserves global cache_dir caching for local CLI/dev ---
+        let tmp_local = tempfile::tempdir().expect("tempdir local");
+        let local_data_dir = tmp_local.path().join("jobs");
+        let local_cache_dir = tmp_local.path().join("cache");
+
+        let mut local_cfg = AppConfig::default();
+        local_cfg.server.public_mode = false;
+        local_cfg.server.data_dir = local_data_dir.to_string_lossy().into_owned();
+        local_cfg.cache_dir = local_cache_dir.to_string_lossy().into_owned();
+        local_cfg.hitl_mode = HitlMode::Auto;
+        local_cfg.vision.base_url = base_url.clone();
+        local_cfg.vision.model = "mock-vlm".into();
+        local_cfg.vision.api_key.replace("mock-vlm-token".into());
+        local_cfg.decisions.provider = DecisionsProviderKind::OpenAi;
+        local_cfg.decisions.base_url = base_url;
+        local_cfg.decisions.model = "mock-decisions".into();
+        local_cfg.decisions.api_key.replace("mock-dec-token".into());
+
+        let local_engine = PipelineEngine::new(local_cfg).expect("local engine");
+        let local_batch = local_engine
+            .submit_files_for_client(
+                vec![UploadedPdf {
+                    filename: "dev_page.pdf".into(),
+                    bytes: pdf_bytes,
+                }],
+                false,
+                "127.0.0.1",
+                JobUploadOptions::default(),
+            )
+            .await
+            .expect("submit local job");
+        let local_job_id = local_batch.jobs[0].job_id.clone();
+
+        let local_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let snap = local_engine
+                .get_job(&local_job_id)
+                .await
+                .expect("get local job");
+            if matches!(snap.status, JobStatus::Completed | JobStatus::Failed) {
+                assert_eq!(snap.status, JobStatus::Completed);
+                break;
+            }
+            assert!(tokio::time::Instant::now() < local_deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        let local_global_hits =
+            find_sentinel_hits(&local_cache_dir, &[VLM_SECRET, DECISIONS_SECRET]);
+        assert!(
+            local_global_hits.iter().any(|(_, s)| s == VLM_SECRET),
+            "local mode must still persist VLM cache in global cache_dir"
+        );
+        assert!(
+            local_global_hits.iter().any(|(_, s)| s == DECISIONS_SECRET),
+            "local mode must still persist Decisions cache in global cache_dir"
+        );
+
+        // Local mode cleanup_expired_jobs must NOT evict global cache_dir (preserves CLI/dev cache).
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        for f in collect_files_recursive(&local_cache_dir) {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&f)
+                .expect("open local cache file")
+                .set_modified(old_time)
+                .expect("backdate local cache file");
+        }
+        let _ = local_engine.cleanup_expired_jobs(60).await;
+        assert!(
+            !collect_files_recursive(&local_cache_dir).is_empty(),
+            "local mode must preserve global cache_dir across job TTL cleanup"
+        );
+
+        mock_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn public_mode_startup_and_reaper_sweep_legacy_global_cache() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data_dir = tmp.path().join("jobs");
+        let cache_dir = tmp.path().join("cache");
+
+        // Pre-populate legacy VLM and Decisions cache files in global cache_dir BEFORE engine startup.
+        let legacy_vlm_key = DiskCache::compute_key(&[b"legacy-vlm-visitor"]);
+        let legacy_vlm_path = cache_dir
+            .join(&legacy_vlm_key[..2])
+            .join(format!("{legacy_vlm_key}.json"));
+        std::fs::create_dir_all(legacy_vlm_path.parent().expect("vlm parent")).expect("mkdir vlm");
+        std::fs::write(
+            &legacy_vlm_path,
+            br#"{"raw_content":"LEGACY_VISITOR_SECRET_111"}"#,
+        )
+        .expect("write legacy vlm");
+
+        let legacy_dec_key = DiskCache::compute_key(&[b"legacy-decisions-visitor"]);
+        let legacy_dec_path = cache_dir
+            .join("decisions")
+            .join(&legacy_dec_key[..2])
+            .join(format!("{legacy_dec_key}.json"));
+        std::fs::create_dir_all(legacy_dec_path.parent().expect("dec parent")).expect("mkdir dec");
+        std::fs::write(&legacy_dec_path, br#"{"model":"LEGACY_DECISIONS_222"}"#)
+            .expect("write legacy dec");
+
+        let mut cfg = AppConfig::default();
+        cfg.server.public_mode = true;
+        cfg.server.data_dir = data_dir.to_string_lossy().into_owned();
+        cfg.cache_dir = cache_dir.to_string_lossy().into_owned();
+        cfg.decisions.provider = DecisionsProviderKind::None;
+
+        // Startup in public_mode immediately purges all pre-existing legacy global cache files.
+        let engine = PipelineEngine::new(cfg).expect("engine");
+        assert!(
+            !legacy_vlm_path.exists(),
+            "startup must purge pre-existing legacy VLM cache file"
+        );
+        assert!(
+            !legacy_dec_path.exists(),
+            "startup must purge pre-existing legacy Decisions cache file"
+        );
+        assert!(
+            collect_files_recursive(&cache_dir).is_empty(),
+            "global cache_dir must be completely empty after public_mode startup purge"
+        );
+
+        // Also verify cleanup_expired_jobs sweeps any stale files introduced after startup.
+        let late_key = DiskCache::compute_key(&[b"late-stale-cache"]);
+        let late_path = cache_dir
+            .join(&late_key[..2])
+            .join(format!("{late_key}.json"));
+        std::fs::create_dir_all(late_path.parent().expect("late parent")).expect("mkdir late");
+        std::fs::write(&late_path, br#"{"stale":"LATE_SECRET_333"}"#).expect("write late");
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&late_path)
+            .expect("open late")
+            .set_modified(old_time)
+            .expect("backdate late");
+
+        let _ = engine.cleanup_expired_jobs(60).await;
+        assert!(
+            !late_path.exists(),
+            "cleanup_expired_jobs must sweep stale global cache entries in public_mode"
+        );
     }
 }
