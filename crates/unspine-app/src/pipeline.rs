@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -53,10 +53,14 @@ use unspine_pdf::image_pack::{
 use unspine_pdf::inspect::{detect_two_up_spread, inspect_pdf};
 use unspine_pdf::render::{
     DEFAULT_MAX_API_IMAGE_BYTES, PdfRenderer, PopplerRenderer, RenderPurpose,
-    encode_jpeg_under_limit, encode_png, quantize_dimensions,
+    encode_jpeg_under_limit, encode_png, is_image_visually_blank, quantize_dimensions,
 };
 use unspine_verify::book_audit::run_tier3_book_audit;
-use unspine_verify::hitl::{apply_review_action_to_draft, build_review_items, validate_resolution};
+#[cfg(test)]
+use unspine_verify::hitl::build_review_items;
+use unspine_verify::hitl::{
+    apply_review_action_to_draft, build_review_items_for_spread, validate_resolution,
+};
 use unspine_verify::tier0::{compute_proxy_score, run_tier0_checks};
 use unspine_verify::tier1::{CropHaloJudgment, Tier1Judge, Tier1Judgment, run_tier1_verify};
 use uuid::Uuid;
@@ -325,6 +329,7 @@ struct JobState {
     config: AppConfig,
     started_at: Instant,
     paused: AtomicBool,
+    paused_since_ms: AtomicI64,
     cancelled: AtomicBool,
     decisions_auth_failed: AtomicBool,
     telemetry_emitted: AtomicBool,
@@ -451,6 +456,8 @@ impl PipelineEngine {
             cost_usd: 0.0,
             epub_ready: false,
             error: None,
+            degraded_raster_pages: Vec::new(),
+            blank_skipped_pages: Vec::new(),
             created_at_ms: now,
             updated_at_ms: now,
         };
@@ -466,6 +473,7 @@ impl PipelineEngine {
             config,
             started_at: Instant::now(),
             paused: AtomicBool::new(false),
+            paused_since_ms: AtomicI64::new(0),
             cancelled: AtomicBool::new(false),
             decisions_auth_failed: AtomicBool::new(false),
             telemetry_emitted: AtomicBool::new(false),
@@ -750,6 +758,7 @@ impl PipelineEngine {
         .await;
 
         if job.dry_run {
+            self.guard.finish_active_job(&job.job_id).await;
             {
                 let mut inner = job.inner.lock().await;
                 inner.snapshot.status = JobStatus::Completed;
@@ -1061,6 +1070,9 @@ impl PipelineEngine {
                 }
             }
             inner.snapshot.pending_reviews = count_pending_reviews(&inner.reviews);
+            let (raster_pages, blank_pages) = collect_page_disclosures(&ordered_drafts);
+            inner.snapshot.degraded_raster_pages = raster_pages;
+            inner.snapshot.blank_skipped_pages = blank_pages;
         }
         for item in replay_reviews_to_emit {
             let lp = item.page_num;
@@ -1152,6 +1164,10 @@ impl PipelineEngine {
         let chapter_count = ir.chapters.len();
         let asset_count = ir.assets.len();
 
+        // Release active concurrency slot BEFORE flipping `epub_ready = true` / terminal status
+        // so any client polling completion can immediately submit a follow-up job without racing.
+        self.guard.finish_active_job(&job.job_id).await;
+
         let terminal_status = {
             let mut inner = job.inner.lock().await;
             inner.ir = Some(ir);
@@ -1161,6 +1177,10 @@ impl PipelineEngine {
             inner.snapshot.structure_proxy_score = Some(report.structure_proxy_score);
             inner.snapshot.cost_usd = report.cost_by_tier_usd.total_usd;
             inner.snapshot.pending_reviews = count_pending_reviews(&inner.reviews);
+            let (raster_pages, blank_pages) =
+                collect_page_disclosures(&inner.drafts.values().cloned().collect::<Vec<_>>());
+            inner.snapshot.degraded_raster_pages = raster_pages;
+            inner.snapshot.blank_skipped_pages = blank_pages;
             inner.snapshot.status =
                 if inner.snapshot.pending_reviews > 0 && cfg.hitl_mode != HitlMode::Auto {
                     JobStatus::WaitingReview
@@ -1340,6 +1360,10 @@ impl PipelineEngine {
         inner.report = Some(report);
         inner.snapshot.epub_ready = true;
         inner.snapshot.pending_reviews = count_pending_reviews(&inner.reviews);
+        let (raster_pages, blank_pages) =
+            collect_page_disclosures(&inner.drafts.values().cloned().collect::<Vec<_>>());
+        inner.snapshot.degraded_raster_pages = raster_pages;
+        inner.snapshot.blank_skipped_pages = blank_pages;
         if inner.snapshot.status == JobStatus::WaitingReview && inner.snapshot.pending_reviews == 0
         {
             inner.snapshot.status = JobStatus::Completed;
@@ -1374,6 +1398,21 @@ impl EngineHandle for PipelineEngine {
     ) -> Result<BatchSnapshot, AppError> {
         self.submit_files_for_client(files, dry_run, "127.0.0.1", JobUploadOptions::default())
             .await
+    }
+
+    async fn check_upload_admission(
+        &self,
+        client_ip: &str,
+        requested_jobs: usize,
+        dry_run: bool,
+    ) -> Result<(), AppError> {
+        let cfg = self.config.read().await.clone();
+        if !dry_run || cfg.server.public_mode {
+            self.guard
+                .check_admission_with_options(&cfg.server, client_ip, requested_jobs, !dry_run)
+                .await?;
+        }
+        Ok(())
     }
 
     async fn submit_files_for_client(
@@ -1435,9 +1474,10 @@ impl EngineHandle for PipelineEngine {
                 )
             })
             .collect();
-        if !dry_run {
+        let should_admit = !dry_run || cfg.server.public_mode;
+        if should_admit {
             self.guard
-                .try_admit_jobs(&cfg.server, client_ip, &job_ids)
+                .try_admit_jobs_with_options(&cfg.server, client_ip, &job_ids, !dry_run)
                 .await?;
         }
         let batch_id = format!(
@@ -1460,7 +1500,7 @@ impl EngineHandle for PipelineEngine {
             ) {
                 Ok(j) => j,
                 Err(err) => {
-                    if !dry_run {
+                    if should_admit {
                         self.guard.rollback_admitted_jobs(&job_ids).await;
                     }
                     return Err(err);
@@ -1480,7 +1520,7 @@ impl EngineHandle for PipelineEngine {
         }
         let ttl_ms = ttl_secs.saturating_mul(1000).min(i64::MAX as u64) as i64;
         let cutoff_ms = now_ms().saturating_sub(ttl_ms);
-        let candidates: Vec<(String, PathBuf)> = {
+        let candidates: Vec<(String, PathBuf, Arc<JobState>)> = {
             let map = self.jobs.read().await;
             let mut expired = Vec::new();
             for (id, job) in map.iter() {
@@ -1491,9 +1531,10 @@ impl EngineHandle for PipelineEngine {
                         | JobStatus::Failed
                         | JobStatus::Cancelled
                         | JobStatus::WaitingReview
+                        | JobStatus::Paused
                 );
                 if reapeable && inner.snapshot.updated_at_ms <= cutoff_ms {
-                    expired.push((id.clone(), job.job_dir.clone()));
+                    expired.push((id.clone(), job.job_dir.clone(), Arc::clone(job)));
                 }
             }
             expired
@@ -1501,7 +1542,7 @@ impl EngineHandle for PipelineEngine {
         let mut removed = 0usize;
         if !candidates.is_empty() {
             let expired_ids: HashSet<String> =
-                candidates.iter().map(|(id, _)| id.clone()).collect();
+                candidates.iter().map(|(id, _, _)| id.clone()).collect();
             {
                 let mut map = self.jobs.write().await;
                 for id in &expired_ids {
@@ -1520,7 +1561,11 @@ impl EngineHandle for PipelineEngine {
                     .await
                     .retain(|bid, _| live_batches.contains(bid));
             }
-            for (id, dir) in candidates {
+            for (id, dir, job) in candidates {
+                // Wake and cancel any paused job worker before removing its directory and slot.
+                job.cancelled.store(true, Ordering::SeqCst);
+                job.paused.store(false, Ordering::SeqCst);
+                job.paused_since_ms.store(0, Ordering::SeqCst);
                 self.guard.finish_active_job(&id).await;
                 if dir.exists() {
                     let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -1621,9 +1666,16 @@ impl EngineHandle for PipelineEngine {
             ulid::Ulid::generate().to_string().to_ascii_lowercase()
         );
         let cfg = self.config.read().await.clone();
-        if run_mode == "live" {
+        let is_live = run_mode == "live";
+        let should_admit = is_live || cfg.server.public_mode;
+        if should_admit {
             self.guard
-                .try_admit_jobs(&cfg.server, &client_ip, std::slice::from_ref(&job_id))
+                .try_admit_jobs_with_options(
+                    &cfg.server,
+                    &client_ip,
+                    std::slice::from_ref(&job_id),
+                    is_live,
+                )
                 .await?;
         }
         let job = match self.create_job_with_config(
@@ -1638,7 +1690,7 @@ impl EngineHandle for PipelineEngine {
         ) {
             Ok(j) => j,
             Err(err) => {
-                if run_mode == "live" {
+                if should_admit {
                     self.guard
                         .rollback_admitted_jobs(std::slice::from_ref(&job_id))
                         .await;
@@ -1722,6 +1774,15 @@ impl EngineHandle for PipelineEngine {
 
     async fn pause_job(&self, job_id: &str) -> Result<JobSnapshot, AppError> {
         let job = self.get_job_arc(job_id).await?;
+        if job.config.server.public_mode {
+            return Err(AppError::NonRetryable {
+                status: 403,
+                message: "pause_disabled_in_public_mode: Pausing conversions is disabled in public deployment mode.".into(),
+            });
+        }
+        let _ = job
+            .paused_since_ms
+            .compare_exchange(0, now_ms(), Ordering::SeqCst, Ordering::SeqCst);
         job.paused.store(true, Ordering::SeqCst);
         let mut inner = job.inner.lock().await;
         if inner.snapshot.status == JobStatus::Running {
@@ -1735,6 +1796,7 @@ impl EngineHandle for PipelineEngine {
     async fn resume_job(&self, job_id: &str) -> Result<JobSnapshot, AppError> {
         let job = self.get_job_arc(job_id).await?;
         job.paused.store(false, Ordering::SeqCst);
+        job.paused_since_ms.store(0, Ordering::SeqCst);
         let mut inner = job.inner.lock().await;
         if inner.snapshot.status == JobStatus::Paused {
             inner.snapshot.status = JobStatus::Running;
@@ -1747,6 +1809,8 @@ impl EngineHandle for PipelineEngine {
     async fn cancel_job(&self, job_id: &str) -> Result<JobSnapshot, AppError> {
         let job = self.get_job_arc(job_id).await?;
         job.cancelled.store(true, Ordering::SeqCst);
+        job.paused.store(false, Ordering::SeqCst);
+        job.paused_since_ms.store(0, Ordering::SeqCst);
         let (snap, transitioned_cancelled) = {
             let mut inner = job.inner.lock().await;
             let transitioned = if !matches!(
@@ -2768,17 +2832,16 @@ async fn process_physical_page(
         .join(format!("p{page_num:04}_preview.png"));
     let use_local_fast_path = spotless_idx
         .is_some_and(|idx| should_use_local_fast_path(&sig, ctx.cfg.preset, ctx.is_replay, idx));
-    let skip_planning_img = use_local_fast_path
-        || ctx.is_replay
-        || ctx.decisions_provider.id() == "heuristic"
-        || (sig.is_blank && sig.text_health.char_count == 0 && sig.images.is_empty());
+    let suspect_blank = sig.is_blank && sig.text_health.char_count == 0 && sig.images.is_empty();
+    let base_skip_planning_img =
+        use_local_fast_path || ctx.is_replay || ctx.decisions_provider.id() == "heuristic";
     let landscape_scan_candidate = should_probe_two_up_spread(
         sig.transform.width_pt.round().max(1.0) as u32,
         sig.transform.height_pt.round().max(1.0) as u32,
         sig.text_health.char_count,
     );
 
-    let (preview_w, preview_h, planning_jpeg, preview_spread_split) = {
+    let (preview_w, preview_h, planning_jpeg, preview_spread_split, preview_visually_blank) = {
         let _render_permit = ctx
             .engine
             .render_sem
@@ -2790,7 +2853,7 @@ async fn process_physical_page(
         let pdf_for_render = ctx.job.input_pdf_path.clone();
         let preview_out = preview_path.clone();
         let transform = sig.transform.clone();
-        let need_decode = !skip_planning_img || landscape_scan_candidate;
+        let need_decode = !base_skip_planning_img || suspect_blank || landscape_scan_candidate;
         let res = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
             let (w, h) = render_page_png_to_path_with_transform(
                 &pdf_for_render,
@@ -2801,10 +2864,12 @@ async fn process_physical_page(
                 renderer.as_ref(),
             )?;
             if !need_decode {
-                return Ok((w, h, Vec::new(), None));
+                return Ok((w, h, Vec::new(), None, None));
             }
             let img = image::open(&preview_out)
                 .map_err(|e| AppError::InvalidPdf(format!("decode preview PNG failed: {e}")))?;
+            let visually_blank = is_image_visually_blank(&img);
+            let skip_planning_img = base_skip_planning_img || (visually_blank && suspect_blank);
             let plan_jpeg = if skip_planning_img {
                 Vec::new()
             } else {
@@ -2818,7 +2883,7 @@ async fn process_physical_page(
                 None
             };
             // `img` (`DynamicImage`) drops here before returning across `.await`!
-            Ok((w, h, plan_jpeg, spread))
+            Ok((w, h, plan_jpeg, spread, Some(visually_blank)))
         })
         .await
         .map_err(|e| AppError::Other(format!("preview render task failed: {e}")))??;
@@ -2982,6 +3047,23 @@ async fn process_physical_page(
         plan.has_figures = !plan.regions.is_empty();
     }
     prune_full_page_scan_figures(&mut plan, &sig);
+    if plan.route == PageRoute::SkipBlank {
+        let visually_blank = match preview_visually_blank {
+            Some(vb) => vb,
+            None => {
+                let p = preview_path.clone();
+                tokio::task::spawn_blocking(move || -> Result<bool, AppError> {
+                    let img = image::open(&p).map_err(|e| {
+                        AppError::InvalidPdf(format!("decode preview PNG failed: {e}"))
+                    })?;
+                    Ok(is_image_visually_blank(&img))
+                })
+                .await
+                .map_err(|e| AppError::Other(format!("blank check task failed: {e}")))??
+            }
+        };
+        enforce_blank_page_ink_guard(&mut plan, visually_blank);
+    }
 
     if plan_cost.calls > 0 || plan_cost.estimated_usd > 0.0 {
         record_cost(
@@ -3635,17 +3717,17 @@ async fn process_physical_page(
                                             JobEventKind::PageRepairStarted {
                                                 page_num: lp,
                                                 rung: format!("{:?}", out.rung_used),
-                                                reason: out.attempts.join("; "),
+                                                reason: out.repair_reason_code().to_string(),
                                             },
                                         )
                                         .await;
                                 }
-                                let bucket = if out.rung_used == RecoveryRung::Rung3Supervisor {
-                                    CostBucket::Escalation
-                                } else {
-                                    CostBucket::Transcription
-                                };
                                 for c in out.costs {
+                                    let bucket = if c.stage == "vlm_supervisor" {
+                                        CostBucket::Escalation
+                                    } else {
+                                        CostBucket::Transcription
+                                    };
                                     record_cost(&ctx.job, &ctx.tier_cost_acc, bucket, c).await;
                                 }
                                 if out.rung_used == RecoveryRung::Rung3NativeFallback {
@@ -3678,7 +3760,16 @@ async fn process_physical_page(
                                     out.draft
                                 }
                             }
-                            Err(err) => {
+                            Err(mut err) => {
+                                if let Some(billed) = err.take_billed_cost() {
+                                    record_cost(
+                                        &ctx.job,
+                                        &ctx.tier_cost_acc,
+                                        CostBucket::Transcription,
+                                        billed,
+                                    )
+                                    .await;
+                                }
                                 tracing::warn!(
                                     page_num = lp,
                                     error_code = classify_app_error(&err).as_str(),
@@ -3958,20 +4049,22 @@ async fn process_physical_page(
         };
 
         // 2g. Build ReviewItems (non-blocking park-and-release HITL queue).
-        let new_reviews = build_review_items(
+        let new_reviews = build_review_items_for_spread(
             &ctx.job.job_id,
             &draft,
             &checks,
             &lp_plan.regions,
             ctx.cfg.hitl_mode,
+            lp_sig.transform.spread_half,
         );
         if ctx.cfg.hitl_mode == HitlMode::Auto {
-            let full_candidates = build_review_items(
+            let full_candidates = build_review_items_for_spread(
                 &ctx.job.job_id,
                 &draft,
                 &checks,
                 &lp_plan.regions,
                 HitlMode::AskOnUncertain,
+                lp_sig.transform.spread_half,
             );
             let auto_suppressed = full_candidates.len().saturating_sub(new_reviews.len()) as u32;
             if auto_suppressed > 0 {
@@ -4306,6 +4399,15 @@ fn spawn_backoff_forwarders(
 }
 
 async fn wait_while_paused_or_cancelled(job: &Arc<JobState>) -> Result<(), AppError> {
+    let max_pause = std::time::Duration::from_secs(job.config.server.max_pause_secs.max(1));
+    wait_while_paused_or_cancelled_with_limit(job, max_pause).await
+}
+
+async fn wait_while_paused_or_cancelled_with_limit(
+    job: &Arc<JobState>,
+    max_pause: std::time::Duration,
+) -> Result<(), AppError> {
+    let max_pause_ms = max_pause.as_millis().min(i64::MAX as u128) as i64;
     loop {
         if job.cancelled.load(Ordering::SeqCst) {
             return Err(AppError::Other("job cancelled by user".into()));
@@ -4313,8 +4415,79 @@ async fn wait_while_paused_or_cancelled(job: &Arc<JobState>) -> Result<(), AppEr
         if !job.paused.load(Ordering::SeqCst) {
             return Ok(());
         }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let now = now_ms();
+        let started_ms = match job.paused_since_ms.compare_exchange(
+            0,
+            now,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => now,
+            Err(existing) => existing,
+        };
+        if now.saturating_sub(started_ms) >= max_pause_ms {
+            job.cancelled.store(true, Ordering::SeqCst);
+            job.paused.store(false, Ordering::SeqCst);
+            job.paused_since_ms.store(0, Ordering::SeqCst);
+            let reason = format!(
+                "job auto-cancelled: pause deadline ({}s) exceeded",
+                max_pause.as_secs().max(1)
+            );
+            {
+                let mut inner = job.inner.lock().await;
+                inner.snapshot.status = JobStatus::Cancelled;
+                inner.snapshot.error = Some(reason.clone());
+                inner.snapshot.updated_at_ms = now_ms();
+                persist_snapshot_raw(&job.job_dir, &inner.snapshot);
+            }
+            // Immediately free the active concurrency slot in case the caller is not yet unwound.
+            job.guard.finish_active_job(&job.job_id).await;
+            tracing::warn!(job_id = %job.job_id, %reason, "auto-cancelled paused job after deadline");
+            return Err(AppError::Other(reason));
+        }
+        let sleep_ms = (max_pause_ms - now.saturating_sub(started_ms)).clamp(10, 100) as u64;
+        tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
     }
+}
+
+/// Deterministic blank-page guard: NEVER allow `SkipBlank` unless visual pixel ink inspection
+/// confirmed the rendered page is genuinely blank.
+fn enforce_blank_page_ink_guard(plan: &mut PagePlan, visually_blank: bool) {
+    if plan.route == PageRoute::SkipBlank && !visually_blank {
+        tracing::info!(
+            page_num = plan.page_num,
+            "overriding SkipBlank -> VlmImageOnly: deterministic ink inspection detected visible content"
+        );
+        plan.route = PageRoute::VlmImageOnly;
+        plan.anchor_trust = AnchorTrust::None;
+        let note = "skip_blank_overridden:visible_ink_detected";
+        plan.review_reason = Some(match plan.review_reason.take() {
+            Some(prev) if !prev.is_empty() => format!("{prev};{note}"),
+            _ => note.to_string(),
+        });
+    }
+}
+
+/// Collect sorted logical page numbers that landed in raster fallback (`degraded_raster_pages`)
+/// or were skipped as blank (`blank_skipped_pages`) for explicit `JobSnapshot` disclosure.
+fn collect_page_disclosures(drafts: &[PageDraft]) -> (Vec<u32>, Vec<u32>) {
+    let mut raster = Vec::new();
+    let mut blank = Vec::new();
+    for d in drafts {
+        if d.route == PageRoute::FixedLayoutRaster
+            || d.verify_state == PageVerifyState::FallbackRaster
+            || matches!(d.degraded, Some(DegradedReason::RasterFallback))
+        {
+            raster.push(d.page_num);
+        } else if d.route == PageRoute::SkipBlank {
+            blank.push(d.page_num);
+        }
+    }
+    raster.sort_unstable();
+    raster.dedup();
+    blank.sort_unstable();
+    blank.dedup();
+    (raster, blank)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10951,5 +11124,320 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn b1_paused_job_auto_cancels_on_deadline_and_ttl_reaps_paused_jobs() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = AppConfig::default();
+        cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
+        cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
+        cfg.server.max_concurrent_jobs = 1;
+        cfg.server.ip_max_concurrent_jobs = 1;
+        cfg.server.ip_max_jobs_per_day = 10;
+        let engine = PipelineEngine::new(cfg.clone()).expect("engine");
+
+        // 1. Paused job hitting pause deadline auto-cancels and releases its concurrency slot.
+        let pdf_bytes = build_minimal_fallback_pdf("Pause Deadline Test");
+        let job_id = "job_pause_deadline".to_string();
+        engine
+            .guard
+            .try_admit_jobs_with_options(&cfg.server, "203.0.113.10", std::slice::from_ref(&job_id), true)
+            .await
+            .expect("admit paused job");
+        assert_eq!(engine.guard.status_snapshot().await.1, 1);
+
+        let job = engine
+            .create_job_with_config(
+                job_id.clone(),
+                None,
+                "pause.pdf".into(),
+                pdf_bytes.clone(),
+                false,
+                "live".into(),
+                cfg.clone(),
+                None,
+            )
+            .expect("create job");
+        engine.jobs.write().await.insert(job_id.clone(), Arc::clone(&job));
+        {
+            let mut inner = job.inner.lock().await;
+            inner.snapshot.status = JobStatus::Running;
+        }
+        let paused_snap = engine.pause_job(&job_id).await.expect("pause job");
+        assert_eq!(paused_snap.status, JobStatus::Paused);
+
+        let wait_err =
+            wait_while_paused_or_cancelled_with_limit(&job, std::time::Duration::from_millis(40))
+                .await
+                .expect_err("paused job must auto-cancel after deadline");
+        assert!(
+            wait_err.to_string().contains("pause deadline"),
+            "unexpected error: {wait_err}"
+        );
+        assert!(job.cancelled.load(Ordering::SeqCst));
+        assert!(!job.paused.load(Ordering::SeqCst));
+        assert_eq!(job.inner.lock().await.snapshot.status, JobStatus::Cancelled);
+        assert_eq!(
+            engine.guard.status_snapshot().await.1,
+            0,
+            "concurrency slot must be released on pause auto-cancel"
+        );
+
+        // 2. Expired `JobStatus::Paused` job is reaped by `cleanup_expired_jobs` and frees its slot.
+        let job2_id = "job_pause_ttl".to_string();
+        engine
+            .guard
+            .try_admit_jobs_with_options(&cfg.server, "203.0.113.11", std::slice::from_ref(&job2_id), true)
+            .await
+            .expect("admit ttl paused job");
+        assert_eq!(engine.guard.status_snapshot().await.1, 1);
+
+        let job2 = engine
+            .create_job_with_config(
+                job2_id.clone(),
+                None,
+                "pause_ttl.pdf".into(),
+                pdf_bytes,
+                false,
+                "live".into(),
+                cfg,
+                None,
+            )
+            .expect("create job2");
+        let job2_dir = job2.job_dir.clone();
+        engine.jobs.write().await.insert(job2_id.clone(), Arc::clone(&job2));
+        {
+            let mut inner = job2.inner.lock().await;
+            inner.snapshot.status = JobStatus::Paused;
+            inner.snapshot.updated_at_ms = now_ms() - 120_000;
+        }
+        job2.paused.store(true, Ordering::SeqCst);
+
+        let removed = engine.cleanup_expired_jobs(60).await;
+        assert!(removed >= 1, "expired paused job must be reaped");
+        assert!(!engine.jobs.read().await.contains_key(&job2_id));
+        assert!(!job2_dir.exists(), "reaped paused job dir must be deleted");
+        assert!(job2.cancelled.load(Ordering::SeqCst));
+        assert_eq!(
+            engine.guard.status_snapshot().await.1,
+            0,
+            "reaping expired paused job must release its concurrency slot"
+        );
+    }
+
+    #[tokio::test]
+    async fn b3_failed_vlm_length_calls_record_all_billed_costs_and_disclose_raster_fallback() {
+        use axum::Router;
+        use axum::routing::post;
+
+        let call_counter = Arc::new(AtomicU32::new(0));
+        let counter_for_route = Arc::clone(&call_counter);
+        let usage_seq: Arc<[(u64, u64); 4]> = Arc::new([
+            (10_000, 4_096),
+            (12_000, 8_192),
+            (8_000, 6_144),
+            (7_500, 5_120),
+        ]);
+        let seq_for_route = Arc::clone(&usage_seq);
+
+        let mock_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let cnt = Arc::clone(&counter_for_route);
+                let seq = Arc::clone(&seq_for_route);
+                async move {
+                    let idx = cnt.fetch_add(1, Ordering::SeqCst) as usize;
+                    let (prompt_tokens, completion_tokens) = seq[idx.min(seq.len() - 1)];
+                    axum::Json(json!({
+                        "model": "mock-billed-vlm",
+                        "choices": [{
+                            "finish_reason": "length",
+                            "message": { "content": "" }
+                        }],
+                        "usage": {
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": completion_tokens,
+                            "completion_tokens_details": {
+                                "reasoning_tokens": completion_tokens
+                            }
+                        }
+                    }))
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock vlm");
+        let addr = listener.local_addr().expect("local_addr");
+        let mock_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        // Build a 1-page scanned image PDF with visible ink (char_count == 0 -> VlmImageOnly).
+        let mut img = image::RgbImage::from_pixel(420, 600, image::Rgb([250, 249, 245]));
+        for y in 120..220 {
+            for x in 70..350 {
+                if (x / 4) % 2 == 0 && (y / 8) % 2 == 0 {
+                    img.put_pixel(x, y, image::Rgb([22, 22, 22]));
+                }
+            }
+        }
+        let mut png_cur = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut png_cur, image::ImageFormat::Png)
+            .expect("encode inked png");
+        let pdf_bytes = pack_images_to_pdf(&[("scanned_p1.png".into(), png_cur.into_inner())])
+            .expect("pack scanned pdf");
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = AppConfig::default();
+        cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
+        cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
+        cfg.decisions.provider = DecisionsProviderKind::None;
+        cfg.hitl_mode = HitlMode::Auto;
+        cfg.max_cost_usd = 5.0;
+        cfg.vision.base_url = format!("http://{addr}/v1");
+        cfg.vision.model = "mock-billed-vlm".into();
+        cfg.vision.api_key.replace("test-local-token".into());
+        cfg.vision.input_usd_per_1m = 0.50;
+        cfg.vision.output_usd_per_1m = 2.00;
+
+        let engine = PipelineEngine::new(cfg.clone()).expect("engine");
+        let job_id = "job_b3_billed_length".to_string();
+        let job = engine
+            .create_job_with_config(
+                job_id.clone(),
+                None,
+                "scanned_p1.pdf".into(),
+                pdf_bytes,
+                false,
+                "live".into(),
+                cfg.clone(),
+                None,
+            )
+            .expect("create job");
+        engine.jobs.write().await.insert(job_id.clone(), Arc::clone(&job));
+
+        engine.run_job(Arc::clone(&job)).await.expect("run_job");
+
+        // Attempt 0 + Rung 1 + parallel Rung 2 (tile A + tile B) = strictly 4 billed HTTP 200 `length` calls.
+        assert_eq!(call_counter.load(Ordering::SeqCst), 4);
+
+        let expected_usd: f64 = usage_seq
+            .iter()
+            .map(|&(inp, out)| {
+                (inp as f64 / 1_000_000.0) * cfg.vision.input_usd_per_1m
+                    + (out as f64 / 1_000_000.0) * cfg.vision.output_usd_per_1m
+            })
+            .sum();
+        assert!(expected_usd > 0.04, "expected non-trivial cost: {expected_usd}");
+
+        let (ledger_usd, snap_usd, degraded_raster_pages, repair_reasons) = {
+            let inner = job.inner.lock().await;
+            let reasons: Vec<String> = inner
+                .events
+                .iter()
+                .filter_map(|e| match &e.kind {
+                    JobEventKind::PageRepairStarted { reason, .. } => Some(reason.clone()),
+                    _ => None,
+                })
+                .collect();
+            (
+                inner.ledger.total_usd,
+                inner.snapshot.cost_usd,
+                inner.snapshot.degraded_raster_pages.clone(),
+                reasons,
+            )
+        };
+        let (guard_daily_spent, _) = engine.guard.status_snapshot().await;
+
+        assert!(
+            (ledger_usd - expected_usd).abs() < 1e-9,
+            "job ledger total_usd ({ledger_usd}) must equal sum of all 3 billed costs ({expected_usd})"
+        );
+        assert!(
+            (snap_usd - expected_usd).abs() < 1e-9,
+            "job snapshot cost_usd ({snap_usd}) must equal sum of all 3 billed costs ({expected_usd})"
+        );
+        assert!(
+            (guard_daily_spent - expected_usd).abs() < 1e-9,
+            "AdmissionGuard daily_spent_usd ({guard_daily_spent}) must equal sum of all 3 billed costs ({expected_usd})"
+        );
+
+        // B4.1: Raster fallback page must be disclosed in JobSnapshot.degraded_raster_pages.
+        assert_eq!(degraded_raster_pages, vec![1]);
+
+        // B5: PageRepairStarted SSE event must emit ONLY static classification code, zero URLs.
+        assert_eq!(repair_reasons, vec!["token_budget_exhausted".to_string()]);
+
+        mock_handle.abort();
+    }
+
+    #[test]
+    fn b4_ink_guard_and_disclosure_helpers_prevent_silent_loss() {
+        let mut plan = PagePlan {
+            page_num: 3,
+            route: PageRoute::SkipBlank,
+            anchor_trust: AnchorTrust::None,
+            writing_direction: WritingDirection::LtrHorizontal,
+            column_layout: unspine_core::ColumnLayout::Single,
+            is_chapter_break: false,
+            chapter_title_hint: None,
+            printed_folio: None,
+            has_figures: false,
+            has_tables: false,
+            has_math: false,
+            has_footnotes: false,
+            needs_human_review: false,
+            review_reason: None,
+            confidence: 0.9,
+            regions: Vec::new(),
+            seam_hint: unspine_core::SeamHint::default(),
+        };
+
+        // Visible ink present -> MUST override SkipBlank to VlmImageOnly.
+        enforce_blank_page_ink_guard(&mut plan, false);
+        assert_eq!(plan.route, PageRoute::VlmImageOnly);
+        assert_eq!(plan.anchor_trust, AnchorTrust::None);
+
+        // Genuinely visually blank -> SkipBlank preserved.
+        plan.route = PageRoute::SkipBlank;
+        enforce_blank_page_ink_guard(&mut plan, true);
+        assert_eq!(plan.route, PageRoute::SkipBlank);
+
+        // Snapshot disclosure helper collects both FixedLayoutRaster and SkipBlank pages.
+        let mk_draft = |page_num: u32, route: PageRoute, degraded: Option<DegradedReason>| PageDraft {
+            page_num,
+            revision: 1,
+            route,
+            anchor_trust: AnchorTrust::None,
+            verify_state: if degraded == Some(DegradedReason::RasterFallback) {
+                PageVerifyState::FallbackRaster
+            } else {
+                PageVerifyState::Verified
+            },
+            human_locked: false,
+            writing_direction: WritingDirection::LtrHorizontal,
+            printed_folio: None,
+            is_chapter_break: false,
+            continues_prev_page: false,
+            continues_next_page: false,
+            blocks: Vec::new(),
+            slot_accounting: Vec::new(),
+            dropped_elements: Vec::new(),
+            anchor_discrepancies: Vec::new(),
+            degraded,
+        };
+        let drafts = vec![
+            mk_draft(1, PageRoute::NativeFastPath, None),
+            mk_draft(2, PageRoute::FixedLayoutRaster, Some(DegradedReason::RasterFallback)),
+            mk_draft(3, PageRoute::SkipBlank, None),
+            mk_draft(4, PageRoute::FixedLayoutRaster, None),
+        ];
+        let (raster, blank) = collect_page_disclosures(&drafts);
+        assert_eq!(raster, vec![2, 4]);
+        assert_eq!(blank, vec![3]);
     }
 }

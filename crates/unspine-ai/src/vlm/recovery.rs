@@ -9,7 +9,6 @@
 //! - Rung 4: Lossless Raster Fallback (`Block::Figure` full page, `DegradedReason::RasterFallback`)
 
 use std::collections::HashMap;
-use std::sync::Mutex;
 
 use image::DynamicImage;
 use unspine_core::{
@@ -63,6 +62,75 @@ pub struct RecoveryOutput {
     pub costs: Vec<CostEntry>,
     pub rung_used: RecoveryRung,
     pub attempts: Vec<String>,
+    pub failure_codes: Vec<&'static str>,
+}
+
+impl RecoveryOutput {
+    /// Returns a guaranteed-static, URL-free classification code for SSE `page_repair_started.reason`.
+    pub fn repair_reason_code(&self) -> &'static str {
+        self.failure_codes
+            .first()
+            .copied()
+            .unwrap_or("recovery_fallback")
+    }
+}
+
+/// Map any VLM or lowering error to one of the fixed, public-safe static classification codes
+/// so raw upstream URLs, internal hostnames, or provider error strings can never leak into SSE.
+pub fn classify_recovery_error(err: &AppError) -> &'static str {
+    match err {
+        AppError::TokenBudgetExhausted { .. } => "token_budget_exhausted",
+        AppError::VlmInvalidOutput { kind, .. } => match kind.as_str() {
+            "repetition_loop" => "repetition_loop",
+            "invalid_json" => "invalid_json",
+            _ => "recovery_fallback",
+        },
+        AppError::RateLimited { status: 503, .. } => "provider_unavailable",
+        AppError::RateLimited { .. } => "rate_limited",
+        AppError::Transient(msg) => classify_error_message(msg),
+        AppError::NonRetryable { status, .. } => match status {
+            429 => "rate_limited",
+            502..=504 => "provider_unavailable",
+            _ => "recovery_fallback",
+        },
+        AppError::SlotViolation { .. } => "recovery_fallback",
+        AppError::Other(msg) if err.is_model_output_defect() => classify_error_message(msg),
+        _ => "recovery_fallback",
+    }
+}
+
+/// Static error-message classifier producing ONLY allowed public classification codes.
+pub fn classify_error_message(msg: &str) -> &'static str {
+    let m = msg.to_ascii_lowercase();
+    if m.contains("timed out") || m.contains("timeout") {
+        "upstream_timeout"
+    } else if m.contains("repetition loop") || m.contains("repetition_loop") {
+        "repetition_loop"
+    } else if m.contains("json") || m.contains("parse") || m.contains("schema") {
+        "invalid_json"
+    } else if m.contains("token budget") || m.contains("finish_reason=length") {
+        "token_budget_exhausted"
+    } else if m.contains("429") || m.contains("rate limit") || m.contains("too many requests") {
+        "rate_limited"
+    } else if m.contains("503")
+        || m.contains("502")
+        || m.contains("504")
+        || m.contains("unavailable")
+        || m.contains("connection refused")
+        || m.contains("error sending request")
+        || m.contains("dns")
+        || m.contains("connect")
+    {
+        "provider_unavailable"
+    } else {
+        "recovery_fallback"
+    }
+}
+
+fn record_failure_code(codes: &mut Vec<&'static str>, code: &'static str) {
+    if !codes.contains(&code) {
+        codes.push(code);
+    }
 }
 
 /// Compute an adaptive Rung 0 `max_tokens` floor to eliminate avoidable Rung 0 -> Rung 1
@@ -112,6 +180,7 @@ pub async fn transcribe_with_recovery(
 ) -> Result<RecoveryOutput, AppError> {
     let mut costs = Vec::new();
     let mut attempts = Vec::new();
+    let mut failure_codes: Vec<&'static str> = Vec::new();
     let mut running_spent = ctx.spent_usd;
 
     let som_jpeg = draw_som_overlay(input.page_img, &input.plan.regions)?;
@@ -177,20 +246,33 @@ pub async fn transcribe_with_recovery(
                         costs,
                         rung_used: RecoveryRung::Attempt0Primary,
                         attempts,
+                        failure_codes,
                     });
                 }
-                Err(e) => attempts.push(format!("attempt0:lower_err({e})")),
+                Err(e) => {
+                    let code = classify_recovery_error(&e);
+                    tracing::warn!(page_num = input.page_num, code, error = %e, "attempt0 lower failed");
+                    record_failure_code(&mut failure_codes, code);
+                    attempts.push(format!("attempt0:lower_err({code})"));
+                }
             }
         }
         Err(e) if is_fatal_auth_or_quota(&e) => return Err(e),
-        Err(e) => {
+        Err(mut e) => {
+            if let Some(billed) = e.take_billed_cost() {
+                running_spent += billed.estimated_usd;
+                costs.push(billed);
+            }
+            let code = classify_recovery_error(&e);
+            tracing::warn!(page_num = input.page_num, code, error = %e, "attempt0 VLM failed");
+            record_failure_code(&mut failure_codes, code);
             if is_upstream_unavailable(&e) {
                 upstream_down = true;
                 attempts.push(format!(
-                    "attempt0:err({e});short_circuit=upstream_unavailable"
+                    "attempt0:err({code});short_circuit=upstream_unavailable"
                 ));
             } else {
-                attempts.push(format!("attempt0:err({e})"));
+                attempts.push(format!("attempt0:err({code})"));
             }
         }
     }
@@ -268,22 +350,39 @@ pub async fn transcribe_with_recovery(
                             costs,
                             rung_used: RecoveryRung::Rung1BudgetOrFlip,
                             attempts,
+                            failure_codes,
                         });
                     }
-                    Err(e) => attempts.push(format!("rung1:lower_err({e})")),
+                    Err(e) => {
+                        let code = classify_recovery_error(&e);
+                        tracing::warn!(page_num = input.page_num, code, error = %e, "rung1 lower failed");
+                        record_failure_code(&mut failure_codes, code);
+                        attempts.push(format!("rung1:lower_err({code})"));
+                    }
                 }
             }
-            Err(e) if is_fatal_auth_or_quota(&e) => return Err(e),
-            Err(e) => {
-                if is_upstream_unavailable(&e) {
+            Err(e) if is_fatal_auth_or_quota(&e) && costs.is_empty() => return Err(e),
+            Err(mut e) => {
+                if let Some(billed) = e.take_billed_cost() {
+                    running_spent += billed.estimated_usd;
+                    costs.push(billed);
+                }
+                let code = classify_recovery_error(&e);
+                tracing::warn!(page_num = input.page_num, code, error = %e, "rung1 VLM failed");
+                record_failure_code(&mut failure_codes, code);
+                if matches!(e, AppError::NonRetryable { status: 402, .. }) {
+                    budget_hit = true;
                     upstream_down = true;
-                    attempts.push(format!("rung1:err({e});short_circuit=upstream_unavailable"));
+                    attempts.push(format!("rung1:err({code});short_circuit=quota"));
+                } else if is_fatal_auth_or_quota(&e) || is_upstream_unavailable(&e) {
+                    upstream_down = true;
+                    attempts.push(format!("rung1:err({code});short_circuit=upstream_unavailable"));
                 } else {
-                    attempts.push(format!("rung1:err({e})"));
+                    attempts.push(format!("rung1:err({code})"));
                 }
             }
         }
-        budget_hit = !within_budget(running_spent);
+        budget_hit |= !within_budget(running_spent);
     }
 
     // Rung 2 — Spatial Split & Stitch (2 overlapping 55%/55% tiles)
@@ -347,27 +446,12 @@ pub async fn transcribe_with_recovery(
             is_supervisor: false,
         };
 
-        let completed_tile_costs = Mutex::new(Vec::new());
-        let call_tile = |tag: &'static str, req: VlmPageRequest| {
-            let primary = ctx.primary;
-            let completed_tile_costs = &completed_tile_costs;
-            async move {
-                match primary.transcribe_page(req).await {
-                    Ok(out) => {
-                        completed_tile_costs
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .push(out.cost.clone());
-                        Ok(out)
-                    }
-                    Err(e) => Err((tag, e)),
-                }
-            }
-        };
-
-        let tile_res = tokio::try_join!(call_tile("rung2_a", req_a), call_tile("rung2_b", req_b),);
-        match tile_res {
-            Ok((out_a, out_b)) => {
+        let (res_a, res_b) = tokio::join!(
+            ctx.primary.transcribe_page(req_a),
+            ctx.primary.transcribe_page(req_b),
+        );
+        match (res_a, res_b) {
+            (Ok(out_a), Ok(out_b)) => {
                 running_spent += out_a.cost.estimated_usd + out_b.cost.estimated_usd;
                 costs.push(out_a.cost);
                 costs.push(out_b.cost);
@@ -395,29 +479,60 @@ pub async fn transcribe_with_recovery(
                             costs,
                             rung_used: RecoveryRung::Rung2SplitStitch,
                             attempts,
+                            failure_codes,
                         });
                     }
-                    Err(e) => attempts.push(format!("rung2:lower_err({e})")),
+                    Err(e) => {
+                        let code = classify_recovery_error(&e);
+                        tracing::warn!(page_num = input.page_num, code, error = %e, "rung2 lower failed");
+                        record_failure_code(&mut failure_codes, code);
+                        attempts.push(format!("rung2:lower_err({code})"));
+                    }
                 }
             }
-            Err((tag, e)) => {
-                for cost in completed_tile_costs
-                    .into_inner()
-                    .unwrap_or_else(|p| p.into_inner())
+            (res_a, res_b) => {
+                let mut fatal_err: Option<AppError> = None;
+                for (tag, res) in [("rung2_a", res_a), ("rung2_b", res_b)] {
+                    match res {
+                        Ok(out) => {
+                            running_spent += out.cost.estimated_usd;
+                            costs.push(out.cost);
+                        }
+                        Err(mut e) => {
+                            if let Some(billed) = e.take_billed_cost() {
+                                running_spent += billed.estimated_usd;
+                                costs.push(billed);
+                            }
+                            let code = classify_recovery_error(&e);
+                            tracing::warn!(page_num = input.page_num, tag, code, error = %e, "rung2 tile failed");
+                            record_failure_code(&mut failure_codes, code);
+                            if matches!(e, AppError::NonRetryable { status: 402, .. }) {
+                                budget_hit = true;
+                                upstream_down = true;
+                                attempts.push(format!("{tag}:err({code});short_circuit=quota"));
+                            } else if is_fatal_auth_or_quota(&e) {
+                                upstream_down = true;
+                                attempts.push(format!("{tag}:err({code});short_circuit=auth"));
+                                if fatal_err.is_none() {
+                                    fatal_err = Some(e);
+                                }
+                            } else {
+                                if is_upstream_unavailable(&e) {
+                                    upstream_down = true;
+                                }
+                                attempts.push(format!("{tag}:err({code})"));
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = fatal_err
+                    && costs.is_empty()
                 {
-                    running_spent += cost.estimated_usd;
-                    costs.push(cost);
+                    return Err(err);
                 }
-                if is_fatal_auth_or_quota(&e) {
-                    return Err(e);
-                }
-                if is_upstream_unavailable(&e) {
-                    upstream_down = true;
-                }
-                attempts.push(format!("{tag}:err({e})"));
             }
         }
-        budget_hit = !within_budget(running_spent);
+        budget_hit |= !within_budget(running_spent);
     }
 
     // Rung 3a — Optional Supervisor VLM (strictly if configured, upstream healthy, and under budget cap)
@@ -461,13 +576,30 @@ pub async fn transcribe_with_recovery(
                             costs,
                             rung_used: RecoveryRung::Rung3Supervisor,
                             attempts,
+                            failure_codes,
                         });
                     }
-                    Err(e) => attempts.push(format!("rung3_supervisor:lower_err({e})")),
+                    Err(e) => {
+                        let code = classify_recovery_error(&e);
+                        tracing::warn!(page_num = input.page_num, code, error = %e, "rung3 supervisor lower failed");
+                        record_failure_code(&mut failure_codes, code);
+                        attempts.push(format!("rung3_supervisor:lower_err({code})"));
+                    }
                 }
             }
-            Err(e) if is_fatal_auth_or_quota(&e) => return Err(e),
-            Err(e) => attempts.push(format!("rung3_supervisor:err({e})")),
+            Err(e) if is_fatal_auth_or_quota(&e) && costs.is_empty() => return Err(e),
+            Err(mut e) => {
+                if let Some(billed) = e.take_billed_cost() {
+                    costs.push(billed);
+                }
+                let code = classify_recovery_error(&e);
+                tracing::warn!(page_num = input.page_num, code, error = %e, "rung3 supervisor VLM failed");
+                record_failure_code(&mut failure_codes, code);
+                if matches!(e, AppError::NonRetryable { status: 402, .. }) {
+                    budget_hit = true;
+                }
+                attempts.push(format!("rung3_supervisor:err({code})"));
+            }
         }
     }
 
@@ -501,6 +633,7 @@ pub async fn transcribe_with_recovery(
             costs,
             rung_used: RecoveryRung::Rung3NativeFallback,
             attempts,
+            failure_codes,
         });
     }
 
@@ -522,6 +655,7 @@ pub async fn transcribe_with_recovery(
         costs,
         rung_used: RecoveryRung::Rung4RasterFallback,
         attempts,
+        failure_codes,
     })
 }
 

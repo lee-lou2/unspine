@@ -210,8 +210,10 @@ impl AdmissionGuard {
         cfg: &ServerConfig,
         ip_key: &str,
         requested_jobs: usize,
+        check_budget: bool,
     ) -> Result<(), AppError> {
-        if cfg.daily_budget_usd > 0.0
+        if check_budget
+            && cfg.daily_budget_usd > 0.0
             && st.daily_spent_usd + st.daily_reserved_usd >= cfg.daily_budget_usd
         {
             return Err(AppError::BudgetCapHit {
@@ -269,6 +271,21 @@ impl AdmissionGuard {
         Ok(())
     }
 
+    /// Check daily budget (when `check_budget`), global concurrency, per-IP concurrency, and per-IP daily quota.
+    /// Does not reserve job IDs yet; prefer `try_admit_jobs_with_options` for race-free admission.
+    pub async fn check_admission_with_options(
+        &self,
+        cfg: &ServerConfig,
+        client_ip: &str,
+        requested_jobs: usize,
+        check_budget: bool,
+    ) -> Result<(), AppError> {
+        let mut st = self.state.lock().await;
+        self.rollover_if_needed(&mut st);
+        let ip_key = hash_client_ip(&st.day_salt, client_ip);
+        Self::check_admission_locked(&st, cfg, &ip_key, requested_jobs, check_budget)
+    }
+
     /// Check daily budget, global concurrency, per-IP concurrency, and per-IP daily quota.
     /// Does not reserve job IDs yet; prefer `try_admit_jobs` for race-free admission.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -278,24 +295,24 @@ impl AdmissionGuard {
         client_ip: &str,
         requested_jobs: usize,
     ) -> Result<(), AppError> {
-        let mut st = self.state.lock().await;
-        self.rollover_if_needed(&mut st);
-        let ip_key = hash_client_ip(&st.day_salt, client_ip);
-        Self::check_admission_locked(&st, cfg, &ip_key, requested_jobs)
+        self.check_admission_with_options(cfg, client_ip, requested_jobs, true)
+            .await
     }
 
-    /// Atomically verify admission limits and register all `job_ids` under one mutex lock
-    /// so simultaneous uploads cannot exceed concurrency or daily limits (no TOCTOU race).
-    pub async fn try_admit_jobs(
+    /// Atomically verify admission limits (optionally skipping monetary daily-budget check for
+    /// zero-cost dry-run/replay jobs while STILL enforcing concurrency and per-IP quotas) and
+    /// register all `job_ids` under one mutex lock (no TOCTOU race).
+    pub async fn try_admit_jobs_with_options(
         &self,
         cfg: &ServerConfig,
         client_ip: &str,
         job_ids: &[String],
+        check_budget: bool,
     ) -> Result<(), AppError> {
         let mut st = self.state.lock().await;
         self.rollover_if_needed(&mut st);
         let ip_key = hash_client_ip(&st.day_salt, client_ip);
-        Self::check_admission_locked(&st, cfg, &ip_key, job_ids.len())?;
+        Self::check_admission_locked(&st, cfg, &ip_key, job_ids.len(), check_budget)?;
         for job_id in job_ids {
             st.active_by_job.insert(job_id.clone(), ip_key.clone());
             st.active_by_ip
@@ -306,6 +323,19 @@ impl AdmissionGuard {
         }
         self.persist_locked(&st);
         Ok(())
+    }
+
+    /// Atomically verify admission limits and register all `job_ids` under one mutex lock
+    /// so simultaneous uploads cannot exceed concurrency or daily limits (no TOCTOU race).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub async fn try_admit_jobs(
+        &self,
+        cfg: &ServerConfig,
+        client_ip: &str,
+        job_ids: &[String],
+    ) -> Result<(), AppError> {
+        self.try_admit_jobs_with_options(cfg, client_ip, job_ids, true)
+            .await
     }
 
     /// Roll back admitted slots and daily counts when job creation fails after `try_admit_jobs`.
@@ -625,6 +655,47 @@ mod tests {
             persisted.contains("\"h_"),
             "expected salted hash key in daily_budget.json: {persisted}"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn zero_cost_admission_skips_budget_only_while_enforcing_ip_and_concurrency() {
+        let tmp = std::env::temp_dir().join(format!(
+            "unspine_zero_cost_guard_{}",
+            ulid::Ulid::generate().to_string().to_ascii_lowercase()
+        ));
+        let guard = AdmissionGuard::new(&tmp);
+        let cfg = ServerConfig {
+            daily_budget_usd: 0.01,
+            max_concurrent_jobs: 2,
+            ip_max_concurrent_jobs: 1,
+            ip_max_jobs_per_day: 2,
+            ..ServerConfig::default()
+        };
+
+        // Exhaust daily monetary budget completely.
+        guard.record_spend(1.0).await;
+
+        // Live admission (check_budget=true) fails with BudgetCapHit.
+        let live_err = guard
+            .try_admit_jobs_with_options(&cfg, "203.0.113.50", &["live_1".into()], true)
+            .await
+            .expect_err("live job must hit daily budget");
+        assert!(matches!(live_err, AppError::BudgetCapHit { .. }));
+
+        // Dry-run / replay admission (check_budget=false) skips ONLY budget check and succeeds!
+        guard
+            .try_admit_jobs_with_options(&cfg, "203.0.113.50", &["dry_1".into()], false)
+            .await
+            .expect("zero-cost job allowed when only budget is exhausted");
+
+        // Second concurrent zero-cost job from same IP MUST STILL be rejected by ip_concurrency_limit!
+        let conc_err = guard
+            .try_admit_jobs_with_options(&cfg, "203.0.113.50", &["dry_2".into()], false)
+            .await
+            .expect_err("zero-cost job must still enforce ip concurrency limit");
+        assert!(conc_err.to_string().contains("ip_concurrency_limit"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -14,11 +14,11 @@ use crate::adapter::{EvalBlockKind, EvalDoc, GroundTruthDoc, RubyPair};
 use crate::teds::{cell_matrix_f1, hungarian_max_weight, teds_score};
 
 /// Identifier for the tool-agnostic evaluation ruler specification.
-pub const RULER_VERSION: &str = "eval-ruler-v2.0";
+pub const RULER_VERSION: &str = "eval-ruler-v2.1";
 
-/// Canonical JSON specification hashed into `ruler_sha256()` (mirrored byte-for-byte in
-/// `bench/research/eval_sealed_v2.py`).
-pub const RULER_SPEC_CANONICAL: &str = r#"{"cjk_short_heading_bonus":0.8,"cjk_short_heading_max_extra_chars":6,"cjk_short_heading_max_len":3,"cjk_short_heading_min_len":2,"empty_gt_policy":"exclude_from_denominator_and_cer_macro","heading_prefix_regex":"(?i)^(?:(?:chapter|ch\\.?|part|section)\\s+[0-9ivxlcdm]+[\\s.:：\\-–—]*|제\\s*[0-9일이삼사오육칠팔구십]+\\s*[장절편부관항][\\s.:：\\-–—]*|第\\s*[0-9〇零一二三四五六七八九十百千壹貳參肆伍陸柒捌玖拾]+\\s*[章節节講讲篇部回款項项條条][\\s.:：\\-–—]*|[壹貳參肆伍陸柒捌玖拾一二三四五六七八九十]+[、.．]\\s*|\\d{1,3}(?:\\.\\d{1,3})*(?:[.)、:：\\-–—]+\\s*|\\s+))","kangxi_eval_fold":"U+2F00..=U+2FD5,U+2E9F->U+6BCD,U+2EF3->U+9F9F","list_marker_prefix_regex":"^\\d{1,3}[.)．]\\s+","punct_fold":{"＆":"&","（":"(","）":")","，":",","．":".","：":":","；":";"},"stitch_max_gap_chars":24,"toc_match_threshold":0.65,"version":"eval-ruler-v2.0","weights":{"epub_validity":10,"hf_clean":15,"media":15,"stitch":20,"text_nes":20,"toc_f1":20}}"#;
+/// Canonical JSON specification summarizing v2.1 scoring weights & rules (informational metadata;
+/// `ruler_sha256()` hashes the actual Rust scoring implementation source files directly).
+pub const RULER_SPEC_CANONICAL: &str = r#"{"cjk_short_heading_bonus":0.8,"cjk_short_heading_max_extra_chars":6,"cjk_short_heading_max_len":3,"cjk_short_heading_min_len":2,"empty_gt_policy":"exclude_from_denominator_and_cer_macro","heading_prefix_regex":"(?i)^(?:(?:chapter|ch\\.?|part|section)\\s+[0-9ivxlcdm]+[\\s.:：\\-–—]*|제\\s*[0-9일이삼사오육칠팔구십]+\\s*[장절편부관항][\\s.:：\\-–—]*|第\\s*[0-9〇零一二三四五六七八九十百千壹貳參肆伍陸柒捌玖拾]+\\s*[章節节講讲篇部回款項项條条][\\s.:：\\-–—]*|[壹貳參肆伍陸柒捌玖拾一二三四五六七八九十]+[、.．]\\s*|\\d{1,3}(?:\\.\\d{1,3})*(?:[.)、:：\\-–—]+\\s*|\\s+))","kangxi_eval_fold":"U+2F00..=U+2FD5,U+2E9F->U+6BCD,U+2EF3->U+9F9F","list_marker_prefix_regex":"^\\d{1,3}[.)．]\\s+","punct_fold":{"＆":"&","（":"(","）":")","，":",","．":".","：":":","；":";"},"stitch_max_gap_chars":24,"stitch_neg_weight":0.35,"stitch_pos_weight":0.65,"toc_full_weight":0.5,"toc_h1_weight":0.5,"toc_level_off_by_one_credit":0.5,"toc_match_threshold":0.65,"version":"eval-ruler-v2.1","weights":{"epub_validity":10,"hf_clean":15,"media":15,"stitch":20,"text_nes":20,"toc_f1":20}}"#;
 
 /// Exact Unicode 15.0 mapping for all 214 contiguous Kangxi Radicals (`U+2F00..=U+2FD5`)
 /// to their corresponding Unified CJK Ideographs (eval canonicalization only).
@@ -43,9 +43,22 @@ const KANGXI_TO_UNIFIED: [u32; 214] = [
     0x9EFD, 0x9F0E, 0x9F13, 0x9F20, 0x9F3B, 0x9F4A, 0x9F52, 0x9F8D, 0x9F9C, 0x9FA0,
 ];
 
-/// Deterministic SHA-256 hex digest of `RULER_SPEC_CANONICAL`.
+/// Deterministic SHA-256 hex digest over the actual Rust scoring implementation source files
+/// (`book.rs`, `metrics.rs`, `adapter.rs`) so any 1-byte edit automatically changes the hash.
 pub fn ruler_sha256() -> String {
-    hex::encode(Sha256::digest(RULER_SPEC_CANONICAL.as_bytes()))
+    let mut hasher = Sha256::new();
+    for (name, src) in [
+        ("book.rs", include_str!("book.rs")),
+        ("metrics.rs", include_str!("metrics.rs")),
+        ("adapter.rs", include_str!("adapter.rs")),
+    ] {
+        hasher.update(name.as_bytes());
+        hasher.update([0u8]);
+        hasher.update((src.len() as u64).to_be_bytes());
+        hasher.update(src.as_bytes());
+        hasher.update([0u8]);
+    }
+    hex::encode(hasher.finalize())
 }
 
 fn default_ruler_version() -> String {

@@ -1,6 +1,7 @@
 //! Decisions-first page planning, 12-clause fail-closed `NativeFastPath` gate,
 //! canonical slot-ID region building, and cross-page seam probing.
 
+use image::DynamicImage;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use unspine_core::cjk::{LineBoundary, StitchScore, score_cross_page};
@@ -59,6 +60,93 @@ pub fn is_scanned_or_image_page(signals: &PageSignals) -> bool {
         || signals.writing_direction == WritingDirection::VerticalRl
         || single_full_page_raster
         || (signals.images.is_empty() && signals.image_coverage_pct >= 85.0)
+}
+
+/// Illumination-normalized deterministic ink detector matching `unspine-pdf::is_image_visually_blank`.
+/// Returns `true` only when the inner 86% page area has negligible ink relative to local paper baseline.
+pub fn is_image_visually_blank(img: &DynamicImage) -> bool {
+    let gray = img.to_luma8();
+    let (w, h) = gray.dimensions();
+    if w < 16 || h < 16 {
+        return true;
+    }
+
+    let x0 = (w as f32 * 0.07) as u32;
+    let x1 = ((w as f32 * 0.93) as u32).max(x0 + 1).min(w);
+    let y0 = (h as f32 * 0.07) as u32;
+    let y1 = ((h as f32 * 0.93) as u32).max(y0 + 1).min(h);
+    let iw = (x1 - x0).max(1);
+    let ih = (y1 - y0).max(1);
+    let step = (iw.min(ih) / 300).max(1);
+
+    const GRID: u32 = 8;
+    let mut cell_paper = [255i32; (GRID * GRID) as usize];
+    for gy in 0..GRID {
+        let cy0 = y0 + (ih * gy) / GRID;
+        let cy1 = (y0 + (ih * (gy + 1)) / GRID).max(cy0 + 1).min(y1);
+        for gx in 0..GRID {
+            let cx0 = x0 + (iw * gx) / GRID;
+            let cx1 = (x0 + (iw * (gx + 1)) / GRID).max(cx0 + 1).min(x1);
+            let mut hist = [0u32; 256];
+            let mut cnt = 0u32;
+            let mut y = cy0;
+            while y < cy1 {
+                let mut x = cx0;
+                while x < cx1 {
+                    hist[gray.get_pixel(x, y)[0] as usize] += 1;
+                    cnt += 1;
+                    x += step;
+                }
+                y += step;
+            }
+            if cnt == 0 {
+                continue;
+            }
+            let target = ((cnt as f32 * 0.85) as u32).min(cnt.saturating_sub(1));
+            let mut cum = 0u32;
+            for (lum, &c) in hist.iter().enumerate() {
+                cum += c;
+                if cum > target {
+                    cell_paper[(gy * GRID + gx) as usize] = lum as i32;
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut ink = 0u64;
+    let mut total = 0u64;
+    let mut y = y0;
+    while y < y1 {
+        let gy = (((y - y0) * GRID) / ih).min(GRID - 1);
+        let mut x = x0;
+        while x < x1 {
+            let gx = (((x - x0) * GRID) / iw).min(GRID - 1);
+            let paper = cell_paper[(gy * GRID + gx) as usize];
+            let lum = gray.get_pixel(x, y)[0] as i32;
+            if paper - lum > 32 {
+                ink += 1;
+            }
+            total += 1;
+            x += step;
+        }
+        y += step;
+    }
+    if total == 0 {
+        return true;
+    }
+    (ink as f32 / total as f32) < 0.0015
+}
+
+fn is_encoded_image_visually_blank(page_img_bytes: &[u8]) -> Option<bool> {
+    if page_img_bytes.is_empty() {
+        return None;
+    }
+    // Fail closed: if image bytes cannot be decoded, never treat the page as blank.
+    match image::load_from_memory(page_img_bytes) {
+        Ok(img) => Some(is_image_visually_blank(&img)),
+        Err(_) => Some(false),
+    }
 }
 
 #[derive(Debug, Default)]
@@ -132,7 +220,9 @@ impl PagePlanner {
         let req = DecisionRequest::new(Some(state), images, questions).with_stage("plan_page");
         let resp = provider.decide(req).await?;
 
-        let plan = synthesize_plan(signals, &resp.answers, caps, preset);
+        let visually_blank = is_encoded_image_visually_blank(page_img_bytes);
+        let plan =
+            synthesize_plan_with_blank_guard(signals, &resp.answers, caps, preset, visually_blank);
         Ok((plan, resp.cost))
     }
 
@@ -465,11 +555,22 @@ fn build_page_questions(caps: ProviderCapabilities) -> BTreeMap<String, Question
     qs
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn synthesize_plan(
     signals: &PageSignals,
     answers: &BTreeMap<String, Answer>,
     caps: ProviderCapabilities,
     preset: Preset,
+) -> PagePlan {
+    synthesize_plan_with_blank_guard(signals, answers, caps, preset, None)
+}
+
+fn synthesize_plan_with_blank_guard(
+    signals: &PageSignals,
+    answers: &BTreeMap<String, Answer>,
+    caps: ProviderCapabilities,
+    preset: Preset,
+    visually_blank: Option<bool>,
 ) -> PagePlan {
     let mut review_reasons: Vec<String> = Vec::new();
     for (k, v) in answers {
@@ -575,11 +676,18 @@ fn synthesize_plan(
     });
 
     let is_broken_cmap = matches!(h.verdict, Some(CmapVerdict::BrokenCMap));
+    let blank_confirmed = match visually_blank {
+        Some(is_blank_px) => is_blank_px,
+        None => signals.is_blank && h.char_count == 0 && signals.images.is_empty(),
+    };
     let route = if (layout_type == "blank"
         || (signals.is_blank && h.char_count == 0 && signals.images.is_empty()))
+        && blank_confirmed
         && (!is_broken_cmap || signals.is_blank)
     {
         PageRoute::SkipBlank
+    } else if layout_type == "blank" && !blank_confirmed {
+        PageRoute::VlmImageOnly
     } else if has_readable_text_p < 0.35
         && matches!(layout_type, "cover" | "comic_fixed" | "image_only")
     {
@@ -1783,5 +1891,108 @@ mod tests {
         );
         assert_eq!(plan_digital.regions.len(), 1);
         assert_eq!(plan_digital.regions[0].snapped_bbox, large_fig_bbox);
+    }
+
+    #[tokio::test]
+    async fn ink_guard_overrides_decisions_skip_blank_when_page_has_visible_ink() {
+        use crate::decisions::{DecisionResponse, DecisionsProvider};
+        use async_trait::async_trait;
+        use image::{ImageFormat, Rgb, RgbImage};
+        use std::io::Cursor;
+
+        struct AlwaysBlankDecisionsProvider;
+
+        #[async_trait]
+        impl DecisionsProvider for AlwaysBlankDecisionsProvider {
+            fn id(&self) -> &'static str {
+                "mock_blank"
+            }
+            fn model(&self) -> &str {
+                "mock-blank-v1"
+            }
+            fn capabilities(&self) -> ProviderCapabilities {
+                crate::decisions::liquid::liquid_capabilities()
+            }
+            async fn decide(&self, _req: DecisionRequest) -> Result<DecisionResponse, AppError> {
+                let mut ans = calibrated_text_only_answers();
+                ans.insert(
+                    "layout_type".into(),
+                    Answer::Choice {
+                        choice: "blank".into(),
+                        probabilities: BTreeMap::from([("blank".into(), 0.99)]),
+                        confidence: 0.99,
+                    },
+                );
+                Ok(DecisionResponse {
+                    provider: "mock_blank".into(),
+                    model: "mock-blank-v1".into(),
+                    answers: ans,
+                    cost: CostEntry::default(),
+                })
+            }
+            async fn probe(&self) -> Result<String, AppError> {
+                Ok("ok".into())
+            }
+        }
+
+        // Create a white page with dark ink (simulated scanned book text) and char_count == 0.
+        let mut inked = RgbImage::from_pixel(400, 600, Rgb([250, 248, 244]));
+        for y in 120..220 {
+            for x in 80..320 {
+                if (x / 4) % 2 == 0 && (y / 8) % 2 == 0 {
+                    inked.put_pixel(x, y, Rgb([20, 20, 20]));
+                }
+            }
+        }
+        let mut inked_png = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(inked)
+            .write_to(&mut inked_png, ImageFormat::Png)
+            .expect("encode inked");
+
+        // Create a genuinely blank white page.
+        let blank_img = RgbImage::from_pixel(400, 600, Rgb([252, 250, 246]));
+        let mut blank_png = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(blank_img)
+            .write_to(&mut blank_png, ImageFormat::Png)
+            .expect("encode blank");
+
+        let mut zero_char_sig = clean_signals(1);
+        zero_char_sig.spans.clear();
+        zero_char_sig.sanitized_text.clear();
+        zero_char_sig.text_health.char_count = 0;
+        zero_char_sig.is_blank = true;
+
+        let planner = PagePlanner::new();
+        let provider = AlwaysBlankDecisionsProvider;
+
+        // 1. Page with visible ink MUST NOT be skipped even when char_count == 0 and Decisions says "blank"!
+        let (plan_inked, _) = planner
+            .plan_page(
+                &provider,
+                &zero_char_sig,
+                inked_png.get_ref(),
+                Preset::Balanced,
+                None,
+            )
+            .await
+            .expect("plan inked");
+        assert_eq!(
+            plan_inked.route,
+            PageRoute::VlmImageOnly,
+            "visible ink must override SkipBlank -> VlmImageOnly"
+        );
+
+        // 2. Genuinely blank page IS allowed to SkipBlank.
+        let (plan_blank, _) = planner
+            .plan_page(
+                &provider,
+                &zero_char_sig,
+                blank_png.get_ref(),
+                Preset::Balanced,
+                None,
+            )
+            .await
+            .expect("plan blank");
+        assert_eq!(plan_blank.route, PageRoute::SkipBlank);
     }
 }

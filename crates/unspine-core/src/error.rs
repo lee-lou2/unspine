@@ -1,5 +1,7 @@
 use thiserror::Error;
 
+use crate::types::CostEntry;
+
 #[derive(Debug, Error)]
 pub enum AppError {
     #[error("non-retryable provider error (HTTP {status}): {message}")]
@@ -21,6 +23,14 @@ pub enum AppError {
     TokenBudgetExhausted {
         reasoning_tokens: Option<u64>,
         completion_tokens: u64,
+        billed_cost: Option<Box<CostEntry>>,
+    },
+
+    #[error("VLM output invalid ({kind}): {message}")]
+    VlmInvalidOutput {
+        kind: String,
+        message: String,
+        billed_cost: Option<Box<CostEntry>>,
     },
 
     #[error("slot accounting violation: missing={missing:?}, dangling={dangling:?}")]
@@ -80,12 +90,34 @@ impl AppError {
         ))
     }
 
-    /// Returns `true` when this error represents a non-retryable VLM model-output defect.
+    /// Returns `true` when this error represents a non-retryable VLM model-output defect
+    /// (either structured `AppError::VlmInvalidOutput` carrying optional billed cost OR
+    /// a tagged `model_output_defect` error from schema parsing).
     pub fn is_model_output_defect(&self) -> bool {
-        matches!(
-            self,
-            Self::Other(msg) if msg.starts_with(Self::MODEL_OUTPUT_DEFECT_PREFIX)
-        )
+        match self {
+            Self::VlmInvalidOutput { .. } => true,
+            Self::Other(msg) => msg.starts_with(Self::MODEL_OUTPUT_DEFECT_PREFIX),
+            _ => false,
+        }
+    }
+
+    /// Returns any billed token usage attached to a failed post-200 VLM response.
+    pub fn billed_cost(&self) -> Option<&CostEntry> {
+        match self {
+            Self::TokenBudgetExhausted { billed_cost, .. }
+            | Self::VlmInvalidOutput { billed_cost, .. } => billed_cost.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Takes ownership of any billed token usage attached to a failed post-200 VLM response,
+    /// guaranteeing each billed call is recorded at most once.
+    pub fn take_billed_cost(&mut self) -> Option<CostEntry> {
+        match self {
+            Self::TokenBudgetExhausted { billed_cost, .. }
+            | Self::VlmInvalidOutput { billed_cost, .. } => billed_cost.take().map(|b| *b),
+            _ => None,
+        }
     }
 }
 
@@ -101,6 +133,25 @@ mod tests {
         assert!(err.is_model_output_defect());
         assert!(err.to_string().contains("model_output_defect:"));
         assert!(err.to_string().contains("repetition loop"));
+
+        let vlm_err = AppError::VlmInvalidOutput {
+            kind: "repetition_loop".into(),
+            message: "repetition loop detected in VLM output".into(),
+            billed_cost: Some(Box::new(CostEntry {
+                provider: "openai_compat_vlm".into(),
+                model: "test".into(),
+                stage: "vlm_primary".into(),
+                calls: 1,
+                input_tokens: 100,
+                output_tokens: 50,
+                reasoning_tokens: 0,
+                cached_tokens: 0,
+                estimated_usd: 0.001,
+            })),
+        };
+        assert!(vlm_err.is_model_output_defect());
+        assert!(vlm_err.billed_cost().is_some());
+
         assert!(!AppError::Transient("timeout".into()).is_model_output_defect());
         assert!(!AppError::Other("unrelated".into()).is_model_output_defect());
     }

@@ -8,7 +8,7 @@ pub mod tier1;
 pub use book_audit::run_tier3_book_audit;
 pub use hitl::{
     apply_automated_patch, apply_review_action_to_draft, build_review_items,
-    ensure_not_human_locked, validate_resolution,
+    build_review_items_for_spread, ensure_not_human_locked, validate_resolution,
 };
 pub use tier0::{
     collect_all_draft_text, compute_proxy_score, draft_plain_text, extract_critical_tokens,
@@ -1435,5 +1435,58 @@ mod tests {
             "Tier-1 text_excerpt must contain Callout.title: {excerpt}"
         );
         assert!(excerpt.contains("① 해외 유입 감염병 대응 전략"));
+    }
+
+    #[test]
+    fn hitl_two_up_spread_halves_generate_distinct_review_ids_without_btreemap_collision() {
+        use std::collections::BTreeMap;
+        use unspine_core::{SpreadHalf, VerifyCheck};
+
+        let left_draft = base_draft("Left half text");
+        let right_draft = base_draft("Right half text");
+        assert_eq!(left_draft.page_num, 1);
+        assert_eq!(right_draft.page_num, 1);
+
+        let failed_checks = vec![VerifyCheck {
+            name: "transcription_complete".into(),
+            tier: 1,
+            passed: false,
+            score: Some(0.35),
+            threshold: Some(0.80),
+            detail: "incomplete scan".into(),
+        }];
+
+        let left_reviews = build_review_items_for_spread(
+            "job_spread",
+            &left_draft,
+            &failed_checks,
+            &[],
+            HitlMode::AskOnUncertain,
+            Some(SpreadHalf::Left),
+        );
+        let right_reviews = build_review_items_for_spread(
+            "job_spread",
+            &right_draft,
+            &failed_checks,
+            &[],
+            HitlMode::AskOnUncertain,
+            Some(SpreadHalf::Right),
+        );
+
+        assert_eq!(left_reviews.len(), 1);
+        assert_eq!(right_reviews.len(), 1);
+        assert!(left_reviews[0].review_id.contains("_L_"), "{:?}", left_reviews[0].review_id);
+        assert!(right_reviews[0].review_id.contains("_R_"), "{:?}", right_reviews[0].review_id);
+        assert_ne!(left_reviews[0].review_id, right_reviews[0].review_id);
+
+        let mut map = BTreeMap::new();
+        for item in left_reviews.into_iter().chain(right_reviews) {
+            map.insert(item.review_id.clone(), item);
+        }
+        assert_eq!(
+            map.len(),
+            2,
+            "both left and right spread half review items must coexist in BTreeMap without overwrite"
+        );
     }
 }

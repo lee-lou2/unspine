@@ -39,6 +39,7 @@ const I18N = {
     readerWaiting: "Converted text, tables, and figures will stream here in real time.",
     bookReady: "Ready to read",
     verifiedBadge: "EPUB 3.3 Verified",
+    rasterFallbackNotice: (n) => `${n} page(s) included as original image`,
     viewReport: "Report",
     qualityLabel: "Quality",
     pagesLabel: "Pages",
@@ -181,6 +182,7 @@ const I18N = {
     readerWaiting: "왼쪽에서 페이지를 스캔하면 제목, 본문, 표, 그림이 이곳에 실시간으로 채워집니다.",
     bookReady: "EPUB 준비 완료",
     verifiedBadge: "EPUB 3.3 검증 완료",
+    rasterFallbackNotice: (n) => `${n}쪽은 원본 이미지로 포함됨 (텍스트 추출 불가)`,
     viewReport: "상세 리포트",
     qualityLabel: "품질",
     pagesLabel: "쪽",
@@ -560,6 +562,8 @@ function applyServerLimits(cfg) {
   $("publicModeNotice").hidden = !pub;
   $("providerConfigGroup").hidden = pub;
   $("testConnBtn").hidden = pub;
+  const pauseBtn = $("jobPauseBtn");
+  if (pauseBtn) pauseBtn.hidden = pub;
   $("providerConfigGroup").querySelectorAll("input, select, textarea").forEach((el) => {
     el.disabled = pub;
   });
@@ -1179,6 +1183,7 @@ function handleJobEvent(ev) {
         if (pl.report?.structure_proxy_score != null) {
           snap.structure_proxy_score = pl.report.structure_proxy_score;
         }
+        snap.degraded_raster_pages = getDegradedRasterPages(snap, pl.report);
       }
       state.latestReport = pl.report || null;
       if (snap?.epub_ready) {
@@ -1191,6 +1196,18 @@ function handleJobEvent(ev) {
       updateTelemetry();
       renderQueue();
       refreshChapters();
+      if (state.activeJobId) {
+        const jid = state.activeJobId;
+        apiFetch(`/api/jobs/${encodeURIComponent(jid)}`)
+          .then((fresh) => {
+            if (fresh && state.activeJobId === jid) {
+              state.jobs.set(jid, fresh);
+              updateJobControls();
+              if (fresh.epub_ready) showCompletionSeal(state.latestReport);
+            }
+          })
+          .catch(() => {});
+      }
       break;
 
     case "job_failed":
@@ -1583,6 +1600,36 @@ async function loadSelectedChapter() {
   }
 }
 
+function getDegradedRasterPages(snap, report) {
+  const pages = new Set();
+  if (Array.isArray(snap?.degraded_raster_pages)) {
+    for (const n of snap.degraded_raster_pages) pages.add(Number(n));
+  }
+  if (Array.isArray(report?.pages)) {
+    for (const p of report.pages) {
+      if (p?.state === "fallback_raster" && p.page_num != null) pages.add(Number(p.page_num));
+    }
+  }
+  if (Array.isArray(report?.degraded_pages)) {
+    for (const d of report.degraded_pages) {
+      if (
+        d?.page_num != null &&
+        (d.reason === "raster_fallback" || String(d.detail || "").includes("FixedLayoutRaster"))
+      ) {
+        pages.add(Number(d.page_num));
+      }
+    }
+  }
+  for (const [pageNum, p] of state.pages.entries()) {
+    if (p?.route === "fixed_layout_raster" || p?.verifyState === "fallback_raster") {
+      pages.add(Number(pageNum));
+    }
+  }
+  return Array.from(pages)
+    .filter((n) => Number.isFinite(n) && n > 0)
+    .sort((a, b) => a - b);
+}
+
 // --- Topbar Job Controls, Filmstrip & Telemetry ---
 function updateJobControls() {
   if (state.activeView !== "studio") return;
@@ -1592,13 +1639,16 @@ function updateJobControls() {
   const verifiedPill = $("verifiedPillBtn");
   const progressTrack = $("topProgressTrack");
   const progressBar = $("topProgressBar");
+  const pauseBtn = $("jobPauseBtn");
 
-  $("verifiedPillText").textContent = t("verifiedBadge");
+  if (pauseBtn) pauseBtn.hidden = isPublicMode();
 
   if (!snap) {
     ctrlGroup.hidden = true;
     topReviewPill.hidden = true;
     verifiedPill.hidden = true;
+    verifiedPill.classList.remove("is-warning");
+    $("verifiedPillText").textContent = t("verifiedBadge");
     progressTrack.hidden = true;
     return;
   }
@@ -1607,10 +1657,19 @@ function updateJobControls() {
   const isWaitingReview = snap.status === "waiting_review" || (pendingRev > 0 && snap.completed_pages >= snap.total_pages && snap.total_pages > 0 && snap.status !== "completed");
   const isWorking = !isWaitingReview && (snap.status === "running" || snap.status === "queued" || snap.status === "paused");
   const isCompleted = snap.status === "completed" && snap.epub_ready && pendingRev === 0;
+  const rasterPages = getDegradedRasterPages(snap, state.latestReport);
 
   ctrlGroup.hidden = !isWorking;
   topReviewPill.hidden = !(isWaitingReview && pendingRev > 0);
   verifiedPill.hidden = !isCompleted;
+
+  if (isCompleted && rasterPages.length > 0) {
+    verifiedPill.classList.add("is-warning");
+    $("verifiedPillText").textContent = t("rasterFallbackNotice")(rasterPages.length);
+  } else {
+    verifiedPill.classList.remove("is-warning");
+    $("verifiedPillText").textContent = t("verifiedBadge");
+  }
 
   if (isWorking) {
     const isPaused = snap.status === "paused";
@@ -1716,7 +1775,17 @@ function showBanner(msg, cls = "") {
 
 function showCompletionSeal(report) {
   const seal = $("completionSeal");
+  const snap = state.jobs.get(state.activeJobId);
+  const rasterPages = getDegradedRasterPages(snap, report);
   const parts = [];
+  if (rasterPages.length > 0) {
+    seal.classList.add("is-warning");
+    $("sealTitle").textContent = t("rasterFallbackNotice")(rasterPages.length);
+    parts.push(`p.${rasterPages.join(", ")}`);
+  } else {
+    seal.classList.remove("is-warning");
+    $("sealTitle").textContent = t("bookReady");
+  }
   if (report?.structure_proxy_score != null) {
     parts.push(`${t("qualityLabel")} ${formatProxyScore(report.structure_proxy_score)}`);
   }
@@ -2237,7 +2306,7 @@ function wireEvents() {
 
   // Job Pause / Resume & Cancel
   $("jobPauseBtn").addEventListener("click", async () => {
-    if (!state.activeJobId) return;
+    if (!state.activeJobId || isPublicMode()) return;
     const snap = state.jobs.get(state.activeJobId);
     const act = snap?.status === "paused" ? "resume" : "pause";
     try {
