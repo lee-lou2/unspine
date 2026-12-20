@@ -16,11 +16,12 @@ pub use inspect::{
     detect_two_up_spread, inspect_pdf, parse_bbox_layout_xml,
 };
 pub use preflight::{
-    MAX_FORM_XOBJECT_DEPTH, MAX_FORM_XOBJECT_INVOCATIONS_PER_PAGE, MAX_FORM_XOBJECTS_PER_PAGE,
-    MAX_PAGE_DIM_PT, MAX_PAGE_PIXELS_AT_150_DPI, MAX_PREFLIGHT_DOC_CONTENT_BYTES,
-    MAX_PREFLIGHT_FORM_CONTENT_BYTES, MAX_PREFLIGHT_GSTATE_DEPTH, MAX_PREFLIGHT_OPS_PER_PAGE,
-    MAX_PREFLIGHT_PAGE_CONTENT_BYTES, MAX_PREFLIGHT_TEXT_OPS_PER_PAGE, PdfSafetyError,
-    preflight_pdf_safety, preflight_pdf_safety_mem,
+    MAX_FORM_XOBJECT_DEPTH, MAX_FORM_XOBJECT_INVOCATIONS_PER_PAGE,
+    MAX_FORM_XOBJECT_NESTED_INVOCATIONS_PER_PAGE, MAX_FORM_XOBJECTS_PER_PAGE, MAX_PAGE_DIM_PT,
+    MAX_PAGE_PIXELS_AT_150_DPI, MAX_PREFLIGHT_DOC_CONTENT_BYTES, MAX_PREFLIGHT_FORM_CONTENT_BYTES,
+    MAX_PREFLIGHT_GSTATE_DEPTH, MAX_PREFLIGHT_OPS_PER_PAGE, MAX_PREFLIGHT_PAGE_CONTENT_BYTES,
+    MAX_PREFLIGHT_TEXT_OPS_PER_PAGE, PdfSafetyError, preflight_pdf_safety,
+    preflight_pdf_safety_mem,
 };
 pub use render::{
     DEFAULT_MAX_API_IMAGE_BYTES, DEFAULT_MAX_POPPLER_PROCS, DEFAULT_POPPLER_MAX_MEM_MB,
@@ -1260,6 +1261,120 @@ end end";
             err.to_string().contains("pdf_safety_rejected:")
                 && err.to_string().contains("MediaBox"),
             "expected preflight rejection before Poppler spawn, got: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p1_4b_essential_pdftoppm_signal_and_oom_fail_without_retry_and_stderr_tail_preserved() {
+        use crate::render::{
+            is_subprocess_hard_limit_error, is_subprocess_resource_limit_error,
+            run_command_with_timeout,
+        };
+        use lopdf::{Document, Object, Stream, dictionary};
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        use std::time::Duration;
+        use tempfile::TempDir;
+
+        // 1. Essential `pdftoppm` dying on SIGKILL or std::bad_alloc must fail cleanly with
+        //    `pdf_resource_limit:` and MUST NOT retry with `-r 150`.
+        let td = TempDir::new().expect("tempdir");
+        let pdf_path = td.path().join("clean.pdf");
+        {
+            let mut doc = Document::with_version("1.4");
+            let pages_id = doc.new_object_id();
+            let content_id =
+                doc.add_object(Stream::new(dictionary! {}, b"BT /F1 12 Tf (OK) Tj ET".to_vec()));
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.0.into(), 0.0.into(), 612.0.into(), 792.0.into()],
+                "Contents" => content_id,
+            });
+            doc.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Count" => 1i64,
+                    "Kids" => vec![page_id.into()],
+                }),
+            );
+            let cat = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+            doc.trailer.set("Root", cat);
+            doc.save(&pdf_path).expect("save clean pdf");
+        }
+
+        let fake_pdfinfo = td.path().join("fake_pdfinfo.sh");
+        std::fs::write(
+            &fake_pdfinfo,
+            "#!/bin/sh\necho 'Page    1 size: 612 x 792 pts'\necho 'Page    1 rot:  0'\n",
+        )
+        .expect("write fake pdfinfo");
+        std::fs::set_permissions(&fake_pdfinfo, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod pdfinfo");
+
+        for (case, script_body) in [
+            ("sigkill", "kill -9 $$"),
+            (
+                "bad_alloc",
+                "echo 'terminate called after throwing std::bad_alloc' >&2; exit 1",
+            ),
+        ] {
+            let calls_file = td.path().join(format!("calls_{case}.txt"));
+            let fake_pdftoppm = td.path().join(format!("fake_pdftoppm_{case}.sh"));
+            std::fs::write(
+                &fake_pdftoppm,
+                format!(
+                    "#!/bin/sh\necho call >> '{}'\n{script_body}\n",
+                    calls_file.display()
+                ),
+            )
+            .expect("write fake pdftoppm");
+            std::fs::set_permissions(&fake_pdftoppm, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod pdftoppm");
+
+            let renderer = PopplerRenderer::with_bins(fake_pdftoppm, fake_pdfinfo.clone());
+            let err = renderer
+                .render_page_with_dims(&pdf_path, 1, 612.0, 792.0, RenderPurpose::Preview)
+                .expect_err("essential pdftoppm OOM/signal must fail");
+            assert!(
+                is_subprocess_resource_limit_error(&err) && !is_subprocess_hard_limit_error(&err),
+                "{case}: expected pdf_resource_limit error, got: {err}"
+            );
+            let calls = std::fs::read_to_string(&calls_file).unwrap_or_default();
+            assert_eq!(
+                calls.lines().count(),
+                1,
+                "{case}: pdftoppm must NOT retry -r 150 after signal/OOM (calls={calls:?})"
+            );
+        }
+
+        // 2. Stderr tail preservation beyond 512 KiB:
+        //    (a) >700 KiB syntax warnings followed by `std::out_of_range` + SIGABRT (qpdf_0183 pattern)
+        //        still sees the tail and passes through for plain pdftotext fallback.
+        let mut oor_big = Command::new("sh");
+        oor_big.args([
+            "-c",
+            "head -c 700000 /dev/zero | tr '\\0' 'x' >&2; printf '\\nlibc++abi: terminating due to uncaught exception of type std::out_of_range: basic_string\\n' >&2; kill -6 $$",
+        ]);
+        let oor_out =
+            run_command_with_timeout(&mut oor_big, Duration::from_secs(10), 65_536, "pdftotext")
+                .expect("tail std::out_of_range after >512 KiB stderr must still be detected");
+        assert!(!oor_out.status.success());
+
+        //    (b) >700 KiB warnings followed by `std::bad_alloc` still classifies as pdf_resource_limit.
+        let mut oom_big = Command::new("sh");
+        oom_big.args([
+            "-c",
+            "head -c 700000 /dev/zero | tr '\\0' 'x' >&2; printf '\\nterminate called after throwing std::bad_alloc\\n' >&2; exit 1",
+        ]);
+        let err_oom_big =
+            run_command_with_timeout(&mut oom_big, Duration::from_secs(10), 65_536, "pdftoppm")
+                .expect_err("tail std::bad_alloc after >512 KiB stderr must be classified as OOM");
+        assert!(
+            is_subprocess_resource_limit_error(&err_oom_big),
+            "expected pdf_resource_limit on tail bad_alloc, got: {err_oom_big}"
         );
     }
 }

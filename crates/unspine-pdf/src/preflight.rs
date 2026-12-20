@@ -31,8 +31,11 @@ pub const MAX_PREFLIGHT_PAGE_CONTENT_BYTES: usize = 4 * 1024 * 1024;
 /// Total document decompressed content stream cap across all pages & invoked Form XObjects.
 pub const MAX_PREFLIGHT_DOC_CONTENT_BYTES: usize = 64 * 1024 * 1024;
 
-/// Per-Form-XObject decompressed stream cap.
-pub const MAX_PREFLIGHT_FORM_CONTENT_BYTES: usize = 4 * 1024 * 1024;
+/// Per-Form-XObject decompressed stream cap (16 MiB).
+/// Empirically audited across 2,897 corpus PDFs / 34,007 pages (v1, v2/dev, layer A/B/C/D):
+/// legitimate embedded scientific vector figures reach 11.8 MiB (`arxiv_en_2612_26886v1.pdf` p8),
+/// while 32 MiB decompression bombs remain strictly rejected.
+pub const MAX_PREFLIGHT_FORM_CONTENT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum PDF graphics-state (`q`) nesting depth before rejecting as a stack bomb.
 /// Real-book corpus max is 34 (PDF 1.7 Annex C guarantees 28); Poppler allocates ~1 KB/level
@@ -52,15 +55,26 @@ pub const MAX_PAGE_DIM_PT: f64 = 20_000.0;
 /// Maximum pixel area at 150 DPI (100 MP; A0 at 150 DPI is 34.8 MP).
 pub const MAX_PAGE_PIXELS_AT_150_DPI: f64 = 100_000_000.0;
 
-/// Maximum Form XObject nesting depth permitted per page.
-pub const MAX_FORM_XOBJECT_DEPTH: usize = 16;
+/// Maximum invoked Form XObject `Do` nesting depth permitted per page.
+/// Empirically audited across 2,897 corpus PDFs / 34,007 pages: max actual invoked `Do` depth is 8
+/// (`pdfjs_0449_perf_transparency_group_stacks.pdf`; real arXiv max is 7). Capping invoked depth
+/// at 24 gives 3× headroom over legitimate PDFs while strictly blocking 32-deep recursive chains.
+pub const MAX_FORM_XOBJECT_DEPTH: usize = 24;
 
-/// Maximum distinct Form XObjects traversed per page during the `/Resources /XObject` walk.
-pub const MAX_FORM_XOBJECTS_PER_PAGE: usize = 256;
+/// Maximum distinct Form XObjects invoked per page (`>= 10×` empirical max of 480 across
+/// 2,897 corpus PDFs / 34,007 pages; `2612_29145v1.pdf` reaches 480, `GeoTopo` 317).
+pub const MAX_FORM_XOBJECTS_PER_PAGE: usize = 8_192;
 
-/// Maximum total `Do` Form XObject invocations permitted per page (blocks exponential DAG bombs
-/// and Poppler-crashing recursive fixtures while allowing complex flat vector diagrams).
-pub const MAX_FORM_XOBJECT_INVOCATIONS_PER_PAGE: usize = 1_024;
+/// Maximum flat (depth-1) Form XObject `Do` invocations permitted per page (`>= 10×` empirical
+/// max of 806 across 2,897 corpus PDFs / 34,007 pages; allows dense scatter-plot markers).
+pub const MAX_FORM_XOBJECT_INVOCATIONS_PER_PAGE: usize = 100_000;
+
+/// Maximum expanded nested (depth >= 2) Form XObject `Do` invocations permitted per page.
+/// Empirically audited across 2,897 corpus PDFs / 34,007 pages: max legitimate arXiv scatter plot
+/// reaches 22,805 (`2612_29218v1.pdf`; `pub_en_arxiv_0009` p8 reaches 12,032), while exponential
+/// DAG bombs (e.g. depth-20 2-branch = `2^20` = 1,048,576 calls) are rejected immediately via
+/// DAG memoization in `O(V + E)` microseconds.
+pub const MAX_FORM_XOBJECT_NESTED_INVOCATIONS_PER_PAGE: usize = 100_000;
 
 /// Maximum `/Contents` array streams per page.
 const MAX_CONTENT_STREAMS_PER_PAGE: usize = 4_096;
@@ -132,8 +146,16 @@ pub enum PdfSafetyError {
     #[error("PDF page {page} Form XObject nesting depth exceeds safety limit ({limit})")]
     FormXObjectTooDeep { page: u32, limit: usize },
 
+    #[error("PDF page {page} distinct Form XObject count exceeds safety limit ({limit})")]
+    TooManyDistinctFormXObjects { page: u32, limit: usize },
+
     #[error("PDF page {page} Form XObject invocation count exceeds safety limit ({limit})")]
     TooManyFormXObjects { page: u32, limit: usize },
+
+    #[error(
+        "PDF page {page} expanded nested Form XObject invocation count exceeds safety limit ({limit})"
+    )]
+    TooManyNestedFormXObjects { page: u32, limit: usize },
 
     #[error("PDF page {page} Form XObject stream exceeds {limit_bytes} byte safety cap")]
     FormStreamTooLarge { page: u32, limit_bytes: usize },
@@ -271,6 +293,7 @@ fn compute_file_fingerprint(pdf_path: &Path) -> Option<FileFingerprint> {
 pub(crate) fn preflight_document_safety(doc: &Document) -> Result<(), PdfSafetyError> {
     let pages = doc.get_pages();
     let mut remaining_doc_bytes = MAX_PREFLIGHT_DOC_CONTENT_BYTES;
+    let mut charged_forms: HashSet<ObjectId> = HashSet::new();
 
     for (page_num, page_id) in pages {
         // 1. Verify /Parent chain is acyclic and bounded.
@@ -322,41 +345,21 @@ pub(crate) fn preflight_document_safety(doc: &Document) -> Result<(), PdfSafetyE
 
         let page_resources = resolve_page_resources(doc, page_id)?;
 
-        // 4. Stream-scan operators, q-stack depth, text-op flood, and Do-invoked Form XObjects.
+        // 4. Stream-scan operators, q-stack depth, text-op flood, and Do-invoked Form XObjects
+        //    with O(V + E) DAG memoization (blocks cyclic forms, >24-deep chains, and exponential
+        //    nested expansion bombs while allowing high-count flat/shallow scatter-plot markers
+        //    and ignoring uninvoked cumulative /Resources snapshots).
         let mut scan_state = PageScanState {
             page_num,
             ops_count: 0,
             text_ops: 0,
-            form_invocations: 0,
+            flat_form_invocations: 0,
+            nested_form_invocations: 0,
+            distinct_forms: HashSet::new(),
             remaining_doc_bytes: &mut remaining_doc_bytes,
+            charged_forms: &mut charged_forms,
         };
-        let mut active_forms = HashSet::new();
-        scan_content_stream(
-            doc,
-            &raw_bytes,
-            page_resources,
-            0,
-            0,
-            &mut active_forms,
-            &mut scan_state,
-        )?;
-
-        // 5. Structural /Resources /XObject walk per page (catches deep Form chains > 16
-        //    and empty-stream self-referential cycles even when not invoked by page Do).
-        if let Some(res) = page_resources {
-            let mut active = HashSet::new();
-            let mut memo_depth = HashMap::new();
-            let mut visited_count = 0usize;
-            walk_resources_form_graph(
-                doc,
-                page_num,
-                res,
-                0,
-                &mut active,
-                &mut memo_depth,
-                &mut visited_count,
-            )?;
-        }
+        scan_page_content_stream(doc, &raw_bytes, page_resources, &mut scan_state)?;
     }
 
     Ok(())
@@ -560,32 +563,44 @@ struct PageScanState<'a> {
     page_num: u32,
     ops_count: usize,
     text_ops: usize,
-    form_invocations: usize,
+    flat_form_invocations: usize,
+    nested_form_invocations: usize,
+    distinct_forms: HashSet<ObjectId>,
     remaining_doc_bytes: &'a mut usize,
+    charged_forms: &'a mut HashSet<ObjectId>,
 }
 
-fn scan_content_stream(
+/// Memoized execution-tree summary of a verified acyclic Form XObject under a specific
+/// effective `/Resources` dictionary pointer.
+#[derive(Debug, Default, Clone, Copy)]
+struct FormSummary {
+    /// Additional Form XObject nesting levels below this form (`0` for leaf forms).
+    max_sub_depth: usize,
+    /// Peak graphics-state (`q` + child Form save) depth added inside this form's subtree.
+    max_gstate_delta: usize,
+    /// Total expanded Form XObject `Do` invocations inside this form's subtree (all at depth >= 2).
+    nested_do_calls: usize,
+    /// Total expanded PDF content operators executed when this form is invoked once.
+    expanded_ops: usize,
+    /// Total expanded text-showing operators executed when this form is invoked once.
+    expanded_text_ops: usize,
+}
+
+fn scan_page_content_stream(
     doc: &Document,
     raw_bytes: &[u8],
-    resources: Option<&Dictionary>,
-    form_depth: usize,
-    base_gstate_depth: usize,
-    active_forms: &mut HashSet<ObjectId>,
+    page_resources: Option<&Dictionary>,
     state: &mut PageScanState<'_>,
 ) -> Result<(), PdfSafetyError> {
-    if form_depth > MAX_FORM_XOBJECT_DEPTH {
-        return Err(PdfSafetyError::FormXObjectTooDeep {
-            page: state.page_num,
-            limit: MAX_FORM_XOBJECT_DEPTH,
-        });
-    }
+    let mut gstate_depth = 0usize;
+    let mut active_forms: HashSet<ObjectId> = HashSet::new();
+    let mut memo: HashMap<(ObjectId, usize), FormSummary> = HashMap::new();
 
-    let mut gstate_depth = base_gstate_depth;
     for op_res in Content::decode_iter(raw_bytes) {
         let Ok(op) = op_res else {
             break;
         };
-        state.ops_count += 1;
+        state.ops_count = state.ops_count.saturating_add(1);
         if state.ops_count > MAX_PREFLIGHT_OPS_PER_PAGE {
             return Err(PdfSafetyError::TooManyOperators {
                 page: state.page_num,
@@ -605,12 +620,10 @@ fn scan_content_stream(
                 }
             }
             "Q" => {
-                if gstate_depth > base_gstate_depth {
-                    gstate_depth -= 1;
-                }
+                gstate_depth = gstate_depth.saturating_sub(1);
             }
             "Tj" | "TJ" | "'" | "\"" => {
-                state.text_ops += 1;
+                state.text_ops = state.text_ops.saturating_add(1);
                 if state.text_ops > MAX_PREFLIGHT_TEXT_OPS_PER_PAGE {
                     return Err(PdfSafetyError::TooManyTextOperators {
                         page: state.page_num,
@@ -619,7 +632,7 @@ fn scan_content_stream(
                 }
             }
             "Do" if !op.operands.is_empty() => {
-                let (Some(res), Ok(name)) = (resources, op.operands[0].as_name()) else {
+                let (Some(res), Ok(name)) = (page_resources, op.operands[0].as_name()) else {
                     continue;
                 };
                 let Some((obj_id_opt, xobj)) = lookup_xobject_stream(doc, res, name)? else {
@@ -633,92 +646,52 @@ fn scan_content_stream(
                 if !is_form {
                     continue;
                 }
-                if let Some(obj_id) = obj_id_opt
-                    && active_forms.contains(&obj_id)
-                {
-                    return Err(PdfSafetyError::CyclicFormXObject {
-                        page: state.page_num,
-                    });
-                }
-                let next_depth = form_depth + 1;
-                if next_depth > MAX_FORM_XOBJECT_DEPTH {
-                    return Err(PdfSafetyError::FormXObjectTooDeep {
-                        page: state.page_num,
-                        limit: MAX_FORM_XOBJECT_DEPTH,
-                    });
-                }
-                state.form_invocations += 1;
-                if state.form_invocations > MAX_FORM_XOBJECT_INVOCATIONS_PER_PAGE {
+
+                state.flat_form_invocations = state.flat_form_invocations.saturating_add(1);
+                if state.flat_form_invocations > MAX_FORM_XOBJECT_INVOCATIONS_PER_PAGE {
                     return Err(PdfSafetyError::TooManyFormXObjects {
                         page: state.page_num,
                         limit: MAX_FORM_XOBJECT_INVOCATIONS_PER_PAGE,
                     });
                 }
 
-                let form_limit = MAX_PREFLIGHT_FORM_CONTENT_BYTES.min(*state.remaining_doc_bytes);
-                if form_limit == 0 {
-                    return Err(PdfSafetyError::DocumentContentTooLarge {
-                        limit_bytes: MAX_PREFLIGHT_DOC_CONTENT_BYTES,
-                    });
-                }
-                let form_bytes = match xobj.decompressed_content_with_limit(form_limit) {
-                    Ok(b) => b,
-                    Err(lopdf::Error::Decompress(
-                        DecompressError::MemoryLimitExceeded { .. }
-                        | DecompressError::TooManyFilters { .. },
-                    )) => {
-                        if *state.remaining_doc_bytes < MAX_PREFLIGHT_FORM_CONTENT_BYTES {
-                            return Err(PdfSafetyError::DocumentContentTooLarge {
-                                limit_bytes: MAX_PREFLIGHT_DOC_CONTENT_BYTES,
-                            });
-                        }
-                        return Err(PdfSafetyError::FormStreamTooLarge {
-                            page: state.page_num,
-                            limit_bytes: MAX_PREFLIGHT_FORM_CONTENT_BYTES,
-                        });
-                    }
-                    Err(_) if xobj.content.len() <= form_limit => xobj.content.clone(),
-                    Err(_) => {
-                        return Err(PdfSafetyError::FormStreamTooLarge {
-                            page: state.page_num,
-                            limit_bytes: MAX_PREFLIGHT_FORM_CONTENT_BYTES,
-                        });
-                    }
-                };
-                *state.remaining_doc_bytes =
-                    state.remaining_doc_bytes.saturating_sub(form_bytes.len());
-
-                let form_res = match xobj.dict.get(b"Resources") {
-                    Ok(r_obj) => resolve_dict_safe(doc, r_obj)?.or(resources),
-                    Err(_) => resources,
-                };
-
                 // ISO 32000-1 §8.10.1: Poppler saves/restores graphics state around Form XObjects.
-                let nested_gstate = gstate_depth + 1;
-                if nested_gstate > MAX_PREFLIGHT_GSTATE_DEPTH {
-                    return Err(PdfSafetyError::GStateStackTooDeep {
+                let nested_gstate = gstate_depth.saturating_add(1);
+                let summary = inspect_form_xobject(
+                    doc,
+                    xobj,
+                    obj_id_opt,
+                    page_resources,
+                    1,
+                    nested_gstate,
+                    &mut active_forms,
+                    &mut memo,
+                    state,
+                )?;
+
+                state.nested_form_invocations = state
+                    .nested_form_invocations
+                    .saturating_add(summary.nested_do_calls);
+                if state.nested_form_invocations > MAX_FORM_XOBJECT_NESTED_INVOCATIONS_PER_PAGE {
+                    return Err(PdfSafetyError::TooManyNestedFormXObjects {
                         page: state.page_num,
-                        depth: nested_gstate,
-                        limit: MAX_PREFLIGHT_GSTATE_DEPTH,
+                        limit: MAX_FORM_XOBJECT_NESTED_INVOCATIONS_PER_PAGE,
                     });
                 }
-
-                if let Some(obj_id) = obj_id_opt {
-                    active_forms.insert(obj_id);
+                state.ops_count = state.ops_count.saturating_add(summary.expanded_ops);
+                if state.ops_count > MAX_PREFLIGHT_OPS_PER_PAGE {
+                    return Err(PdfSafetyError::TooManyOperators {
+                        page: state.page_num,
+                        limit: MAX_PREFLIGHT_OPS_PER_PAGE,
+                    });
                 }
-                let res_walk = scan_content_stream(
-                    doc,
-                    &form_bytes,
-                    form_res,
-                    next_depth,
-                    nested_gstate,
-                    active_forms,
-                    state,
-                );
-                if let Some(obj_id) = obj_id_opt {
-                    active_forms.remove(&obj_id);
+                state.text_ops = state.text_ops.saturating_add(summary.expanded_text_ops);
+                if state.text_ops > MAX_PREFLIGHT_TEXT_OPS_PER_PAGE {
+                    return Err(PdfSafetyError::TooManyTextOperators {
+                        page: state.page_num,
+                        limit: MAX_PREFLIGHT_TEXT_OPS_PER_PAGE,
+                    });
                 }
-                res_walk?;
             }
             _ => {}
         }
@@ -727,141 +700,265 @@ fn scan_content_stream(
     Ok(())
 }
 
-/// Structural `/Resources /XObject` Form graph walk per page:
-/// - Enforces `MAX_FORM_XOBJECT_DEPTH` (16) even on uninvoked deep chains.
-/// - Memoizes verified acyclic subtrees so DAGs stay `O(V+E)`.
-/// - Caps per-page traversal budget at `MAX_FORM_XOBJECTS_PER_PAGE` (256) so legitimate
-///   flat vector diagrams (e.g. 308 leaf icons at depth 2) neither stall preflight nor false-fail.
-/// - Rejects self/ancestor cycles when the form's content stream is empty/unreadable (true
-///   `Do` invocation cycles are already rejected unconditionally by `scan_content_stream`, while
-///   shared `/Resources` dicts in benign PDFs like `qpdf` fixtures do not false-fail).
-fn walk_resources_form_graph(
+#[allow(clippy::too_many_arguments)]
+fn inspect_form_xobject(
     doc: &Document,
-    page_num: u32,
-    resources: &Dictionary,
-    depth: usize,
-    active: &mut HashSet<ObjectId>,
-    memo_subtree_depth: &mut HashMap<ObjectId, usize>,
-    visited_count: &mut usize,
-) -> Result<usize, PdfSafetyError> {
-    if depth > MAX_FORM_XOBJECT_DEPTH {
+    xobj: &Stream,
+    obj_id_opt: Option<ObjectId>,
+    parent_resources: Option<&Dictionary>,
+    form_depth: usize,
+    entry_gstate: usize,
+    active_forms: &mut HashSet<ObjectId>,
+    memo: &mut HashMap<(ObjectId, usize), FormSummary>,
+    state: &mut PageScanState<'_>,
+) -> Result<FormSummary, PdfSafetyError> {
+    if let Some(obj_id) = obj_id_opt
+        && active_forms.contains(&obj_id)
+    {
+        return Err(PdfSafetyError::CyclicFormXObject {
+            page: state.page_num,
+        });
+    }
+    if form_depth > MAX_FORM_XOBJECT_DEPTH {
         return Err(PdfSafetyError::FormXObjectTooDeep {
-            page: page_num,
+            page: state.page_num,
             limit: MAX_FORM_XOBJECT_DEPTH,
         });
     }
-    let Ok(xobj_entry) = resources.get(b"XObject") else {
-        return Ok(0);
-    };
-    let Some(xobj_dict) = resolve_dict_safe(doc, xobj_entry)? else {
-        return Ok(0);
-    };
+    if entry_gstate > MAX_PREFLIGHT_GSTATE_DEPTH {
+        return Err(PdfSafetyError::GStateStackTooDeep {
+            page: state.page_num,
+            depth: entry_gstate,
+            limit: MAX_PREFLIGHT_GSTATE_DEPTH,
+        });
+    }
 
-    let mut max_child_height = 0usize;
-    for (_, val) in xobj_dict.iter() {
-        if *visited_count >= MAX_FORM_XOBJECTS_PER_PAGE {
-            break;
-        }
-        let mut seen_hops = HashSet::new();
-        let mut obj_id_opt = None;
-        let mut cur = val;
-        let mut stream_opt = None;
-        for _ in 0..=MAX_REF_HOPS {
-            match cur {
-                Object::Reference(id) => {
-                    if !seen_hops.insert(*id) {
-                        return Err(PdfSafetyError::InvalidPageTree);
-                    }
-                    obj_id_opt = Some(*id);
-                    match doc.get_object(*id) {
-                        Ok(next) => cur = next,
-                        Err(_) => break,
-                    }
-                }
-                Object::Stream(s) => {
-                    stream_opt = Some(s);
-                    break;
-                }
-                _ => break,
+    let form_res = match xobj.dict.get(b"Resources") {
+        Ok(r_obj) => resolve_dict_safe(doc, r_obj)?.or(parent_resources),
+        Err(_) => parent_resources,
+    };
+    let res_key = form_res.map_or(0usize, |r| r as *const Dictionary as usize);
+
+    if let Some(obj_id) = obj_id_opt {
+        if let Some(&cached) = memo.get(&(obj_id, res_key)) {
+            if form_depth.saturating_add(cached.max_sub_depth) > MAX_FORM_XOBJECT_DEPTH {
+                return Err(PdfSafetyError::FormXObjectTooDeep {
+                    page: state.page_num,
+                    limit: MAX_FORM_XOBJECT_DEPTH,
+                });
             }
+            let peak_gstate = entry_gstate.saturating_add(cached.max_gstate_delta);
+            if peak_gstate > MAX_PREFLIGHT_GSTATE_DEPTH {
+                return Err(PdfSafetyError::GStateStackTooDeep {
+                    page: state.page_num,
+                    depth: peak_gstate,
+                    limit: MAX_PREFLIGHT_GSTATE_DEPTH,
+                });
+            }
+            return Ok(cached);
         }
-        let Some(xobj) = stream_opt else {
-            continue;
-        };
-        let is_form = xobj
-            .dict
-            .get(b"Subtype")
-            .and_then(Object::as_name)
-            .is_ok_and(|s| s == b"Form");
-        if !is_form {
-            continue;
+        if state.distinct_forms.insert(obj_id)
+            && state.distinct_forms.len() > MAX_FORM_XOBJECTS_PER_PAGE
+        {
+            return Err(PdfSafetyError::TooManyDistinctFormXObjects {
+                page: state.page_num,
+                limit: MAX_FORM_XOBJECTS_PER_PAGE,
+            });
         }
+    }
 
-        let next_depth = depth + 1;
-        if next_depth > MAX_FORM_XOBJECT_DEPTH {
-            return Err(PdfSafetyError::FormXObjectTooDeep {
-                page: page_num,
-                limit: MAX_FORM_XOBJECT_DEPTH,
+    let already_charged = obj_id_opt.is_some_and(|id| state.charged_forms.contains(&id));
+    let form_limit = if already_charged {
+        MAX_PREFLIGHT_FORM_CONTENT_BYTES
+    } else {
+        MAX_PREFLIGHT_FORM_CONTENT_BYTES.min(*state.remaining_doc_bytes)
+    };
+    if form_limit == 0 {
+        return Err(PdfSafetyError::DocumentContentTooLarge {
+            limit_bytes: MAX_PREFLIGHT_DOC_CONTENT_BYTES,
+        });
+    }
+    let form_bytes = match xobj.decompressed_content_with_limit(form_limit) {
+        Ok(b) => b,
+        Err(lopdf::Error::Decompress(
+            DecompressError::MemoryLimitExceeded { .. }
+            | DecompressError::TooManyFilters { .. },
+        )) => {
+            if !already_charged && *state.remaining_doc_bytes < MAX_PREFLIGHT_FORM_CONTENT_BYTES {
+                return Err(PdfSafetyError::DocumentContentTooLarge {
+                    limit_bytes: MAX_PREFLIGHT_DOC_CONTENT_BYTES,
+                });
+            }
+            return Err(PdfSafetyError::FormStreamTooLarge {
+                page: state.page_num,
+                limit_bytes: MAX_PREFLIGHT_FORM_CONTENT_BYTES,
+            });
+        }
+        Err(_) if xobj.content.len() <= form_limit => xobj.content.clone(),
+        Err(_) => {
+            return Err(PdfSafetyError::FormStreamTooLarge {
+                page: state.page_num,
+                limit_bytes: MAX_PREFLIGHT_FORM_CONTENT_BYTES,
+            });
+        }
+    };
+    if !already_charged {
+        *state.remaining_doc_bytes = state.remaining_doc_bytes.saturating_sub(form_bytes.len());
+        if let Some(obj_id) = obj_id_opt {
+            state.charged_forms.insert(obj_id);
+        }
+    }
+
+    if let Some(obj_id) = obj_id_opt {
+        active_forms.insert(obj_id);
+    }
+    let res = scan_form_body(
+        doc,
+        &form_bytes,
+        form_res,
+        form_depth,
+        entry_gstate,
+        active_forms,
+        memo,
+        state,
+    );
+    if let Some(obj_id) = obj_id_opt {
+        active_forms.remove(&obj_id);
+        if let Ok(summary) = res {
+            memo.insert((obj_id, res_key), summary);
+        }
+    }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_form_body(
+    doc: &Document,
+    form_bytes: &[u8],
+    form_res: Option<&Dictionary>,
+    form_depth: usize,
+    entry_gstate: usize,
+    active_forms: &mut HashSet<ObjectId>,
+    memo: &mut HashMap<(ObjectId, usize), FormSummary>,
+    state: &mut PageScanState<'_>,
+) -> Result<FormSummary, PdfSafetyError> {
+    let mut summary = FormSummary::default();
+    let mut rel_gstate = 0usize;
+
+    for op_res in Content::decode_iter(form_bytes) {
+        let Ok(op) = op_res else {
+            break;
+        };
+        summary.expanded_ops = summary.expanded_ops.saturating_add(1);
+        if state.ops_count.saturating_add(summary.expanded_ops) > MAX_PREFLIGHT_OPS_PER_PAGE {
+            return Err(PdfSafetyError::TooManyOperators {
+                page: state.page_num,
+                limit: MAX_PREFLIGHT_OPS_PER_PAGE,
             });
         }
 
-        if let Some(obj_id) = obj_id_opt {
-            if active.contains(&obj_id) {
-                // If this form has no non-comment drawing stream of its own (synthetic
-                // resource-only cycle), reject; benign shared /Resources dicts on drawing
-                // forms that do NOT call `Do` on themselves were already cleared by scan_content_stream.
-                if is_effectively_empty_form_stream(xobj) {
-                    return Err(PdfSafetyError::CyclicFormXObject { page: page_num });
+        match op.operator.as_str() {
+            "q" => {
+                rel_gstate += 1;
+                if rel_gstate > summary.max_gstate_delta {
+                    summary.max_gstate_delta = rel_gstate;
                 }
-                continue;
-            }
-            if let Some(&cached_h) = memo_subtree_depth.get(&obj_id) {
-                if next_depth + cached_h > MAX_FORM_XOBJECT_DEPTH {
-                    return Err(PdfSafetyError::FormXObjectTooDeep {
-                        page: page_num,
-                        limit: MAX_FORM_XOBJECT_DEPTH,
+                let cur_gstate = entry_gstate.saturating_add(rel_gstate);
+                if cur_gstate > MAX_PREFLIGHT_GSTATE_DEPTH {
+                    return Err(PdfSafetyError::GStateStackTooDeep {
+                        page: state.page_num,
+                        depth: cur_gstate,
+                        limit: MAX_PREFLIGHT_GSTATE_DEPTH,
                     });
                 }
-                max_child_height = max_child_height.max(1 + cached_h);
-                continue;
             }
-        }
+            "Q" => {
+                rel_gstate = rel_gstate.saturating_sub(1);
+            }
+            "Tj" | "TJ" | "'" | "\"" => {
+                summary.expanded_text_ops = summary.expanded_text_ops.saturating_add(1);
+                if state.text_ops.saturating_add(summary.expanded_text_ops)
+                    > MAX_PREFLIGHT_TEXT_OPS_PER_PAGE
+                {
+                    return Err(PdfSafetyError::TooManyTextOperators {
+                        page: state.page_num,
+                        limit: MAX_PREFLIGHT_TEXT_OPS_PER_PAGE,
+                    });
+                }
+            }
+            "Do" if !op.operands.is_empty() => {
+                let (Some(res), Ok(name)) = (form_res, op.operands[0].as_name()) else {
+                    continue;
+                };
+                let Some((child_id, child_xobj)) = lookup_xobject_stream(doc, res, name)? else {
+                    continue;
+                };
+                let is_form = child_xobj
+                    .dict
+                    .get(b"Subtype")
+                    .and_then(Object::as_name)
+                    .is_ok_and(|s| s == b"Form");
+                if !is_form {
+                    continue;
+                }
 
-        *visited_count += 1;
-        if let Some(obj_id) = obj_id_opt {
-            active.insert(obj_id);
+                let child_gstate = entry_gstate.saturating_add(rel_gstate).saturating_add(1);
+                let child_sum = inspect_form_xobject(
+                    doc,
+                    child_xobj,
+                    child_id,
+                    form_res,
+                    form_depth + 1,
+                    child_gstate,
+                    active_forms,
+                    memo,
+                    state,
+                )?;
+                summary.max_sub_depth = summary.max_sub_depth.max(1 + child_sum.max_sub_depth);
+                summary.max_gstate_delta = summary.max_gstate_delta.max(
+                    rel_gstate
+                        .saturating_add(1)
+                        .saturating_add(child_sum.max_gstate_delta),
+                );
+                summary.nested_do_calls = summary
+                    .nested_do_calls
+                    .saturating_add(1)
+                    .saturating_add(child_sum.nested_do_calls);
+                if state
+                    .nested_form_invocations
+                    .saturating_add(summary.nested_do_calls)
+                    > MAX_FORM_XOBJECT_NESTED_INVOCATIONS_PER_PAGE
+                {
+                    return Err(PdfSafetyError::TooManyNestedFormXObjects {
+                        page: state.page_num,
+                        limit: MAX_FORM_XOBJECT_NESTED_INVOCATIONS_PER_PAGE,
+                    });
+                }
+                summary.expanded_ops = summary.expanded_ops.saturating_add(child_sum.expanded_ops);
+                if state.ops_count.saturating_add(summary.expanded_ops) > MAX_PREFLIGHT_OPS_PER_PAGE
+                {
+                    return Err(PdfSafetyError::TooManyOperators {
+                        page: state.page_num,
+                        limit: MAX_PREFLIGHT_OPS_PER_PAGE,
+                    });
+                }
+                summary.expanded_text_ops = summary
+                    .expanded_text_ops
+                    .saturating_add(child_sum.expanded_text_ops);
+                if state.text_ops.saturating_add(summary.expanded_text_ops)
+                    > MAX_PREFLIGHT_TEXT_OPS_PER_PAGE
+                {
+                    return Err(PdfSafetyError::TooManyTextOperators {
+                        page: state.page_num,
+                        limit: MAX_PREFLIGHT_TEXT_OPS_PER_PAGE,
+                    });
+                }
+            }
+            _ => {}
         }
-        let sub_h = if let Ok(sub_res_obj) = xobj.dict.get(b"Resources")
-            && let Some(sub_res) = resolve_dict_safe(doc, sub_res_obj)?
-        {
-            walk_resources_form_graph(
-                doc,
-                page_num,
-                sub_res,
-                next_depth,
-                active,
-                memo_subtree_depth,
-                visited_count,
-            )?
-        } else {
-            0
-        };
-        if let Some(obj_id) = obj_id_opt {
-            active.remove(&obj_id);
-            memo_subtree_depth.insert(obj_id, sub_h);
-        }
-        max_child_height = max_child_height.max(1 + sub_h);
     }
 
-    Ok(max_child_height)
-}
-
-fn is_effectively_empty_form_stream(xobj: &Stream) -> bool {
-    let raw = match xobj.decompressed_content_with_limit(4096) {
-        Ok(b) => b,
-        Err(_) => xobj.content.clone(),
-    };
-    raw.iter().all(|b| b.is_ascii_whitespace())
+    Ok(summary)
 }
 
 #[cfg(test)]
@@ -1136,5 +1233,288 @@ mod tests {
         doc.save_to(&mut bytes).expect("save shared-res pdf");
         preflight_pdf_safety_mem(&bytes)
             .expect("benign shared /Resources without self-Do must pass preflight");
+    }
+
+    #[test]
+    fn allows_scatter_plot_markers_and_cumulative_resources_but_rejects_exponential_and_indirect_cycle()
+    {
+        use std::time::Instant;
+
+        // 1. Flat depth-1 scatter plot: 2,500 flat `/M0 Do` invocations on a page -> PASS.
+        {
+            let mut doc = Document::with_version("1.4");
+            let pages_id = doc.new_object_id();
+            let marker_id = doc.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Form",
+                    "BBox" => vec![0.0.into(), 0.0.into(), 4.0.into(), 4.0.into()],
+                },
+                b"0 0 2 2 re f\n".to_vec(),
+            ));
+            let mut page_stream = Vec::with_capacity(2_500 * 32);
+            for i in 0..2_500usize {
+                let x = (i % 50) * 10;
+                let y = (i / 50) * 10;
+                page_stream.extend_from_slice(
+                    format!("q 1 0 0 1 {x} {y} cm /M0 Do Q\n").as_bytes(),
+                );
+            }
+            let content_id = doc.add_object(Stream::new(dictionary! {}, page_stream));
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.0.into(), 0.0.into(), 612.0.into(), 792.0.into()],
+                "Resources" => dictionary! {
+                    "XObject" => dictionary! { "M0" => marker_id }
+                },
+                "Contents" => content_id,
+            });
+            doc.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Count" => 1i64,
+                    "Kids" => vec![page_id.into()],
+                }),
+            );
+            let cat = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+            doc.trailer.set("Root", cat);
+            let mut bytes = Vec::new();
+            doc.save_to(&mut bytes).expect("save flat scatter pdf");
+            preflight_pdf_safety_mem(&bytes)
+                .expect("2,500 flat depth-1 scatter-plot Form XObject calls must PASS");
+        }
+
+        // 2. Depth-2 embedded figure scatter plot (simulates pub_en_arxiv_0009 p8):
+        //    Page -> /Fig1 (depth 1) -> 12,500 x /M0 (depth 2 leaf) -> PASS.
+        {
+            let mut doc = Document::with_version("1.4");
+            let pages_id = doc.new_object_id();
+            let marker_id = doc.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Form",
+                    "BBox" => vec![0.0.into(), 0.0.into(), 4.0.into(), 4.0.into()],
+                },
+                b"0 0 2 2 re f\n".to_vec(),
+            ));
+            let mut fig_stream = Vec::with_capacity(12_500 * 16);
+            for _ in 0..12_500usize {
+                fig_stream.extend_from_slice(b"/M0 Do\n");
+            }
+            let mut fig_obj = Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Form",
+                    "BBox" => vec![0.0.into(), 0.0.into(), 500.0.into(), 400.0.into()],
+                    "Resources" => dictionary! {
+                        "XObject" => dictionary! { "M0" => marker_id }
+                    },
+                },
+                fig_stream,
+            );
+            let _ = fig_obj.compress();
+            let fig_id = doc.add_object(fig_obj);
+            let content_id = doc.add_object(Stream::new(dictionary! {}, b"/Fig1 Do\n".to_vec()));
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.0.into(), 0.0.into(), 612.0.into(), 792.0.into()],
+                "Resources" => dictionary! {
+                    "XObject" => dictionary! { "Fig1" => fig_id }
+                },
+                "Contents" => content_id,
+            });
+            doc.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Count" => 1i64,
+                    "Kids" => vec![page_id.into()],
+                }),
+            );
+            let cat = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+            doc.trailer.set("Root", cat);
+            let mut bytes = Vec::new();
+            doc.save_to(&mut bytes).expect("save nested scatter pdf");
+            preflight_pdf_safety_mem(&bytes)
+                .expect("12,500 depth-2 scatter-plot marker calls inside embedded figure must PASS");
+        }
+
+        // 3. Cumulative uninvoked /Resources snapshot (simulates pdfjs_0335 / pdfjs_0116):
+        //    30 forms RE0..RE29 where each RE_k lists RE0..RE_{k-1} in /Resources but never calls Do -> PASS.
+        {
+            let mut doc = Document::with_version("1.4");
+            let pages_id = doc.new_object_id();
+            let mut cumulative = Dictionary::new();
+            let mut last_id = None;
+            for i in 0..30usize {
+                let fid = doc.add_object(Stream::new(
+                    dictionary! {
+                        "Type" => "XObject",
+                        "Subtype" => "Form",
+                        "BBox" => vec![0.0.into(), 0.0.into(), 100.0.into(), 100.0.into()],
+                        "Resources" => dictionary! {
+                            "XObject" => cumulative.clone()
+                        },
+                    },
+                    b"0 0 10 10 re f\n".to_vec(),
+                ));
+                cumulative.set(format!("RE{i}").as_bytes(), fid);
+                last_id = Some(fid);
+            }
+            let _ = last_id;
+            let content_id = doc.add_object(Stream::new(dictionary! {}, b"/RE29 Do\n".to_vec()));
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.0.into(), 0.0.into(), 612.0.into(), 792.0.into()],
+                "Resources" => dictionary! {
+                    "XObject" => cumulative
+                },
+                "Contents" => content_id,
+            });
+            doc.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Count" => 1i64,
+                    "Kids" => vec![page_id.into()],
+                }),
+            );
+            let cat = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+            doc.trailer.set("Root", cat);
+            let mut bytes = Vec::new();
+            doc.save_to(&mut bytes).expect("save cumulative res pdf");
+            preflight_pdf_safety_mem(&bytes)
+                .expect("cumulative uninvoked /Resources snapshot must PASS");
+        }
+
+        // 4. Exponential nested Form XObject bomb (depth=20 <= MAX_FORM_XOBJECT_DEPTH, 2 Do per level = 2^20 calls):
+        //    MUST be rejected in microseconds via DAG memoization without hanging!
+        {
+            let mut doc = Document::with_version("1.4");
+            let pages_id = doc.new_object_id();
+            let mut next_id: Option<ObjectId> = None;
+            for depth in (1..=20usize).rev() {
+                let (body, res) = match next_id {
+                    Some(child) => {
+                        let cname = format!("F{}", depth + 1);
+                        let mut xdict = Dictionary::new();
+                        xdict.set(cname.as_bytes(), child);
+                        (
+                            format!("/{cname} Do\n/{cname} Do\n").into_bytes(),
+                            dictionary! { "XObject" => xdict },
+                        )
+                    }
+                    None => (b"0 0 1 1 re f\n".to_vec(), dictionary! {}),
+                };
+                let fid = doc.add_object(Stream::new(
+                    dictionary! {
+                        "Type" => "XObject",
+                        "Subtype" => "Form",
+                        "BBox" => vec![0.0.into(), 0.0.into(), 100.0.into(), 100.0.into()],
+                        "Resources" => res,
+                    },
+                    body,
+                ));
+                next_id = Some(fid);
+            }
+            let root_form = next_id.unwrap();
+            let content_id = doc.add_object(Stream::new(dictionary! {}, b"/F1 Do\n".to_vec()));
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.0.into(), 0.0.into(), 612.0.into(), 792.0.into()],
+                "Resources" => dictionary! {
+                    "XObject" => dictionary! { "F1" => root_form }
+                },
+                "Contents" => content_id,
+            });
+            doc.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Count" => 1i64,
+                    "Kids" => vec![page_id.into()],
+                }),
+            );
+            let cat = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+            doc.trailer.set("Root", cat);
+            let mut exp_bytes = Vec::new();
+            doc.save_to(&mut exp_bytes).expect("save exponential bomb");
+            let t0 = Instant::now();
+            let err = preflight_pdf_safety_mem(&exp_bytes)
+                .expect_err("depth=20 2^20 exponential Form XObject bomb must be REJECTED");
+            assert!(
+                t0.elapsed().as_secs_f64() < 1.0,
+                "exponential bomb preflight took too long: {:?}",
+                t0.elapsed()
+            );
+            assert!(
+                err.to_string().contains("pdf_safety_rejected:")
+                    && err.to_string().contains("expanded nested Form XObject"),
+                "expected expanded nested Form XObject rejection, got: {err}"
+            );
+        }
+
+        // 5. Indirect cyclic Form XObject (A -> B -> A) -> REJECT.
+        {
+            let mut doc = Document::with_version("1.4");
+            let pages_id = doc.new_object_id();
+            let fa = doc.new_object_id();
+            let fb = doc.new_object_id();
+            doc.objects.insert(
+                fa,
+                Object::Stream(Stream::new(
+                    dictionary! {
+                        "Type" => "XObject",
+                        "Subtype" => "Form",
+                        "BBox" => vec![0.0.into(), 0.0.into(), 100.0.into(), 100.0.into()],
+                        "Resources" => dictionary! { "XObject" => dictionary! { "FB" => fb } },
+                    },
+                    b"/FB Do\n".to_vec(),
+                )),
+            );
+            doc.objects.insert(
+                fb,
+                Object::Stream(Stream::new(
+                    dictionary! {
+                        "Type" => "XObject",
+                        "Subtype" => "Form",
+                        "BBox" => vec![0.0.into(), 0.0.into(), 100.0.into(), 100.0.into()],
+                        "Resources" => dictionary! { "XObject" => dictionary! { "FA" => fa } },
+                    },
+                    b"/FA Do\n".to_vec(),
+                )),
+            );
+            let content_id = doc.add_object(Stream::new(dictionary! {}, b"/FA Do\n".to_vec()));
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.0.into(), 0.0.into(), 612.0.into(), 792.0.into()],
+                "Resources" => dictionary! { "XObject" => dictionary! { "FA" => fa } },
+                "Contents" => content_id,
+            });
+            doc.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Count" => 1i64,
+                    "Kids" => vec![page_id.into()],
+                }),
+            );
+            let cat = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+            doc.trailer.set("Root", cat);
+            let mut cyc_bytes = Vec::new();
+            doc.save_to(&mut cyc_bytes).expect("save indirect cycle");
+            let err = preflight_pdf_safety_mem(&cyc_bytes)
+                .expect_err("indirect A -> B -> A Form XObject cycle must be REJECTED");
+            assert!(
+                err.to_string().contains("cyclic Form XObject"),
+                "expected cyclic Form XObject error, got: {err}"
+            );
+        }
     }
 }

@@ -40,7 +40,8 @@ const MAX_RENDER_PIXELS: u64 = 100_000_000;
 
 /// Subprocess safety limits shared across `render.rs` and `inspect.rs`.
 pub(crate) const MAX_SUBPROCESS_STDOUT_BYTES: usize = 32 * 1024 * 1024;
-const MAX_SUBPROCESS_STDERR_BYTES: usize = 1024 * 1024;
+const MAX_SUBPROCESS_STDERR_HEAD_BYTES: usize = 512 * 1024;
+const MAX_SUBPROCESS_STDERR_TAIL_BYTES: usize = 64 * 1024;
 
 /// Blocking fair counting semaphore protecting global Poppler subprocess concurrency.
 pub(crate) struct SyncSemaphore {
@@ -329,22 +330,46 @@ pub(crate) fn run_command_with_timeout(
     });
 
     let stderr_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
+        let mut head = Vec::new();
+        let mut tail = Vec::new();
+        let mut truncated = false;
         let mut chunk = [0u8; 16 * 1024];
         loop {
             match stderr_pipe.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if buf.len() < MAX_SUBPROCESS_STDERR_BYTES {
-                        let keep = n.min(MAX_SUBPROCESS_STDERR_BYTES - buf.len());
-                        buf.extend_from_slice(&chunk[..keep]);
+                    let mut slice = &chunk[..n];
+                    if head.len() < MAX_SUBPROCESS_STDERR_HEAD_BYTES {
+                        let keep = slice.len().min(MAX_SUBPROCESS_STDERR_HEAD_BYTES - head.len());
+                        head.extend_from_slice(&slice[..keep]);
+                        slice = &slice[keep..];
+                    }
+                    if !slice.is_empty() {
+                        truncated = true;
+                        if slice.len() >= MAX_SUBPROCESS_STDERR_TAIL_BYTES {
+                            tail.clear();
+                            tail.extend_from_slice(
+                                &slice[slice.len() - MAX_SUBPROCESS_STDERR_TAIL_BYTES..],
+                            );
+                        } else {
+                            let overflow = (tail.len() + slice.len())
+                                .saturating_sub(MAX_SUBPROCESS_STDERR_TAIL_BYTES);
+                            if overflow > 0 {
+                                tail.drain(..overflow);
+                            }
+                            tail.extend_from_slice(slice);
+                        }
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
         }
-        buf
+        if truncated && !tail.is_empty() {
+            head.extend_from_slice(b"\n...[stderr truncated]...\n");
+            head.extend_from_slice(&tail);
+        }
+        head
     });
 
     let start = Instant::now();
@@ -402,12 +427,22 @@ pub(crate) fn run_command_with_timeout(
     })
 }
 
-pub(crate) fn is_subprocess_limit_error(err: &AppError) -> bool {
+/// Hard subprocess limits (wall-clock timeout, stdout cap, or preflight rejection) that must
+/// fail even on auxiliary inspection helpers.
+pub(crate) fn is_subprocess_hard_limit_error(err: &AppError) -> bool {
     let msg = err.to_string();
     msg.contains("timed out after")
         || msg.contains("stdout exceeded")
-        || msg.contains("pdf_resource_limit:")
         || msg.contains("pdf_safety_rejected:")
+}
+
+/// Subprocess termination due to OS signal or memory/resource limit (`RLIMIT_AS`, OOM, SIGSEGV/SIGABRT/SIGKILL).
+pub(crate) fn is_subprocess_resource_limit_error(err: &AppError) -> bool {
+    err.to_string().contains("pdf_resource_limit:")
+}
+
+pub(crate) fn is_subprocess_limit_error(err: &AppError) -> bool {
+    is_subprocess_hard_limit_error(err) || is_subprocess_resource_limit_error(err)
 }
 
 /// Availability status for Poppler CLI tools (for `unspine doctor`).
