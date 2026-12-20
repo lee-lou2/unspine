@@ -4,7 +4,7 @@
 Enforces:
 - Cumulative budget cap: $25.00 USD hard stop
 - Daily (UTC) budget cap: $8.00 USD hard stop
-- Strict model prefix pinning (matches configured UNSPINE_VISION_MODEL prefix, e.g. meta2/)
+- Strict model prefix pinning (matches configured UNSPINE_VISION_MODEL prefix from env)
 - Atomic file-locked spend logging to bench/spend.jsonl
 - Never logs or prints API keys or internal endpoint URLs
 """
@@ -133,7 +133,9 @@ def _check_budget_locked(reserve_usd: float = 0.02) -> tuple[float, float]:
 
 def resolve_vision_model(short_or_full: str, env: dict[str, str] | None = None) -> str:
     env = env or _load_dotenv()
-    configured = env.get("UNSPINE_VISION_MODEL", "meta2/muse-ember-1.1")
+    configured = env.get("UNSPINE_VISION_MODEL", "").strip()
+    if not configured:
+        raise RuntimeError("Missing required UNSPINE_VISION_MODEL environment variable")
     allowed_prefix = configured.split("/", 1)[0] + "/" if "/" in configured else ""
     if "/" in short_or_full:
         if allowed_prefix and not short_or_full.startswith(allowed_prefix):
