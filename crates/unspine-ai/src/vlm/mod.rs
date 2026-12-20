@@ -11,7 +11,8 @@ pub use client::{
     parse_chat_completion_response,
 };
 pub use recovery::{
-    RecoveryContext, RecoveryInput, RecoveryOutput, RecoveryRung, transcribe_with_recovery,
+    RecoveryContext, RecoveryInput, RecoveryOutput, RecoveryRung, adaptive_attempt0_max_tokens,
+    transcribe_with_recovery,
 };
 pub use schema::{
     PageTranscriptionV1, VlmAnchorDiscrepancy, VlmBlock, VlmDroppedElement, VlmInline,
@@ -702,5 +703,712 @@ mod tests {
         assert!(text.contains("鶴の声"), "got {text}");
         // Leading 鶴 in 鶴見 must not be converted to 鶴.
         assert!(text.contains("の鶴見"), "got {text}");
+    }
+
+    #[test]
+    fn compact_table_schema_matches_legacy_verbose_ir_and_roundtrips() {
+        let compact_raw = r#"{
+            "schema_version": "1.0",
+            "blocks": [{
+                "type": "table",
+                "slot": "tbl_1",
+                "caption": ["Table 1. Quarterly Revenue"],
+                "headers": [
+                    [{"t": "FY2026", "c": 2}, "Total"],
+                    ["Q1", "Q2", "Sum"]
+                ],
+                "rows": [
+                    ["1,080", {"math": "O(n)"}, 2160],
+                    [{"t": ["Subtotal ", {"sup": "1"}], "c": 2, "h": true}, "3,240"],
+                    [{"t": "Note", "r": 2}, null, "OK"]
+                ],
+                "render_hint": "html"
+            }]
+        }"#;
+
+        let legacy_raw = r#"{
+            "schema_version": "1.0",
+            "blocks": [{
+                "type": "table",
+                "slot": "tbl_1",
+                "caption": ["Table 1. Quarterly Revenue"],
+                "headers": [
+                    {"cells": [
+                        {"text": "FY2026", "colspan": 2, "rowspan": 1, "is_header": true},
+                        {"content": ["Total"], "colspan": 1, "rowspan": 1, "is_header": true}
+                    ]},
+                    {"cells": [
+                        {"content": ["Q1"], "colspan": 1, "rowspan": 1, "is_header": true},
+                        {"content": ["Q2"], "colspan": 1, "rowspan": 1, "is_header": true},
+                        {"content": ["Sum"], "colspan": 1, "rowspan": 1, "is_header": true}
+                    ]}
+                ],
+                "rows": [
+                    {"cells": [
+                        {"content": ["1,080"], "colspan": 1, "rowspan": 1, "is_header": false},
+                        {"content": [{"math": "O(n)"}], "colspan": 1, "rowspan": 1, "is_header": false},
+                        {"text": "2160", "colspan": 1, "rowspan": 1, "is_header": false}
+                    ]},
+                    {"cells": [
+                        {"content": ["Subtotal ", {"sup": "1"}], "colspan": 2, "rowspan": 1, "is_header": true},
+                        {"content": ["3,240"], "colspan": 1, "rowspan": 1, "is_header": false}
+                    ]},
+                    {"cells": [
+                        {"text": "Note", "colspan": 1, "rowspan": 2, "is_header": false},
+                        {"content": [], "colspan": 1, "rowspan": 1, "is_header": false},
+                        {"text": "OK", "colspan": 1, "rowspan": 1, "is_header": false}
+                    ]}
+                ],
+                "render_hint": "html"
+            }]
+        }"#;
+
+        let expected = vec![make_region(
+            "tbl_1",
+            RegionKind::Table,
+            [0.1, 0.5, 0.1, 0.9],
+        )];
+        let mut assets = HashMap::new();
+        assets.insert("tbl_1".into(), "asset-tbl-1".into());
+
+        let tx_compact = parse_transcription_json(compact_raw).expect("parse compact table");
+        let tx_legacy = parse_transcription_json(legacy_raw).expect("parse legacy table");
+
+        // Verify serde round-trip (used by DiskCache).
+        let roundtrip_json = serde_json::to_string(&tx_compact).expect("serialize compact tx");
+        let tx_roundtrip: PageTranscriptionV1 =
+            serde_json::from_str(&roundtrip_json).expect("deserialize roundtrip tx");
+
+        let draft_compact = lower_to_page_draft(
+            tx_compact,
+            1,
+            PageRoute::VlmImageOnly,
+            AnchorTrust::None,
+            &expected,
+            &assets,
+        )
+        .expect("lower compact");
+        let draft_legacy = lower_to_page_draft(
+            tx_legacy,
+            1,
+            PageRoute::VlmImageOnly,
+            AnchorTrust::None,
+            &expected,
+            &assets,
+        )
+        .expect("lower legacy");
+        let draft_roundtrip = lower_to_page_draft(
+            tx_roundtrip,
+            1,
+            PageRoute::VlmImageOnly,
+            AnchorTrust::None,
+            &expected,
+            &assets,
+        )
+        .expect("lower roundtrip");
+
+        assert_eq!(
+            serde_json::to_value(&draft_compact.blocks).unwrap(),
+            serde_json::to_value(&draft_legacy.blocks).unwrap(),
+            "compact and legacy verbose tables must lower to identical Block::Table IR"
+        );
+        assert_eq!(
+            serde_json::to_value(&draft_compact.blocks).unwrap(),
+            serde_json::to_value(&draft_roundtrip.blocks).unwrap(),
+        );
+
+        // Flat single-row headers shorthand `headers: ["A", "B"]` lowers to 1 header row with is_header=true.
+        let flat_header_raw = r#"{
+            "blocks": [{
+                "type": "table",
+                "slot": "tbl_1",
+                "headers": ["A", "B"],
+                "rows": [["1", "2"], [{"t": "Sum", "c": 2}]]
+            }]
+        }"#;
+        let tx_flat = parse_transcription_json(flat_header_raw).expect("parse flat headers");
+        let draft_flat = lower_to_page_draft(
+            tx_flat,
+            2,
+            PageRoute::VlmImageOnly,
+            AnchorTrust::None,
+            &expected,
+            &assets,
+        )
+        .expect("lower flat headers");
+        match &draft_flat.blocks[0] {
+            Block::Table { headers, rows, .. } => {
+                assert_eq!(headers.len(), 1);
+                assert_eq!(headers[0].cells.len(), 2);
+                assert!(headers[0].cells.iter().all(|c| c.is_header));
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows[1].cells[0].colspan, 2);
+            }
+            other => panic!("expected Block::Table, got {other:?}"),
+        }
+
+        // Verify both gold examples embedded in system_prompt_v1() parse cleanly!
+        let prompt = system_prompt_v1();
+        for marker in ["EXAMPLE 1", "EXAMPLE 2"] {
+            let idx = prompt.find(marker).expect(marker);
+            let line = prompt[idx..].lines().nth(1).expect("example JSON line");
+            let parsed = parse_transcription_json(line)
+                .unwrap_or_else(|e| panic!("{marker} failed to parse: {e}"));
+            assert!(!parsed.blocks.is_empty());
+        }
+    }
+
+    #[test]
+    fn json_repair_fixes_missing_commas_for_ruby_and_preserves_valid_strings() {
+        // Exact ja_tategaki_novel T1-ORACLE failure mode: missing comma after {"ruby":[...]}
+        // plus adjacent }{ inside ruby array and trailing commas.
+        let broken_ja = r#"{
+            "schema_version": "1.0",
+            "blocks": [
+                {
+                    "type": "paragraph",
+                    "content": [
+                        "春の"
+                        {"ruby":[{"base":"櫻","rt":"さくら"}{"base":"花","rt":"ばな"}]} "が咲く"
+                        {"tcy":"24"} "日の記録。",
+                    ]
+                }
+                {
+                    "type": "paragraph",
+                    "content": ["文字列内の {\"ruby\":[...]} \"next\" と }{ や ,} は変更しない"]
+                },
+            ],
+            "continues_prev_page": false
+            "continues_next_page": true,
+        }"#;
+
+        let tx = parse_transcription_json(broken_ja).expect("must repair ruby missing commas");
+        assert_eq!(tx.blocks.len(), 2);
+        assert!(!tx.continues_prev_page);
+        assert!(tx.continues_next_page);
+
+        let draft = lower_to_page_draft(
+            tx,
+            1,
+            PageRoute::VlmImageOnly,
+            AnchorTrust::None,
+            &[],
+            &HashMap::new(),
+        )
+        .expect("lower repaired ja_tategaki_novel");
+        match &draft.blocks[0] {
+            Block::Paragraph { content, .. } => {
+                assert!(content.iter().any(
+                    |i| matches!(i, Inline::Ruby { segments, .. } if segments.len() == 2 && segments[0].base == "櫻" && segments[1].rt == "ばな")
+                ));
+                assert!(
+                    content
+                        .iter()
+                        .any(|i| matches!(i, Inline::Text { text } if text == "が咲く"))
+                );
+                assert!(
+                    content
+                        .iter()
+                        .any(|i| matches!(i, Inline::Tcy { text } if text == "24"))
+                );
+            }
+            other => panic!("expected Paragraph, got {other:?}"),
+        }
+        // String literal containing JSON-like punctuation must stay 100% verbatim.
+        assert_eq!(
+            draft.blocks[1].plain_text(),
+            r#"文字列内の {"ruby":[...]} "next" と }{ や ,} は変更しない"#
+        );
+
+        // Truly truncated JSON must still fail cleanly with a non-retryable model_output_defect.
+        let truncated = r#"{"blocks":[{"type":"paragraph","content":["unterminated"#;
+        let err = parse_transcription_json(truncated).expect_err("truncated JSON must fail");
+        assert!(err.is_model_output_defect(), "got {err:?}");
+        assert!(!crate::ratelimit::is_retryable(&err));
+    }
+
+    #[test]
+    fn json_repair_fixes_spurious_extra_closing_braces_and_brackets() {
+        // Case 1 (T1-16K-RETEST exact pattern): spurious extra `}` inside inline ruby array
+        // where `}` replaced `]` (`}}}` -> `]}`).
+        let ruby_triple_brace = r#"{
+            "schema_version": "1.0",
+            "blocks": [
+                {
+                    "type": "paragraph",
+                    "content": [{"ruby":[{"base":"漢","rt":"かん"}}}, {"text":"字"}]
+                },
+                {
+                    "type": "paragraph",
+                    "content": ["後続段落も欠落せず保持される。"]
+                }
+            ],
+            "printed_folio": "14"
+        }"#;
+        let tx1 = parse_transcription_json(ruby_triple_brace)
+            .expect("must recover mistyped } for ] inside ruby array");
+        assert_eq!(tx1.blocks.len(), 2);
+        assert_eq!(tx1.printed_folio.as_deref(), Some("14"));
+        let draft1 = lower_to_page_draft(
+            tx1,
+            14,
+            PageRoute::VlmImageOnly,
+            AnchorTrust::None,
+            &[],
+            &HashMap::new(),
+        )
+        .expect("lower ruby_triple_brace");
+        assert_eq!(draft1.blocks[0].plain_text(), "漢字");
+        assert_eq!(
+            draft1.blocks[1].plain_text(),
+            "後続段落も欠落せず保持される。"
+        );
+
+        // Case 2: spurious extra `}` after closed inline object inside array (`]}}` before `,`)
+        // AND spurious extra `}` after closed block inside `blocks` array (which would prematurely
+        // close depth=0 in naive brace counting!).
+        let extra_braces_mid_page = r#"{
+            "schema_version": "1.0",
+            "blocks": [
+                {
+                    "type": "paragraph",
+                    "content": [{"ruby":[{"base":"東","rt":"とう"}]}}, "京"]
+                }},
+                {
+                    "type": "table",
+                    "slot": "tbl_1",
+                    "headers": ["항목", "수치"],
+                    "rows": [["감시", "120"], [{"t": "합계", "c": 2}}]]
+                }},
+                {
+                    "type": "paragraph",
+                    "content": ["표 뒤 문단도 정상 파싱됨 (\"}}}\" 문자열 유지)"]
+                }
+            ],
+            "slot_accounting": [{"slot": "tbl_1", "action": "placed", "reason": null}],
+            "printed_folio": "2"
+        }"#;
+        let tx2 = parse_transcription_json(extra_braces_mid_page)
+            .expect("must drop spurious extra } inside inline/block/table arrays");
+        assert_eq!(tx2.blocks.len(), 3);
+        assert_eq!(tx2.printed_folio.as_deref(), Some("2"));
+        assert!(
+            tx2.blocks[2]
+                .plain_text_approx()
+                .contains(r#""}}}" 문자열 유지"#)
+        );
+
+        // Case 3: premature `}` before `, "key":` inside an array element object, plus extra `]` / `}`.
+        let premature_before_key = r#"{
+            "blocks": [
+                {"type": "paragraph"}, "content": ["복구된 본문"]]},
+                {"type": "table", "slot": "tbl_1", "headers": ["A", "B"], "rows": [[{"t": {"math": "O(n)"}}, "h": true}, "2"]]}
+            ],
+            "printed_folio": "3"
+        }}"#;
+        let tx3 = parse_transcription_json(premature_before_key)
+            .expect("must drop premature } before object member and extra ] / }");
+        assert_eq!(tx3.blocks.len(), 2);
+        assert_eq!(tx3.blocks[0].plain_text_approx(), "복구된 본문");
+        assert_eq!(tx3.blocks[1].plain_text_approx(), "A|B\nO(n)|2");
+        assert_eq!(tx3.printed_folio.as_deref(), Some("3"));
+
+        // Case 4: transposed `}}]` inside ruby array + missing comma before next text.
+        let transposed_ruby = r#"{
+            "blocks": [{
+                "type": "paragraph",
+                "content": [{"ruby":[{"base":"櫻","rt":"さくら"}}], "花"]
+            }]
+        }"#;
+        let tx4 =
+            parse_transcription_json(transposed_ruby).expect("must recover transposed }}] ruby");
+        assert_eq!(tx4.blocks[0].plain_text_approx(), "櫻花");
+
+        // Case 5: genuinely truncated output (unclosed `{` / `[`) MUST NOT silently succeed.
+        let half_page = r#"{"blocks":[{"type":"paragraph","content":["first"]},{"type":"paragraph","content":["cut"#;
+        let err = parse_transcription_json(half_page).expect_err("truncated JSON must still fail");
+        assert!(err.is_model_output_defect());
+    }
+
+    #[test]
+    fn adaptive_attempt0_max_tokens_scales_for_tables_dense_cjk_and_multicol() {
+        let cfg = VisionConfig {
+            max_tokens: 6144,
+            max_tokens_ceiling: 24576,
+            ..Default::default()
+        };
+
+        // Plain sparse single-column page -> 8192 default floor.
+        let plain_plan = make_plan(1, AnchorTrust::High, ColumnLayout::Single, Vec::new());
+        let plain_sig = make_signals(1, "짧은 한국어 문단입니다.");
+        assert_eq!(
+            adaptive_attempt0_max_tokens(&cfg, &plain_plan, &plain_sig),
+            8_192
+        );
+
+        // Table region present -> 16384 floor.
+        let tbl_plan = make_plan(
+            2,
+            AnchorTrust::None,
+            ColumnLayout::Single,
+            vec![make_region(
+                "tbl_1",
+                RegionKind::Table,
+                [0.1, 0.8, 0.05, 0.95],
+            )],
+        );
+        let empty_sig = make_signals(2, "");
+        assert_eq!(
+            adaptive_attempt0_max_tokens(&cfg, &tbl_plan, &empty_sig),
+            16_384
+        );
+
+        // Two-column layout -> 16384 floor.
+        let twocol_plan = make_plan(3, AnchorTrust::High, ColumnLayout::TwoColumn, Vec::new());
+        assert_eq!(
+            adaptive_attempt0_max_tokens(&cfg, &twocol_plan, &plain_sig),
+            16_384
+        );
+
+        // Dense Korean page (>= 900 chars) -> 16384 floor.
+        let dense_ko = "가나다라마바사아자차".repeat(95);
+        let dense_sig = make_signals(4, &dense_ko);
+        assert_eq!(
+            adaptive_attempt0_max_tokens(&cfg, &plain_plan, &dense_sig),
+            16_384
+        );
+
+        // Vertical-RL Japanese page -> 16384 floor.
+        let mut vert_plan = make_plan(5, AnchorTrust::None, ColumnLayout::Single, Vec::new());
+        vert_plan.writing_direction = WritingDirection::VerticalRl;
+        assert_eq!(
+            adaptive_attempt0_max_tokens(&cfg, &vert_plan, &empty_sig),
+            16_384
+        );
+    }
+
+    #[tokio::test]
+    async fn repetition_loop_and_truncated_json_are_non_retryable_with_zero_amplification() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::time::Duration;
+
+        use crate::ratelimit::{AimdLimiter, RetryPolicy, is_retryable, with_retry};
+
+        let cfg = VisionConfig::default();
+        let repeated_prose = "이 문장은 반복 루프 오류를 유발하는 테스트 문장입니다. ".repeat(5);
+        let loop_body = serde_json::json!({
+            "model": "muse-ember-1.1",
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "content": serde_json::json!({
+                        "blocks": [{"type": "paragraph", "content": [repeated_prose]}]
+                    }).to_string()
+                }
+            }],
+            "usage": {"prompt_tokens": 900, "completion_tokens": 500}
+        })
+        .to_string();
+
+        let err_loop = parse_chat_completion_response(
+            &loop_body,
+            &cfg,
+            "vlm_primary",
+            Some("low".into()),
+            Vec::new(),
+        )
+        .expect_err("repetition loop must fail");
+        assert!(err_loop.is_model_output_defect(), "got {err_loop:?}");
+        assert!(!is_retryable(&err_loop));
+
+        // Truncated inner JSON on finish_reason=stop must also be non-retryable.
+        let trunc_body = r#"{
+            "model": "muse-ember-1.1",
+            "choices": [{"finish_reason": "stop", "message": {"content": "{\"blocks\":[{\"type\":\"paragraph\""}}],
+            "usage": {"prompt_tokens": 900, "completion_tokens": 500}
+        }"#;
+        let err_trunc = parse_chat_completion_response(
+            trunc_body,
+            &cfg,
+            "vlm_primary",
+            Some("low".into()),
+            Vec::new(),
+        )
+        .expect_err("truncated JSON must fail");
+        assert!(err_trunc.is_model_output_defect(), "got {err_trunc:?}");
+        assert!(!is_retryable(&err_trunc));
+
+        // Verify with_retry invokes the provider ONCE (zero 3x/4x amplification).
+        let limiter = AimdLimiter::new("vlm_test", 4, 1, 4, 4);
+        let policy = RetryPolicy {
+            max_attempts: 4,
+            base_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(2),
+            max_retry_after: Duration::from_millis(2),
+            jitter_ratio: 0.0,
+        };
+        let attempts = Arc::new(AtomicU32::new(0));
+        let attempts_c = Arc::clone(&attempts);
+        let res = with_retry(&limiter, &policy, |_| {
+            let body = loop_body.clone();
+            let cfg_c = cfg.clone();
+            let counter = Arc::clone(&attempts_c);
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                parse_chat_completion_response(
+                    &body,
+                    &cfg_c,
+                    "vlm_primary",
+                    Some("low".into()),
+                    Vec::new(),
+                )
+            }
+        })
+        .await;
+        assert!(res.is_err());
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "repetition loop defect must NEVER be retried by with_retry"
+        );
+
+        // End-to-end recovery check: Attempt 0 repetition defect under with_retry transitions
+        // directly to Rung 1 in 2 total provider calls (not 5!).
+        struct LoopThenOkProvider {
+            calls: AtomicU32,
+            limiter: AimdLimiter,
+            policy: RetryPolicy,
+            loop_body: String,
+            cfg: VisionConfig,
+        }
+
+        #[async_trait::async_trait]
+        impl VlmProvider for LoopThenOkProvider {
+            async fn transcribe_page(
+                &self,
+                req: VlmPageRequest,
+            ) -> Result<VlmPageOutcome, AppError> {
+                with_retry(&self.limiter, &self.policy, |_| {
+                    let is_first = self.calls.fetch_add(1, Ordering::SeqCst) == 0;
+                    let body = if is_first {
+                        self.loop_body.clone()
+                    } else {
+                        r#"{"model":"muse-ember-1.1","choices":[{"finish_reason":"stop","message":{"content":"{\"blocks\":[{\"type\":\"paragraph\",\"content\":[\"복구 완료\"]}]}"}}],"usage":{"prompt_tokens":800,"completion_tokens":120}}"#.to_string()
+                    };
+                    let cfg_c = self.cfg.clone();
+                    let effort = req.reasoning_effort.clone();
+                    async move {
+                        parse_chat_completion_response(&body, &cfg_c, "vlm_primary", effort, Vec::new())
+                    }
+                })
+                .await
+            }
+
+            async fn probe(&self) -> Result<String, AppError> {
+                Ok("ok".into())
+            }
+        }
+
+        let provider = LoopThenOkProvider {
+            calls: AtomicU32::new(0),
+            limiter,
+            policy,
+            loop_body,
+            cfg: cfg.clone(),
+        };
+        let img = white_page(800, 1200);
+        let plain_plan = make_plan(1, AnchorTrust::Partial, ColumnLayout::Single, Vec::new());
+        let signals = make_signals(1, "anchor text");
+        let out = transcribe_with_recovery(
+            RecoveryContext {
+                primary: &provider,
+                supervisor: None,
+                primary_cfg: &cfg,
+                supervisor_cfg: None,
+                max_cost_usd: 5.0,
+                spent_usd: 0.0,
+            },
+            RecoveryInput {
+                page_num: 1,
+                page_img: &img,
+                plan: &plain_plan,
+                signals: &signals,
+                asset_map: &HashMap::new(),
+                prev_tail: None,
+                open_thead_hint: None,
+                full_page_raster_asset_id: None,
+            },
+        )
+        .await
+        .expect("rung 1 should recover after non-retryable loop defect");
+        assert_eq!(out.rung_used, RecoveryRung::Rung1BudgetOrFlip);
+        assert_eq!(
+            provider.calls.load(Ordering::SeqCst),
+            2,
+            "expected exactly 1 call for Attempt 0 + 1 call for Rung 1"
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_attempt0_sends_16384_max_tokens_for_table_page() {
+        let cfg = VisionConfig {
+            max_tokens: 6144,
+            max_tokens_ceiling: 24576,
+            ..Default::default()
+        };
+        let ok_json = r#"{"blocks":[{"type":"table","slot":"tbl_1","headers":["Col1","Col2"],"rows":[["1","2"]]}]}"#;
+        let provider = ReplayVlmProvider::new("m").with_sequence(
+            1,
+            vec![ReplayVlmStep::Ok {
+                raw_content: ok_json.into(),
+                finish_reason: "stop".into(),
+                input_tokens: 1000,
+                output_tokens: 120,
+                reasoning_tokens: 40,
+                cached_tokens: 500,
+            }],
+        );
+        let img = white_page(800, 1200);
+        let plan = make_plan(
+            1,
+            AnchorTrust::None,
+            ColumnLayout::Single,
+            vec![make_region(
+                "tbl_1",
+                RegionKind::Table,
+                [0.1, 0.7, 0.05, 0.95],
+            )],
+        );
+        let signals = make_signals(1, "");
+        let mut assets = HashMap::new();
+        assets.insert("tbl_1".into(), "asset-tbl-1".into());
+        let out = transcribe_with_recovery(
+            RecoveryContext {
+                primary: &provider,
+                supervisor: None,
+                primary_cfg: &cfg,
+                supervisor_cfg: None,
+                max_cost_usd: 5.0,
+                spent_usd: 0.0,
+            },
+            RecoveryInput {
+                page_num: 1,
+                page_img: &img,
+                plan: &plan,
+                signals: &signals,
+                asset_map: &assets,
+                prev_tail: None,
+                open_thead_hint: None,
+                full_page_raster_asset_id: None,
+            },
+        )
+        .await
+        .expect("attempt0 table transcription should succeed");
+        assert_eq!(out.rung_used, RecoveryRung::Attempt0Primary);
+        let reqs = provider.recorded_requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].max_tokens, 16_384);
+    }
+
+    #[tokio::test]
+    async fn recovery_rung2_executes_both_tiles_concurrently() {
+        use std::sync::Arc;
+        use tokio::sync::Barrier;
+
+        struct ParallelBarrierTileProvider {
+            barrier: Arc<Barrier>,
+        }
+
+        #[async_trait::async_trait]
+        impl VlmProvider for ParallelBarrierTileProvider {
+            async fn transcribe_page(
+                &self,
+                req: VlmPageRequest,
+            ) -> Result<VlmPageOutcome, AppError> {
+                match req.tile_label.as_deref() {
+                    None => Err(AppError::TokenBudgetExhausted {
+                        reasoning_tokens: Some(1024),
+                        completion_tokens: 8192,
+                    }),
+                    Some(label) => {
+                        // A 2-party barrier will deadlock if tiles run sequentially;
+                        // tokio::try_join! lets both tiles arrive concurrently.
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            self.barrier.wait(),
+                        )
+                        .await
+                        .expect("Rung 2 tiles must execute in parallel via tokio::try_join!");
+                        let text = if label == "left_column" {
+                            "왼쪽 칼럼 본문입니다."
+                        } else {
+                            "오른쪽 칼럼 본문입니다."
+                        };
+                        let raw = format!(
+                            r#"{{"blocks":[{{"type":"paragraph","content":["{text}"]}}]}}"#
+                        );
+                        let transcription = parse_transcription_json(&raw)?;
+                        Ok(VlmPageOutcome {
+                            raw_content: raw,
+                            transcription,
+                            finish_reason: "stop".into(),
+                            cost: unspine_core::CostEntry {
+                                provider: "mock".into(),
+                                model: "mock".into(),
+                                stage: "vlm_tile".into(),
+                                calls: 1,
+                                input_tokens: 500,
+                                output_tokens: 100,
+                                reasoning_tokens: 0,
+                                cached_tokens: 0,
+                                estimated_usd: 0.001,
+                            },
+                            used_model: "mock".into(),
+                            used_reasoning_effort: Some("low".into()),
+                            downgraded_params: Vec::new(),
+                        })
+                    }
+                }
+            }
+
+            async fn probe(&self) -> Result<String, AppError> {
+                Ok("ok".into())
+            }
+        }
+
+        let cfg = VisionConfig::default();
+        let provider = ParallelBarrierTileProvider {
+            barrier: Arc::new(Barrier::new(2)),
+        };
+        let img = white_page(800, 1200);
+        let plan = make_plan(1, AnchorTrust::None, ColumnLayout::TwoColumn, Vec::new());
+        let signals = make_signals(1, "");
+        let out = transcribe_with_recovery(
+            RecoveryContext {
+                primary: &provider,
+                supervisor: None,
+                primary_cfg: &cfg,
+                supervisor_cfg: None,
+                max_cost_usd: 5.0,
+                spent_usd: 0.0,
+            },
+            RecoveryInput {
+                page_num: 1,
+                page_img: &img,
+                plan: &plan,
+                signals: &signals,
+                asset_map: &HashMap::new(),
+                prev_tail: None,
+                open_thead_hint: None,
+                full_page_raster_asset_id: None,
+            },
+        )
+        .await
+        .expect("parallel Rung 2 should succeed");
+
+        assert_eq!(out.rung_used, RecoveryRung::Rung2SplitStitch);
+        assert_eq!(out.draft.blocks.len(), 2);
+        assert_eq!(out.costs.len(), 2);
     }
 }
