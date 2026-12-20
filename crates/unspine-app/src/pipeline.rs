@@ -1913,16 +1913,27 @@ impl EngineHandle for PipelineEngine {
 
     async fn get_asset(&self, job_id: &str, asset_id: &str) -> Result<(Vec<u8>, String), AppError> {
         let job = self.get_job_arc(job_id).await?;
+        let lookup_stem = asset_id
+            .strip_suffix(".png")
+            .or_else(|| asset_id.strip_suffix(".jpg"))
+            .or_else(|| asset_id.strip_suffix(".jpeg"))
+            .or_else(|| asset_id.strip_suffix(".webp"))
+            .or_else(|| asset_id.strip_suffix(".svg"))
+            .or_else(|| asset_id.strip_suffix(".gif"))
+            .unwrap_or(asset_id);
         let (media_type, storage_path, cached_bytes) = {
             let inner = job.inner.lock().await;
-            let entry = inner
-                .assets
-                .get(asset_id)
-                .ok_or_else(|| AppError::Other(format!("asset not found: {asset_id}")))?;
+            let (key, entry) = if let Some(e) = inner.assets.get(asset_id) {
+                (asset_id, e)
+            } else if let Some(e) = inner.assets.get(lookup_stem) {
+                (lookup_stem, e)
+            } else {
+                return Err(AppError::Other(format!("asset not found: {asset_id}")));
+            };
             (
                 entry.media_type.clone(),
                 entry.storage_path.clone(),
-                inner.asset_bytes.get(asset_id).cloned(),
+                inner.asset_bytes.get(key).cloned(),
             )
         };
         if let Some(bytes) = cached_bytes {

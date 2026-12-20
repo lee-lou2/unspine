@@ -6,7 +6,7 @@ use unspine_core::{
     ReviewPhase, ReviewSeverity, ReviewStatus, SlotDisposition, SlotLedgerEntry, VerifyCheck,
 };
 
-use crate::tier0::truncate_chars;
+use crate::tier0::{draft_plain_text, truncate_chars};
 
 /// Build a severity-sorted (`Critical` > `Warn` > `Info`) list of HITL review items from checks.
 pub fn build_review_items(
@@ -47,6 +47,20 @@ pub fn build_review_items(
         );
         next_idx += 1;
 
+        let proposed_text = spec.proposed_text.or_else(|| {
+            if matches!(spec.kind, ReviewKind::FigureCrop) {
+                None
+            } else {
+                let text = draft_plain_text(draft);
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(truncate_chars(trimmed, 2400))
+                }
+            }
+        });
+
         items.push(ReviewItem {
             review_id,
             job_id: job_id.to_string(),
@@ -62,7 +76,7 @@ pub fn build_review_items(
             reason_short: spec.reason_short,
             bbox,
             context_bbox,
-            proposed_text: spec.proposed_text,
+            proposed_text,
             diff_before: None,
             diff_after: None,
             recommended_action: spec.recommended_action,

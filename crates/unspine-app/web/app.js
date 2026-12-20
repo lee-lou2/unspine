@@ -1,49 +1,68 @@
-// unspine — Zero-build ES Module Web Studio
-// Strictly aligned with Axum 0.8 REST/SSE routes & unspine-core JSON contracts.
+// unspine — Zero-build ES Module Optical Studio
+// Cleanly aligned with Axum 0.8 REST/SSE routes & unspine-core JSON contracts.
 
 const I18N = {
   en: {
     addPdf: "Add PDF",
-    downloadAll: "Download All (.zip)",
+    downloadAll: "All (.zip)",
     settings: "Settings",
     downloadEpub: "Download EPUB",
+    cancelJob: "Cancel",
+    pauseJob: "Pause",
+    resumeJob: "Resume",
     dropAnywhere: "Drop PDFs to start converting",
-    eyebrow: "Optical PDF to EPUB 3.3 Studio",
-    heroTitle: "Turn static PDFs into living books.",
-    heroSub: "Watch every page scan, crop, verify, and reflow side by side — with human review only where it matters.",
-    dropTitle: "Drop one or multiple PDFs here",
-    dropHint: "or click to choose files · batch supported · up to 250 MB",
-    dryRunLabel: "Preflight estimate first ($0)",
-    trySample: "Try a sample — watch it scan live",
-    recentQueue: "Active Queue",
+    eyebrow: "PDF → EPUB 3.3 Optical Studio",
+    heroTitle: "Turn rigid PDFs into living books.",
+    heroSub: "Scan layouts, tables, figures, and CJK typography side by side — into validated, reflowable EPUB 3.3.",
+    dropTitle: "Drop PDF files here",
+    dropHint: "or click to browse · batch supported · up to 25 MB",
+    chooseFiles: "Choose PDF",
+    modeConvert: "Convert directly",
+    modePreflight: "Estimate only ($0)",
+    trySample: "Or try a live sample",
+    recentQueue: "Recent Conversions",
     openStudio: "Open Studio →",
+    hlReflow: "Side-by-side optical scan & reflow",
+    hlLayout: "Tables, figures & CJK vertical-rl",
+    hlValid: "EPUB 3.3 validated",
     originalPdf: "Original PDF",
-    liveEpub: "Live EPUB",
+    liveEpub: "EPUB Preview",
+    liveStream: "Live Stream",
     waitingPage: "Rendering page…",
     legendText: "Text",
     legendFigure: "Figure",
-    legendTable: "Table / Math",
-    legendSkip: "Header / Footer",
+    legendTable: "Table",
+    legendSkip: "H/F",
     themeLight: "Light",
     themeSepia: "Sepia",
     themeDark: "Dark",
-    readerWaiting: "Converted headings, paragraphs, tables, and cropped figures will materialize here as the scanner sweeps each page.",
-    bookReady: "Book assembled & verified",
+    readerWaiting: "Converted text, tables, and figures will stream here in real time.",
+    bookReady: "Ready to read",
+    verifiedBadge: "EPUB 3.3 Verified",
     viewReport: "Report",
-    report: "Report",
-    structureProxy: "Structure Proxy",
-    charCheck: "Char Check",
+    qualityLabel: "Quality",
     pagesLabel: "Pages",
-    costLabel: "Cost",
-    followLive: "Follow Live",
-    originalCrop: "Original PDF Halo Crop",
-    showHalo: "24px Halo",
-    proposedEpub: "Proposed EPUB Output",
+    followLive: "Follow",
+    originalCrop: "Original PDF Region",
+    showHalo: "Margin halo",
+    proposedEpub: "Converted Result",
     autoApproveSimilar: "Auto-approve similar",
-    criticalLocked: "Critical issues cannot be auto-approved.",
-    settingsTitle: "Engine Settings",
+    criticalLocked: "Critical issues require individual review.",
+    settingsTitle: "Settings",
+    publicModeNote: "Server AI engine is connected. Adjust your personal conversion options below.",
     presetLabel: "Quality Preset",
-    hitlLabel: "Human Review Mode",
+    presetFast: "Fast",
+    presetFastSub: "Text-first",
+    presetBalanced: "Balanced",
+    presetBalancedSub: "Recommended",
+    presetMax: "Max",
+    presetMaxSub: "Deep audit",
+    hitlLabel: "Review Mode",
+    hitlAuto: "Auto (minimal pauses)",
+    hitlUncertain: "Ask when uncertain",
+    hitlComplex: "Review complex pages",
+    readerProfileLabel: "Reader Profile",
+    horizontalizeLabel: "Convert vertical CJK to horizontal",
     visionLabel: "Vision LLM (OpenAI Schema)",
     decisionsLabel: "Decisions Engine",
     baseUrl: "Base URL",
@@ -52,75 +71,232 @@ const I18N = {
     securityNote: "Keys are write-only and never returned by the API or stored in browser storage.",
     testConnection: "Test Connection",
     saveSettings: "Save",
-    reportTitle: "Verification & Audit Report",
+    reportTitle: "Quality & Audit Report",
+    actApprove: "Approve",
+    actKeepImage: "Keep as Image",
+    actAdjustCrop: "Adjust Crop",
+    actEditText: "Edit Text",
+    actMarkChapter: "Mark Chapter",
+    actSkip: "Skip",
+    applyChange: "Apply",
+    cancelChange: "Cancel",
+    cropTop: "Top",
+    cropBottom: "Bottom",
+    cropLeft: "Left",
+    cropRight: "Right",
     needsReview: (n) => `Needs Review (${n})`,
+    analyzingPages: (done, total) => total > 0 ? `Analyzing ${done}/${total}` : "Analyzing…",
+    pausedStatus: "Paused",
+    cancelledStatus: "Conversion cancelled.",
+    preflightSummary: (p, nf, vlm, cost) =>
+      `Estimate ($0): ${p} pages · ${nf} fast text · ${vlm} AI vision · Est. $${cost}`,
+    queuedToast: (n) => `Started ${n} PDF${n > 1 ? "s" : ""}`,
+    pageDivider: (n) => `PAGE ${n}`,
+    confLabel: (pct) => `Confidence ${pct}%`,
+    visualFigurePlaceholder: "(Visual figure / cropped region)",
+    textCheckHint: "Some digits or symbols differ slightly from the source PDF. Inspect the left crop and click Approve or Edit Text.",
+    reviewWaitingPill: (n) => `Review (${n})`,
+    reviewFoundToast: (n) => `${n} region${n > 1 ? "s" : ""} flagged for quick review`,
+    routes: {
+      native_fast_path: "Fast Text",
+      native_plus_vlm_region: "Hybrid",
+      vlm_anchored: "AI Anchored",
+      vlm_image_only: "AI Vision",
+      fixed_layout_raster: "Fixed Page",
+      skip_blank: "Blank",
+    },
+    stages: {
+      queued: "Queued",
+      rendered: "Rendering…",
+      planning: "Detecting layout…",
+      transcribing: "Reading content…",
+      verifying: "Verifying…",
+      done: "Done",
+    },
+    regions: {
+      text: "Text",
+      paragraph: "Text",
+      heading: "Heading",
+      figure: "Figure",
+      chart: "Chart",
+      diagram: "Diagram",
+      table: "Table",
+      formula: "Math",
+      header: "Header",
+      footer: "Footer",
+      watermark: "Watermark",
+      footnote: "Footnote",
+    },
+    moreOptions: "More ▾",
+    reviewKinds: {
+      figure_crop: "Figure Crop",
+      table_crop: "Table Crop",
+      tier0_mismatch: "Number / Text Check",
+      tier1_uncertain: "Quality Check",
+      reading_order: "Reading Order",
+      length_exhausted: "Long Page Check",
+      chapter_break: "Chapter Break",
+    },
+    sevLabels: {
+      critical: "Critical",
+      warn: "Review",
+      info: "Info",
+    },
   },
   ko: {
     addPdf: "PDF 추가",
-    downloadAll: "전체 다운로드 (.zip)",
+    downloadAll: "전체 (.zip)",
     settings: "설정",
     downloadEpub: "EPUB 다운로드",
-    dropAnywhere: "PDF를 놓으면 변환을 시작합니다",
-    eyebrow: "광학 PDF → EPUB 3.3 스튜디오",
+    cancelJob: "취소",
+    pauseJob: "일시정지",
+    resumeJob: "재개",
+    dropAnywhere: "PDF를 놓으면 바로 변환합니다",
+    eyebrow: "PDF → EPUB 3.3 광학 스튜디오",
     heroTitle: "고정된 PDF를 살아있는 책으로.",
-    heroSub: "원본 스캔부터 그림 크롭, 검증, 리플로우까지 실시간으로 확인하고 필요한 부분만 간편하게 검수하세요.",
-    dropTitle: "PDF 파일을 한 개 또는 여러 개 끌어다 놓으세요",
-    dropHint: "또는 클릭해서 선택 · 다중 파일 일괄 변환 · 최대 250 MB",
-    dryRunLabel: "비용 $0 사전 분석만 먼저 보기",
-    trySample: "샘플로 1클릭 실시간 스캔 체험하기",
-    recentQueue: "진행 중인 대기열",
+    heroSub: "원본 레이아웃·표·그림·한글/CJK 조판을 실시간으로 분석해 바로 읽을 수 있는 EPUB 3.3으로 변환합니다.",
+    dropTitle: "PDF 파일을 끌어다 놓으세요",
+    dropHint: "또는 클릭해서 선택 · 여러 파일 일괄 지원 · 최대 25 MB",
+    chooseFiles: "PDF 파일 선택",
+    modeConvert: "바로 변환",
+    modePreflight: "사전 견적만 ($0)",
+    trySample: "또는 샘플로 바로 체험하기",
+    recentQueue: "최근 변환 작업",
     openStudio: "스튜디오 열기 →",
+    hlReflow: "원본·EPUB 나란히 실시간 비교",
+    hlLayout: "표·그림·다단·세로쓰기 자동 구조화",
+    hlValid: "EPUB 3.3 자동 검증",
     originalPdf: "원본 PDF",
-    liveEpub: "실시간 EPUB",
+    liveEpub: "EPUB 미리보기",
+    liveStream: "실시간 전체 보기",
     waitingPage: "페이지 렌더링 중…",
-    legendText: "텍스트",
-    legendFigure: "이미지·차트",
+    legendText: "본문",
+    legendFigure: "그림",
     legendTable: "표·수식",
-    legendSkip: "머리말·꼬리말",
+    legendSkip: "머리말/꼬리말",
     themeLight: "라이트",
     themeSepia: "세피아",
     themeDark: "다크",
-    readerWaiting: "왼쪽 스캔 빔이 페이지를 훑어 내려가면 제목, 본문, 표, 잘라낸 이미지가 이곳에 실시간으로 채워집니다.",
-    bookReady: "EPUB 조립 및 검증 완료",
-    viewReport: "리포트",
-    report: "리포트",
-    structureProxy: "구조 프록시",
-    charCheck: "문자 검증",
-    pagesLabel: "페이지",
-    costLabel: "비용",
-    followLive: "실시간 따라가기",
-    originalCrop: "원본 PDF 여백(헤일로) 크롭",
-    showHalo: "24px 여백",
-    proposedEpub: "EPUB 변환 결과",
-    autoApproveSimilar: "유사 항목 자동 승인",
-    criticalLocked: "심각(Critical) 항목은 자동 승인할 수 없습니다.",
-    settingsTitle: "엔진 설정",
+    readerWaiting: "왼쪽에서 페이지를 스캔하면 제목, 본문, 표, 그림이 이곳에 실시간으로 채워집니다.",
+    bookReady: "EPUB 준비 완료",
+    verifiedBadge: "EPUB 3.3 검증 완료",
+    viewReport: "상세 리포트",
+    qualityLabel: "품질",
+    pagesLabel: "쪽",
+    followLive: "자동 따라가기",
+    originalCrop: "원본 PDF 영역",
+    showHalo: "주변 여백 포함",
+    proposedEpub: "변환 결과",
+    autoApproveSimilar: "비슷한 항목 모두 승인",
+    criticalLocked: "심각 항목은 개별 확인이 필요합니다.",
+    settingsTitle: "설정",
+    publicModeNote: "서버 AI 엔진이 연결되어 있습니다. 아래 개인 변환 옵션만 자유롭게 조정하세요.",
     presetLabel: "품질 프리셋",
-    hitlLabel: "사람 검수 모드",
+    presetFast: "빠름",
+    presetFastSub: "텍스트 우선",
+    presetBalanced: "균형",
+    presetBalancedSub: "권장 기본값",
+    presetMax: "정밀",
+    presetMaxSub: "전체 심층 검증",
+    hitlLabel: "검수 방식",
+    hitlAuto: "자동 (최소 개입)",
+    hitlUncertain: "불확실한 영역만 확인",
+    hitlComplex: "복잡한 페이지 확인",
+    readerProfileLabel: "리더 프로필",
+    horizontalizeLabel: "세로쓰기 문서를 가로쓰기로 변환",
     visionLabel: "비전 LLM (OpenAI 스키마)",
     decisionsLabel: "Decisions 엔진",
     baseUrl: "Base URL",
     model: "모델",
     provider: "제공자",
-    securityNote: "API 키는 쓰기 전용이며 API 응답이나 브라우저 저장소에 절대 노출되지 않습니다.",
+    securityNote: "API 키는 쓰기 전용이며 API 응답이나 브라우저 저장소에 저장·노출되지 않습니다.",
     testConnection: "연결 테스트",
     saveSettings: "저장",
-    reportTitle: "검증 및 감사 리포트",
+    reportTitle: "품질 및 검증 리포트",
+    actApprove: "승인",
+    actKeepImage: "이미지로 유지",
+    actAdjustCrop: "영역 조정",
+    actEditText: "텍스트 수정",
+    actMarkChapter: "장 시작 지정",
+    actSkip: "건너뛰기",
+    applyChange: "적용",
+    cancelChange: "취소",
+    cropTop: "위",
+    cropBottom: "아래",
+    cropLeft: "왼쪽",
+    cropRight: "오른쪽",
     needsReview: (n) => `검수 필요 (${n})`,
+    analyzingPages: (done, total) => total > 0 ? `분석 중 ${done}/${total}쪽` : "분석 중…",
+    pausedStatus: "일시정지됨",
+    cancelledStatus: "변환이 취소되었습니다.",
+    preflightSummary: (p, nf, vlm, cost) =>
+      `사전 견적 ($0): 총 ${p}쪽 · 고속 텍스트 ${nf}쪽 · AI 비전 ${vlm}쪽 · 예상 비용 $${cost}`,
+    queuedToast: (n) => `PDF ${n}건 변환을 시작했습니다`,
+    pageDivider: (n) => `${n}쪽`,
+    confLabel: (pct) => `신뢰도 ${pct}%`,
+    visualFigurePlaceholder: "(이미지·그림 영역)",
+    textCheckHint: "원본과 일부 숫자·기호 차이가 감지되었습니다. 왼쪽 원본을 확인한 뒤 승인하거나 텍스트를 수정하세요.",
+    reviewWaitingPill: (n) => `검수 대기 (${n})`,
+    reviewFoundToast: (n) => `확인이 필요한 영역 ${n}건이 감지되었습니다`,
+    routes: {
+      native_fast_path: "고속 텍스트",
+      native_plus_vlm_region: "하이브리드",
+      vlm_anchored: "AI 정밀 분석",
+      vlm_image_only: "AI 비전 스캔",
+      fixed_layout_raster: "이미지 유지",
+      skip_blank: "빈 페이지",
+    },
+    stages: {
+      queued: "대기 중",
+      rendered: "렌더링 중…",
+      planning: "레이아웃 감지 중…",
+      transcribing: "내용 추출 중…",
+      verifying: "품질 검증 중…",
+      done: "완료",
+    },
+    regions: {
+      text: "본문",
+      paragraph: "본문",
+      heading: "제목",
+      figure: "그림",
+      chart: "차트",
+      diagram: "다이어그램",
+      table: "표",
+      formula: "수식",
+      header: "머리말",
+      footer: "꼬리말",
+      watermark: "워터마크",
+      footnote: "각주",
+    },
+    moreOptions: "기타 옵션 ▾",
+    reviewKinds: {
+      figure_crop: "그림 자르기 확인",
+      table_crop: "표 자르기 확인",
+      tier0_mismatch: "숫자·글자 누락 확인",
+      tier1_uncertain: "변환 품질 확인",
+      reading_order: "읽는 순서 확인",
+      length_exhausted: "긴 페이지 누락 확인",
+      chapter_break: "장 구분 확인",
+    },
+    sevLabels: {
+      critical: "필수 확인",
+      warn: "확인 권장",
+      info: "참고",
+    },
   },
 };
 
 const READER_THEMES = {
-  light: { bg: "#FFFEFC", fg: "#1F1C18" },
-  sepia: { bg: "#F4ECD8", fg: "#3A2F23" },
-  dark: { bg: "#1A1816", fg: "#EAE4DA" },
+  light: { bg: "#FFFEFC", fg: "#1C1A17" },
+  sepia: { bg: "#F5EFE1", fg: "#372D21" },
+  dark: { bg: "#181715", fg: "#EAE6DE" },
 };
 
 const DEFAULT_SAMPLES = [
-  { id: "ko-essay", title: "한국어 에세이", language: "ko", description: "Header/footer & keep-all", pages: 3 },
-  { id: "en-paper", title: "English Paper", language: "en", description: "Charts & HITL crop check", pages: 4 },
-  { id: "ja-novel-vertical", title: "日本語 縦書き", language: "ja", description: "Vertical-rl & furigana", pages: 3 },
-  { id: "zh-illustrated", title: "中文 图文", language: "zh", description: "Mixed figures & tables", pages: 3 },
+  { id: "ko-essay", title: "한국어 에세이", language: "ko", description: "머리말·꼬리말 & 한글 조판", pages: 2 },
+  { id: "en-paper", title: "English 2-Col Paper", language: "en", description: "Charts, figures & 2-col layout", pages: 2 },
+  { id: "ja-novel-vertical", title: "日本語 縦書き", language: "ja", description: "Vertical-rl & ruby furigana", pages: 2 },
+  { id: "zh-illustrated", title: "中文 财务报告", language: "zh-Hans", description: "Tables, numbers & CJK", pages: 2 },
 ];
 
 const state = {
@@ -128,8 +304,6 @@ const state = {
   studioTheme: "light",
   readerTheme: "light",
   readerFontPx: 16,
-  speed: "auto", // auto | fast | instant
-  playbackPaused: false,
   followLive: true,
   activeView: "hero",
   activeBatchId: null,
@@ -149,12 +323,15 @@ const state = {
   jobSse: null,
   globalSse: null,
   config: null,
+  localJobOpts: null,
   cropTimer: null,
   sequencerTimer: null,
   sequencerQueue: [],
   iframeDocReady: false,
+  liveRenderPending: false,
   mobilePane: "original",
   latestReport: null,
+  samples: DEFAULT_SAMPLES,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -172,22 +349,79 @@ function escapeHtml(s) {
     .replaceAll("'", "&#39;");
 }
 
+function isPublicMode() {
+  return !!state.config?.limits?.public_mode;
+}
+
+const SAMPLE_LOCALIZED = {
+  "ko-novel-essay": {
+    badge: "KO",
+    ko: { title: "한국어 수필", description: "한글 조판 · 머리말/꼬리말 제거" },
+    en: { title: "Korean Essay", description: "Hangul typography & header cleanup" },
+  },
+  "en-arxiv-2col": {
+    badge: "EN",
+    ko: { title: "영어 2단 논문", description: "다단 레이아웃 · 그림 · 수식" },
+    en: { title: "English 2-Col Paper", description: "Two-column layout, figures & math" },
+  },
+  "ja-ruby-article": {
+    badge: "JA",
+    ko: { title: "일본어 세로쓰기", description: "세로 조판 · 후리가나 루비" },
+    en: { title: "Japanese Vertical", description: "Vertical-rl & furigana ruby" },
+  },
+  "zh-hans-finance": {
+    badge: "ZH",
+    ko: { title: "중국어 재무 보고서", description: "복합 표 · 핵심 수치 검증" },
+    en: { title: "Chinese Finance Report", description: "Financial tables & numeric check" },
+  },
+};
+
+function normalizeSampleMeta(s) {
+  const idKey = String(s.id || "").replaceAll("_", "-");
+  const mapped = SAMPLE_LOCALIZED[idKey] || SAMPLE_LOCALIZED[s.id];
+  if (mapped) {
+    const loc = mapped[state.lang] || mapped.en;
+    return { badge: mapped.badge, title: loc.title, description: loc.description };
+  }
+  const rawLang = String(s.language || "").toUpperCase();
+  const badge = rawLang.startsWith("ZH") ? "ZH" : rawLang.slice(0, 2) || "PDF";
+  return { badge, title: s.title || s.id, description: s.description || (s.pages ? `${s.pages} pp` : "") };
+}
+
 function applyI18n() {
+  document.documentElement.lang = state.lang;
   document.querySelectorAll("[data-i18n]").forEach((el) => {
     const key = el.getAttribute("data-i18n");
     const val = t(key);
     if (typeof val === "string") el.textContent = val;
   });
   $("langToggleBtn").textContent = state.lang.toUpperCase();
+  renderSamples();
+  applyServerLimits(state.config);
+  renderChapterSelect();
+  updateJobControls();
+  updateTelemetry();
   updateReviewTrayBadge();
+  if (!$("completionSeal").hidden && state.latestReport) {
+    showCompletionSeal(state.latestReport);
+  }
+  const activePage = state.pages.get(state.spotlightPage);
+  if (activePage) {
+    renderLeftBadges(activePage);
+    renderRegionOverlays(activePage);
+  }
+  if (!$("reviewBackdrop").hidden) renderReviewModal();
 }
 
 function toast(msg, kind = "") {
+  const root = $("toastRoot");
+  // Keep toast stack clean: replace any previous toast so rapid actions never pile up.
+  root.innerHTML = "";
   const el = document.createElement("div");
   el.className = `toast ${kind ? `is-${kind}` : ""}`;
   el.textContent = msg;
-  $("toastRoot").appendChild(el);
-  setTimeout(() => el.remove(), 3600);
+  root.appendChild(el);
+  setTimeout(() => { if (el.parentNode === root) el.remove(); }, 2800);
 }
 
 async function apiFetch(path, opts = {}) {
@@ -221,26 +455,47 @@ function switchView(view) {
   app.classList.toggle("view-studio", isStudio);
   $("heroView").hidden = isStudio;
   $("studioView").hidden = !isStudio;
-  $("topQueueSlot").hidden = !isStudio && state.jobs.size === 0;
+  $("studioFileBar").hidden = !isStudio;
+  $("downloadEpubBtn").hidden = !isStudio;
+  if (!isStudio) {
+    $("jobControlGroup").hidden = true;
+    $("topReviewPillBtn").hidden = true;
+    $("verifiedPillBtn").hidden = true;
+    $("topProgressTrack").hidden = true;
+  } else {
+    updateJobControls();
+  }
 }
 
 // --- Samples & Config Boot ---
 async function loadSamples() {
-  let samples = DEFAULT_SAMPLES;
   try {
     const fetched = await apiFetch("/api/samples");
-    if (Array.isArray(fetched) && fetched.length > 0) samples = fetched;
+    if (Array.isArray(fetched) && fetched.length > 0) state.samples = fetched;
   } catch {
     /* keep defaults */
   }
+  renderSamples();
+}
+
+function renderSamples() {
   const root = $("samplePills");
   root.innerHTML = "";
-  for (const s of samples) {
+  for (const s of state.samples) {
+    const meta = normalizeSampleMeta(s);
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "sample-pill";
-    btn.innerHTML = `<span class="sample-lang">${escapeHtml(s.language)}</span><span>${escapeHtml(s.title)}</span>`;
-    btn.title = s.description || `${s.pages} pages`;
+    btn.className = "sample-card";
+    btn.innerHTML = `
+      <div class="sample-card-main">
+        <span class="sample-lang">${escapeHtml(meta.badge)}</span>
+        <div class="sample-text">
+          <span class="sample-title">${escapeHtml(meta.title)}</span>
+          ${meta.description ? `<span class="sample-desc">${escapeHtml(meta.description)}</span>` : ""}
+        </div>
+      </div>
+      <span class="sample-arrow" aria-hidden="true">→</span>
+    `;
     btn.addEventListener("click", () => launchSample(s.id));
     root.appendChild(btn);
   }
@@ -270,8 +525,8 @@ function applyServerLimits(cfg) {
       const cap = Number(limits.daily_budget_usd || 0).toFixed(2);
       bannerText.textContent =
         state.lang === "ko"
-          ? `오늘의 서버 변환 예산($${spent} / $${cap})이 모두 소진되어 새 PDF 변환이 일시 중단되었습니다. 00:00 UTC(한국시간 09:00)에 자동 초기화됩니다. 내장 샘플 리플레이는 계속 체험할 수 있습니다.`
-          : `Today's server conversion budget ($${spent} / $${cap} USD) has been reached. New PDF conversions pause until 00:00 UTC — built-in sample replays remain available.`;
+          ? `오늘의 서버 변환 예산($${spent} / $${cap})이 모두 소진되어 새 변환이 일시 중단되었습니다. 00:00 UTC에 자동 초기화되며, 내장 샘플은 계속 체험할 수 있습니다.`
+          : `Today's server budget ($${spent} / $${cap} USD) has been reached. New conversions resume at 00:00 UTC — built-in samples remain available.`;
       banner.hidden = false;
     } else {
       banner.hidden = true;
@@ -281,7 +536,7 @@ function applyServerLimits(cfg) {
   const dropHint = $("dropHintText");
   if (dropHint && limits.max_upload_mb) {
     const parts = [];
-    parts.push(state.lang === "ko" ? `파일당 최대 ${limits.max_upload_mb} MB` : `up to ${limits.max_upload_mb} MB/file`);
+    parts.push(state.lang === "ko" ? `최대 ${limits.max_upload_mb} MB` : `up to ${limits.max_upload_mb} MB`);
     if (limits.max_pages_per_pdf > 0) {
       parts.push(state.lang === "ko" ? `최대 ${limits.max_pages_per_pdf}쪽` : `max ${limits.max_pages_per_pdf} pages`);
     }
@@ -290,8 +545,8 @@ function applyServerLimits(cfg) {
     }
     dropHint.textContent =
       state.lang === "ko"
-        ? `클릭해서 선택하거나 파일을 놓으세요 · ${parts.join(" · ")}`
-        : `or click to choose files · ${parts.join(" · ")}`;
+        ? `클릭해서 선택하거나 끌어다 놓으세요 · ${parts.join(" · ")}`
+        : `or click to browse · ${parts.join(" · ")}`;
   }
 
   const maxCostEl = $("cfgMaxCost");
@@ -299,43 +554,33 @@ function applyServerLimits(cfg) {
     maxCostEl.max = String(limits.max_cost_usd_cap);
   }
 
-  const lockedIds = [
-    "cfgMaxCost",
-    "cfgVisionBase",
-    "cfgVisionModel",
-    "cfgVisionKey",
-    "cfgVisionEffort",
-    "cfgVisionMaxTokens",
-    "cfgVisionConc",
-    "cfgDecProvider",
-    "cfgDecBase",
-    "cfgDecModel",
-    "cfgDecKey",
-    "testConnBtn",
-  ];
-  for (const id of lockedIds) {
-    const el = $(id);
-    if (el) el.disabled = !!limits.public_mode;
-  }
-  const testBtn = $("testConnBtn");
-  if (testBtn) testBtn.hidden = !!limits.public_mode;
+  const pub = !!limits.public_mode;
+  $("publicModeNotice").hidden = !pub;
+  $("providerConfigGroup").hidden = pub;
+  $("testConnBtn").hidden = pub;
+  $("providerConfigGroup").querySelectorAll("input, select, textarea").forEach((el) => {
+    el.disabled = pub;
+  });
 }
 
 function updateProviderDot(cfg) {
   const dot = $("providerStatusDot");
   if (!cfg) return;
-  const ok = cfg.vision?.key_configured || cfg.decisions?.provider === "none";
+  const ok = cfg.vision?.key_configured || cfg.decisions?.provider === "none" || cfg.limits?.public_mode;
   dot.className = `status-dot ${ok ? "dot-ok" : "dot-warn"}`;
-  dot.title = ok ? "Provider configured" : "Configure API key for live PDFs (samples work without keys)";
+  dot.title = ok
+    ? (state.lang === "ko" ? "AI 엔진 연결됨" : "AI engine ready")
+    : (state.lang === "ko" ? "라이브 변환을 위해 API 키 설정 필요 (샘플은 바로 체험 가능)" : "Configure API key for live PDFs (samples work without keys)");
 }
 
 function populateConfigForm(cfg) {
   if (!cfg) return;
+  const activePreset = state.localJobOpts?.preset || cfg.preset || "balanced";
   document.querySelectorAll('input[name="preset"]').forEach((r) => {
-    r.checked = r.value === cfg.preset;
+    r.checked = r.value === activePreset;
     r.closest(".preset-card")?.classList.toggle("is-selected", r.checked);
   });
-  $("cfgHitlMode").value = cfg.hitl_mode || "ask_on_uncertain";
+  $("cfgHitlMode").value = state.localJobOpts?.hitl_mode || cfg.hitl_mode || "ask_on_uncertain";
   $("cfgMaxCost").value = cfg.max_cost_usd ?? 5;
   $("cfgVisionBase").value = cfg.vision?.base_url || "";
   $("cfgVisionModel").value = cfg.vision?.model || "";
@@ -358,30 +603,33 @@ function populateConfigForm(cfg) {
   $("cfgBoxesBadge").textContent = boxes ? "boxes ✓" : "fallback boxes";
   $("cfgBoxesBadge").className = `badge mono ${boxes ? "badge-emerald" : "badge-neutral"}`;
 
-  $("cfgReaderProfile").value = cfg.epub?.reader_profile || "universal";
-  $("cfgHorizontalize").checked = !!cfg.epub?.horizontalize_vertical;
+  $("cfgReaderProfile").value = state.localJobOpts?.reader_profile || cfg.epub?.reader_profile || "universal";
+  $("cfgHorizontalize").checked =
+    state.localJobOpts?.horizontalize_vertical !== undefined
+      ? !!state.localJobOpts.horizontalize_vertical
+      : !!cfg.epub?.horizontalize_vertical;
 }
 
 async function saveConfig(ev) {
   ev.preventDefault();
   const preset = document.querySelector('input[name="preset"]:checked')?.value || "balanced";
-  const publicMode = !!state.config?.limits?.public_mode;
-  if (publicMode) {
-    // In public mode, server global config is read-only; keep visitor choices local per upload.
+  if (isPublicMode()) {
     state.localJobOpts = {
       preset,
       hitl_mode: $("cfgHitlMode").value,
       reader_profile: $("cfgReaderProfile").value,
       horizontalize_vertical: $("cfgHorizontalize").checked,
     };
+    $("settingsBackdrop").hidden = true;
     toast(
       state.lang === "ko"
-        ? "내 브라우저 세션의 변환 옵션으로 저장되었습니다 (서버 전역 설정은 변경되지 않음)"
-        : "Saved for your uploads in this browser session (server config is read-only)",
+        ? "개인 변환 옵션이 적용되었습니다"
+        : "Personal conversion options saved",
       "ok",
     );
     return;
   }
+
   const patch = {
     preset,
     hitl_mode: $("cfgHitlMode").value,
@@ -397,7 +645,6 @@ async function saveConfig(ev) {
     decisions_base_url: $("cfgDecBase").value.trim() || null,
     decisions_model: $("cfgDecModel").value.trim() || null,
   };
-  // Write-only secret handling: send keys ONLY when user typed a fresh value.
   const vKey = $("cfgVisionKey").value.trim();
   const dKey = $("cfgDecKey").value.trim();
   if (vKey) patch.vision_api_key = vKey;
@@ -413,7 +660,8 @@ async function saveConfig(ev) {
     populateConfigForm(saved);
     updateProviderDot(saved);
     applyServerLimits(saved);
-    toast("Settings saved", "ok");
+    $("settingsBackdrop").hidden = true;
+    toast(state.lang === "ko" ? "설정이 저장되었습니다" : "Settings saved", "ok");
   } catch (err) {
     toast(err.message, "error");
   }
@@ -422,12 +670,12 @@ async function saveConfig(ev) {
 async function testConnection() {
   const box = $("testResultBox");
   box.hidden = false;
-  box.textContent = "Testing endpoints…";
+  box.textContent = state.lang === "ko" ? "연결 확인 중…" : "Testing endpoints…";
   try {
     const res = await apiFetch("/api/config/test", { method: "POST" });
     box.innerHTML = `
       <div><strong>Vision:</strong> ${res.vision_ok ? "OK" : "FAIL"} (${res.vision_ms}ms) — ${escapeHtml(res.vision_detail)}</div>
-      <div><strong>Decisions:</strong> ${res.decisions_ok ? "OK" : "FAIL"} (${res.decisions_ms}ms) — ${escapeHtml(res.decisions_detail)} · boxes: ${res.decisions_supports_boxes ? "yes" : "fallback"}</div>
+      <div><strong>Decisions:</strong> ${res.decisions_ok ? "OK" : "FAIL"} (${res.decisions_ms}ms) — ${escapeHtml(res.decisions_detail)}</div>
     `;
   } catch (err) {
     box.textContent = `Test failed: ${err.message}`;
@@ -461,16 +709,15 @@ async function uploadFiles(fileList) {
     state.activeBatchId = batch.batch_id;
     for (const j of batch.jobs || []) state.jobs.set(j.job_id, j);
     renderQueue();
-    // Reconnect global SSE so a newly minted public-mode owner cookie is sent on the stream.
-    if (state.config?.server?.public_mode) connectGlobalSse();
+    if (isPublicMode()) connectGlobalSse();
     if (batch.jobs?.length) {
       selectJob(batch.jobs[0].job_id);
       switchView("studio");
     }
-    toast(`Queued ${batch.jobs?.length || 0} PDF(s)`, "ok");
+    toast(t("queuedToast")(batch.jobs?.length || 1), "ok");
   } catch (err) {
     toast(err.message, "error");
-    if (err.status === 429) loadConfig();
+    if (err.status === 429 || err.status === 402) loadConfig();
   } finally {
     $("fileInput").value = "";
   }
@@ -485,7 +732,7 @@ async function launchSample(sampleId) {
     });
     state.jobs.set(snap.job_id, snap);
     renderQueue();
-    if (state.config?.server?.public_mode) connectGlobalSse();
+    if (isPublicMode()) connectGlobalSse();
     selectJob(snap.job_id);
     switchView("studio");
   } catch (err) {
@@ -510,25 +757,24 @@ function renderQueue() {
   const all = Array.from(state.jobs.values()).sort((a, b) => b.created_at_ms - a.created_at_ms);
   const hasJobs = all.length > 0;
   $("heroQueue").hidden = !hasJobs;
-  $("topQueueSlot").hidden = !hasJobs && state.activeView === "hero";
 
   const makePills = (container) => {
     container.innerHTML = "";
     for (const j of all) {
       const pct = j.total_pages > 0 ? Math.min(1, j.completed_pages / j.total_pages) : 0;
-      const circ = 2 * Math.PI * 6;
+      const circ = 2 * Math.PI * 5.5;
       const offset = circ * (1 - pct);
       const ringCls =
         j.status === "completed" ? "is-done" :
         j.pending_reviews > 0 ? "is-warn" :
-        j.status === "failed" ? "is-fail" : "";
+        j.status === "failed" || j.status === "cancelled" ? "is-fail" : "";
       const pill = document.createElement("button");
       pill.type = "button";
       pill.className = `queue-pill ${j.job_id === state.activeJobId ? "is-active" : ""}`;
       pill.innerHTML = `
-        <svg class="ring-svg" viewBox="0 0 16 16" aria-hidden="true">
-          <circle class="ring-bg" cx="8" cy="8" r="6"></circle>
-          <circle class="ring-fg ${ringCls}" cx="8" cy="8" r="6" stroke-dasharray="${circ}" stroke-dashoffset="${offset}"></circle>
+        <svg class="ring-svg" viewBox="0 0 15 15" aria-hidden="true">
+          <circle class="ring-bg" cx="7.5" cy="7.5" r="5.5"></circle>
+          <circle class="ring-fg ${ringCls}" cx="7.5" cy="7.5" r="5.5" stroke-dasharray="${circ}" stroke-dashoffset="${offset}"></circle>
         </svg>
         <span class="queue-pill-name">${escapeHtml(j.filename)}</span>
         <span class="mono muted-text">${j.completed_pages}/${j.total_pages || "?"}</span>
@@ -546,7 +792,7 @@ function renderQueue() {
   makePills($("heroQueuePills"));
 
   const batchJobs = all.filter((j) => state.activeBatchId && j.batch_id === state.activeBatchId && j.epub_ready);
-  $("downloadBatchBtn").hidden = !(state.activeBatchId && batchJobs.length >= 2);
+  $("downloadBatchBtn").hidden = !(state.activeView === "studio" && state.activeBatchId && batchJobs.length >= 2);
 }
 
 // --- Job Selection & SSE ---
@@ -589,6 +835,7 @@ function connectGlobalSse() {
           snap.error = parsed.payload.message;
         }
         renderQueue();
+        if (parsed.job_id === state.activeJobId) updateJobControls();
       } catch { /* ignore */ }
     });
   }
@@ -600,6 +847,10 @@ async function selectJob(jobId) {
   if (state.jobSse) {
     state.jobSse.close();
     state.jobSse = null;
+  }
+  if (state.sequencerTimer) {
+    clearTimeout(state.sequencerTimer);
+    state.sequencerTimer = null;
   }
 
   state.activeJobId = jobId;
@@ -613,22 +864,27 @@ async function selectJob(jobId) {
   state.lastSeqByJob.delete(jobId);
   state.iframeDocReady = false;
   state.latestReport = null;
+  state.followLive = true;
+  $("followLiveCheckbox").checked = true;
 
   $("regionLayer").innerHTML = "";
+  $("legendPill").hidden = true;
   $("pageImage").hidden = true;
   $("pagePlaceholder").hidden = false;
   $("scanBeam").hidden = true;
   $("completionSeal").hidden = true;
   $("statusBanner").hidden = true;
-  $("openReportBtn").hidden = true;
   $("readerEmptyState").hidden = false;
   $("readerIframe").hidden = true;
   $("readerIframe").srcdoc = "";
-  $("chapterSelect").innerHTML = `<option value="__live__">Live Stream</option>`;
+  const mobDot = $("mobileEpubReadyDot");
+  if (mobDot) mobDot.hidden = true;
+  renderChapterSelect();
 
   const snap = state.jobs.get(jobId);
   if (snap?.batch_id) state.activeBatchId = snap.batch_id;
   updateDownloadButton();
+  updateJobControls();
   renderQueue();
 
   try {
@@ -647,14 +903,16 @@ async function selectJob(jobId) {
     updateReviewTrayBadge();
     renderFilmstrip();
     updateDownloadButton();
+    updateJobControls();
     if (fresh.status === "completed") {
-      loadReport(jobId).catch(() => {});
+      loadReport(jobId).then((r) => {
+        if (fresh.epub_ready) showCompletionSeal(r);
+      }).catch(() => {});
     }
   } catch (err) {
     toast(err.message, "error");
   }
 
-  // Open detailed SSE with replay cursor (always start at 0 when switching jobs cleanly).
   const es = new EventSource(`/api/jobs/${encodeURIComponent(jobId)}/events?after_seq=0`);
   const types = [
     "job_started", "preflight_ready", "page_rendered", "page_routed",
@@ -666,8 +924,7 @@ async function selectJob(jobId) {
   for (const type of types) {
     es.addEventListener(type, (ev) => {
       try {
-        const event = JSON.parse(ev.data);
-        handleJobEvent(event);
+        handleJobEvent(JSON.parse(ev.data));
       } catch { /* ignore malformed frame */ }
     });
   }
@@ -719,20 +976,28 @@ function handleJobEvent(ev) {
       }
       renderFilmstrip();
       updateTelemetry();
+      updateJobControls();
       break;
 
     case "preflight_ready":
-      showBanner(
-        `Preflight ($0): ${pl.total_pages} pp · ${pl.estimated_native_pages} native fast-path · ${pl.estimated_vlm_pages} VLM · Est. $${Number(pl.estimated_cost_usd || 0).toFixed(4)}`,
-        "is-info",
-      );
+      // Show preflight banner ONLY when user explicitly ran dry-run (estimate only) or while estimating before pages complete.
+      if (pl.dry_run || $("dryRunCheckbox").checked) {
+        showBanner(
+          t("preflightSummary")(
+            pl.total_pages,
+            pl.estimated_native_pages,
+            pl.estimated_vlm_pages,
+            Number(pl.estimated_cost_usd || 0).toFixed(4),
+          ),
+          "is-info",
+        );
+      }
       break;
 
     case "page_rendered": {
       const p = getOrCreatePage(pl.page_num);
       p.previewUrl = pl.preview_url || `/api/jobs/${encodeURIComponent(ev.job_id)}/pages/${pl.page_num}/image?variant=preview`;
       if (p.stage === "queued") p.stage = "rendered";
-      // Silent preload for silky page-turn
       const pre = new Image();
       pre.src = p.previewUrl;
       if (state.spotlightPage === 0) spotlightPage(pl.page_num, false);
@@ -760,10 +1025,11 @@ function handleJobEvent(ev) {
       const p = getOrCreatePage(pl.page_num);
       p.progressPct = Math.max(0, Math.min(100, Number(pl.progress_pct || 0)));
       p.stage = pl.stage || p.stage;
-      if (state.followLive && !state.playbackPaused && state.spotlightPage === 0) {
+      if (state.followLive && state.spotlightPage === 0) {
         spotlightPage(pl.page_num, false);
       }
       if (state.spotlightPage === pl.page_num) {
+        renderLeftBadges(p);
         updateScanBeam(p.progressPct, p.stage, !!p.repairLabel);
       }
       renderFilmstrip();
@@ -772,9 +1038,9 @@ function handleJobEvent(ev) {
 
     case "page_repair_started": {
       const p = getOrCreatePage(pl.page_num);
-      p.repairLabel = `Refining · ${pl.rung}`;
+      p.repairLabel = state.lang === "ko" ? `정밀 보정 중…` : `Refining…`;
       if (state.spotlightPage === pl.page_num) {
-        $("scanStageLabel").textContent = p.repairLabel;
+        renderLeftBadges(p);
         $("scanBeam").classList.add("is-repair");
       }
       break;
@@ -792,9 +1058,10 @@ function handleJobEvent(ev) {
         state.chapters.push({ id: pl.chapter_id, title: pl.chapter_title || pl.chapter_id });
         renderChapterSelect();
       }
-      if (state.selectedChapter === "__live__" && state.spotlightPage === pl.page_num) {
-        appendLiveFragment(p);
-        if (pl.figure_count > 0 && !isReducedMotion() && state.speed !== "instant") {
+      // Always stream every transcribed page in page order so nothing is ever skipped!
+      if (state.selectedChapter === "__live__") {
+        appendLiveFragment(p, state.followLive && state.spotlightPage === pl.page_num);
+        if (pl.figure_count > 0 && state.spotlightPage === pl.page_num && !isReducedMotion()) {
           launchGhostFigureFlight();
         }
       }
@@ -810,6 +1077,7 @@ function handleJobEvent(ev) {
       if (snap) snap.structure_proxy_score = pl.proxy_score;
       if (state.spotlightPage === pl.page_num) {
         $("scanBeam").classList.remove("is-repair");
+        renderLeftBadges(p);
         updateTelemetry();
       }
       renderFilmstrip();
@@ -818,8 +1086,10 @@ function handleJobEvent(ev) {
 
     case "rate_limit_backoff":
       showBanner(
-        `${pl.provider} rate-limit backoff · waiting ${(pl.wait_ms / 1000).toFixed(1)}s · concurrency ${pl.concurrency}`,
-        "",
+        state.lang === "ko"
+          ? `요청 속도 조절 중 · ${(pl.wait_ms / 1000).toFixed(1)}초 후 자동 재시도합니다`
+          : `${pl.provider} rate-limit backoff · retrying in ${(pl.wait_ms / 1000).toFixed(1)}s`,
+        "is-warn",
       );
       break;
 
@@ -834,15 +1104,14 @@ function handleJobEvent(ev) {
       }
       if (snap) snap.pending_reviews = state.reviews.length;
       updateReviewTrayBadge();
+      updateJobControls();
       renderFilmstrip();
       if (state.spotlightPage === item.page_num) renderRegionOverlays(p);
 
-      // Auto-open on short jobs / samples (<= 20 pages); non-blocking tray on long books!
-      const total = snap?.total_pages || 0;
-      const shouldAutoOpen = total > 0 && total <= 20 && !state.autoOpenedReviewForJob.has(ev.job_id);
-      if (shouldAutoOpen && $("reviewBackdrop").hidden) {
+      // Non-blocking review notification (never hijack the screen mid-view).
+      if (!state.autoOpenedReviewForJob.has(ev.job_id)) {
         state.autoOpenedReviewForJob.add(ev.job_id);
-        openReviewModal(0);
+        toast(t("reviewFoundToast")(state.reviews.length));
       }
       break;
     }
@@ -853,6 +1122,7 @@ function handleJobEvent(ev) {
       p.hasReview = state.reviews.some((r) => r.page_num === pl.page_num);
       if (snap) snap.pending_reviews = state.reviews.length;
       updateReviewTrayBadge();
+      updateJobControls();
       renderFilmstrip();
       if (state.spotlightPage === pl.page_num) renderRegionOverlays(p);
       if (state.selectedChapter !== "__live__") loadSelectedChapter();
@@ -868,10 +1138,11 @@ function handleJobEvent(ev) {
         snap.completed_pages = pl.completed_pages;
         snap.total_pages = pl.total_pages;
       }
-      if (state.followLive && !state.playbackPaused) {
+      if (state.followLive) {
         enqueueSpotlight(pl.page_num);
       }
       updateTelemetry();
+      updateJobControls();
       renderFilmstrip();
       renderQueue();
       break;
@@ -891,14 +1162,20 @@ function handleJobEvent(ev) {
     case "job_completed":
       if (snap) {
         snap.status = "completed";
-        snap.epub_ready = true;
+        if (pl.report?.pages_total) snap.completed_pages = pl.report.pages_total;
+        if (!pl.dry_run) snap.epub_ready = true;
         if (pl.report?.structure_proxy_score != null) {
           snap.structure_proxy_score = pl.report.structure_proxy_score;
         }
       }
       state.latestReport = pl.report || null;
-      showCompletionSeal(pl.report);
+      if (snap?.epub_ready) {
+        // Clear any transient backoff/info banners when finished cleanly
+        if (!$("dryRunCheckbox").checked) $("statusBanner").hidden = true;
+        showCompletionSeal(pl.report);
+      }
       updateDownloadButton();
+      updateJobControls();
       updateTelemetry();
       renderQueue();
       refreshChapters();
@@ -909,7 +1186,11 @@ function handleJobEvent(ev) {
         snap.status = "failed";
         snap.error = pl.message;
       }
-      showBanner(`Conversion failed: ${pl.message}`, "is-error");
+      showBanner(
+        state.lang === "ko" ? `변환 실패: ${pl.message}` : `Conversion failed: ${pl.message}`,
+        "is-error",
+      );
+      updateJobControls();
       renderQueue();
       break;
   }
@@ -919,12 +1200,8 @@ function severityRank(s) {
   return s === "critical" ? 3 : s === "warn" ? 2 : 1;
 }
 
-// --- Ordered Playback Sequencer (parallel backend -> calm spotlight) ---
+// --- Ordered Playback Sequencer ---
 function enqueueSpotlight(pageNum) {
-  if (state.speed === "instant") {
-    spotlightPage(pageNum, false);
-    return;
-  }
   if (!state.sequencerQueue.includes(pageNum)) {
     state.sequencerQueue.push(pageNum);
     state.sequencerQueue.sort((a, b) => a - b);
@@ -933,21 +1210,20 @@ function enqueueSpotlight(pageNum) {
 }
 
 function pumpSequencer() {
-  if (state.sequencerTimer || state.playbackPaused || !state.followLive) return;
+  if (state.sequencerTimer || !state.followLive) return;
   if (state.sequencerQueue.length === 0) return;
 
   const backlog = state.sequencerQueue.length;
-  // Auto-accelerate when pages finish ahead; zero fake sleeps on fast-path bursts.
-  let delay = state.speed === "fast" ? 220 : 480;
-  if (backlog >= 6) delay = 90;
-  else if (backlog >= 3) delay = 200;
+  let delay = 360;
+  if (backlog >= 6) delay = 80;
+  else if (backlog >= 3) delay = 180;
 
   state.sequencerTimer = setTimeout(() => {
     state.sequencerTimer = null;
     const next = state.sequencerQueue.shift();
     if (next != null) spotlightPage(next, true);
     pumpSequencer();
-  }, isReducedMotion() ? 60 : delay);
+  }, isReducedMotion() ? 50 : delay);
 }
 
 function spotlightPage(pageNum, animateTurn) {
@@ -955,7 +1231,7 @@ function spotlightPage(pageNum, animateTurn) {
   state.spotlightPage = pageNum;
   const p = getOrCreatePage(pageNum);
 
-  if (animateTurn && prev > 0 && prev !== pageNum && !isReducedMotion() && state.speed !== "instant") {
+  if (animateTurn && prev > 0 && prev !== pageNum && !isReducedMotion()) {
     const card = $("pageCard");
     card.classList.add("is-turning-out");
     setTimeout(() => {
@@ -965,13 +1241,13 @@ function spotlightPage(pageNum, animateTurn) {
       requestAnimationFrame(() => {
         requestAnimationFrame(() => card.classList.remove("is-turning-in"));
       });
-    }, 180);
+    }, 150);
   } else {
     renderLeftPage(p);
   }
 
   if (state.selectedChapter === "__live__" && p.htmlFragment) {
-    appendLiveFragment(p);
+    appendLiveFragment(p, true);
   }
   updateTelemetry();
   renderFilmstrip();
@@ -980,7 +1256,9 @@ function spotlightPage(pageNum, animateTurn) {
 // --- Left Pane Optical Scanner ---
 function renderLeftPage(p) {
   const snap = state.jobs.get(state.activeJobId);
-  $("leftPageBadge").textContent = `p. ${p.pageNum} / ${snap?.total_pages || "—"}`;
+  $("leftPageBadge").textContent = `${p.pageNum} / ${snap?.total_pages || "—"}`;
+  const mobNum = $("mobilePageNum");
+  if (mobNum) mobNum.textContent = `${p.pageNum}/${snap?.total_pages || "—"}`;
   renderLeftBadges(p);
 
   const img = $("pageImage");
@@ -999,29 +1277,29 @@ function renderLeftPage(p) {
 
 function renderLeftBadges(p) {
   const routeEl = $("routeBadge");
+  const routesMap = t("routes") || {};
   if (p.route) {
-    const labels = {
-      native_fast_path: "Native Fast",
-      native_plus_vlm_region: "Hybrid Region",
-      vlm_anchored: "VLM Anchored",
-      vlm_image_only: "VLM Vision",
-      fixed_layout_raster: "Fixed Layout",
-      skip_blank: "Blank",
-    };
-    routeEl.textContent = labels[p.route] || p.route;
+    routeEl.textContent = routesMap[p.route] || p.route;
     routeEl.hidden = false;
   } else {
     routeEl.hidden = true;
   }
-  $("scanStageLabel").textContent = p.repairLabel || (p.stage && p.stage !== "queued" ? p.stage : "");
+
+  const stageEl = $("scanStageLabel");
+  const stagesMap = t("stages") || {};
+  const label = p.repairLabel || (p.stage && p.stage !== "queued" ? (stagesMap[p.stage] || p.stage) : "");
+  stageEl.textContent = label;
+  stageEl.className = `scan-stage-label ${p.repairLabel ? "is-repair" : p.stage === "done" ? "is-done" : ""}`;
 }
 
 function renderRegionOverlays(p) {
   const layer = $("regionLayer");
   layer.innerHTML = "";
-  // Graceful degradation: zero phantom boxes when precision is unavailable.
-  if (p.bboxPrecision === "unavailable" || !p.regions.length) return;
+  const hasBoxes = p.bboxPrecision !== "unavailable" && p.regions.length > 0;
+  $("legendPill").hidden = !hasBoxes;
+  if (!hasBoxes) return;
 
+  const regLabels = t("regions") || {};
   for (const reg of p.regions) {
     const b = reg.snapped_bbox || reg.raw_bbox;
     if (!b) continue;
@@ -1036,10 +1314,10 @@ function renderRegionOverlays(p) {
     div.style.width = `${Math.max(0.01, b.right - b.left) * 100}%`;
     div.style.height = `${Math.max(0.01, b.bottom - b.top) * 100}%`;
 
-    const pct = Number.isFinite(reg.confidence) ? ` · ${Math.round(reg.confidence * 100)}%` : "";
     const tag = document.createElement("span");
     tag.className = "region-tag";
-    tag.textContent = `${reg.kind.replace("_", " ")}${pct}`;
+    const baseName = regLabels[reg.kind] || reg.kind.replaceAll("_", " ");
+    tag.textContent = hasRev ? `${baseName} !` : baseName;
     div.appendChild(tag);
 
     div.addEventListener("click", () => {
@@ -1069,7 +1347,6 @@ function updateScanBeam(pct, stage, isRepair) {
   }
   beam.hidden = false;
   beam.classList.toggle("is-repair", !!isRepair);
-  beam.classList.toggle("is-breathing", pct > 0 && pct < 100);
   const h = card.clientHeight || 520;
   const yNorm = Math.max(0, Math.min(1, pct / 100));
   state.beamY = yNorm;
@@ -1096,39 +1373,72 @@ function launchGhostFigureFlight() {
 
   const ghost = document.createElement("div");
   ghost.className = "ghost-flight";
-  const sx = left.left + left.width * 0.55;
+  const sx = left.left + left.width * 0.52;
   const sy = left.top + left.height * Math.max(0.2, state.beamY);
-  const ex = right.left + right.width * 0.5;
-  const ey = right.top + right.height * 0.45;
+  const ex = right.left + right.width * 0.45;
+  const ey = right.top + right.height * 0.42;
   ghost.style.left = `${sx}px`;
   ghost.style.top = `${sy}px`;
   $("fxLayer").appendChild(ghost);
   requestAnimationFrame(() => {
-    ghost.style.transform = `translate(${ex - sx}px, ${ey - sy}px) scale(0.7)`;
+    ghost.style.transform = `translate(${ex - sx}px, ${ey - sy}px) scale(0.72)`;
     ghost.style.opacity = "0";
   });
-  setTimeout(() => ghost.remove(), 460);
+  setTimeout(() => ghost.remove(), 440);
 }
 
-// --- Right Pane Sandboxed EPUB Reader (Single-Source CSS Parity) ---
+// --- Right Pane Sandboxed EPUB Reader ---
 function ensureLiveIframe() {
   const iframe = $("readerIframe");
   if (state.iframeDocReady && !iframe.hidden) return;
   $("readerEmptyState").hidden = true;
   iframe.hidden = false;
   const theme = READER_THEMES[state.readerTheme] || READER_THEMES.light;
+  const isCompact = window.innerWidth <= 640;
+  const pad = isCompact ? "18px 18px 44px" : "28px 32px 56px";
   const baseCss = `
     <meta charset="UTF-8">
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:;">
     <base href="${escapeHtml(window.location.origin)}/">
     <style id="unspine-host-style">
-      html, body { margin: 0; padding: 18px 24px 36px; background: ${theme.bg}; color: ${theme.fg}; font-size: ${state.readerFontPx}px; transition: background 200ms, color 200ms; }
-      body { line-height: 1.72; word-break: keep-all; overflow-wrap: break-word; font-family: "Noto Serif KR", "AppleMyungjo", "Iowan Old Style", Georgia, serif; }
-      img { max-width: 100%; height: auto; border-radius: 4px; }
-      .page-chunk { margin-bottom: 1.4em; animation: matIn 320ms cubic-bezier(0.22,1,0.36,1) both; }
-      .page-divider { display: inline-block; font: 600 10px ui-monospace, monospace; letter-spacing: .06em; opacity: .45; border: 1px solid currentColor; border-radius: 4px; padding: 1px 6px; margin-bottom: 8px; }
-      .is-hl { outline: 2px solid #4F46E5; outline-offset: 4px; border-radius: 4px; }
-      @keyframes matIn { from { opacity: 0; transform: translateY(10px); filter: blur(1.5px); } to { opacity: 1; transform: translateY(0); filter: blur(0); } }
+      html, body {
+        margin: 0;
+        padding: ${pad};
+        background: ${theme.bg};
+        color: ${theme.fg};
+        font-size: ${state.readerFontPx}px;
+        transition: background 180ms, color 180ms;
+      }
+      body {
+        max-width: 64ch;
+        margin: 0 auto;
+        line-height: 1.78;
+        word-break: keep-all;
+        overflow-wrap: break-word;
+        font-family: "Noto Serif KR", "AppleMyungjo", "Iowan Old Style", Georgia, serif;
+      }
+      h1, h2, h3 {
+        font-family: "Pretendard Variable", "Pretendard", "Inter", -apple-system, sans-serif;
+        letter-spacing: -0.02em;
+        line-height: 1.35;
+      }
+      img { max-width: 100%; height: auto; border-radius: 6px; display: block; margin: 1em auto; }
+      table { width: 100%; border-collapse: collapse; margin: 1.2em 0; font-size: 0.9em; }
+      th, td { border: 1px solid rgba(128, 128, 128, 0.25); padding: 6px 10px; text-align: left; }
+      th { background: rgba(128, 128, 128, 0.08); font-weight: 600; }
+      .page-chunk { margin-bottom: 1.8em; animation: matIn 260ms cubic-bezier(0.22,1,0.36,1) both; }
+      .page-divider {
+        display: inline-block;
+        font: 600 10px ui-monospace, monospace;
+        letter-spacing: 0.05em;
+        opacity: 0.42;
+        border: 1px solid currentColor;
+        border-radius: 999px;
+        padding: 1px 8px;
+        margin-bottom: 10px;
+      }
+      .is-hl { outline: 2px solid #3B5BDB; outline-offset: 4px; border-radius: 4px; }
+      @keyframes matIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
       @media (prefers-reduced-motion: reduce) { .page-chunk { animation: none; } }
     </style>
     <style id="unspine-epub-css">${state.epubCss.replaceAll("</style", "<\\/style")}</style>
@@ -1137,22 +1447,31 @@ function ensureLiveIframe() {
   state.iframeDocReady = true;
 }
 
-function appendLiveFragment(p) {
+function appendLiveFragment(p, shouldScroll = false) {
   if (!p.htmlFragment) return;
   ensureLiveIframe();
   const iframe = $("readerIframe");
   const apply = () => {
     const doc = iframe.contentDocument;
     if (!doc || !doc.body) return;
-    let sec = doc.querySelector(`[data-page="${p.pageNum}"]`);
+    let sec = doc.querySelector(`section.page-chunk[data-chunk-page="${p.pageNum}"]`);
     if (!sec) {
       sec = doc.createElement("section");
       sec.className = "page-chunk";
-      sec.dataset.page = String(p.pageNum);
-      doc.body.appendChild(sec);
+      sec.dataset.chunkPage = String(p.pageNum);
+      // Insert in ascending page order even when backend completes out-of-order!
+      const nextEl = Array.from(doc.body.querySelectorAll("section.page-chunk[data-chunk-page]")).find(
+        (el) => Number(el.dataset.chunkPage) > p.pageNum,
+      );
+      if (nextEl) doc.body.insertBefore(sec, nextEl);
+      else doc.body.appendChild(sec);
     }
-    sec.innerHTML = `<div class="page-divider">PAGE ${p.pageNum}</div>${p.htmlFragment}`;
-    sec.scrollIntoView({ behavior: isReducedMotion() ? "auto" : "smooth", block: "end" });
+    sec.innerHTML = `<div class="page-divider">${escapeHtml(t("pageDivider")(p.pageNum))}</div>${p.htmlFragment}`;
+    if (shouldScroll) {
+      sec.scrollIntoView({ behavior: isReducedMotion() ? "auto" : "smooth", block: "nearest" });
+    }
+    const mobDot = $("mobileEpubReadyDot");
+    if (mobDot) mobDot.hidden = false;
   };
   if (iframe.contentDocument?.readyState === "complete" && iframe.contentDocument?.getElementById("liveRoot")) {
     apply();
@@ -1204,7 +1523,7 @@ async function refreshChapters() {
 function renderChapterSelect() {
   const sel = $("chapterSelect");
   const cur = state.selectedChapter;
-  sel.innerHTML = `<option value="__live__">Live Stream</option>`;
+  sel.innerHTML = `<option value="__live__">${escapeHtml(t("liveStream"))}</option>`;
   for (const ch of state.chapters) {
     const opt = document.createElement("option");
     opt.value = ch.id;
@@ -1220,7 +1539,21 @@ async function loadSelectedChapter() {
     const sorted = Array.from(state.pages.values())
       .filter((p) => p.htmlFragment)
       .sort((a, b) => a.pageNum - b.pageNum);
-    for (const p of sorted) appendLiveFragment(p);
+    if (sorted.length === 0) {
+      $("readerEmptyState").hidden = false;
+      $("readerIframe").hidden = true;
+      return;
+    }
+    ensureLiveIframe();
+    const iframe = $("readerIframe");
+    const renderAll = () => {
+      for (const p of sorted) appendLiveFragment(p, false);
+    };
+    if (iframe.contentDocument?.readyState === "complete" && iframe.contentDocument?.getElementById("liveRoot")) {
+      renderAll();
+    } else {
+      iframe.addEventListener("load", renderAll, { once: true });
+    }
     return;
   }
   try {
@@ -1238,12 +1571,61 @@ async function loadSelectedChapter() {
   }
 }
 
-// --- Filmstrip & Telemetry ---
+// --- Topbar Job Controls, Filmstrip & Telemetry ---
+function updateJobControls() {
+  if (state.activeView !== "studio") return;
+  const snap = state.jobs.get(state.activeJobId);
+  const ctrlGroup = $("jobControlGroup");
+  const topReviewPill = $("topReviewPillBtn");
+  const verifiedPill = $("verifiedPillBtn");
+  const progressTrack = $("topProgressTrack");
+  const progressBar = $("topProgressBar");
+
+  $("verifiedPillText").textContent = t("verifiedBadge");
+
+  if (!snap) {
+    ctrlGroup.hidden = true;
+    topReviewPill.hidden = true;
+    verifiedPill.hidden = true;
+    progressTrack.hidden = true;
+    return;
+  }
+
+  const pendingRev = Math.max(state.reviews.length, snap.pending_reviews || 0);
+  const isWaitingReview = snap.status === "waiting_review" || (pendingRev > 0 && snap.completed_pages >= snap.total_pages && snap.total_pages > 0 && snap.status !== "completed");
+  const isWorking = !isWaitingReview && (snap.status === "running" || snap.status === "queued" || snap.status === "paused");
+  const isCompleted = snap.status === "completed" && snap.epub_ready && pendingRev === 0;
+
+  ctrlGroup.hidden = !isWorking;
+  topReviewPill.hidden = !(isWaitingReview && pendingRev > 0);
+  verifiedPill.hidden = !isCompleted;
+
+  if (isWorking) {
+    const isPaused = snap.status === "paused";
+    $("liveStatusPill").classList.toggle("is-paused", isPaused);
+    $("liveStatusText").textContent = isPaused
+      ? t("pausedStatus")
+      : t("analyzingPages")(snap.completed_pages || 0, snap.total_pages || 0);
+    $("jobPauseLabel").textContent = isPaused ? t("resumeJob") : t("pauseJob");
+  }
+
+  if (isWaitingReview && pendingRev > 0) {
+    $("topReviewPillText").textContent = t("reviewWaitingPill")(pendingRev);
+  }
+
+  const pct = snap.total_pages > 0
+    ? Math.min(100, Math.round(((snap.completed_pages || 0) / snap.total_pages) * 100))
+    : (isWorking ? 8 : 0);
+  progressTrack.hidden = !isWorking && !isCompleted;
+  progressBar.style.width = `${isCompleted ? 100 : Math.max(6, pct)}%`;
+  progressBar.classList.toggle("is-done", isCompleted);
+}
+
 function renderFilmstrip() {
   const strip = $("filmstrip");
   const snap = state.jobs.get(state.activeJobId);
   const total = Math.max(snap?.total_pages || 0, state.pages.size);
-  const compact = total > 60;
+  const compact = total > 45;
   strip.innerHTML = "";
   for (let i = 1; i <= total; i++) {
     const p = state.pages.get(i);
@@ -1257,7 +1639,7 @@ function renderFilmstrip() {
     else if (p?.completed) cls.push("state-done");
     else if (p && p.stage !== "queued") cls.push("state-working");
     btn.className = cls.join(" ");
-    btn.title = `Page ${i}${p?.stage ? ` · ${p.stage}` : ""}`;
+    btn.title = `${i} / ${total}`;
     btn.textContent = compact ? "" : String(i);
     btn.addEventListener("click", () => {
       state.followLive = false;
@@ -1266,6 +1648,8 @@ function renderFilmstrip() {
     });
     strip.appendChild(btn);
   }
+  $("prevPageBtn").disabled = state.spotlightPage <= 1;
+  $("nextPageBtn").disabled = total === 0 || state.spotlightPage >= total;
 }
 
 function formatProxyScore(score) {
@@ -1282,23 +1666,25 @@ function updateTelemetry() {
   $("proxyScoreVal").textContent = formatProxyScore(score);
 
   const checkBadge = $("charCheckBadge");
-  const status = page?.charCheckStatus || (snap?.status === "completed" ? "Verified" : "—");
-  checkBadge.textContent = status;
-  checkBadge.className = `badge ${
-    /match|verified/i.test(status) ? "badge-emerald" :
-    /review|mismatch/i.test(status) ? "badge-warn" :
-    "badge-neutral"
-  }`;
+  const status = page?.charCheckStatus;
+  if (status && /review|mismatch/i.test(status)) {
+    checkBadge.textContent = state.lang === "ko" ? "문자 확인 필요" : "Check text";
+    checkBadge.className = "badge badge-warn";
+    checkBadge.hidden = false;
+  } else {
+    checkBadge.hidden = true;
+  }
 
-  $("pageProgressVal").textContent = `${snap?.completed_pages || 0} / ${snap?.total_pages || 0}`;
-  $("costVal").textContent = `$${Number(snap?.cost_usd || 0).toFixed(4)}`;
+  $("pageProgressVal").textContent = `${snap?.completed_pages || 0}/${snap?.total_pages || 0}`;
+  const cost = Number(snap?.cost_usd || 0);
+  $("costVal").textContent = cost === 0 ? (state.lang === "ko" ? "$0 무료" : "$0 Free") : `$${cost.toFixed(4)}`;
 }
 
 function updateDownloadButton() {
   const snap = state.jobs.get(state.activeJobId);
   const ready = !!snap?.epub_ready;
   $("downloadEpubBtn").disabled = !ready;
-  if (ready) $("openReportBtn").hidden = false;
+  renderQueue();
 }
 
 function updateReviewTrayBadge() {
@@ -1311,27 +1697,33 @@ function updateReviewTrayBadge() {
 function showBanner(msg, cls = "") {
   const b = $("statusBanner");
   b.className = `status-banner ${cls}`;
-  b.innerHTML = `<span>${escapeHtml(msg)}</span><button class="btn btn-ghost btn-xs" type="button">✕</button>`;
+  b.innerHTML = `<span>${escapeHtml(msg)}</span><button class="btn btn-ghost btn-xs" type="button" aria-label="Dismiss">✕</button>`;
   b.querySelector("button").addEventListener("click", () => { b.hidden = true; });
   b.hidden = false;
 }
 
 function showCompletionSeal(report) {
   const seal = $("completionSeal");
-  const score = report?.structure_proxy_score != null
-    ? `Proxy ${formatProxyScore(report.structure_proxy_score)}`
-    : "EPUB Ready";
-  const cost = report?.cost_by_tier_usd?.total_usd != null
-    ? `$${report.cost_by_tier_usd.total_usd.toFixed(4)}`
-    : "";
-  $("sealMeta").textContent = [score, cost].filter(Boolean).join(" · ");
+  const parts = [];
+  if (report?.structure_proxy_score != null) {
+    parts.push(`${t("qualityLabel")} ${formatProxyScore(report.structure_proxy_score)}`);
+  }
+  if (report?.pages_total) {
+    parts.push(state.lang === "ko" ? `${report.pages_total}쪽` : `${report.pages_total} pp`);
+  }
+  const cost = report?.cost_by_tier_usd?.total_usd;
+  if (cost != null) {
+    parts.push(cost === 0 ? (state.lang === "ko" ? "$0 무료" : "$0") : `$${cost.toFixed(4)}`);
+  }
+  $("sealMeta").textContent = parts.join(" · ");
   seal.hidden = false;
-  $("openReportBtn").hidden = false;
 }
 
 // --- HITL Review Modal ---
 function openReviewModal(index = 0) {
   if (state.reviews.length === 0) return;
+  const toastRoot = $("toastRoot");
+  if (toastRoot) toastRoot.innerHTML = "";
   state.reviewIndex = Math.max(0, Math.min(state.reviews.length - 1, index));
   state.modalEditMode = null;
   renderReviewModal();
@@ -1339,11 +1731,127 @@ function openReviewModal(index = 0) {
 }
 
 function closeReviewModal() {
+  state.modalEditMode = null;
   $("reviewBackdrop").hidden = true;
 }
 
 function currentReview() {
   return state.reviews[state.reviewIndex] || null;
+}
+
+function buildReviewGuide(rev) {
+  const ko = state.lang === "ko";
+  const isCrop = rev.kind === "figure_crop" || rev.kind === "table_crop" || !!rev.bbox;
+  const chips = [];
+
+  // Parse missing/extra tokens from technical tier0 reason_short into friendly chips!
+  const missingMatch = String(rev.reason_short || "").match(/missing=\[([^\]]+)\]/);
+  if (missingMatch) {
+    const toks = missingMatch[1]
+      .split(",")
+      .map((s) => s.trim().replace(/^"|"$/g, ""))
+      .filter(Boolean)
+      .slice(0, 6);
+    if (toks.length) {
+      chips.push({
+        cls: "badge-warn",
+        text: ko ? `빠졌을 수 있는 항목: ${toks.join(", ")}` : `Possibly missing: ${toks.join(", ")}`,
+      });
+    }
+  }
+  const extraMatch = String(rev.reason_short || "").match(/extra=\[([^\]]+)\]/);
+  if (extraMatch) {
+    const toks = extraMatch[1]
+      .split(",")
+      .map((s) => s.trim().replace(/^"|"$/g, ""))
+      .filter(Boolean)
+      .slice(0, 4);
+    if (toks.length) {
+      chips.push({
+        cls: "badge-neutral",
+        text: ko ? `추가된 항목: ${toks.join(", ")}` : `Added: ${toks.join(", ")}`,
+      });
+    }
+  }
+
+  switch (rev.kind) {
+    case "reading_order":
+      return {
+        isCrop: false,
+        question: ko
+          ? "원본 PDF와 변환된 글의 읽는 순서가 자연스러운가요?"
+          : "Does the converted text follow the natural reading order of the page?",
+        hint: ko
+          ? "문단이나 단(컬럼) 순서가 자연스럽게 읽히면 그대로 승인하세요. 순서가 섞였다면 직접 고치거나 이미지 그대로 넣을 수 있어요."
+          : "Compare original and converted text. If the flow reads naturally, approve it — otherwise edit the text or keep the original page as an image.",
+        approveLabel: ko ? "순서 괜찮아요 (승인)" : "Order looks good",
+        chips,
+      };
+    case "figure_crop":
+    case "table_crop":
+      return {
+        isCrop: true,
+        question: ko
+          ? "빨간 선 안쪽의 그림·표가 잘리지 않고 깔끔하게 잡혔나요?"
+          : "Is the figure or table inside the red border cleanly framed?",
+        hint: ko
+          ? "빨간 선 안쪽 영역이 EPUB에 이미지로 들어갑니다. 테두리가 잘렸다면 '자르는 범위 조정'을 눌러 위·아래·좌·우를 조절하세요."
+          : "Everything inside the red frame is inserted into the EPUB. Click 'Adjust crop' if any edge is clipped.",
+        approveLabel: ko ? "잘 잘렸어요 (승인)" : "Crop looks good",
+        chips,
+      };
+    case "tier0_mismatch":
+      return {
+        isCrop: false,
+        question: ko
+          ? "원본의 숫자나 글자가 빠지지 않고 잘 변환되었나요?"
+          : "Are all numbers and text from the original page preserved?",
+        hint: ko
+          ? "원본 PDF와 변환된 EPUB 결과를 훑어보고, 이상이 없으면 승인하세요. (차트·이미지 안의 숫자는 그림으로 보존되므로 문제없습니다.)"
+          : "Glance at the original vs converted text. Numbers inside charts/images are preserved as figures — approve if nothing is missing.",
+        approveLabel: ko ? "문제없어요 (승인)" : "Looks accurate",
+        chips,
+      };
+    case "length_exhausted":
+      return {
+        isCrop: false,
+        question: ko
+          ? "이 페이지 내용이 끝까지 빠짐없이 변환되었나요?"
+          : "Did this dense page finish converting without getting cut off?",
+        hint: ko
+          ? "내용이 매우 많은 페이지입니다. 뒷부분이 잘렸다면 '원본 이미지로 넣기'를 선택하면 원본 그대로 깔끔하게 보존됩니다."
+          : "This page is very dense. If the ending is missing, choose 'Keep as image' to preserve the exact page.",
+        approveLabel: ko ? "다 들어있어요 (승인)" : "Complete, approve",
+        chips,
+      };
+    default:
+      return {
+        isCrop,
+        question: ko
+          ? "원본 PDF와 변환된 EPUB 결과가 자연스럽게 맞는지 확인해 주세요."
+          : "Please check that the converted output matches the original page.",
+        hint: ko
+          ? "이상이 없으면 바로 승인하시면 EPUB에 반영됩니다."
+          : "Approve if it looks good, or choose an edit option below.",
+        approveLabel: ko ? "괜찮아요 (승인)" : "Looks good",
+        chips,
+      };
+  }
+}
+
+function sanitizePreviewFragment(html) {
+  // Safe static HTML preview for our own rendered EPUB fragment (strips any script/event handlers defensively).
+  const tpl = document.createElement("template");
+  tpl.innerHTML = html || "";
+  tpl.content.querySelectorAll("script, iframe, object, embed, link, style").forEach((el) => el.remove());
+  tpl.content.querySelectorAll("*").forEach((el) => {
+    for (const attr of Array.from(el.attributes)) {
+      if (attr.name.toLowerCase().startsWith("on") || attr.name === "srcdoc") {
+        el.removeAttribute(attr.name);
+      }
+    }
+  });
+  return tpl.innerHTML;
 }
 
 function renderReviewModal() {
@@ -1353,43 +1861,122 @@ function renderReviewModal() {
     return;
   }
 
-  $("reviewTitle").textContent = `Page ${rev.page_num} · ${rev.kind.replaceAll("_", " ")}`;
-  $("reviewCounter").textContent = `${state.reviewIndex + 1} / ${state.reviews.length}`;
-  const sev = $("reviewSeverityBadge");
-  sev.textContent = rev.severity.toUpperCase();
-  sev.className = `badge ${rev.severity === "critical" ? "badge-danger" : rev.severity === "warn" ? "badge-warn" : "badge-indigo"}`;
-  $("reviewReasonText").textContent = rev.reason_short;
-  $("reviewConfBadge").textContent = rev.confidence != null ? `conf ${Math.round(rev.confidence * 100)}%` : "—";
-  $("reviewKindBadge").textContent = rev.recommended_action.replaceAll("_", " ");
+  const ko = state.lang === "ko";
+  const kindMap = t("reviewKinds") || {};
+  const sevMap = t("sevLabels") || {};
+  const guide = buildReviewGuide(rev);
+  const kindLabel = kindMap[rev.kind] || rev.kind.replaceAll("_", " ");
 
-  const b = rev.bbox || { top: 0.1, bottom: 0.5, left: 0.1, right: 0.9 };
+  $("reviewTitle").textContent = ko
+    ? `${rev.page_num}쪽 · ${kindLabel}`
+    : `Page ${rev.page_num} · ${kindLabel}`;
+  $("reviewCounter").textContent = `${state.reviewIndex + 1} / ${state.reviews.length}`;
+
+  const sev = $("reviewSeverityBadge");
+  sev.textContent = sevMap[rev.severity] || rev.severity.toUpperCase();
+  sev.className = `badge ${rev.severity === "critical" ? "badge-danger" : rev.severity === "warn" ? "badge-warn" : "badge-accent"}`;
+
+  // Plain-language question & hint
+  $("reviewQuestion").textContent = guide.question;
+  $("reviewHint").textContent = guide.hint;
+  const chipsRoot = $("reviewDetailChips");
+  chipsRoot.innerHTML = "";
+  for (const ch of guide.chips) {
+    const sp = document.createElement("span");
+    sp.className = `badge ${ch.cls}`;
+    sp.textContent = ch.text;
+    chipsRoot.appendChild(sp);
+  }
+  chipsRoot.hidden = guide.chips.length === 0;
+
+  // Left side: full page for page-level reviews, zoomed halo crop ONLY when bbox exists!
+  const hasRealCrop = guide.isCrop && !!rev.bbox;
+  $("reviewModal").classList.toggle("is-crop-review", hasRealCrop);
+  $("reviewLeftLabel").textContent = hasRealCrop
+    ? (ko ? "원본 PDF (빨간 선 안쪽이 잘림)" : "Original PDF (red border = crop)")
+    : (ko ? `원본 PDF (${rev.page_num}쪽 전체)` : `Original PDF (Full page ${rev.page_num})`);
+  $("haloToggleLabel").hidden = !hasRealCrop;
+
+  const b = rev.bbox || { top: 0.05, bottom: 0.95, left: 0.05, right: 0.95 };
   $("cropTop").value = b.top;
   $("cropBottom").value = b.bottom;
   $("cropLeft").value = b.left;
   $("cropRight").value = b.right;
   updateCropSliderLabels();
-  refreshReviewCropImage(rev);
+  refreshReviewCropImage(rev, hasRealCrop);
 
-  const proposed = rev.proposed_text || rev.diff_after || "(Visual figure region)";
-  $("reviewProposedView").textContent = proposed;
-  $("reviewEditArea").value = proposed;
-  $("reviewProposedView").hidden = state.modalEditMode === "edit";
-  $("reviewEditArea").hidden = state.modalEditMode !== "edit";
-  $("chapterStartFields").hidden = state.modalEditMode !== "chapter";
-  $("chapterTitleInput").value = proposed.slice(0, 60);
+  // Right side: rich rendered EPUB page preview (for page reviews) OR clear crop preview note
+  const inCrop = state.modalEditMode === "crop";
+  const inEdit = state.modalEditMode === "edit";
+  const inChapter = state.modalEditMode === "chapter";
+  const inSubMode = inCrop || inEdit || inChapter;
 
-  const evRoot = $("reviewEvidence");
-  evRoot.innerHTML = "";
-  for (const ck of rev.tier_evidence || []) {
-    const badge = document.createElement("span");
-    badge.className = `badge mono ${ck.passed ? "badge-emerald" : "badge-warn"}`;
-    badge.textContent = `T${ck.tier} ${ck.name}${ck.score != null ? ` ${ck.score.toFixed(2)}` : ""}`;
-    evRoot.appendChild(badge);
+  $("cropSliders").hidden = !inCrop;
+  const pageData = state.pages.get(rev.page_num);
+  const plainText = rev.proposed_text || rev.diff_after || "";
+  const proposedEl = $("reviewProposedView");
+
+  if (hasRealCrop) {
+    $("reviewRightLabel").textContent = ko ? "EPUB 반영 안내" : "How it appears in EPUB";
+    proposedEl.innerHTML = `
+      <div class="proposed-view-note">
+        <strong>${ko ? "그림·표 이미지로 삽입됩니다" : "Inserted as an image"}</strong>
+        <span>${ko
+          ? "승인하면 왼쪽 빨간 선 안쪽 영역이 고해상도 이미지로 EPUB에 깔끔하게 들어갑니다. 테두리가 잘렸다면 아래 '자르는 범위 조정'을 눌러 주세요."
+          : "Approving inserts the area inside the red border as a crisp image. Use 'Adjust crop' if any edge looks clipped."
+        }</span>
+      </div>
+    `;
+  } else {
+    $("reviewRightLabel").textContent = ko ? "변환된 EPUB 내용" : "Converted EPUB Content";
+    if (pageData?.htmlFragment) {
+      proposedEl.innerHTML = sanitizePreviewFragment(pageData.htmlFragment);
+    } else if (plainText) {
+      proposedEl.textContent = plainText;
+    } else {
+      proposedEl.innerHTML = `<div class="proposed-view-note"><span>${escapeHtml(ko ? "변환된 텍스트가 없습니다. '원본 이미지로 넣기'를 선택할 수 있습니다." : "No extracted text on this page. You can keep it as an image.")}</span></div>`;
+    }
   }
+
+  // Extract clean plain text for the inline textarea editor
+  const editSeed = plainText || (proposedEl.innerText || "").trim();
+  $("reviewEditArea").value = editSeed;
+  proposedEl.hidden = inEdit;
+  $("reviewEditArea").hidden = !inEdit;
+  $("chapterStartFields").hidden = !inChapter;
+  $("chapterTitleInput").value = editSeed.split("\n")[0].slice(0, 60);
+
+  // Context-aware simple action buttons (max 3 main buttons!)
+  $("actApproveLabel").textContent = guide.approveLabel;
+  $("actEditLabel").textContent = ko ? "텍스트 직접 고치기" : "Edit text";
+  $("actCropLabel").textContent = ko ? "자르는 범위 조정" : "Adjust crop";
+  $("actKeepImageLabel").textContent = ko ? "원본 이미지로 넣기" : "Keep as image";
+  $("actSkipLabel").textContent = ko ? "이 그림 빼기" : "Remove figure";
+
+  $("actEditBtn").hidden = hasRealCrop;
+  $("actKeepImageBtn").hidden = hasRealCrop;
+  $("actCropBtn").hidden = !hasRealCrop;
+  $("actSkipBtn").hidden = !hasRealCrop;
+  $("actSkipMoreBtn").hidden = hasRealCrop;
+
+  $("reviewDefaultActions").hidden = inSubMode;
+  $("reviewConfirmActions").hidden = !inSubMode;
+  $("reviewMoreMenu").open = false;
+
+  // Put technical evidence quietly inside "More ▾" so normal users aren't confused
+  const techParts = [];
+  if (rev.confidence != null) techParts.push(`${t("confLabel")(Math.round(rev.confidence * 100))}`);
+  for (const ck of rev.tier_evidence || []) {
+    techParts.push(`T${ck.tier} ${ck.name}${ck.score != null ? ` ${ck.score.toFixed(2)}` : ""}`);
+  }
+  $("reviewTechMeta").textContent = techParts.join(" · ");
 
   const isCritical = rev.severity === "critical";
   $("actAutoRestBtn").disabled = isCritical;
+  $("actAutoRestBtn").hidden = isCritical;
   $("criticalWarnText").hidden = !isCritical;
+  $("reviewPrevBtn").disabled = state.reviewIndex <= 0;
+  $("reviewNextBtn").disabled = state.reviewIndex >= state.reviews.length - 1;
 }
 
 function readCropSliders() {
@@ -1410,8 +1997,15 @@ function updateCropSliderLabels() {
   $("cropRightVal").textContent = b.right.toFixed(2);
 }
 
-function refreshReviewCropImage(rev) {
+function refreshReviewCropImage(rev, useCrop = true) {
   if (!rev) return;
+  if (!useCrop && state.modalEditMode !== "crop") {
+    const pageData = state.pages.get(rev.page_num);
+    $("reviewCropImg").src =
+      pageData?.previewUrl ||
+      `/api/jobs/${encodeURIComponent(rev.job_id)}/pages/${rev.page_num}/image?variant=preview`;
+    return;
+  }
   const b = readCropSliders();
   const halo = $("haloToggle").checked ? 24 : 0;
   $("reviewCropImg").src =
@@ -1433,8 +2027,6 @@ async function submitReviewAction(actionPayload) {
     );
     const removed = new Set([rev.review_id, ...(out.auto_resolved_ids || [])]);
     state.reviews = state.reviews.filter((r) => !removed.has(r.review_id));
-    // Re-sync pending reviews (picks up server-rebased expected_revision on same-page siblings)
-    // and refresh job status (WaitingReview -> Completed).
     try {
       const [freshReviews, freshJob] = await Promise.all([
         apiFetch(`/api/jobs/${encodeURIComponent(rev.job_id)}/reviews?status=pending`),
@@ -1444,14 +2036,16 @@ async function submitReviewAction(actionPayload) {
       if (freshJob?.job_id) {
         state.jobs.set(freshJob.job_id, freshJob);
         renderQueue();
+        updateJobControls();
+        updateDownloadButton();
       }
     } catch { /* keep optimistic state */ }
     updateReviewTrayBadge();
     renderFilmstrip();
     toast(
       out.auto_resolved_ids?.length
-        ? `Resolved (+${out.auto_resolved_ids.length} auto-approved)`
-        : "Review resolved",
+        ? (state.lang === "ko" ? `검수 완료 (+${out.auto_resolved_ids.length}건 자동 승인)` : `Resolved (+${out.auto_resolved_ids.length} auto-approved)`)
+        : (state.lang === "ko" ? "검수가 반영되었습니다" : "Review resolved"),
       "ok",
     );
     if (state.reviews.length === 0) closeReviewModal();
@@ -1459,7 +2053,6 @@ async function submitReviewAction(actionPayload) {
   } catch (err) {
     toast(err.message, "error");
     if (err.status === 409) {
-      // Refresh review list cleanly on stale revision / critical lock and reopen if needed.
       try {
         state.reviews = await apiFetch(`/api/jobs/${encodeURIComponent(rev.job_id)}/reviews?status=pending`);
         updateReviewTrayBadge();
@@ -1480,44 +2073,81 @@ async function loadReport(jobId) {
 async function openReportDrawer() {
   if (!state.activeJobId) return;
   $("reportBackdrop").hidden = false;
-  $("reportBody").textContent = "Loading report…";
+  $("reportBody").textContent = state.lang === "ko" ? "리포트를 불러오는 중…" : "Loading report…";
   try {
     const r = await loadReport(state.activeJobId);
+    const ko = state.lang === "ko";
     const epubStatus = r.epubcheck_status?.status || "unknown";
     const degraded = (r.degraded_pages || [])
-      .map((d) => `<div class="report-kv"><span>p.${d.page_num} (${escapeHtml(d.reason)})</span><span>${escapeHtml(d.detail)}</span></div>`)
+      .map((d) => `<div class="report-kv"><span>${ko ? `${d.page_num}쪽` : `p.${d.page_num}`} (${escapeHtml(d.reason)})</span><span>${escapeHtml(d.detail)}</span></div>`)
       .join("");
-    const caveats = (r.caveats || [])
-      .map((c) => `<li>${escapeHtml(c)}</li>`)
-      .join("");
+    const caveats = (r.caveats || []).map((c) => `<li>${escapeHtml(c)}</li>`).join("");
+
     $("reportBody").innerHTML = `
       <div class="report-card">
-        <h3>Structure Proxy Score ${r.is_proxy_score ? "(NOT ground-truth CER)" : ""}</h3>
-        <strong style="font-size:28px" class="mono">${formatProxyScore(r.structure_proxy_score)}</strong>
-        <div class="muted-text">Basis: ${escapeHtml(r.ground_truth_basis || "—")}</div>
+        <h3>${ko ? "구조 품질 점수" : "Structure Quality Score"}</h3>
+        <strong style="font-size:30px;letter-spacing:-0.03em" class="mono">${formatProxyScore(r.structure_proxy_score)}</strong>
+        <div class="muted-text">${ko ? "검증 기준" : "Basis"}: ${escapeHtml(r.ground_truth_basis || "—")}</div>
       </div>
       <div class="report-card">
-        <h3>Structural Checks</h3>
-        <div class="report-kv"><span>Slot ledger</span><strong>${r.slot_ledger_ok ? "OK" : "Violation"}</strong></div>
-        <div class="report-kv"><span>Orphan placeholders</span><span class="mono">${r.orphan_placeholders}</span></div>
-        <div class="report-kv"><span>Orphan assets</span><span class="mono">${r.orphan_assets}</span></div>
-        <div class="report-kv"><span>EPUB Tier-A validator</span><strong>${r.epub_tier_a_passed ? "Passed" : "Failed"}</strong></div>
-        <div class="report-kv"><span>EPUBCheck</span><span class="mono">${escapeHtml(epubStatus)}</span></div>
+        <h3>${ko ? "EPUB 3.3 구조 검증" : "EPUB 3.3 Structural Checks"}</h3>
+        <div class="report-kv"><span>${ko ? "슬롯 정합성" : "Slot ledger"}</span><strong class="${r.slot_ledger_ok ? "badge badge-emerald" : "badge badge-warn"}">${r.slot_ledger_ok ? (ko ? "정상" : "OK") : (ko ? "확인 필요" : "Check")}</strong></div>
+        <div class="report-kv"><span>${ko ? "누락 자리표시자" : "Orphan placeholders"}</span><span class="mono">${r.orphan_placeholders}</span></div>
+        <div class="report-kv"><span>${ko ? "미사용 에셋" : "Orphan assets"}</span><span class="mono">${r.orphan_assets}</span></div>
+        <div class="report-kv"><span>${ko ? "내장 Tier-A 검증" : "Tier-A validator"}</span><strong>${r.epub_tier_a_passed ? (ko ? "통과" : "Passed") : (ko ? "실패" : "Failed")}</strong></div>
+        <div class="report-kv"><span>W3C EPUBCheck</span><span class="mono">${escapeHtml(epubStatus)}</span></div>
       </div>
       <div class="report-card">
-        <h3>Cost Breakdown (USD)</h3>
-        <div class="report-kv"><span>Planning</span><span class="mono">$${(r.cost_by_tier_usd?.planning_usd || 0).toFixed(4)}</span></div>
-        <div class="report-kv"><span>Transcription</span><span class="mono">$${(r.cost_by_tier_usd?.transcription_usd || 0).toFixed(4)}</span></div>
-        <div class="report-kv"><span>Verification</span><span class="mono">$${(r.cost_by_tier_usd?.verification_usd || 0).toFixed(4)}</span></div>
-        <div class="report-kv"><span>Escalation</span><span class="mono">$${(r.cost_by_tier_usd?.escalation_usd || 0).toFixed(4)}</span></div>
-        <div class="report-kv"><strong>Total</strong><strong class="mono">$${(r.cost_by_tier_usd?.total_usd || 0).toFixed(4)}</strong></div>
+        <h3>${ko ? "비용 내역 (USD)" : "Cost Breakdown (USD)"}</h3>
+        <div class="report-kv"><span>${ko ? "레이아웃 분석" : "Planning"}</span><span class="mono">$${(r.cost_by_tier_usd?.planning_usd || 0).toFixed(4)}</span></div>
+        <div class="report-kv"><span>${ko ? "본문·표 추출" : "Transcription"}</span><span class="mono">$${(r.cost_by_tier_usd?.transcription_usd || 0).toFixed(4)}</span></div>
+        <div class="report-kv"><span>${ko ? "품질 검증" : "Verification"}</span><span class="mono">$${(r.cost_by_tier_usd?.verification_usd || 0).toFixed(4)}</span></div>
+        <div class="report-kv"><span>${ko ? "추가 보정" : "Escalation"}</span><span class="mono">$${(r.cost_by_tier_usd?.escalation_usd || 0).toFixed(4)}</span></div>
+        <div class="report-kv"><strong>${ko ? "합계" : "Total"}</strong><strong class="mono">$${(r.cost_by_tier_usd?.total_usd || 0).toFixed(4)}</strong></div>
       </div>
-      ${degraded ? `<div class="report-card"><h3>Degraded Pages</h3>${degraded}</div>` : ""}
-      ${caveats ? `<div class="report-card"><h3>Caveats</h3><ul style="margin:0;padding-left:18px;font-size:12px">${caveats}</ul></div>` : ""}
+      ${degraded ? `<div class="report-card"><h3>${ko ? "열화·폴백 페이지" : "Degraded Pages"}</h3>${degraded}</div>` : ""}
+      ${caveats ? `<div class="report-card"><h3>${ko ? "참고 사항" : "Notes"}</h3><ul style="margin:0;padding-left:18px;font-size:12px;line-height:1.6">${caveats}</ul></div>` : ""}
     `;
   } catch (err) {
-    $("reportBody").textContent = `Report unavailable: ${err.message}`;
+    $("reportBody").textContent = state.lang === "ko"
+      ? `리포트를 아직 사용할 수 없습니다: ${err.message}`
+      : `Report unavailable: ${err.message}`;
   }
+}
+
+// --- Draggable Split Gutter ---
+function wireSplitGutter() {
+  const gutter = $("splitGutter");
+  const stage = $("splitStage");
+  if (!gutter || !stage) return;
+
+  let dragging = false;
+  const onMove = (e) => {
+    if (!dragging) return;
+    const rect = stage.getBoundingClientRect();
+    const pct = Math.max(32, Math.min(68, ((e.clientX - rect.left) / rect.width) * 100));
+    stage.style.setProperty("--split-left", `${pct.toFixed(1)}%`);
+  };
+  const onUp = () => {
+    if (!dragging) return;
+    dragging = false;
+    gutter.classList.remove("is-dragging");
+    document.body.style.cursor = "";
+    $("readerIframe").style.pointerEvents = "";
+  };
+
+  gutter.addEventListener("pointerdown", (e) => {
+    dragging = true;
+    gutter.classList.add("is-dragging");
+    document.body.style.cursor = "col-resize";
+    $("readerIframe").style.pointerEvents = "none";
+    e.preventDefault();
+  });
+  window.addEventListener("pointermove", onMove);
+  window.addEventListener("pointerup", onUp);
+  gutter.addEventListener("dblclick", () => {
+    stage.style.setProperty("--split-left", "50%");
+  });
 }
 
 // --- Event Wiring ---
@@ -1526,7 +2156,6 @@ function wireEvents() {
   $("openStudioBtn").addEventListener("click", () => switchView("studio"));
   $("addMoreBtn").addEventListener("click", () => $("fileInput").click());
   $("dropzone").addEventListener("click", () => $("fileInput").click());
-  $("dryRunToggleLabel").addEventListener("click", (e) => e.stopPropagation());
   $("dropzone").addEventListener("keydown", (e) => {
     if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
@@ -1534,6 +2163,19 @@ function wireEvents() {
     }
   });
   $("fileInput").addEventListener("change", (e) => uploadFiles(e.target.files));
+
+  // Mode segmented toggle (Convert vs Estimate only)
+  document.querySelectorAll("[data-run-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const preflight = btn.dataset.runMode === "preflight";
+      $("dryRunCheckbox").checked = preflight;
+      document.querySelectorAll("[data-run-mode]").forEach((b) => {
+        const active = b === btn;
+        b.classList.toggle("is-active", active);
+        b.setAttribute("aria-pressed", String(active));
+      });
+    });
+  });
 
   // Full-viewport drag and drop
   let dragDepth = 0;
@@ -1581,7 +2223,7 @@ function wireEvents() {
     window.location.href = `/api/batches/${encodeURIComponent(state.activeBatchId)}/download`;
   });
 
-  // Job Pause / Resume
+  // Job Pause / Resume & Cancel
   $("jobPauseBtn").addEventListener("click", async () => {
     if (!state.activeJobId) return;
     const snap = state.jobs.get(state.activeJobId);
@@ -1589,28 +2231,48 @@ function wireEvents() {
     try {
       const updated = await apiFetch(`/api/jobs/${encodeURIComponent(state.activeJobId)}/${act}`, { method: "POST" });
       state.jobs.set(updated.job_id, updated);
-      toast(updated.status === "paused" ? "Job paused" : "Job resumed");
+      updateJobControls();
+      renderQueue();
+      toast(
+        updated.status === "paused"
+          ? (state.lang === "ko" ? "변환을 일시정지했습니다" : "Conversion paused")
+          : (state.lang === "ko" ? "변환을 재개했습니다" : "Conversion resumed"),
+      );
     } catch (err) {
       toast(err.message, "error");
     }
   });
 
-  // Playback Controls
-  $("playPauseSeqBtn").addEventListener("click", () => {
-    state.playbackPaused = !state.playbackPaused;
-    $("playPauseSeqBtn").textContent = state.playbackPaused ? "▶" : "❚❚";
-    if (!state.playbackPaused) pumpSequencer();
+  $("jobCancelBtn").addEventListener("click", async () => {
+    if (!state.activeJobId) return;
+    try {
+      const updated = await apiFetch(`/api/jobs/${encodeURIComponent(state.activeJobId)}/cancel`, { method: "POST" });
+      state.jobs.set(updated.job_id, updated);
+      updateJobControls();
+      renderQueue();
+      showBanner(t("cancelledStatus"), "is-warn");
+      toast(t("cancelledStatus"));
+    } catch (err) {
+      toast(err.message, "error");
+    }
   });
-  document.querySelectorAll("[data-speed]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.speed = btn.dataset.speed;
-      document.querySelectorAll("[data-speed]").forEach((b) => b.classList.toggle("is-active", b === btn));
-      if (state.speed === "instant" && state.sequencerQueue.length) {
-        const last = state.sequencerQueue.pop();
-        state.sequencerQueue = [];
-        spotlightPage(last, false);
-      }
-    });
+
+  // Bottom Page Nav & Follow
+  $("prevPageBtn").addEventListener("click", () => {
+    if (state.spotlightPage > 1) {
+      state.followLive = false;
+      $("followLiveCheckbox").checked = false;
+      spotlightPage(state.spotlightPage - 1, false);
+    }
+  });
+  $("nextPageBtn").addEventListener("click", () => {
+    const snap = state.jobs.get(state.activeJobId);
+    const total = Math.max(snap?.total_pages || 0, state.pages.size);
+    if (state.spotlightPage < total) {
+      state.followLive = false;
+      $("followLiveCheckbox").checked = false;
+      spotlightPage(state.spotlightPage + 1, false);
+    }
   });
   $("followLiveCheckbox").addEventListener("change", (e) => {
     state.followLive = e.target.checked;
@@ -1641,7 +2303,7 @@ function wireEvents() {
   document.querySelectorAll(".mobile-tab").forEach((tab) => {
     tab.addEventListener("click", () => {
       state.mobilePane = tab.dataset.pane;
-      document.querySelectorAll(".mobile-tab").forEach((t) => t.classList.toggle("is-active", t === tab));
+      document.querySelectorAll(".mobile-tab").forEach((tEl) => tEl.classList.toggle("is-active", tEl === tab));
       $("splitStage").classList.toggle("show-original", state.mobilePane === "original");
       $("splitStage").classList.toggle("show-epub", state.mobilePane === "epub");
     });
@@ -1667,6 +2329,7 @@ function wireEvents() {
 
   $("openReportBtn").addEventListener("click", openReportDrawer);
   $("sealReportBtn").addEventListener("click", openReportDrawer);
+  $("verifiedPillBtn").addEventListener("click", openReportDrawer);
   $("reportCloseBtn").addEventListener("click", () => { $("reportBackdrop").hidden = true; });
   $("reportBackdrop").addEventListener("click", (e) => {
     if (e.target === $("reportBackdrop")) $("reportBackdrop").hidden = true;
@@ -1674,6 +2337,7 @@ function wireEvents() {
 
   // Review Tray & Modal
   $("reviewTrayBtn").addEventListener("click", () => openReviewModal(0));
+  $("topReviewPillBtn").addEventListener("click", () => openReviewModal(0));
   $("reviewCloseBtn").addEventListener("click", closeReviewModal);
   $("reviewBackdrop").addEventListener("click", (e) => {
     if (e.target === $("reviewBackdrop")) closeReviewModal();
@@ -1685,41 +2349,52 @@ function wireEvents() {
     $(id).addEventListener("input", () => {
       updateCropSliderLabels();
       clearTimeout(state.cropTimer);
-      state.cropTimer = setTimeout(() => refreshReviewCropImage(currentReview()), 120);
+      state.cropTimer = setTimeout(() => refreshReviewCropImage(currentReview(), true), 120);
     });
   }
-  $("haloToggle").addEventListener("change", () => refreshReviewCropImage(currentReview()));
+  $("haloToggle").addEventListener("change", () => refreshReviewCropImage(currentReview(), true));
 
   $("actApproveBtn").addEventListener("click", () => submitReviewAction({ action: "approve" }));
-  $("actKeepImageBtn").addEventListener("click", () =>
-    submitReviewAction({ action: "keep_as_image", bbox: readCropSliders(), caption_text: null, alt_text: null }),
-  );
-  $("actCropBtn").addEventListener("click", () =>
-    submitReviewAction({ action: "crop_override", bbox: readCropSliders(), pad_px: 0 }),
-  );
+  $("actKeepImageBtn").addEventListener("click", () => {
+    const rev = currentReview();
+    const bbox = rev?.bbox ? readCropSliders() : null;
+    submitReviewAction({ action: "keep_as_image", bbox, caption_text: null, alt_text: null });
+  });
+  $("actCropBtn").addEventListener("click", () => {
+    state.modalEditMode = "crop";
+    renderReviewModal();
+  });
   $("actEditBtn").addEventListener("click", () => {
-    if (state.modalEditMode === "edit") {
-      submitReviewAction({ action: "edit_text", content: $("reviewEditArea").value, re_verify_tier0: true });
-    } else {
-      state.modalEditMode = "edit";
-      renderReviewModal();
-      $("reviewEditArea").focus();
-    }
+    state.modalEditMode = "edit";
+    renderReviewModal();
+    $("reviewEditArea").focus();
   });
   $("actChapterBtn").addEventListener("click", () => {
-    if (state.modalEditMode === "chapter") {
+    state.modalEditMode = "chapter";
+    renderReviewModal();
+    $("chapterTitleInput").focus();
+  });
+  $("actConfirmSubBtn").addEventListener("click", () => {
+    if (state.modalEditMode === "crop") {
+      submitReviewAction({ action: "crop_override", bbox: readCropSliders(), pad_px: 0 });
+    } else if (state.modalEditMode === "edit") {
+      submitReviewAction({ action: "edit_text", content: $("reviewEditArea").value, re_verify_tier0: true });
+    } else if (state.modalEditMode === "chapter") {
       submitReviewAction({
         action: "mark_chapter_start",
         title: $("chapterTitleInput").value.trim() || "New Chapter",
         level: Number($("chapterLevelSelect").value) || 1,
       });
-    } else {
-      state.modalEditMode = "chapter";
-      renderReviewModal();
-      $("chapterTitleInput").focus();
     }
   });
+  $("actCancelSubBtn").addEventListener("click", () => {
+    state.modalEditMode = null;
+    renderReviewModal();
+  });
   $("actSkipBtn").addEventListener("click", () =>
+    submitReviewAction({ action: "skip_region", reason: "user_skipped" }),
+  );
+  $("actSkipMoreBtn").addEventListener("click", () =>
     submitReviewAction({ action: "skip_region", reason: "user_skipped" }),
   );
   $("actAutoRestBtn").addEventListener("click", () => {
@@ -1732,25 +2407,42 @@ function wireEvents() {
     });
   });
 
-  // Keyboard shortcuts when Review Modal is open
+  // Keyboard shortcuts (Modal + Studio Page Nav + Escape drawers)
   window.addEventListener("keydown", (e) => {
-    if ($("reviewBackdrop").hidden) return;
     const tag = document.activeElement?.tagName;
     if (e.key === "Escape") {
-      closeReviewModal();
+      if (!$("reviewBackdrop").hidden) {
+        if (state.modalEditMode) { state.modalEditMode = null; renderReviewModal(); }
+        else closeReviewModal();
+        return;
+      }
+      if (!$("settingsBackdrop").hidden) { $("settingsBackdrop").hidden = true; return; }
+      if (!$("reportBackdrop").hidden) { $("reportBackdrop").hidden = true; return; }
       return;
     }
-    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-    const k = e.key.toLowerCase();
-    if (k === "a") $("actApproveBtn").click();
-    else if (k === "i") $("actKeepImageBtn").click();
-    else if (k === "c") $("actCropBtn").click();
-    else if (k === "e") $("actEditBtn").click();
-    else if (k === "m") $("actChapterBtn").click();
-    else if (k === "s") $("actSkipBtn").click();
-    else if (e.key === "ArrowLeft") openReviewModal(state.reviewIndex - 1);
-    else if (e.key === "ArrowRight") openReviewModal(state.reviewIndex + 1);
+
+    if (!$("reviewBackdrop").hidden) {
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (state.modalEditMode) return;
+      const k = e.key.toLowerCase();
+      if (k === "a") $("actApproveBtn").click();
+      else if (k === "i") $("actKeepImageBtn").click();
+      else if (k === "c") $("actCropBtn").click();
+      else if (k === "e") $("actEditBtn").click();
+      else if (k === "m") $("actChapterBtn").click();
+      else if (k === "s") $("actSkipBtn").click();
+      else if (e.key === "ArrowLeft") openReviewModal(state.reviewIndex - 1);
+      else if (e.key === "ArrowRight") openReviewModal(state.reviewIndex + 1);
+      return;
+    }
+
+    if (state.activeView === "studio" && tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") {
+      if (e.key === "ArrowLeft") $("prevPageBtn").click();
+      else if (e.key === "ArrowRight") $("nextPageBtn").click();
+    }
   });
+
+  wireSplitGutter();
 
   window.addEventListener("resize", () => {
     if (state.spotlightPage > 0) {

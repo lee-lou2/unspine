@@ -4,7 +4,9 @@
 
 `unspine` is a production-grade open-source **PDF → EPUB 3.3** converter written in **Rust** (`axum` visual Web Studio + CLI + library crates). Instead of blindly sending every page to an expensive general-purpose VLM—or trusting brittle heuristic extractors that scramble multi-column layouts, Korean spacing, Japanese vertical text, and broken CJK CMaps—`unspine` pairs a fast **zero-output-token Decisions planner** (`d1.3-ultra` / `gpt-6-luna` / OpenAI-compatible fallback) with a configurable **OpenAI-schema Vision LLM** (defaulting to `muse-ember-1.1`) and a **4-tier deterministic + visual verification pipeline**.
 
-![unspine Web Studio — Landing](docs/screenshots/01-landing.png)
+![unspine Live Optical Analysis & EPUB 3.3 Conversion Demo](docs/screenshots/demo-analysis.gif)
+
+*Live optical analysis of a 2-column Korean technical report with charts and tables: layout & region detection → real-time EPUB 3.3 reflow → plain-language human review → verified reader preview.*
 
 ---
 
@@ -18,9 +20,9 @@ Most modern document parsers stop at Markdown/JSON for RAG. Converting a real mu
 - **Publication-Grade EPUB 3.3 + 7-Layer Validator**: Pure-Rust OCF/ZIP packager (stored zero-extra-field `mimetype`, `content.opf`, `nav.xhtml` with `toc`/`landmarks`/`page-list`, `toc.ncx`), theme-neutral CJK typography CSS (`:lang(ko)` `keep-all`, Japanese `vertical-rl` + W3C `<ruby>` + `tate-chu-yoko` + *kenten*), single-renderer preview parity, built-in 7-layer structural validator, and optional **W3C EPUBCheck 5.x** verification.
 - **Visual Axum Web Studio with Human-in-the-Loop (HITL) Review**: Single embedded binary (`rust-embed`, zero Node runtime). Drop multiple PDFs, watch the top-to-bottom optical scanning beam reveal detected regions on the left while real EPUB chapters materialize on the right, and resolve flagged crops or uncertain scans via a side-by-side halo-crop modal.
 
-| Live Split-Screen Optical Scan & Reflow | Human-in-the-Loop Halo-Crop Review Modal |
-| :---: | :---: |
-| ![Split Studio](docs/screenshots/03-split-studio.png) | ![HITL Review Modal](docs/screenshots/02-hitl-modal.png) |
+| Clean Landing & 1-Click Samples | Live Split-Screen Optical Scan & Reflow | Plain-Language Human Review Modal |
+| :---: | :---: | :---: |
+| ![Landing](docs/screenshots/01-landing.png) | ![Split Studio](docs/screenshots/03-split-studio.png) | ![HITL Review Modal](docs/screenshots/02-hitl-modal.png) |
 
 ---
 

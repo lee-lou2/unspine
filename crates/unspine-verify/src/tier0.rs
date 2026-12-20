@@ -357,6 +357,45 @@ fn matches_edge_spans(preview: &str, spans: &[RawTextSpan]) -> bool {
     false
 }
 
+fn looks_like_titled_page_folio(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 80 {
+        return false;
+    }
+    if trimmed
+        .chars()
+        .any(|c| matches!(c, '₩' | '$' | '¥' | '€' | '£' | '%' | ',' | '.'))
+    {
+        return false;
+    }
+    // Check trailing "N / M" or "N/M" folio suffix (e.g. "수필 선집 · 1 / 2" or "Essay — 3/12")
+    let Some(slash_idx) = trimmed.rfind('/') else {
+        return false;
+    };
+    let right_raw = trimmed[slash_idx + 1..].trim();
+    let Ok(total) = right_raw.parse::<u32>() else {
+        return false;
+    };
+    if total == 0 || total > 9999 {
+        return false;
+    }
+    let left_part = trimmed[..slash_idx].trim_end();
+    let num_start = left_part
+        .rfind(|c: char| !c.is_ascii_digit())
+        .map(|i| i + left_part[i..].chars().next().map_or(1, char::len_utf8))
+        .unwrap_or(0);
+    let left_num_raw = &left_part[num_start..];
+    let Ok(cur) = left_num_raw.parse::<u32>() else {
+        return false;
+    };
+    if cur == 0 || cur > total {
+        return false;
+    }
+    let prefix = left_part[..num_start].trim();
+    // Prefix must not carry financial or multi-number data
+    !prefix.chars().any(|c| c.is_ascii_digit())
+}
+
 fn has_financial_or_multi_numeric_tokens(text_preview: &str) -> bool {
     if text_preview
         .chars()
@@ -364,7 +403,7 @@ fn has_financial_or_multi_numeric_tokens(text_preview: &str) -> bool {
     {
         return true;
     }
-    if looks_like_page_number(text_preview) {
+    if looks_like_page_number(text_preview) || looks_like_titled_page_folio(text_preview) {
         return false;
     }
     let numeric_count: usize = extract_critical_tokens(text_preview)

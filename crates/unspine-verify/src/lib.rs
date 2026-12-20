@@ -305,6 +305,37 @@ mod tests {
         let spoof_checks = run_tier0_checks(&spoofed, &signals, &[]);
         assert!(!find_check(&spoof_checks, "slot_accounting_bijection").passed);
         assert!(!find_check(&spoof_checks, "crit_tok_f1").passed);
+
+        // Titled page folio footer ("수필 선집 · 1 / 2") matching bottom band must verify,
+        // while financial multi-number rows ("₩12,000 / ₩24,000") must stay rejected.
+        let mut folio_signals = signals.clone();
+        folio_signals.sanitized_text = "핵심 성과 지표는 94.2%이다.\n수필 선집 · 1 / 2".into();
+        folio_signals.spans[2].text = "수필 선집 · 1 / 2".into();
+        let mut titled = base_draft("핵심 성과 지표는 94.2%이다.");
+        titled.dropped_elements = vec![DroppedElement {
+            kind: "running_footer".into(),
+            text_preview: "수필 선집 · 1 / 2".into(),
+            reason: "repeating footer".into(),
+            bbox: None,
+        }];
+        let titled_checks = run_tier0_checks(&titled, &folio_signals, &[]);
+        assert!(find_check(&titled_checks, "slot_accounting_bijection").passed);
+        assert!(find_check(&titled_checks, "crit_tok_f1").passed);
+
+        let mut fin = base_draft("핵심 성과 지표는 94.2%이다.");
+        fin.dropped_elements = vec![DroppedElement {
+            kind: "running_footer".into(),
+            text_preview: "합계 ₩100 / ₩200".into(),
+            reason: "bad".into(),
+            bbox: Some(NormBox {
+                top: 0.92,
+                bottom: 0.96,
+                left: 0.1,
+                right: 0.9,
+            }),
+        }];
+        let fin_checks = run_tier0_checks(&fin, &folio_signals, &[]);
+        assert!(!find_check(&fin_checks, "slot_accounting_bijection").passed);
     }
 
     #[test]
