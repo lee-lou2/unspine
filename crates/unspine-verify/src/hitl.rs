@@ -7,6 +7,7 @@ use unspine_core::{
 };
 
 use crate::tier0::{draft_plain_text, truncate_chars};
+use crate::tier1::is_tier1_routing_only_check;
 
 /// Build a severity-sorted (`Critical` > `Warn` > `Info`) list of HITL review items from checks.
 pub fn build_review_items(
@@ -20,10 +21,7 @@ pub fn build_review_items(
     let mut next_idx = 1usize;
 
     let mut push_item = |spec: ReviewSpec| {
-        if hitl_mode == HitlMode::Auto && spec.severity != ReviewSeverity::Critical {
-            return;
-        }
-        if hitl_mode == HitlMode::AskOnUncertain && spec.severity == ReviewSeverity::Info {
+        if !passes_hitl_mode(spec.severity, hitl_mode) {
             return;
         }
         let region_box = spec
@@ -61,6 +59,10 @@ pub fn build_review_items(
             }
         });
 
+        let mut tier_evidence = Vec::with_capacity(1 + spec.extra_evidence.len());
+        tier_evidence.push(spec.evidence);
+        tier_evidence.extend(spec.extra_evidence);
+
         items.push(ReviewItem {
             review_id,
             job_id: job_id.to_string(),
@@ -81,7 +83,7 @@ pub fn build_review_items(
             diff_after: None,
             recommended_action: spec.recommended_action,
             allowed_actions,
-            tier_evidence: vec![spec.evidence],
+            tier_evidence,
             status: ReviewStatus::Pending,
         });
     };
@@ -110,40 +112,101 @@ pub fn build_review_items(
                 threshold: Some(1.0),
                 detail: "finish_reason=length exhausted recovery ladder".into(),
             },
+            extra_evidence: Vec::new(),
         });
     }
 
+    let mut tier1_candidates: Vec<ReviewSpec> = Vec::new();
+    let mut tier1_routing_failures: Vec<VerifyCheck> = Vec::new();
+    let mut complex_advisory_check: Option<VerifyCheck> = None;
+
     for check in checks {
-        if check.passed {
-            // In AlwaysReviewComplex mode, surface advisory Info reviews on complex pages below 3.5/4.0.
-            if hitl_mode == HitlMode::AlwaysReviewComplex
-                && check.name == "overall_fidelity"
-                && check.score.is_some_and(|s| s < 0.875)
-            {
-                push_item(ReviewSpec {
-                    region_id: None,
-                    kind: classify_reason_kind(&check.detail),
-                    severity: ReviewSeverity::Info,
-                    auto_rule_key: "complex_page:advisory".into(),
-                    confidence: check.score,
-                    reason_short: format!("Complex page flagged for glance ({})", check.detail),
-                    bbox: None,
-                    proposed_text: None,
-                    recommended_action: ReviewActionKind::Approve,
-                    allowed_actions: vec![
-                        ReviewActionKind::Approve,
-                        ReviewActionKind::EditText,
-                        ReviewActionKind::KeepAsImage,
-                        ReviewActionKind::AutoApproveRest,
-                    ],
-                    evidence: check.clone(),
-                });
+        if check.tier == 1 {
+            if is_tier1_routing_only_check(&check.name) {
+                if !check.passed {
+                    tier1_routing_failures.push(check.clone());
+                }
+                if hitl_mode == HitlMode::AlwaysReviewComplex
+                    && check.name == "overall_fidelity"
+                    && check.score.is_some_and(|s| s < 0.875)
+                {
+                    complex_advisory_check = Some(check.clone());
+                }
+                continue;
+            }
+            if !check.passed {
+                let spec = check_to_review_spec(check);
+                if passes_hitl_mode(spec.severity, hitl_mode) {
+                    tier1_candidates.push(spec);
+                }
             }
             continue;
         }
 
-        let spec = check_to_review_spec(check);
-        push_item(spec);
+        if !check.passed {
+            push_item(check_to_review_spec(check));
+        }
+    }
+
+    // Consolidate all Tier 1 failures on this page into at most 1 highest-severity card
+    // (preserving all failing Tier 1 checks + routing signals in `tier_evidence`).
+    if !tier1_candidates.is_empty() {
+        tier1_candidates.sort_by(|a, b| {
+            b.severity
+                .cmp(&a.severity)
+                .then_with(|| {
+                    a.confidence
+                        .unwrap_or(0.0)
+                        .total_cmp(&b.confidence.unwrap_or(0.0))
+                })
+                .then_with(|| {
+                    tier1_check_priority(&a.evidence.name)
+                        .cmp(&tier1_check_priority(&b.evidence.name))
+                })
+                .then_with(|| a.evidence.name.cmp(&b.evidence.name))
+        });
+
+        let mut primary = tier1_candidates.remove(0);
+        if !tier1_candidates.is_empty() {
+            let sub_notes: Vec<String> = tier1_candidates
+                .iter()
+                .map(|s| format_subcheck_tag(&s.evidence))
+                .collect();
+            primary.reason_short = format!(
+                "{} (also flagged: {})",
+                primary.reason_short,
+                sub_notes.join(", ")
+            );
+            for other in tier1_candidates {
+                primary.extra_evidence.push(other.evidence);
+            }
+        }
+        primary.extra_evidence.extend(tier1_routing_failures);
+        push_item(primary);
+    } else if let Some(adv_check) = complex_advisory_check {
+        let extra: Vec<VerifyCheck> = tier1_routing_failures
+            .into_iter()
+            .filter(|c| c.name != adv_check.name)
+            .collect();
+        push_item(ReviewSpec {
+            region_id: None,
+            kind: classify_reason_kind(&adv_check.detail),
+            severity: ReviewSeverity::Info,
+            auto_rule_key: "complex_page:advisory".into(),
+            confidence: adv_check.score,
+            reason_short: format!("Complex page flagged for glance ({})", adv_check.detail),
+            bbox: None,
+            proposed_text: None,
+            recommended_action: ReviewActionKind::Approve,
+            allowed_actions: vec![
+                ReviewActionKind::Approve,
+                ReviewActionKind::EditText,
+                ReviewActionKind::KeepAsImage,
+                ReviewActionKind::AutoApproveRest,
+            ],
+            evidence: adv_check,
+            extra_evidence: extra,
+        });
     }
 
     // Sort highest severity first (Critical > Warn > Info), then deterministic page/id order.
@@ -154,6 +217,41 @@ pub fn build_review_items(
             .then_with(|| a.review_id.cmp(&b.review_id))
     });
     items
+}
+
+fn passes_hitl_mode(severity: ReviewSeverity, hitl_mode: HitlMode) -> bool {
+    match hitl_mode {
+        HitlMode::Auto => severity == ReviewSeverity::Critical,
+        HitlMode::AskOnUncertain => severity != ReviewSeverity::Info,
+        HitlMode::AlwaysReviewComplex => true,
+    }
+}
+
+fn tier1_check_priority(name: &str) -> u8 {
+    if name == "transcription_complete" {
+        0
+    } else if name == "reading_order_correct" {
+        1
+    } else if name == "any_unboxed_visual" {
+        2
+    } else if name.starts_with("crop_clips_content:") {
+        3
+    } else if name.starts_with("crop_includes_body_or_caption:") {
+        4
+    } else if name == "header_footer_leaked" {
+        5
+    } else if name.starts_with("crop_is_decorative:") {
+        6
+    } else {
+        7
+    }
+}
+
+fn format_subcheck_tag(check: &VerifyCheck) -> String {
+    match check.score {
+        Some(s) => format!("{}={s:.2}", check.name),
+        None => check.name.clone(),
+    }
 }
 
 /// Validate that `action` may be applied to `item` at `current_revision`.
@@ -523,6 +621,7 @@ struct ReviewSpec {
     recommended_action: ReviewActionKind,
     allowed_actions: Vec<ReviewActionKind>,
     evidence: VerifyCheck,
+    extra_evidence: Vec<VerifyCheck>,
 }
 
 fn check_to_review_spec(check: &VerifyCheck) -> ReviewSpec {
@@ -548,6 +647,7 @@ fn check_to_review_spec(check: &VerifyCheck) -> ReviewSpec {
                 ReviewActionKind::AutoApproveRest,
             ],
             evidence: check.clone(),
+            extra_evidence: Vec::new(),
         };
     }
     if let Some(slot) = name.strip_prefix("crop_is_decorative:") {
@@ -568,6 +668,7 @@ fn check_to_review_spec(check: &VerifyCheck) -> ReviewSpec {
                 ReviewActionKind::AutoApproveRest,
             ],
             evidence: check.clone(),
+            extra_evidence: Vec::new(),
         };
     }
     if let Some(slot) = name.strip_prefix("crop_includes_body_or_caption:") {
@@ -588,6 +689,7 @@ fn check_to_review_spec(check: &VerifyCheck) -> ReviewSpec {
                 ReviewActionKind::AutoApproveRest,
             ],
             evidence: check.clone(),
+            extra_evidence: Vec::new(),
         };
     }
 
@@ -608,28 +710,61 @@ fn check_to_review_spec(check: &VerifyCheck) -> ReviewSpec {
                 ReviewActionKind::SkipRegion,
             ],
             evidence: check.clone(),
+            extra_evidence: Vec::new(),
         },
-        "slot_accounting_bijection" => ReviewSpec {
-            region_id: None,
-            kind: ReviewKind::Tier0Mismatch,
-            severity: ReviewSeverity::Critical,
-            auto_rule_key: "tier0:slot_violation".into(),
-            confidence: score,
-            reason_short: format!(
-                "Figure/table slot invariant failed: {}",
-                truncate_chars(&check.detail, 90)
-            ),
-            bbox: None,
-            proposed_text: None,
-            recommended_action: ReviewActionKind::CropOverride,
-            allowed_actions: vec![
-                ReviewActionKind::CropOverride,
-                ReviewActionKind::KeepAsImage,
-                ReviewActionKind::SkipRegion,
-                ReviewActionKind::Approve,
-            ],
-            evidence: check.clone(),
-        },
+        "slot_accounting_bijection" => {
+            let dropped_elements_only = check.detail.contains("unverified_dropped_elements=")
+                && !check.detail.contains("missing_slots=")
+                && !check.detail.contains("dangling_placeholders=")
+                && !check.detail.contains("unverified_discards=")
+                && !check.detail.contains("orphan_figure_blocks=");
+            if dropped_elements_only {
+                ReviewSpec {
+                    region_id: None,
+                    kind: ReviewKind::Tier0Mismatch,
+                    severity: ReviewSeverity::Critical,
+                    auto_rule_key: "tier0:unverified_drop".into(),
+                    confidence: score,
+                    reason_short: format!(
+                        "Dropped header/footer may contain substantive text: {}",
+                        truncate_chars(&check.detail, 90)
+                    ),
+                    bbox: None,
+                    proposed_text: None,
+                    recommended_action: ReviewActionKind::EditText,
+                    allowed_actions: vec![
+                        ReviewActionKind::EditText,
+                        ReviewActionKind::Approve,
+                        ReviewActionKind::KeepAsImage,
+                    ],
+                    evidence: check.clone(),
+                    extra_evidence: Vec::new(),
+                }
+            } else {
+                ReviewSpec {
+                    region_id: None,
+                    kind: ReviewKind::Tier0Mismatch,
+                    severity: ReviewSeverity::Critical,
+                    auto_rule_key: "tier0:slot_violation".into(),
+                    confidence: score,
+                    reason_short: format!(
+                        "Figure/table slot invariant failed: {}",
+                        truncate_chars(&check.detail, 90)
+                    ),
+                    bbox: None,
+                    proposed_text: None,
+                    recommended_action: ReviewActionKind::CropOverride,
+                    allowed_actions: vec![
+                        ReviewActionKind::CropOverride,
+                        ReviewActionKind::KeepAsImage,
+                        ReviewActionKind::SkipRegion,
+                        ReviewActionKind::Approve,
+                    ],
+                    evidence: check.clone(),
+                    extra_evidence: Vec::new(),
+                }
+            }
+        }
         "unicode_nfc_and_mojibake" => ReviewSpec {
             region_id: None,
             kind: ReviewKind::Tier0Mismatch,
@@ -646,6 +781,7 @@ fn check_to_review_spec(check: &VerifyCheck) -> ReviewSpec {
                 ReviewActionKind::Approve,
             ],
             evidence: check.clone(),
+            extra_evidence: Vec::new(),
         },
         "crit_tok_f1" => ReviewSpec {
             region_id: None,
@@ -671,6 +807,7 @@ fn check_to_review_spec(check: &VerifyCheck) -> ReviewSpec {
                 ReviewActionKind::AutoApproveRest,
             ],
             evidence: check.clone(),
+            extra_evidence: Vec::new(),
         },
         "tc_sc_drift" | "script_preservation" => ReviewSpec {
             region_id: None,
@@ -696,6 +833,7 @@ fn check_to_review_spec(check: &VerifyCheck) -> ReviewSpec {
                 ReviewActionKind::AutoApproveRest,
             ],
             evidence: check.clone(),
+            extra_evidence: Vec::new(),
         },
         "footnote_bijection" => ReviewSpec {
             region_id: None,
@@ -717,6 +855,7 @@ fn check_to_review_spec(check: &VerifyCheck) -> ReviewSpec {
                 ReviewActionKind::AutoApproveRest,
             ],
             evidence: check.clone(),
+            extra_evidence: Vec::new(),
         },
         "repetition_and_refusal" => ReviewSpec {
             region_id: None,
@@ -737,6 +876,7 @@ fn check_to_review_spec(check: &VerifyCheck) -> ReviewSpec {
                 ReviewActionKind::SkipRegion,
             ],
             evidence: check.clone(),
+            extra_evidence: Vec::new(),
         },
         "transcription_complete" => ReviewSpec {
             region_id: None,
@@ -759,6 +899,7 @@ fn check_to_review_spec(check: &VerifyCheck) -> ReviewSpec {
                 ReviewActionKind::AutoApproveRest,
             ],
             evidence: check.clone(),
+            extra_evidence: Vec::new(),
         },
         "reading_order_correct" => ReviewSpec {
             region_id: None,
@@ -781,6 +922,7 @@ fn check_to_review_spec(check: &VerifyCheck) -> ReviewSpec {
                 ReviewActionKind::AutoApproveRest,
             ],
             evidence: check.clone(),
+            extra_evidence: Vec::new(),
         },
         "header_footer_leaked" => ReviewSpec {
             region_id: None,
@@ -802,6 +944,7 @@ fn check_to_review_spec(check: &VerifyCheck) -> ReviewSpec {
                 ReviewActionKind::AutoApproveRest,
             ],
             evidence: check.clone(),
+            extra_evidence: Vec::new(),
         },
         "any_unboxed_visual" => ReviewSpec {
             region_id: None,
@@ -821,6 +964,33 @@ fn check_to_review_spec(check: &VerifyCheck) -> ReviewSpec {
                 ReviewActionKind::AutoApproveRest,
             ],
             evidence: check.clone(),
+            extra_evidence: Vec::new(),
+        },
+        "overall_fidelity" => ReviewSpec {
+            region_id: None,
+            kind: ReviewKind::ReadingOrder,
+            severity: if score.is_some_and(|s| s < 0.45) {
+                ReviewSeverity::Critical
+            } else {
+                ReviewSeverity::Warn
+            },
+            auto_rule_key: "tier1:overall_fidelity".into(),
+            confidence: score,
+            reason_short: format!(
+                "Overall page quality check flagged ({})",
+                truncate_chars(&check.detail, 70)
+            ),
+            bbox: None,
+            proposed_text: None,
+            recommended_action: ReviewActionKind::Approve,
+            allowed_actions: vec![
+                ReviewActionKind::Approve,
+                ReviewActionKind::EditText,
+                ReviewActionKind::KeepAsImage,
+                ReviewActionKind::AutoApproveRest,
+            ],
+            evidence: check.clone(),
+            extra_evidence: Vec::new(),
         },
         _ => ReviewSpec {
             region_id: None,
@@ -847,6 +1017,7 @@ fn check_to_review_spec(check: &VerifyCheck) -> ReviewSpec {
                 ReviewActionKind::AutoApproveRest,
             ],
             evidence: check.clone(),
+            extra_evidence: Vec::new(),
         },
     }
 }
@@ -863,10 +1034,22 @@ fn classify_reason_kind(detail: &str) -> ReviewKind {
         ReviewKind::FigureCrop
     } else if d.contains("order") {
         ReviewKind::ReadingOrder
-    } else if d.contains("damaged") || d.contains("scan") {
+    } else if d.contains("damaged")
+        || d.contains("scan")
+        || d.contains("missing")
+        || d.contains("garbled")
+    {
         ReviewKind::DamagedScan
-    } else {
+    } else if d.contains("cjk")
+        || d.contains("hanja")
+        || d.contains("kanji")
+        || d.contains("hanzi")
+        || d.contains("script")
+        || d.contains("tc_sc")
+    {
         ReviewKind::LowConfCjk
+    } else {
+        ReviewKind::ReadingOrder
     }
 }
 

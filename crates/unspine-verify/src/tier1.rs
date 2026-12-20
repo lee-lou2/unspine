@@ -9,6 +9,13 @@ use crate::tier0::{draft_plain_text, truncate_chars};
 
 const SUMMARY_TEXT_MAX_CHARS: usize = 4_000;
 
+/// Returns `true` for Tier 1 aggregate/routing signals (`overall_fidelity`,
+/// `needs_human_review`) that inform proxy scoring and future model arbitration
+/// routing, rather than emitting standalone duplicate HITL review cards.
+pub fn is_tier1_routing_only_check(name: &str) -> bool {
+    matches!(name, "overall_fidelity" | "needs_human_review")
+}
+
 /// Structured per-page judgment returned by a Decisions model (e.g. `d1.3-ultra` / `gpt-6-luna`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Tier1Judgment {

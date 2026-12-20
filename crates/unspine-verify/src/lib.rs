@@ -14,7 +14,9 @@ pub use tier0::{
     collect_all_draft_text, compute_proxy_score, draft_plain_text, extract_critical_tokens,
     find_dangling_placeholders, has_composable_nfd, run_tier0_checks,
 };
-pub use tier1::{CropHaloJudgment, Tier1Judge, Tier1Judgment, run_tier1_verify};
+pub use tier1::{
+    CropHaloJudgment, Tier1Judge, Tier1Judgment, is_tier1_routing_only_check, run_tier1_verify,
+};
 
 #[cfg(test)]
 mod tests {
@@ -1075,5 +1077,363 @@ mod tests {
             "non-financial H/F/watermark drops on empty-span page should not fail slot accounting: {:?}",
             find_check(&checks, "slot_accounting_bijection")
         );
+    }
+
+    #[test]
+    fn tier0_exempts_bibliographic_journal_hf_on_scans_while_catching_contact_and_financial_drops()
+    {
+        use unspine_core::ReviewKind;
+
+        let mut scan_signals = base_signals("", LangTag::Ko);
+        scan_signals.spans.clear();
+
+        // 1. Legitimate bibliographic journal running headers/footers on scanned pages
+        //    MUST pass `slot_accounting_bijection` and emit 0 HITL reviews.
+        let mut biblio_draft = base_draft("본문 문단입니다.");
+        biblio_draft.anchor_trust = AnchorTrust::None;
+        biblio_draft.dropped_elements = vec![
+            DroppedElement {
+                kind: "running_footer".into(),
+                text_preview: "www.phwr.org Vol 18, No 38, 2025".into(),
+                reason: "running footer".into(),
+                bbox: None,
+            },
+            DroppedElement {
+                kind: "running_header".into(),
+                text_preview: "리뷰와 전망 eISSN 2586-0868 https://doi.org/10.56786/PHWR.2025.18.38"
+                    .into(),
+                reason: "running header".into(),
+                bbox: None,
+            },
+            DroppedElement {
+                kind: "running_header".into(),
+                text_preview: "Journal of Public Health ISSN 1234-5678".into(),
+                reason: "running header".into(),
+                bbox: None,
+            },
+            DroppedElement {
+                kind: "running_header".into(),
+                text_preview: "주간 건강과 질병 제19권 제45호 (2026)".into(),
+                reason: "running header".into(),
+                bbox: None,
+            },
+            DroppedElement {
+                kind: "running_header".into(),
+                text_preview: "2024–2025 Annual Report".into(),
+                reason: "year header".into(),
+                bbox: None,
+            },
+        ];
+        let biblio_checks = run_tier0_checks(&biblio_draft, &scan_signals, &[]);
+        assert!(
+            find_check(&biblio_checks, "slot_accounting_bijection").passed,
+            "bibliographic journal H/F must not fail slot_accounting_bijection: {:?}",
+            find_check(&biblio_checks, "slot_accounting_bijection")
+        );
+        let biblio_reviews = build_review_items(
+            "job_scan",
+            &biblio_draft,
+            &biblio_checks,
+            &[],
+            HitlMode::AskOnUncertain,
+        );
+        assert!(
+            biblio_reviews.is_empty(),
+            "bibliographic journal H/F must emit 0 HITL reviews, got: {biblio_reviews:?}"
+        );
+
+        // 2. Dropping `*Corresponding author` / `Tel:` / `E-mail:` MUST still fail Tier 0
+        //    and trigger a Critical review with EditText (NOT "Figure/table slot invariant failed" / CropOverride).
+        for contact_preview in [
+            "*Corresponding author: 오홍상, Tel: +82-2-870-3240, E-mail: elvis5@snu.ac.kr",
+            "*Corresponding author: 홍길동, E-mail: hong@snu.ac.kr",
+        ] {
+            let mut contact_draft = base_draft("본문 문단입니다.");
+            contact_draft.anchor_trust = AnchorTrust::None;
+            contact_draft.dropped_elements = vec![DroppedElement {
+                kind: "running_footer".into(),
+                text_preview: contact_preview.into(),
+                reason: "footer".into(),
+                bbox: None,
+            }];
+            let checks = run_tier0_checks(&contact_draft, &scan_signals, &[]);
+            let slot_chk = find_check(&checks, "slot_accounting_bijection");
+            assert!(
+                !slot_chk.passed,
+                "contact footer drop must fail slot_accounting_bijection: {contact_preview}"
+            );
+            let reviews = build_review_items(
+                "job_scan",
+                &contact_draft,
+                &checks,
+                &[],
+                HitlMode::AskOnUncertain,
+            );
+            assert_eq!(reviews.len(), 1);
+            let rev = &reviews[0];
+            assert_eq!(rev.severity, ReviewSeverity::Critical);
+            assert_eq!(rev.kind, ReviewKind::Tier0Mismatch);
+            assert_eq!(rev.recommended_action, ReviewActionKind::EditText);
+            assert!(
+                !rev.allowed_actions.contains(&ReviewActionKind::CropOverride),
+                "dropped H/F review must not offer CropOverride: {:?}",
+                rev.allowed_actions
+            );
+            assert!(
+                !rev.reason_short.contains("Figure/table slot invariant failed"),
+                "dropped H/F review must not be mislabeled as figure/table slot violation: {}",
+                rev.reason_short
+            );
+            assert!(
+                rev.reason_short
+                    .contains("Dropped header/footer may contain substantive text"),
+                "unexpected reason_short: {}",
+                rev.reason_short
+            );
+        }
+
+        // 3. Financial / currency / non-bibliographic multi-numeric rows MUST still fail on scans.
+        for fin_preview in [
+            "매출액 ₩1,234,000 전년비 +12%",
+            "www.company.com Revenue $500 $600",
+            "Total 300 450",
+        ] {
+            let mut fin_draft = base_draft("본문 문단입니다.");
+            fin_draft.anchor_trust = AnchorTrust::None;
+            fin_draft.dropped_elements = vec![DroppedElement {
+                kind: "running_footer".into(),
+                text_preview: fin_preview.into(),
+                reason: "footer".into(),
+                bbox: None,
+            }];
+            let checks = run_tier0_checks(&fin_draft, &scan_signals, &[]);
+            assert!(
+                !find_check(&checks, "slot_accounting_bijection").passed,
+                "financial/multi-numeric drop must stay blocked: {fin_preview}"
+            );
+        }
+
+        // 4. Genuine missing figure slot STILL uses Figure/table slot wording and CropOverride.
+        let mut missing_fig_draft = base_draft("본문 문단입니다.");
+        missing_fig_draft.anchor_trust = AnchorTrust::None;
+        let expected = vec![fig_region("p0001_fig_01")];
+        let fig_checks = run_tier0_checks(&missing_fig_draft, &scan_signals, &expected);
+        let fig_reviews = build_review_items(
+            "job_scan",
+            &missing_fig_draft,
+            &fig_checks,
+            &expected,
+            HitlMode::AskOnUncertain,
+        );
+        assert_eq!(fig_reviews.len(), 1);
+        assert_eq!(
+            fig_reviews[0].recommended_action,
+            ReviewActionKind::CropOverride
+        );
+        assert!(
+            fig_reviews[0]
+                .reason_short
+                .contains("Figure/table slot invariant failed")
+        );
+    }
+
+    #[test]
+    fn tier1_consolidates_to_single_highest_severity_card_without_low_conf_cjk_mislabel() {
+        use unspine_core::ReviewKind;
+
+        let judge_multi_fail = MockJudge {
+            page: Tier1Judgment {
+                transcription_complete: 0.359, // Critical (< 0.50)
+                reading_order_correct: 0.463,  // Warn (< 0.85)
+                header_footer_leaked: 0.05,    // pass
+                any_unboxed_visual: 0.05,      // pass
+                overall_fidelity: 2.66,        // routing-only fail (< 3.2)
+                needs_human_review: 0.512,     // routing-only fail (> 0.45)
+                review_reason: Some("reading_order_ambiguous".into()),
+            },
+            crop: CropHaloJudgment {
+                crop_clips_content: 0.05,
+                crop_is_decorative: 0.05,
+                crop_includes_body_or_caption: 0.05,
+            },
+        };
+        let mut draft = base_draft("정확한 본문입니다.");
+        draft.anchor_trust = AnchorTrust::None;
+        let mut signals = base_signals("", LangTag::Ko);
+        signals.spans.clear();
+
+        let t1_checks = block_on(run_tier1_verify(
+            &judge_multi_fail,
+            &draft,
+            &signals,
+            &[0u8; 4],
+            &[],
+        ))
+        .expect("tier1 verify");
+
+        // All 4 failing Tier-1 checks MUST consolidate into exactly 1 highest-severity card.
+        let reviews = build_review_items(
+            "job_t1",
+            &draft,
+            &t1_checks,
+            &[],
+            HitlMode::AskOnUncertain,
+        );
+        assert_eq!(
+            reviews.len(),
+            1,
+            "Tier-1 failures on one page must consolidate to <= 1 card, got: {reviews:?}"
+        );
+        let card = &reviews[0];
+        assert_eq!(card.severity, ReviewSeverity::Critical);
+        assert_ne!(card.kind, ReviewKind::LowConfCjk);
+        assert_eq!(card.auto_rule_key, "tier1:incomplete_transcription");
+        assert!(
+            card.reason_short.contains("reading_order_correct=0.46"),
+            "consolidated card should cite secondary failing sub-score: {}",
+            card.reason_short
+        );
+        assert_eq!(
+            card.tier_evidence.len(),
+            4,
+            "consolidated card should retain all failing Tier-1 checks as evidence"
+        );
+
+        // When ONLY routing-only checks (`overall_fidelity` + `needs_human_review`) fail,
+        // emit 0 standalone cards in AskOnUncertain/Auto, and <= 1 non-LowConfCjk advisory in AlwaysReviewComplex.
+        let judge_routing_only = MockJudge {
+            page: Tier1Judgment {
+                transcription_complete: 0.92,
+                reading_order_correct: 0.90,
+                header_footer_leaked: 0.05,
+                any_unboxed_visual: 0.05,
+                overall_fidelity: 3.04,    // fails >= 3.2
+                needs_human_review: 0.512, // fails <= 0.45
+                review_reason: None,
+            },
+            crop: CropHaloJudgment {
+                crop_clips_content: 0.05,
+                crop_is_decorative: 0.05,
+                crop_includes_body_or_caption: 0.05,
+            },
+        };
+        let routing_checks = block_on(run_tier1_verify(
+            &judge_routing_only,
+            &draft,
+            &signals,
+            &[0u8; 4],
+            &[],
+        ))
+        .expect("tier1 routing-only verify");
+        assert!(!find_check(&routing_checks, "overall_fidelity").passed);
+        assert!(!find_check(&routing_checks, "needs_human_review").passed);
+
+        assert!(
+            build_review_items(
+                "job_t1",
+                &draft,
+                &routing_checks,
+                &[],
+                HitlMode::AskOnUncertain
+            )
+            .is_empty(),
+            "overall_fidelity + needs_human_review alone must not emit standalone cards in AskOnUncertain"
+        );
+        assert!(
+            build_review_items("job_t1", &draft, &routing_checks, &[], HitlMode::Auto).is_empty(),
+            "overall_fidelity + needs_human_review alone must not emit standalone cards in Auto"
+        );
+        let complex_reviews = build_review_items(
+            "job_t1",
+            &draft,
+            &routing_checks,
+            &[],
+            HitlMode::AlwaysReviewComplex,
+        );
+        assert_eq!(complex_reviews.len(), 1);
+        assert_eq!(complex_reviews[0].severity, ReviewSeverity::Info);
+        assert_ne!(
+            complex_reviews[0].kind,
+            ReviewKind::LowConfCjk,
+            "overall_fidelity must never be mislabeled ReviewKind::LowConfCjk"
+        );
+    }
+
+    #[test]
+    fn callout_title_flows_into_draft_plain_text_and_tier1_excerpt() {
+        use std::sync::{Arc, Mutex};
+        use unspine_core::CalloutKind;
+
+        struct CapturingJudge {
+            captured_excerpt: Arc<Mutex<String>>,
+        }
+
+        #[async_trait]
+        impl Tier1Judge for CapturingJudge {
+            async fn judge_page(
+                &self,
+                _page_img_jpeg: &[u8],
+                summary_json: serde_json::Value,
+            ) -> Result<Tier1Judgment, AppError> {
+                let excerpt = summary_json["text_excerpt"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                *self.captured_excerpt.lock().unwrap() = excerpt;
+                Ok(Tier1Judgment {
+                    transcription_complete: 0.98,
+                    reading_order_correct: 0.98,
+                    header_footer_leaked: 0.01,
+                    any_unboxed_visual: 0.01,
+                    overall_fidelity: 3.9,
+                    needs_human_review: 0.02,
+                    review_reason: None,
+                })
+            }
+
+            async fn judge_crop_halo(
+                &self,
+                _halo_png: &[u8],
+                _slot_id: &str,
+            ) -> Result<CropHaloJudgment, AppError> {
+                Ok(CropHaloJudgment {
+                    crop_clips_content: 0.0,
+                    crop_is_decorative: 0.0,
+                    crop_includes_body_or_caption: 0.0,
+                })
+            }
+        }
+
+        let mut draft = base_draft("");
+        draft.blocks = vec![Block::Callout {
+            id: "p2_callout".into(),
+            callout_kind: CalloutKind::Note,
+            title: Some("핵심요약".into()),
+            blocks: vec![Block::Paragraph {
+                id: "p2_b1".into(),
+                content: vec![Inline::Text {
+                    text: "① 해외 유입 감염병 대응 전략".into(),
+                }],
+                source_page: 2,
+                origin: OriginTier::VlmPrimary,
+                human_locked: false,
+            }],
+            source_page: 2,
+        }];
+        assert!(draft_plain_text(&draft).contains("핵심요약"));
+
+        let captured = Arc::new(Mutex::new(String::new()));
+        let judge = CapturingJudge {
+            captured_excerpt: Arc::clone(&captured),
+        };
+        let signals = base_signals("핵심요약 ① 해외 유입 감염병 대응 전략", LangTag::Ko);
+        let _ = block_on(run_tier1_verify(&judge, &draft, &signals, &[0u8; 4], &[]))
+            .expect("capturing judge");
+        let excerpt = captured.lock().unwrap().clone();
+        assert!(
+            excerpt.contains("핵심요약"),
+            "Tier-1 text_excerpt must contain Callout.title: {excerpt}"
+        );
+        assert!(excerpt.contains("① 해외 유입 감염병 대응 전략"));
     }
 }

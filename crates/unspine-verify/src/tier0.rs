@@ -395,7 +395,144 @@ fn looks_like_titled_page_folio(text: &str) -> bool {
     !prefix.chars().any(|c| c.is_ascii_digit())
 }
 
-fn has_financial_or_multi_numeric_tokens(text_preview: &str) -> bool {
+fn has_ascii_word(haystack_lower: &str, word: &str) -> bool {
+    haystack_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == word)
+}
+
+fn has_issue_no_cue(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i + 2 <= bytes.len() {
+        if &bytes[i..i + 2] == b"no" {
+            let left_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let mut j = i + 2;
+            let has_dot = j < bytes.len() && bytes[j] == b'.';
+            if has_dot {
+                j += 1;
+            }
+            let right_sep = j < bytes.len() && !bytes[j].is_ascii_alphanumeric();
+            if left_ok && right_sep {
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'#' | b':') {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j].is_ascii_digit() {
+                    let num_start = j;
+                    while j < bytes.len() && bytes[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    let num_len = j - num_start;
+                    let not_decimal = j >= bytes.len() || bytes[j] != b'.';
+                    if (1..=4).contains(&num_len) && not_decimal {
+                        if has_dot {
+                            return true;
+                        }
+                        let next_after = lower[j..].trim_start();
+                        if next_after.is_empty()
+                            || next_after.starts_with(',')
+                            || next_after.starts_with('(')
+                            || next_after.starts_with('/')
+                            || next_after.starts_with('-')
+                            || next_after.starts_with('·')
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_cjk_vol_issue(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    for (idx, &c) in chars.iter().enumerate() {
+        if matches!(c, '권' | '호' | '巻' | '号') && idx > 0 && chars[idx - 1].is_ascii_digit() {
+            let mut k = idx - 1;
+            while k > 0 && chars[k - 1].is_ascii_digit() {
+                k -= 1;
+            }
+            if matches!(c, '권' | '巻') || (k > 0 && matches!(chars[k - 1], '제' | '第')) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn looks_like_year_only_header(text: &str) -> bool {
+    let numeric_tokens: Vec<String> = extract_critical_tokens(text)
+        .into_keys()
+        .filter(|tok| tok.chars().any(|c| c.is_ascii_digit()))
+        .collect();
+    if numeric_tokens.is_empty() {
+        return false;
+    }
+    numeric_tokens.iter().all(|tok| {
+        tok.len() == 4
+            && tok.bytes().all(|b| b.is_ascii_digit())
+            && matches!(tok.parse::<u32>(), Ok(1900..=2099))
+    })
+}
+
+fn has_substantive_contact_cues(text_preview: &str) -> bool {
+    let lower = text_preview.to_ascii_lowercase();
+    lower.contains("corresponding author")
+        || lower.contains("e-mail")
+        || lower.contains("email:")
+        || lower.contains("tel:")
+        || lower.contains("tel.")
+        || lower.contains("fax:")
+        || text_preview.contains("교신저자")
+        || text_preview.contains("연락처")
+        || text_preview.split_whitespace().any(|tok| {
+            let trimmed =
+                tok.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ';' | '<' | '>'));
+            if let Some((local, domain)) = trimmed.split_once('@') {
+                !local.is_empty() && domain.contains('.') && domain.len() >= 4
+            } else {
+                false
+            }
+        })
+}
+
+fn looks_like_bibliographic_journal_hf(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 220 {
+        return false;
+    }
+    if trimmed
+        .chars()
+        .any(|c| matches!(c, '₩' | '$' | '¥' | '€' | '£' | '%' | '\t' | '|'))
+    {
+        return false;
+    }
+    if has_substantive_contact_cues(trimmed) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let has_issn =
+        lower.contains("eissn") || lower.contains("pissn") || has_ascii_word(&lower, "issn");
+    let has_doi =
+        lower.contains("doi.org/") || lower.contains("doi:") || has_ascii_word(&lower, "doi");
+    let has_www =
+        lower.contains("www.") || lower.contains("http://") || lower.contains("https://");
+    let has_vol = has_ascii_word(&lower, "vol")
+        || has_ascii_word(&lower, "volume")
+        || has_cjk_vol_issue(trimmed);
+    let has_no = has_issue_no_cue(&lower);
+    has_issn
+        || has_doi
+        || has_www
+        || has_vol
+        || has_no
+        || looks_like_year_only_header(trimmed)
+}
+
+fn has_financial_or_multi_numeric_tokens(text_preview: &str, allow_biblio_hf: bool) -> bool {
     if text_preview
         .chars()
         .any(|c| matches!(c, '₩' | '$' | '¥' | '€' | '£'))
@@ -403,6 +540,9 @@ fn has_financial_or_multi_numeric_tokens(text_preview: &str) -> bool {
         return true;
     }
     if looks_like_page_number(text_preview) || looks_like_titled_page_folio(text_preview) {
+        return false;
+    }
+    if allow_biblio_hf && looks_like_bibliographic_journal_hf(text_preview) {
         return false;
     }
     let numeric_count: usize = extract_critical_tokens(text_preview)
@@ -419,11 +559,15 @@ fn is_verified_dropped_element(
     bbox: Option<NormBox>,
     spans: &[RawTextSpan],
 ) -> bool {
-    if has_financial_or_multi_numeric_tokens(text_preview) {
+    if has_substantive_contact_cues(text_preview) {
         return false;
     }
     let k = kind.to_ascii_lowercase();
     let is_hf_kind = is_header_footer_kind(&k);
+    let allow_biblio_hf = is_hf_kind && (spans.is_empty() || bbox.is_none());
+    if has_financial_or_multi_numeric_tokens(text_preview, allow_biblio_hf) {
+        return false;
+    }
     match (is_hf_kind, bbox) {
         (true, Some(b)) => is_header_footer_bbox(b),
         (true, None) => {
@@ -881,10 +1025,12 @@ fn check_slot_accounting_bijection(
     let mut unverified_drops = Vec::new();
     for el in &draft.dropped_elements {
         let k = el.kind.to_ascii_lowercase();
-        let hf_or_wm = is_header_footer_kind(&k) || k == "watermark";
-        let tolerated_rot_or_empty = page_rotated_or_empty_spans
-            && hf_or_wm
-            && !has_financial_or_multi_numeric_tokens(&el.text_preview);
+        let is_hf = is_header_footer_kind(&k);
+        let hf_or_wm = is_hf || k == "watermark";
+        let allow_biblio_hf = is_hf && (signals.spans.is_empty() || el.bbox.is_none());
+        let blocked_drop = has_substantive_contact_cues(&el.text_preview)
+            || has_financial_or_multi_numeric_tokens(&el.text_preview, allow_biblio_hf);
+        let tolerated_rot_or_empty = page_rotated_or_empty_spans && hf_or_wm && !blocked_drop;
         if !is_verified_dropped_element(&el.kind, &el.text_preview, el.bbox, &signals.spans)
             && !tolerated_rot_or_empty
         {
