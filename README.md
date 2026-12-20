@@ -18,7 +18,7 @@ Most modern document parsers stop at Markdown/JSON for RAG. Converting a real mu
 - **Zero-Poisoning CJK & Multilingual Engine**: Deterministic 8-step Unicode hygiene runs *before* health scoring, VLM anchoring, and EPUB emission — repairing macOS Hangul NFD decomposition while preserving Old Hangul (*옛한글*), mapping all 214 Kangxi Radicals (`U+2F00..=2FDF`) to Unified Ideographs, preserving Japanese IVS (`U+E0100..=E01EF`), stripping invisible `3 Tr` legacy OCR layers & faux-bold overstrikes, and splitting 2-up landscape RTL/LTR book spreads.
 - **Set-of-Mark Grounding & 4-Rung Recovery**: Figure/table regions are cropped at 300 DPI using adaptive median+MAD whitespace-projection snapping (respecting caption/prose hard walls) and bound via Set-of-Mark overlays so figures land right beside their captions. Reasoning-model `finish_reason: "length"` or empty-content responses traverse a 4-rung recovery ladder (budget bump → 2-strip spatial split & stitch → optional supervisor VLM → clean native / lossless raster fallback) — guaranteeing **zero silent blank or dropped pages**.
 - **Publication-Grade EPUB 3.3 + 7-Layer Validator**: Pure-Rust OCF/ZIP packager (stored zero-extra-field `mimetype`, `content.opf`, `nav.xhtml` with `toc`/`landmarks`/`page-list`, `toc.ncx`), theme-neutral CJK typography CSS (`:lang(ko)` `keep-all`, Japanese `vertical-rl` + W3C `<ruby>` + `tate-chu-yoko` + *kenten*), single-renderer preview parity, built-in 7-layer structural validator, and optional **W3C EPUBCheck 5.x** verification.
-- **Visual Axum Web Studio with Human-in-the-Loop (HITL) Review**: Single embedded binary (`rust-embed`, zero Node runtime). Drop multiple PDFs, watch the top-to-bottom optical scanning beam reveal detected regions on the left while real EPUB chapters materialize on the right, and resolve flagged crops or uncertain scans via a side-by-side halo-crop modal.
+- **Visual Axum Web Studio with Human-in-the-Loop (HITL) Review**: Single embedded binary (`rust-embed`, zero Node runtime). Drop PDFs or raster images (`PNG`, `JPEG`, `WebP`, `GIF`, `BMP`, `TIFF` — multiple photos combine automatically in natural filename order into one multi-page EPUB with EXIF auto-rotation), watch the top-to-bottom optical scanning beam reveal detected regions on the left while real EPUB chapters materialize on the right, and resolve flagged crops or uncertain scans via a plain-language side-by-side modal.
 
 | Clean Landing & 1-Click Samples | Live Split-Screen Optical Scan & Reflow | Plain-Language Human Review Modal |
 | :---: | :---: | :---: |
@@ -234,8 +234,10 @@ cargo build --release
 # Launch the visual Axum Web Studio (http://127.0.0.1:8787)
 ./target/release/unspine serve --port 8787
 
-# Convert a PDF from the CLI
+# Convert a PDF, single image, multiple images, or an image folder from the CLI
 ./target/release/unspine convert input.pdf -o output.epub --report report.json
+./target/release/unspine convert page_1.jpg page_2.png page_3.webp -o book.epub
+./target/release/unspine convert ./scanned_pages/ -o book.epub
 
 # Inspect PDF health & CMap diagnostics offline ($0)
 ./target/release/unspine inspect input.pdf

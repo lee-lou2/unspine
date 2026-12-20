@@ -1204,4 +1204,115 @@ mod tests {
 
         handle.abort();
     }
+
+    #[tokio::test]
+    async fn image_upload_accepts_single_and_bundles_multi_images_in_natural_order() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = unspine_core::AppConfig::default();
+        cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
+        cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
+        cfg.server.max_files_per_upload = 1;
+        cfg.server.max_pages_per_pdf = 10;
+        cfg.decisions.provider = DecisionsProviderKind::None;
+        let engine = crate::pipeline::PipelineEngine::new(cfg).expect("engine");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let router = build_router(engine);
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let make_img = |w: u32, h: u32, fmt: image::ImageFormat| -> Vec<u8> {
+            let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+                w,
+                h,
+                image::Rgb([240, 238, 232]),
+            ));
+            let mut cur = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut cur, fmt).expect("encode image");
+            cur.into_inner()
+        };
+
+        // 1. Single PNG upload -> 201 Created, preserves filename "note.png"
+        let png_bytes = make_img(500, 700, image::ImageFormat::Png);
+        let boundary = "----unspineImgSingle";
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"files[]\"; filename=\"note.png\"\r\nContent-Type: image/png\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(&png_bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let mut req = format!(
+            "POST /api/jobs?dry_run=true HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        req.extend_from_slice(&body);
+        let resp = raw_request_bytes(addr, &req).await;
+        assert!(resp.starts_with("HTTP/1.1 201 Created"), "single png failed: {resp}");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&resp[resp.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        assert_eq!(parsed["jobs"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["jobs"][0]["filename"].as_str(), Some("note.png"));
+
+        // 2. Multi-image upload (3 images, out of order) -> 1 combined 3-page job even when max_files_per_upload=1!
+        let p10 = make_img(480, 640, image::ImageFormat::Png);
+        let p2 = make_img(480, 640, image::ImageFormat::Jpeg);
+        let p1 = make_img(480, 640, image::ImageFormat::WebP);
+        let b2 = "----unspineImgMulti";
+        let mut body2 = Vec::new();
+        for (name, ct, bytes) in [
+            ("page_10.png", "image/png", &p10),
+            ("page_2.jpg", "image/jpeg", &p2),
+            ("page_1.webp", "image/webp", &p1),
+        ] {
+            body2.extend_from_slice(
+                format!(
+                    "--{b2}\r\nContent-Disposition: form-data; name=\"files[]\"; filename=\"{name}\"\r\nContent-Type: {ct}\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body2.extend_from_slice(bytes);
+            body2.extend_from_slice(b"\r\n");
+        }
+        body2.extend_from_slice(format!("--{b2}--\r\n").as_bytes());
+        let mut req2 = format!(
+            "POST /api/jobs?dry_run=true HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary={b2}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body2.len()
+        )
+        .into_bytes();
+        req2.extend_from_slice(&body2);
+        let resp2 = raw_request_bytes(addr, &req2).await;
+        assert!(resp2.starts_with("HTTP/1.1 201 Created"), "multi image failed: {resp2}");
+        let parsed2: serde_json::Value =
+            serde_json::from_str(&resp2[resp2.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        assert_eq!(parsed2["jobs"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed2["jobs"][0]["filename"].as_str(), Some("page_1_3p.img"));
+        let multi_job_id = parsed2["jobs"][0]["job_id"].as_str().unwrap();
+
+        // Wait briefly for dry_run inspection to count all 3 packed pages
+        let mut total_pages = 0u64;
+        for _ in 0..20 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let job_resp = raw_request(
+                addr,
+                &format!(
+                    "GET /api/jobs/{multi_job_id} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            let jp: serde_json::Value =
+                serde_json::from_str(&job_resp[job_resp.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+            total_pages = jp["total_pages"].as_u64().unwrap_or(0);
+            if total_pages == 3 {
+                break;
+            }
+        }
+        assert_eq!(total_pages, 3, "expected 3 pages packed from 3 uploaded images");
+
+        handle.abort();
+    }
 }

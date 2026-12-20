@@ -1,10 +1,15 @@
 //! PDF inspection, rendering, native signal extraction, 2-up spread detection, and smart cropping.
 
 pub mod crop;
+pub mod image_pack;
 pub mod inspect;
 pub mod render;
 
 pub use crop::{CroppedResult, crop_region, render_halo_crop};
+pub use image_pack::{
+    SUPPORTED_IMAGE_EXTENSIONS, is_supported_image_ext, is_supported_image_magic, natural_cmp,
+    pack_images_to_pdf,
+};
 pub use inspect::{
     BboxLayoutPage, BboxWord, SpreadSplit, dedup_faux_bold, detect_two_up_spread, inspect_pdf,
     parse_bbox_layout_xml,

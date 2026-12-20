@@ -41,9 +41,9 @@
         <div id="studioFileBar" class="studio-file-bar" hidden>
           <span class="topbar-sep" aria-hidden="true"></span>
           <div id="queuePills" class="queue-pills" role="tablist" aria-label="Documents"></div>
-          <button id="addMoreBtn" class="btn btn-ghost btn-xs" type="button" title="Add another PDF">
+          <button id="addMoreBtn" class="btn btn-ghost btn-xs" type="button" title="Add PDF or images">
             <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
-            <span data-i18n="addPdf">Add PDF</span>
+            <span data-i18n="addPdf">Add File</span>
           </button>
         </div>
       </div>
@@ -121,12 +121,12 @@
         <div class="drag-overlay-icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" width="28" height="28" fill="none"><path d="M12 16V5m0 0-4 4m4-4 4 4M4 17v1a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-1" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </div>
-        <span class="drag-overlay-title" data-i18n="dropAnywhere">Drop PDFs to start converting</span>
+        <span class="drag-overlay-title" data-i18n="dropAnywhere">Drop PDFs or images to start converting</span>
       </div>
     </div>
 
-    <!-- Hidden shared multi-file input -->
-    <input id="fileInput" type="file" accept=".pdf,application/pdf" multiple hidden />
+    <!-- Hidden shared multi-file input (PDF + raster images) -->
+    <input id="fileInput" type="file" accept=".pdf,application/pdf,.png,.jpg,.jpeg,.webp,.gif,.bmp,.tif,.tiff,image/png,image/jpeg,image/webp,image/gif,image/bmp,image/tiff" multiple hidden />
 
     <!-- Stage 1: Clean Editorial Hero / Upload Landing -->
     <main id="heroView" class="hero-view">
@@ -134,13 +134,13 @@
         <div class="hero-header">
           <span class="hero-pill">
             <span class="hero-pill-dot" aria-hidden="true"></span>
-            <span data-i18n="eyebrow">PDF → EPUB 3.3 Optical Studio</span>
+            <span data-i18n="eyebrow">PDF &amp; Image → EPUB 3.3 Optical Studio</span>
           </span>
           <h1 class="hero-title" data-i18n="heroTitle">Turn rigid PDFs into living books.</h1>
           <p class="hero-sub" data-i18n="heroSub">Scan layouts, tables, figures, and CJK typography side by side — into validated, reflowable EPUB 3.3.</p>
         </div>
 
-        <section id="dropzone" class="dropzone" role="button" tabindex="0" aria-label="Upload PDF files">
+        <section id="dropzone" class="dropzone" role="button" tabindex="0" aria-label="Upload PDF or image files">
           <div class="mini-scanner" aria-hidden="true">
             <div class="mini-sheet mini-sheet-back"></div>
             <div class="mini-sheet mini-sheet-front">
@@ -165,12 +165,12 @@
           </div>
 
           <div class="dropzone-copy">
-            <strong data-i18n="dropTitle">Drop PDF files here</strong>
-            <span id="dropHintText" data-i18n="dropHint">or click to browse · batch supported · up to 25 MB</span>
+            <strong data-i18n="dropTitle">Drop PDF or image files here</strong>
+            <span id="dropHintText" data-i18n="dropHint">PDF · PNG · JPG · WebP · multiple images combine into 1 EPUB</span>
           </div>
 
           <div class="dropzone-actions">
-            <span class="btn btn-primary btn-md" data-i18n="chooseFiles">Choose PDF</span>
+            <span class="btn btn-primary btn-md" data-i18n="chooseFiles">Choose PDF / Image</span>
           </div>
         </section>
 

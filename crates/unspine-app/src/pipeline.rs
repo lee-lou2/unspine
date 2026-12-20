@@ -42,6 +42,9 @@ use unspine_epub::pack::{PackOptions, pack_epub_bytes};
 use unspine_epub::render::{RenderTarget, render_blocks_fragment, render_chapter_xhtml};
 use unspine_epub::validate::{run_epubcheck_cli, validate_epub_bytes};
 use unspine_pdf::crop::{crop_region, render_halo_crop};
+use unspine_pdf::image_pack::{
+    is_supported_image_ext, is_supported_image_magic, natural_cmp, pack_images_to_pdf,
+};
 use unspine_pdf::inspect::{detect_two_up_spread, inspect_pdf};
 use unspine_pdf::render::{
     DEFAULT_MAX_API_IMAGE_BYTES, PdfRenderer, PopplerRenderer, RenderPurpose,
@@ -95,25 +98,127 @@ pub async fn convert_pdf_to_epub(
         .map(|(report, _)| report)
 }
 
-/// Convert a PDF to EPUB 3.3 and return both `VerifyReport` and exact `ConvertTelemetry`.
+/// Convert a single PDF, a single image, or a directory of images to EPUB 3.3 and return both
+/// `VerifyReport` and exact `ConvertTelemetry`.
+#[allow(dead_code)]
 pub async fn convert_pdf_to_epub_with_telemetry(
-    pdf_path: &Path,
+    input_path: &Path,
     output_epub: &Path,
     config: &AppConfig,
     replay_mode: bool,
 ) -> Result<(VerifyReport, ConvertTelemetry), AppError> {
-    if !pdf_path.is_file() {
+    convert_inputs_to_epub_with_telemetry(&[input_path.to_path_buf()], output_epub, config, replay_mode).await
+}
+
+/// Load a PDF or pack one or more raster images (or directories of images) into PDF bytes.
+pub async fn load_inputs_as_pdf_bytes(inputs: &[PathBuf]) -> Result<(String, Vec<u8>), AppError> {
+    if inputs.is_empty() {
+        return Err(AppError::InvalidPdf("no input files provided".into()));
+    }
+    if inputs.len() == 1 && inputs[0].is_file() {
+        let raw = tokio::fs::read(&inputs[0]).await?;
+        let filename = inputs[0]
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("book.pdf")
+            .to_string();
+        if has_pdf_magic_in_head(&raw) {
+            return Ok((filename, raw));
+        }
+        if is_supported_image_magic(&raw) {
+            let name_for_pack = filename.clone();
+            let pdf_bytes = tokio::task::spawn_blocking(move || {
+                pack_images_to_pdf(&[(name_for_pack, raw)])
+            })
+            .await
+            .map_err(|e| AppError::Other(format!("image pack task failed: {e}")))??;
+            return Ok((filename, pdf_bytes));
+        }
         return Err(AppError::InvalidPdf(format!(
-            "input file does not exist: {}",
-            pdf_path.display()
+            "input '{}' is not a valid PDF or supported image (PNG, JPEG, WebP, GIF, BMP, TIFF)",
+            inputs[0].display()
         )));
     }
-    let pdf_bytes = tokio::fs::read(pdf_path).await?;
-    let filename = pdf_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("book.pdf")
-        .to_string();
+
+    // Multiple files or a directory: collect all supported images in order and combine into one PDF.
+    let mut image_paths: Vec<PathBuf> = Vec::new();
+    for path in inputs {
+        if path.is_dir() {
+            let mut entries: Vec<PathBuf> = std::fs::read_dir(path)?
+                .filter_map(|e| e.ok().map(|de| de.path()))
+                .filter(|p| p.is_file() && is_supported_image_ext(p))
+                .collect();
+            entries.sort_by(|a, b| {
+                let an = a.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+                let bn = b.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+                natural_cmp(an, bn)
+            });
+            image_paths.extend(entries);
+        } else if path.is_file() {
+            image_paths.push(path.clone());
+        } else {
+            return Err(AppError::InvalidPdf(format!(
+                "input path does not exist: {}",
+                path.display()
+            )));
+        }
+    }
+
+    if image_paths.is_empty() {
+        return Err(AppError::InvalidPdf(
+            "no supported image files found in the provided input path(s)".into(),
+        ));
+    }
+
+    let mut image_items: Vec<(String, Vec<u8>)> = Vec::with_capacity(image_paths.len());
+    for p in &image_paths {
+        let bytes = tokio::fs::read(p).await?;
+        let name = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("page.png")
+            .to_string();
+        if !is_supported_image_magic(&bytes) {
+            return Err(AppError::InvalidPdf(format!(
+                "cannot mix non-image '{}' with multi-image conversion",
+                p.display()
+            )));
+        }
+        image_items.push((name, bytes));
+    }
+
+    let bundle_name = if inputs.len() == 1 && inputs[0].is_dir() {
+        let dir_stem = inputs[0]
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("images");
+        format!("{dir_stem}_{}p.img", image_items.len())
+    } else if image_items.len() == 1 {
+        image_items[0].0.clone()
+    } else {
+        let first_stem = Path::new(&image_items[0].0)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("images");
+        format!("{first_stem}_{}p.img", image_items.len())
+    };
+
+    let pdf_bytes = tokio::task::spawn_blocking(move || pack_images_to_pdf(&image_items))
+        .await
+        .map_err(|e| AppError::Other(format!("image pack task failed: {e}")))??;
+
+    Ok((bundle_name, pdf_bytes))
+}
+
+/// Convert one PDF, one image, multiple images, or an image directory into a validated EPUB 3.3 book.
+pub async fn convert_inputs_to_epub_with_telemetry(
+    inputs: &[PathBuf],
+    output_epub: &Path,
+    config: &AppConfig,
+    replay_mode: bool,
+) -> Result<(VerifyReport, ConvertTelemetry), AppError> {
+    let (filename, pdf_bytes) = load_inputs_as_pdf_bytes(inputs).await?;
 
     let engine = PipelineEngine::new(config.clone())?;
     let job_id = format!(

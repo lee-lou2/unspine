@@ -18,7 +18,9 @@ use unspine_eval::{
 use unspine_pdf::inspect::inspect_pdf;
 use unspine_pdf::render::check_poppler_available;
 
-use crate::pipeline::{PipelineEngine, convert_pdf_to_epub_with_telemetry};
+use crate::pipeline::{
+    PipelineEngine, convert_inputs_to_epub_with_telemetry, load_inputs_as_pdf_bytes,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -37,10 +39,11 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Convert a PDF file into a validated EPUB 3.3 book.
+    /// Convert a PDF, image(s), or a directory of images into a validated EPUB 3.3 book.
     Convert {
-        /// Input PDF file path.
-        input: PathBuf,
+        /// Input PDF file, one or more image files (PNG/JPG/WebP/GIF/BMP/TIFF), or an image directory.
+        #[arg(required = true)]
+        input: Vec<PathBuf>,
         /// Output EPUB file path.
         #[arg(short, long)]
         output: PathBuf,
@@ -80,9 +83,9 @@ pub enum Commands {
         port: u16,
     },
 
-    /// Inspect a PDF locally with zero API calls (page health, CMap verdict, lang, layout).
+    /// Inspect a PDF or image(s) locally with zero API calls (page health, CMap verdict, lang, layout).
     Inspect {
-        /// Input PDF file path.
+        /// Input PDF file, image file, or image directory.
         input: PathBuf,
         /// Emit structured JSON output.
         #[arg(long)]
@@ -240,7 +243,7 @@ pub async fn run() -> anyhow::Result<()> {
             config.validate()?;
 
             let (verify_report, telemetry) =
-                convert_pdf_to_epub_with_telemetry(&input, &output, &config, replay).await?;
+                convert_inputs_to_epub_with_telemetry(&input, &output, &config, replay).await?;
             if let Some(report_path) = report {
                 if let Some(parent) = report_path.parent()
                     && !parent.as_os_str().is_empty()
@@ -255,7 +258,12 @@ pub async fn run() -> anyhow::Result<()> {
                 std::fs::write(&report_path, json)?;
             }
 
-            println!("Converted {} -> {}", input.display(), output.display());
+            let input_label = if input.len() == 1 {
+                input[0].display().to_string()
+            } else {
+                format!("{} (+{} more)", input[0].display(), input.len() - 1)
+            };
+            println!("Converted {} -> {}", input_label, output.display());
             println!(
                 "Pages: {} | Structure proxy score: {:.1}/100 ({}) | Tier-A valid: {} | EPUBCheck: {:?} | Degraded: {} | Cost: ${:.4}",
                 verify_report.pages.len(),
@@ -296,9 +304,27 @@ pub async fn run() -> anyhow::Result<()> {
         }
 
         Commands::Inspect { input, json } => {
-            let (meta, pages) = inspect_pdf(&input)?;
+            let _temp_pdf;
+            let inspect_path = if input.is_file()
+                && std::fs::read(&input)
+                    .map(|b| b.get(..b.len().min(1024)).is_some_and(|h| h.windows(5).any(|w| w == b"%PDF-")))
+                    .unwrap_or(false)
+            {
+                input.clone()
+            } else {
+                let (_, pdf_bytes) = load_inputs_as_pdf_bytes(std::slice::from_ref(&input)).await?;
+                let tmp = tempfile::Builder::new()
+                    .prefix("unspine_inspect_")
+                    .suffix(".pdf")
+                    .tempfile()?;
+                std::fs::write(tmp.path(), &pdf_bytes)?;
+                let p = tmp.path().to_path_buf();
+                _temp_pdf = Some(tmp);
+                p
+            };
+            let (meta, pages) = inspect_pdf(&inspect_path)?;
             if json {
-                let clip_map = detect_cropbox_clips_mediabox(&input, meta.page_count);
+                let clip_map = detect_cropbox_clips_mediabox(&inspect_path, meta.page_count);
                 let payload = serde_json::json!({
                     "metadata": meta,
                     "pages": pages.iter().map(|p| {

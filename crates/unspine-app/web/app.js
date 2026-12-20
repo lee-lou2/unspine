@@ -3,20 +3,20 @@
 
 const I18N = {
   en: {
-    addPdf: "Add PDF",
+    addPdf: "Add File",
     downloadAll: "All (.zip)",
     settings: "Settings",
     downloadEpub: "Download EPUB",
     cancelJob: "Cancel",
     pauseJob: "Pause",
     resumeJob: "Resume",
-    dropAnywhere: "Drop PDFs to start converting",
-    eyebrow: "PDF → EPUB 3.3 Optical Studio",
+    dropAnywhere: "Drop PDFs or images to start converting",
+    eyebrow: "PDF & Image → EPUB 3.3 Optical Studio",
     heroTitle: "Turn rigid PDFs into living books.",
-    heroSub: "Scan layouts, tables, figures, and CJK typography side by side — into validated, reflowable EPUB 3.3.",
-    dropTitle: "Drop PDF files here",
-    dropHint: "or click to browse · batch supported · up to 25 MB",
-    chooseFiles: "Choose PDF",
+    heroSub: "Scan PDFs, book photos, and screenshots side by side — into validated, reflowable EPUB 3.3.",
+    dropTitle: "Drop PDF or image files here",
+    dropHint: "PDF · PNG · JPG · WebP · multiple images combine into 1 EPUB",
+    chooseFiles: "Choose PDF / Image",
     modeConvert: "Convert directly",
     modePreflight: "Estimate only ($0)",
     trySample: "Or try a live sample",
@@ -25,7 +25,7 @@ const I18N = {
     hlReflow: "Side-by-side optical scan & reflow",
     hlLayout: "Tables, figures & CJK vertical-rl",
     hlValid: "EPUB 3.3 validated",
-    originalPdf: "Original PDF",
+    originalPdf: "Original",
     liveEpub: "EPUB Preview",
     liveStream: "Live Stream",
     waitingPage: "Rendering page…",
@@ -90,7 +90,8 @@ const I18N = {
     cancelledStatus: "Conversion cancelled.",
     preflightSummary: (p, nf, vlm, cost) =>
       `Estimate ($0): ${p} pages · ${nf} fast text · ${vlm} AI vision · Est. $${cost}`,
-    queuedToast: (n) => `Started ${n} PDF${n > 1 ? "s" : ""}`,
+    queuedToast: (n) => `Started ${n} conversion${n > 1 ? "s" : ""}`,
+    queuedImagesToast: (n) => `Combining ${n} images into 1 EPUB`,
     pageDivider: (n) => `PAGE ${n}`,
     confLabel: (pct) => `Confidence ${pct}%`,
     visualFigurePlaceholder: "(Visual figure / cropped region)",
@@ -144,20 +145,20 @@ const I18N = {
     },
   },
   ko: {
-    addPdf: "PDF 추가",
+    addPdf: "파일 추가",
     downloadAll: "전체 (.zip)",
     settings: "설정",
     downloadEpub: "EPUB 다운로드",
     cancelJob: "취소",
     pauseJob: "일시정지",
     resumeJob: "재개",
-    dropAnywhere: "PDF를 놓으면 바로 변환합니다",
-    eyebrow: "PDF → EPUB 3.3 광학 스튜디오",
-    heroTitle: "고정된 PDF를 살아있는 책으로.",
-    heroSub: "원본 레이아웃·표·그림·한글/CJK 조판을 실시간으로 분석해 바로 읽을 수 있는 EPUB 3.3으로 변환합니다.",
-    dropTitle: "PDF 파일을 끌어다 놓으세요",
-    dropHint: "또는 클릭해서 선택 · 여러 파일 일괄 지원 · 최대 25 MB",
-    chooseFiles: "PDF 파일 선택",
+    dropAnywhere: "PDF나 이미지를 놓으면 바로 변환합니다",
+    eyebrow: "PDF · 이미지 → EPUB 3.3 광학 스튜디오",
+    heroTitle: "고정된 PDF와 이미지를 살아있는 책으로.",
+    heroSub: "PDF·스캔 사진·스크린샷의 표·그림·한글/CJK 조판을 실시간 분석해 깔끔한 EPUB 3.3으로 변환합니다.",
+    dropTitle: "PDF 또는 이미지를 끌어다 놓으세요",
+    dropHint: "PDF · PNG · JPG · WebP · 여러 이미지는 한 권의 EPUB으로 묶입니다",
+    chooseFiles: "PDF · 이미지 선택",
     modeConvert: "바로 변환",
     modePreflight: "사전 견적만 ($0)",
     trySample: "또는 샘플로 바로 체험하기",
@@ -166,7 +167,7 @@ const I18N = {
     hlReflow: "원본·EPUB 나란히 실시간 비교",
     hlLayout: "표·그림·다단·세로쓰기 자동 구조화",
     hlValid: "EPUB 3.3 자동 검증",
-    originalPdf: "원본 PDF",
+    originalPdf: "원본",
     liveEpub: "EPUB 미리보기",
     liveStream: "실시간 전체 보기",
     waitingPage: "페이지 렌더링 중…",
@@ -231,7 +232,8 @@ const I18N = {
     cancelledStatus: "변환이 취소되었습니다.",
     preflightSummary: (p, nf, vlm, cost) =>
       `사전 견적 ($0): 총 ${p}쪽 · 고속 텍스트 ${nf}쪽 · AI 비전 ${vlm}쪽 · 예상 비용 $${cost}`,
-    queuedToast: (n) => `PDF ${n}건 변환을 시작했습니다`,
+    queuedToast: (n) => `${n}건 변환을 시작했습니다`,
+    queuedImagesToast: (n) => `이미지 ${n}장을 한 권의 EPUB으로 변환합니다`,
     pageDivider: (n) => `${n}쪽`,
     confLabel: (pct) => `신뢰도 ${pct}%`,
     visualFigurePlaceholder: "(이미지·그림 영역)",
@@ -545,8 +547,8 @@ function applyServerLimits(cfg) {
     }
     dropHint.textContent =
       state.lang === "ko"
-        ? `클릭해서 선택하거나 끌어다 놓으세요 · ${parts.join(" · ")}`
-        : `or click to browse · ${parts.join(" · ")}`;
+        ? `PDF · PNG · JPG · WebP (여러 이미지는 한 권으로 합쳐짐) · ${parts.join(" · ")}`
+        : `PDF · PNG · JPG · WebP (multiple images combine into 1 EPUB) · ${parts.join(" · ")}`;
   }
 
   const maxCostEl = $("cfgMaxCost");
@@ -684,11 +686,17 @@ async function testConnection() {
 
 // --- Multi-File Upload & Sample Launch ---
 async function uploadFiles(fileList) {
-  const pdfs = Array.from(fileList || []).filter((f) => f && f.size > 0);
-  if (pdfs.length === 0) return;
+  const picked = Array.from(fileList || []).filter((f) => f && f.size > 0);
+  if (picked.length === 0) return;
+
+  const isImgFile = (f) =>
+    (f.type && f.type.startsWith("image/")) ||
+    /\.(png|jpe?g|webp|gif|bmp|tiff?)$/i.test(f.name || "");
+  const imgCount = picked.filter(isImgFile).length;
+  const pdfCount = picked.length - imgCount;
 
   const form = new FormData();
-  for (const f of pdfs) form.append("files[]", f, f.name);
+  for (const f of picked) form.append("files[]", f, f.name);
   const params = new URLSearchParams();
   if ($("dryRunCheckbox").checked) params.set("dry_run", "true");
   if (state.localJobOpts) {
@@ -714,7 +722,11 @@ async function uploadFiles(fileList) {
       selectJob(batch.jobs[0].job_id);
       switchView("studio");
     }
-    toast(t("queuedToast")(batch.jobs?.length || 1), "ok");
+    if (imgCount > 1 && pdfCount === 0) {
+      toast(t("queuedImagesToast")(imgCount), "ok");
+    } else {
+      toast(t("queuedToast")(batch.jobs?.length || 1), "ok");
+    }
   } catch (err) {
     toast(err.message, "error");
     if (err.status === 429 || err.status === 402) loadConfig();

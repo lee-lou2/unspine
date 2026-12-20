@@ -21,6 +21,9 @@ use unspine_core::{
     AppError, HitlMode, JobEvent, JobEventKind, NormBox, Preset, ReaderProfile, ReviewAction,
     SafeConfigView,
 };
+use unspine_pdf::image_pack::{
+    SUPPORTED_IMAGE_EXTENSIONS, is_supported_image_magic, natural_cmp, pack_images_to_pdf,
+};
 
 use crate::engine_api::{ConfigPatch, EngineHandle, JobUploadOptions, UploadedPdf};
 use crate::server::guard::{REQUEST_CLIENT_IP, extract_client_ip, format_usd};
@@ -328,8 +331,10 @@ pub(crate) struct UploadQuery {
     pub horizontalize_vertical: Option<bool>,
 }
 
-/// Accepts multipart uploads (`files[]` or any file part), enforces `%PDF-` magic header,
-/// server upload size/count/page limits, per-IP limits, and daily budget guard.
+/// Accepts multipart uploads (`files[]` or any file part) of PDFs and/or raster images
+/// (PNG, JPEG, WebP, GIF, BMP, TIFF), enforcing magic-header checks, server upload
+/// size/count/page limits, per-IP limits, and daily budget guard.
+/// Multiple uploaded images are naturally sorted by filename and bundled into one multi-page EPUB job.
 pub(crate) async fn submit_jobs(
     State(engine): State<AppState>,
     headers: HeaderMap,
@@ -341,9 +346,11 @@ pub(crate) async fn submit_jobs(
     let peer = extensions.get::<ConnectInfo<SocketAddr>>().map(|ci| ci.0);
     let client_ip = extract_client_ip(&headers, peer, raw_cfg.server.trust_proxy_headers);
     let max_files = raw_cfg.server.max_files_per_upload;
+    let max_pages = raw_cfg.server.max_pages_per_pdf;
     let max_file_bytes = raw_cfg.server.max_upload_mb.saturating_mul(1024 * 1024);
 
-    let mut files: Vec<UploadedPdf> = Vec::new();
+    let mut pdf_files: Vec<UploadedPdf> = Vec::new();
+    let mut image_files: Vec<(String, Vec<u8>)> = Vec::new();
 
     loop {
         let field = match multipart.next_field().await {
@@ -370,7 +377,7 @@ pub(crate) async fn submit_jobs(
         let field_name = field.name().unwrap_or_default().to_string();
         let raw_name = field.file_name().map(str::to_string);
 
-        // Skip non-file metadata fields silently unless they carry PDF bytes.
+        // Skip non-file metadata fields silently unless they carry file bytes.
         if raw_name.is_none()
             && field_name != "files[]"
             && field_name != "files"
@@ -379,25 +386,19 @@ pub(crate) async fn submit_jobs(
             continue;
         }
 
-        if max_files > 0 && files.len() >= max_files {
-            return bad_request(
-                "too_many_files",
-                format!("maximum {max_files} PDF files allowed per upload"),
-            );
-        }
-
-        let filename = sanitize_upload_filename(raw_name.as_deref().unwrap_or("document.pdf"));
+        let raw_label = raw_name.as_deref().unwrap_or("document.pdf");
         let bytes = match field.bytes().await {
             Ok(b) => b,
             Err(err) => {
                 let msg = err.to_string();
+                let safe_name = sanitize_upload_filename(raw_label, false);
                 if is_body_limit_error(&msg) {
                     return (
                         StatusCode::PAYLOAD_TOO_LARGE,
                         Json(ErrorEnvelope {
                             error: ErrorBody {
                                 code: "file_too_large",
-                                message: format!("'{filename}' exceeded upload body size limit"),
+                                message: format!("'{safe_name}' exceeded upload body size limit"),
                             },
                         }),
                     )
@@ -405,23 +406,25 @@ pub(crate) async fn submit_jobs(
                 }
                 return bad_request(
                     "invalid_upload",
-                    format!("failed to buffer '{filename}': {msg}"),
+                    format!("failed to buffer '{safe_name}': {msg}"),
                 );
             }
         };
 
         if bytes.is_empty() {
-            return bad_request("empty_file", format!("uploaded file '{filename}' is empty"));
+            let safe_name = sanitize_upload_filename(raw_label, false);
+            return bad_request("empty_file", format!("uploaded file '{safe_name}' is empty"));
         }
 
         if max_file_bytes > 0 && bytes.len() as u64 > max_file_bytes {
+            let safe_name = sanitize_upload_filename(raw_label, false);
             return (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 Json(ErrorEnvelope {
                     error: ErrorBody {
                         code: "file_too_large",
                         message: format!(
-                            "'{filename}' is {:.1} MB, exceeding the {} MB upload limit",
+                            "'{safe_name}' is {:.1} MB, exceeding the {} MB upload limit",
                             bytes.len() as f64 / (1024.0 * 1024.0),
                             raw_cfg.server.max_upload_mb
                         ),
@@ -431,23 +434,69 @@ pub(crate) async fn submit_jobs(
                 .into_response();
         }
 
-        if !has_pdf_magic(&bytes) {
+        if has_pdf_magic(&bytes) {
+            let filename = sanitize_upload_filename(raw_label, false);
+            let projected_jobs = pdf_files.len() + 1 + usize::from(!image_files.is_empty());
+            if max_files > 0 && projected_jobs > max_files {
+                return bad_request(
+                    "too_many_files",
+                    format!("maximum {max_files} documents allowed per upload"),
+                );
+            }
+            pdf_files.push(UploadedPdf {
+                filename,
+                bytes: bytes.to_vec(),
+            });
+        } else if is_supported_image_magic(&bytes) {
+            let filename = sanitize_upload_filename(raw_label, true);
+            if max_pages > 0 && image_files.len() >= max_pages as usize {
+                return bad_request(
+                    "too_many_pages",
+                    format!("maximum {max_pages} images allowed per combined EPUB upload"),
+                );
+            }
+            let projected_jobs = pdf_files.len() + 1;
+            if max_files > 0 && projected_jobs > max_files {
+                return bad_request(
+                    "too_many_files",
+                    format!("maximum {max_files} documents allowed per upload"),
+                );
+            }
+            image_files.push((filename, bytes.to_vec()));
+        } else {
+            let filename = sanitize_upload_filename(raw_label, false);
             return ApiError(AppError::InvalidPdf(format!(
-                "'{filename}' does not start with a valid %PDF- header"
+                "'{filename}' is not a valid PDF or supported image (PNG, JPEG, WebP, GIF, BMP, TIFF)"
             )))
             .into_response();
         }
+    }
 
+    let mut files = pdf_files;
+    if !image_files.is_empty() {
+        image_files.sort_by(|a, b| natural_cmp(&a.0, &b.0));
+        let combined_filename = build_image_bundle_filename(&image_files);
+        let packed = tokio::task::spawn_blocking(move || pack_images_to_pdf(&image_files)).await;
+        let pdf_bytes = match packed {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(err)) => return ApiError(err).into_response(),
+            Err(err) => {
+                return ApiError(AppError::Other(format!(
+                    "image packaging task failed: {err}"
+                )))
+                .into_response();
+            }
+        };
         files.push(UploadedPdf {
-            filename,
-            bytes: bytes.to_vec(),
+            filename: combined_filename,
+            bytes: pdf_bytes,
         });
     }
 
     if files.is_empty() {
         return bad_request(
             "no_files",
-            "attach at least one PDF file using the 'files[]' multipart field",
+            "attach at least one PDF or image file using the 'files[]' multipart field",
         );
     }
 
@@ -502,31 +551,69 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-fn sanitize_upload_filename(raw: &str) -> String {
+fn sanitize_upload_filename(raw: &str, is_image: bool) -> String {
+    let fallback = if is_image { "image.png" } else { "document.pdf" };
     let base = raw
         .rsplit(['/', '\\'])
         .next()
-        .unwrap_or("document.pdf")
+        .unwrap_or(fallback)
         .trim();
     let cleaned: String = base
         .chars()
         .filter(|c| !c.is_control() && *c != '"' && *c != '\'')
         .collect();
     if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
-        return "document.pdf".to_string();
+        return fallback.to_string();
     }
-    let has_pdf_ext = cleaned.to_ascii_lowercase().ends_with(".pdf");
-    let stem = if has_pdf_ext {
-        &cleaned[..cleaned.len() - 4]
+    if is_image {
+        let lower = cleaned.to_ascii_lowercase();
+        let matched_ext = SUPPORTED_IMAGE_EXTENSIONS
+            .iter()
+            .copied()
+            .find(|ext| lower.ends_with(&format!(".{ext}")));
+        let (stem, ext) = if let Some(ext) = matched_ext {
+            (&cleaned[..cleaned.len() - ext.len() - 1], ext)
+        } else {
+            (cleaned.as_str(), "png")
+        };
+        let suffix = format!(".{ext}");
+        let stem_clean = truncate_utf8_bytes(stem, MAX_FILENAME_BYTES.saturating_sub(suffix.len()));
+        if stem_clean.is_empty() || stem_clean == "." || stem_clean == ".." {
+            fallback.to_string()
+        } else {
+            format!("{stem_clean}{suffix}")
+        }
     } else {
-        cleaned.as_str()
+        let has_pdf_ext = cleaned.to_ascii_lowercase().ends_with(".pdf");
+        let stem = if has_pdf_ext {
+            &cleaned[..cleaned.len() - 4]
+        } else {
+            cleaned.as_str()
+        };
+        let stem_clean = truncate_utf8_bytes(stem, MAX_FILENAME_BYTES - 4);
+        if stem_clean.is_empty() || stem_clean == "." || stem_clean == ".." {
+            "document.pdf".to_string()
+        } else {
+            format!("{stem_clean}.pdf")
+        }
+    }
+}
+
+fn build_image_bundle_filename(images: &[(String, Vec<u8>)]) -> String {
+    let Some((first_name, _)) = images.first() else {
+        return "images.png".to_string();
     };
-    let stem_clean = truncate_utf8_bytes(stem, MAX_FILENAME_BYTES - 4);
-    if stem_clean.is_empty() || stem_clean == "." || stem_clean == ".." {
-        "document.pdf".to_string()
-    } else {
-        format!("{stem_clean}.pdf")
+    if images.len() == 1 {
+        return first_name.clone();
     }
+    let stem = std::path::Path::new(first_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("images");
+    let suffix = format!("_{}p.img", images.len());
+    let stem_clean = truncate_utf8_bytes(stem, MAX_FILENAME_BYTES.saturating_sub(suffix.len()));
+    format!("{stem_clean}{suffix}")
 }
 
 pub(crate) async fn list_jobs(
