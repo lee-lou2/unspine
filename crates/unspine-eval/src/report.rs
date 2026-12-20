@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use unspine_core::AppError;
 
-use crate::metrics::{DocScore, bootstrap_ci_95};
+use crate::metrics::{DocScore, RULER_VERSION, bootstrap_ci_95, ruler_sha256};
 
 pub const BOOTSTRAP_ITERS: usize = 10_000;
 pub const TIE_BAND_CORE_90: f64 = 0.5;
@@ -222,7 +222,11 @@ struct ToolAgg {
     total_docs: usize,
     ok_docs: usize,
     m1: f64,
-    cer: f64,
+    cer: Option<f64>,
+    cer_median: Option<f64>,
+    cer_micro: Option<f64>,
+    empty_gt_docs: usize,
+    empty_gt_hallucination_chars: usize,
     crit: f64,
     m2: f64,
     m3: f64,
@@ -377,7 +381,11 @@ fn aggregate_tools(ledgers: &[RunLedger]) -> Vec<ToolAgg> {
         let total = rows.len().max(1) as f64;
         let mut ok = 0usize;
         let mut m1 = 0.0;
-        let mut cer = 0.0;
+        let mut cer_vals: Vec<f64> = Vec::new();
+        let mut edit_dist_sum = 0usize;
+        let mut gt_chars_sum = 0usize;
+        let mut empty_gt_docs = 0usize;
+        let mut empty_gt_hallucination_chars = 0usize;
         let mut crit = 0.0;
         let mut m2 = 0.0;
         let mut m3 = 0.0;
@@ -397,7 +405,14 @@ fn aggregate_tools(ledgers: &[RunLedger]) -> Vec<ToolAgg> {
             {
                 ok += 1;
                 m1 += sc.m1_text;
-                cer += sc.cer;
+                if let Some(c) = sc.cer {
+                    cer_vals.push(c);
+                    edit_dist_sum += sc.edit_dist;
+                    gt_chars_sum += sc.gt_chars;
+                } else {
+                    empty_gt_docs += 1;
+                    empty_gt_hallucination_chars += sc.empty_gt_hallucination_chars;
+                }
                 crit += sc.crit_tok_f1;
                 m2 += sc.m2_reading_order;
                 m3 += sc.m3_structure;
@@ -418,6 +433,21 @@ fn aggregate_tools(ledgers: &[RunLedger]) -> Vec<ToolAgg> {
             };
             doc_scores.insert(r.doc_id.clone(), doc_core);
         }
+        cer_vals.sort_by(|a, b| a.total_cmp(b));
+        let cer_macro = (!cer_vals.is_empty())
+            .then(|| cer_vals.iter().sum::<f64>() / cer_vals.len() as f64);
+        let cer_median = if cer_vals.is_empty() {
+            None
+        } else {
+            let mid = cer_vals.len() / 2;
+            Some(if cer_vals.len() % 2 == 1 {
+                cer_vals[mid]
+            } else {
+                0.5 * (cer_vals[mid - 1] + cer_vals[mid])
+            })
+        };
+        let cer_micro =
+            (gt_chars_sum > 0).then(|| edit_dist_sum as f64 / gt_chars_sum as f64);
         let cost_usd: f64 = rows.iter().map(|r| r.api_usd).sum();
         let cold_ms_avg: f64 = rows.iter().map(|r| r.cold_ms as f64).sum::<f64>() / total;
         let warm_ms_avg: f64 = rows.iter().map(|r| r.warm_ms as f64).sum::<f64>() / total;
@@ -433,7 +463,11 @@ fn aggregate_tools(ledgers: &[RunLedger]) -> Vec<ToolAgg> {
             total_docs: rows.len(),
             ok_docs: ok,
             m1: m1 / total,
-            cer: cer / total,
+            cer: cer_macro,
+            cer_median,
+            cer_micro,
+            empty_gt_docs,
+            empty_gt_hallucination_chars,
             crit: crit / total,
             m2: m2 / total,
             m3: m3 / total,
@@ -468,12 +502,27 @@ pub fn generate_markdown_report(ledgers: &[RunLedger]) -> String {
     let aggs = aggregate_tools(ledgers);
     let mut out = String::new();
     out.push_str("# Benchmark Report (Deterministic Evaluation)\n\n");
+    out.push_str(&format!(
+        "> Ruler: `{RULER_VERSION}` (SHA-256: `{}`)  \n",
+        ruler_sha256()
+    ));
     out.push_str(
         "> Failed, crashed, or timed-out documents stay in the denominator as `0.0` (no silent exclusions).  \n",
     );
     out.push_str(
+        "> CER excludes `gt_chars == 0` docs (reported separately as `Empty-GT Chars`).  \n",
+    );
+    out.push_str(
         "> Markdown-only parsers are scored fairly in the **Core Extraction (M1–M5 / 90)** table and are never penalized for lacking native EPUB3 packaging.\n\n",
     );
+    let fmt_cer = |v: Option<f64>| v.map_or_else(|| "N/A".into(), |x| format!("{x:.3}"));
+    let fmt_empty_gt = |chars: usize, docs: usize| {
+        if docs == 0 {
+            "0".into()
+        } else {
+            format!("{chars} ({docs}d)")
+        }
+    };
 
     // Table 1: End-to-End EPUB 3.3 (M1–M6 / 100) — native + thin-wrapped baselines transparently labeled
     let mut epub_aggs: Vec<_> = aggs
@@ -495,10 +544,10 @@ pub fn generate_markdown_report(ledgers: &[RunLedger]) -> String {
             "> Clearly distinguishes **Native EPUB3** converters from Markdown converters packaged via **`(+pandoc wrap)`**.\n\n",
         );
         out.push_str(
-            "| Tool | Packaging | Version | Model / Provider | Docs | M1 Text | CER | CritTok | M2 Order | M3 Struct | M4 Table | M5 Fig | M6 EPUB | Core/90 | **Comp/100** | API $ | Cold/Warm ms | Tokens | Assert |\n",
+            "| Tool | Packaging | Version | Model / Provider | Docs | M1 Text | CER | Med CER | Micro CER | Empty-GT Chars | CritTok | M2 Order | M3 Struct | M4 Table | M5 Fig | M6 EPUB | Core/90 | **Comp/100** | API $ | Cold/Warm ms | Tokens | Assert |\n",
         );
         out.push_str(
-            "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
+            "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
         );
         for a in epub_aggs {
             let wrapped = is_wrapped_tool_name(&a.key.tool);
@@ -509,14 +558,17 @@ pub fn generate_markdown_report(ledgers: &[RunLedger]) -> String {
             };
             let display_tool = epub_display_name(&a.key.tool, wrapped);
             out.push_str(&format!(
-                "| {display_tool} | {pkg_badge} | `{}` | `{}` / `{}` | {}/{} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.2} | **{:.2}** | ${:.4} | {:.0}/{:.0} | {} | {}/{} |\n",
+                "| {display_tool} | {pkg_badge} | `{}` | `{}` / `{}` | {}/{} | {:.3} | {} | {} | {} | {} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.2} | **{:.2}** | ${:.4} | {:.0}/{:.0} | {} | {}/{} |\n",
                 a.key.version.replace('|', "/"),
                 a.key.model.replace('|', "/"),
                 a.key.provider.replace('|', "/"),
                 a.ok_docs,
                 a.total_docs,
                 a.m1,
-                a.cer,
+                fmt_cer(a.cer),
+                fmt_cer(a.cer_median),
+                fmt_cer(a.cer_micro),
+                fmt_empty_gt(a.empty_gt_hallucination_chars, a.empty_gt_docs),
                 a.crit,
                 a.m2,
                 a.m3,
@@ -541,12 +593,12 @@ pub fn generate_markdown_report(ledgers: &[RunLedger]) -> String {
     let core_tool_names: HashSet<&str> = core_aggs.iter().map(|a| a.key.tool.as_str()).collect();
     out.push_str("## 2. Core Extraction Comparison (M1–M5 / 90, EPUB-agnostic)\n\n");
     out.push_str(
-        "| Tool | Version | Model / Provider | Docs | M1 Text | CER | CritTok | M2 Order | M3 Struct | M4 Table | M5 Fig | **Core/90** | API $ | Cold/Warm ms | Tokens |\n",
+        "| Tool | Version | Model / Provider | Docs | M1 Text | CER | Med CER | Micro CER | Empty-GT Chars | CritTok | M2 Order | M3 Struct | M4 Table | M5 Fig | **Core/90** | API $ | Cold/Warm ms | Tokens |\n",
     );
-    out.push_str("|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+    out.push_str("|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
     for a in &core_aggs {
         out.push_str(&format!(
-            "| {} | `{}` | `{}` / `{}` | {}/{} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | **{:.2}** | ${:.4} | {:.0}/{:.0} | {} |\n",
+            "| {} | `{}` | `{}` / `{}` | {}/{} | {:.3} | {} | {} | {} | {} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} | **{:.2}** | ${:.4} | {:.0}/{:.0} | {} |\n",
             a.key.tool,
             a.key.version.replace('|', "/"),
             a.key.model.replace('|', "/"),
@@ -554,7 +606,10 @@ pub fn generate_markdown_report(ledgers: &[RunLedger]) -> String {
             a.ok_docs,
             a.total_docs,
             a.m1,
-            a.cer,
+            fmt_cer(a.cer),
+            fmt_cer(a.cer_median),
+            fmt_cer(a.cer_micro),
+            fmt_empty_gt(a.empty_gt_hallucination_chars, a.empty_gt_docs),
             a.crit,
             a.m2,
             a.m3,
@@ -797,6 +852,10 @@ pub fn generate_pareto_svg(ledgers: &[RunLedger]) -> String {
             ok_docs: a.ok_docs,
             m1: a.m1,
             cer: a.cer,
+            cer_median: a.cer_median,
+            cer_micro: a.cer_micro,
+            empty_gt_docs: a.empty_gt_docs,
+            empty_gt_hallucination_chars: a.empty_gt_hallucination_chars,
             crit: a.crit,
             m2: a.m2,
             m3: a.m3,
@@ -1014,7 +1073,10 @@ mod tests {
                 doc_id: doc_id.into(),
                 lang: LangTag::Ko,
                 m1_text: 0.9,
-                cer: 0.05,
+                cer: Some(0.05),
+                gt_chars: 100,
+                edit_dist: 5,
+                empty_gt_hallucination_chars: 0,
                 crit_tok_f1: 0.95,
                 m2_reading_order: 0.9,
                 m3_structure: 0.9,
@@ -1031,6 +1093,8 @@ mod tests {
                     zero_dot_leaders: true,
                     zero_raw_figure_placeholders: true,
                 },
+                ruler_version: RULER_VERSION.to_string(),
+                ruler_sha256: ruler_sha256(),
                 notes: vec![],
             }),
         }

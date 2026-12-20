@@ -12,15 +12,31 @@ use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
 use unspine_core::{AppError, EpubCheckStatus, LangTag, ReaderProfile};
 use unspine_epub::validate::validate_epub_bytes;
+use unicode_segmentation::UnicodeSegmentation;
 use zip::ZipArchive;
 
 use crate::adapter::{EvalBlockKind, parse_epub_to_eval_doc};
-use crate::metrics::{canonicalize_cjk_text, compute_cer_and_nes};
+use crate::metrics::{
+    RULER_VERSION, canonicalize_cjk_text, compute_cer_and_nes, fold_match_punctuation,
+    is_cjk_script_char, ruler_sha256,
+};
 use crate::teds::hungarian_max_weight;
 
+const STITCH_MAX_GAP_CHARS: usize = 24;
+
 static CHAPTER_PREFIX_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"(?i)^(?:chapter|ch\.?|part|section)\s+[0-9ivxlcdm]+[\s.:：\-–—]*").ok()
+    Regex::new(
+        r"(?i)^(?:(?:chapter|ch\.?|part|section)\s+[0-9ivxlcdm]+[\s.:：\-–—]*|제\s*[0-9일이삼사오육칠팔구십]+\s*[장절편부관항][\s.:：\-–—]*|第\s*[0-9〇零一二三四五六七八九十百千壹貳參肆伍陸柒捌玖拾]+\s*[章節节講讲篇部回款項项條条][\s.:：\-–—]*|[壹貳參肆伍陸柒捌玖拾一二三四五六七八九十]+[、.．]\s*|\d{1,3}(?:\.\d{1,3})*(?:[.)、:：\-–—]+\s*|\s+))",
+    )
+    .ok()
 });
+
+static LIST_MARKER_PREFIX_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"^\d{1,3}[.)．]\s+").ok());
+
+fn default_ruler_version() -> String {
+    RULER_VERSION.to_string()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CrossPageSeam {
@@ -71,9 +87,12 @@ pub struct BookScore {
     pub book_id: String,
     pub lang: LangTag,
     pub pages: u32,
-    pub toc_chapter_f1: f64,
-    pub cross_page_stitch_rate: f64,
-    pub hf_leak_rate: f64,
+    /// `None` when `expected_chapters` is empty (excluded from composite & summary averages).
+    pub toc_chapter_f1: Option<f64>,
+    /// `None` when `sample_cross_page_seams` is empty (excluded from composite & summary averages).
+    pub cross_page_stitch_rate: Option<f64>,
+    /// `None` when `running_hf_patterns` is empty (excluded from composite & summary averages).
+    pub hf_leak_rate: Option<f64>,
     pub hf_leak_hits: usize,
     pub footnote_bijection_rate: f64,
     pub figure_preservation_rate: f64,
@@ -81,11 +100,16 @@ pub struct BookScore {
     pub actual_figures: usize,
     pub actual_tables: usize,
     pub table_preservation_rate: f64,
-    pub sampled_text_nes: f64,
+    /// `None` when `reference_text_pages` is empty (excluded from composite & summary averages).
+    pub sampled_text_nes: Option<f64>,
     pub epubcheck_passed: bool,
     pub epubcheck_status: EpubCheckStatus,
     pub tier_a_valid: bool,
     pub book_composite_100: f64,
+    #[serde(default = "default_ruler_version")]
+    pub ruler_version: String,
+    #[serde(default)]
+    pub ruler_sha256: String,
     #[serde(default)]
     pub notes: Vec<String>,
 }
@@ -152,6 +176,9 @@ pub fn score_book_epub(
             .collect()
     };
     let toc_chapter_f1 = compute_toc_f1(&truth.expected_chapters, &toc_candidates, truth.lang);
+    if toc_chapter_f1.is_none() {
+        notes.push("expected_chapters=none".into());
+    }
 
     // 2. Cross-page stitching rate (weight 20)
     let body_paragraphs: Vec<&str> = doc
@@ -165,11 +192,16 @@ pub fn score_book_epub(
         &body_paragraphs,
         truth.lang,
     );
+    if cross_page_stitch_rate.is_none() {
+        notes.push("sample_cross_page_seams=none".into());
+    }
 
     // 3. Running header/footer leak rate (weight 15, lower is better)
     let (hf_leak_hits, hf_leak_rate) =
         compute_hf_leak_rate(&truth.running_hf_patterns, &body_paragraphs, truth.pages);
-    if hf_leak_hits > 0 {
+    if hf_leak_rate.is_none() {
+        notes.push("running_hf_patterns=none".into());
+    } else if hf_leak_hits > 0 {
         notes.push(format!("hf_leak_hits={hf_leak_hits}"));
     }
 
@@ -220,7 +252,7 @@ pub fn score_book_epub(
     // 6. Sampled text fidelity (weight 20)
     let sampled_text_nes = if truth.reference_text_pages.is_empty() {
         notes.push("reference_text_pages=none".into());
-        1.0
+        None
     } else {
         compute_sampled_text_nes(&truth.reference_text_pages, &body_paragraphs, truth.lang)
     };
@@ -261,20 +293,20 @@ pub fn score_book_epub(
 
     let mut weighted_num = 0.0_f64;
     let mut weight_den = 0.0_f64;
-    if !truth.expected_chapters.is_empty() {
-        weighted_num += 20.0 * toc_chapter_f1;
+    if let Some(toc) = toc_chapter_f1 {
+        weighted_num += 20.0 * toc;
         weight_den += 20.0;
     }
-    if !truth.sample_cross_page_seams.is_empty() {
-        weighted_num += 20.0 * cross_page_stitch_rate;
+    if let Some(stitch) = cross_page_stitch_rate {
+        weighted_num += 20.0 * stitch;
         weight_den += 20.0;
     }
-    if !truth.running_hf_patterns.is_empty() {
-        weighted_num += 15.0 * (1.0 - hf_leak_rate).clamp(0.0, 1.0);
+    if let Some(hf_leak) = hf_leak_rate {
+        weighted_num += 15.0 * (1.0 - hf_leak).clamp(0.0, 1.0);
         weight_den += 15.0;
     }
-    if !truth.reference_text_pages.is_empty() {
-        weighted_num += 20.0 * sampled_text_nes;
+    if let Some(nes) = sampled_text_nes {
+        weighted_num += 20.0 * nes;
         weight_den += 20.0;
     }
     if truth.min_expected_figures > 0 || truth.min_expected_tables > 0 {
@@ -304,16 +336,22 @@ pub fn score_book_epub(
         epubcheck_status: epubcheck,
         tier_a_valid,
         book_composite_100,
+        ruler_version: RULER_VERSION.to_string(),
+        ruler_sha256: ruler_sha256(),
         notes,
     })
 }
 
+fn canonicalize_for_match(raw: &str, lang: LangTag) -> String {
+    fold_match_punctuation(&canonicalize_cjk_text(raw, lang))
+}
+
 fn normalize_chapter_label(raw: &str, lang: LangTag) -> String {
-    let canon = canonicalize_cjk_text(raw, lang);
+    let canon = canonicalize_for_match(raw, lang);
     let stripped = CHAPTER_PREFIX_RE
         .as_ref()
         .map(|re| re.replace(&canon, "").into_owned())
-        .unwrap_or(canon.clone());
+        .unwrap_or_else(|| canon.clone());
     let s = stripped.trim();
     if s.is_empty() {
         canon.to_lowercase()
@@ -322,12 +360,12 @@ fn normalize_chapter_label(raw: &str, lang: LangTag) -> String {
     }
 }
 
-fn compute_toc_f1(expected: &[String], actual: &[String], lang: LangTag) -> f64 {
+fn compute_toc_f1(expected: &[String], actual: &[String], lang: LangTag) -> Option<f64> {
     if expected.is_empty() {
-        return 1.0;
+        return None;
     }
     if actual.is_empty() {
-        return 0.0;
+        return Some(0.0);
     }
 
     let exp_norm: Vec<String> = expected
@@ -347,12 +385,21 @@ fn compute_toc_f1(expected: &[String], actual: &[String], lang: LangTag) -> f64 
                 .map(|a| {
                     let sim = compute_cer_and_nes(e, a).1;
                     let contains_bonus = {
-                        let (short, long) = if e.chars().count() <= a.chars().count() {
-                            (e.as_str(), a.as_str())
+                        let e_len = e.chars().count();
+                        let a_len = a.chars().count();
+                        let (short, short_len, long, long_len) = if e_len <= a_len {
+                            (e.as_str(), e_len, a.as_str(), a_len)
                         } else {
-                            (a.as_str(), e.as_str())
+                            (a.as_str(), a_len, e.as_str(), e_len)
                         };
-                        if short.chars().count() >= 4 && long.contains(short) {
+                        let is_cjk_short = (2..=3).contains(&short_len)
+                            && short.chars().all(is_cjk_script_char);
+                        if (short_len >= 4 && long.contains(short))
+                            || (is_cjk_short
+                                && (short == long
+                                    || ((long.starts_with(short) || long.ends_with(short))
+                                        && long_len <= short_len + 6)))
+                        {
                             0.80
                         } else {
                             0.0
@@ -370,7 +417,7 @@ fn compute_toc_f1(expected: &[String], actual: &[String], lang: LangTag) -> f64 
         .iter()
         .filter(|&&(ei, ai)| weights[ei][ai] >= 0.65)
         .count();
-    (2.0 * tp as f64) / (expected.len() + actual.len()) as f64
+    Some((2.0 * tp as f64) / (expected.len() + actual.len()) as f64)
 }
 
 fn compact_text(s: &str) -> String {
@@ -379,18 +426,48 @@ fn compact_text(s: &str) -> String {
         .collect()
 }
 
+fn strip_leading_list_marker(s: &str) -> &str {
+    let stripped = LIST_MARKER_PREFIX_RE
+        .as_ref()
+        .and_then(|re| re.find(s).map(|m| s[m.end()..].trim_start()))
+        .unwrap_or(s);
+    if stripped.is_empty() { s } else { stripped }
+}
+
+fn find_min_grapheme_gap(haystack: &str, tail: &str, head: &str) -> Option<usize> {
+    if tail.is_empty() || head.is_empty() {
+        return None;
+    }
+    let mut best: Option<usize> = None;
+    let mut search_from = 0usize;
+    while let Some(rel_ti) = haystack[search_from..].find(tail) {
+        let ti = search_from + rel_ti;
+        let after = &haystack[ti + tail.len()..];
+        if let Some(hi_bytes) = after.find(head) {
+            let gap = after[..hi_bytes].graphemes(true).count();
+            best = Some(best.map_or(gap, |prev| prev.min(gap)));
+            if gap == 0 {
+                return Some(0);
+            }
+        }
+        let step = haystack[ti..].chars().next().map_or(1, char::len_utf8);
+        search_from = ti + step;
+    }
+    best
+}
+
 fn compute_cross_page_stitch_rate(
     seams: &[CrossPageSeam],
     body_paragraphs: &[&str],
     lang: LangTag,
-) -> f64 {
+) -> Option<f64> {
     if seams.is_empty() {
-        return 1.0;
+        return None;
     }
     let para_canons: Vec<(String, String)> = body_paragraphs
         .iter()
         .map(|p| {
-            let c = canonicalize_cjk_text(p, lang);
+            let c = canonicalize_for_match(p, lang);
             let cmp = compact_text(&c);
             (c, cmp)
         })
@@ -398,41 +475,25 @@ fn compute_cross_page_stitch_rate(
 
     let mut hits = 0usize;
     for seam in seams {
-        let tail_c = canonicalize_cjk_text(&seam.tail, lang);
-        let head_c = canonicalize_cjk_text(&seam.head, lang);
+        let tail_c = canonicalize_for_match(&seam.tail, lang);
+        let head_raw_c = canonicalize_for_match(&seam.head, lang);
+        let head_c = strip_leading_list_marker(&head_raw_c);
         if tail_c.is_empty() || head_c.is_empty() {
             continue;
         }
         let tail_cmp = compact_text(&tail_c);
-        let head_cmp = compact_text(&head_c);
+        let head_cmp = compact_text(head_c);
 
         let matched = para_canons.iter().any(|(pc, pcmp)| {
-            if let Some(ti) = pc.find(&tail_c) {
-                let after = &pc[ti + tail_c.len()..];
-                if let Some(hi) = after.find(&head_c)
-                    && hi <= 40
-                {
-                    return true;
-                }
-            }
-            if !tail_cmp.is_empty()
-                && !head_cmp.is_empty()
-                && let Some(ti) = pcmp.find(&tail_cmp)
-            {
-                let after = &pcmp[ti + tail_cmp.len()..];
-                if let Some(hi) = after.find(&head_cmp)
-                    && hi <= 20
-                {
-                    return true;
-                }
-            }
-            false
+            find_min_grapheme_gap(pc, &tail_c, head_c).is_some_and(|g| g <= STITCH_MAX_GAP_CHARS)
+                || find_min_grapheme_gap(pcmp, &tail_cmp, &head_cmp)
+                    .is_some_and(|g| g <= STITCH_MAX_GAP_CHARS)
         });
         if matched {
             hits += 1;
         }
     }
-    hits as f64 / seams.len() as f64
+    Some(hits as f64 / seams.len() as f64)
 }
 
 fn looks_like_regex(pattern: &str) -> bool {
@@ -449,9 +510,13 @@ fn looks_like_regex(pattern: &str) -> bool {
         || pattern.contains(".+")
 }
 
-fn compute_hf_leak_rate(patterns: &[String], body_paragraphs: &[&str], pages: u32) -> (usize, f64) {
+fn compute_hf_leak_rate(
+    patterns: &[String],
+    body_paragraphs: &[&str],
+    pages: u32,
+) -> (usize, Option<f64>) {
     if patterns.is_empty() {
-        return (0, 0.0);
+        return (0, None);
     }
     let standalone_page_re = Regex::new(r"^\s*[-–—]?\s*\d{1,4}\s*[-–—]?\s*$").ok();
     let mut hits = 0usize;
@@ -477,21 +542,21 @@ fn compute_hf_leak_rate(patterns: &[String], body_paragraphs: &[&str], pages: u3
         }
     }
     let rate = (hits as f64 / pages.max(1) as f64).clamp(0.0, 1.0);
-    (hits, rate)
+    (hits, Some(rate))
 }
 
 fn compute_sampled_text_nes(
     ref_pages: &[ReferenceTextPage],
     body_paragraphs: &[&str],
     lang: LangTag,
-) -> f64 {
+) -> Option<f64> {
     let para_canons: Vec<String> = body_paragraphs
         .iter()
         .map(|p| canonicalize_cjk_text(p, lang))
         .filter(|s| !s.is_empty())
         .collect();
     if para_canons.is_empty() {
-        return 0.0;
+        return Some(0.0);
     }
     let full_book = para_canons.join(" ");
 
@@ -549,9 +614,9 @@ fn compute_sampled_text_nes(
     }
 
     if page_scores.is_empty() {
-        1.0
+        None
     } else {
-        page_scores.iter().sum::<f64>() / page_scores.len() as f64
+        Some(page_scores.iter().sum::<f64>() / page_scores.len() as f64)
     }
 }
 
@@ -810,8 +875,12 @@ pub fn generate_book_markdown_report(runs: &[BookRunLedger]) -> String {
 
     let mut out = String::new();
     out.push_str("# Full-Book Evaluation Report (`eval-book`)\n\n");
+    out.push_str(&format!(
+        "> Ruler: `{RULER_VERSION}` (SHA-256: `{}`)\n",
+        ruler_sha256()
+    ));
     out.push_str(
-        "> Weights: TOC/Chapters 20 + Cross-Page Stitching 20 + HF Cleanliness 15 + Text Fidelity 20 + Figures/Tables 15 + EPUB3 Validity 10.\n",
+        "> Weights: TOC/Chapters 20 + Cross-Page Stitching 20 + HF Cleanliness 15 + Text Fidelity 20 + Figures/Tables 15 + EPUB3 Validity 10 (empty optional GT dimensions excluded proportionally, shown as `N/A`).\n",
     );
     out.push_str("> Failed runs remain in the denominator scored as `0.0`.\n\n");
 
@@ -829,10 +898,10 @@ pub fn generate_book_markdown_report(runs: &[BookRunLedger]) -> String {
         ok_books: usize,
         pages: usize,
         comp: f64,
-        toc: f64,
-        stitch: f64,
-        hf_leak: f64,
-        text_nes: f64,
+        toc: Option<f64>,
+        stitch: Option<f64>,
+        hf_leak: Option<f64>,
+        text_nes: Option<f64>,
         fig: f64,
         epub_pass: usize,
         total_ms: u64,
@@ -848,10 +917,14 @@ pub fn generate_book_markdown_report(runs: &[BookRunLedger]) -> String {
         let mut ok_books = 0usize;
         let mut pages = 0usize;
         let mut comp = 0.0;
-        let mut toc = 0.0;
-        let mut stitch = 0.0;
-        let mut hf_leak = 0.0;
-        let mut text_nes = 0.0;
+        let mut toc_sum = 0.0;
+        let mut toc_n = 0usize;
+        let mut stitch_sum = 0.0;
+        let mut stitch_n = 0usize;
+        let mut hf_sum = 0.0;
+        let mut hf_n = 0usize;
+        let mut nes_sum = 0.0;
+        let mut nes_n = 0usize;
         let mut fig = 0.0;
         let mut epub_pass = 0usize;
         let mut total_ms = 0u64;
@@ -873,10 +946,22 @@ pub fn generate_book_markdown_report(runs: &[BookRunLedger]) -> String {
             {
                 ok_books += 1;
                 comp += sc.book_composite_100;
-                toc += sc.toc_chapter_f1;
-                stitch += sc.cross_page_stitch_rate;
-                hf_leak += sc.hf_leak_rate;
-                text_nes += sc.sampled_text_nes;
+                if let Some(v) = sc.toc_chapter_f1 {
+                    toc_sum += v;
+                    toc_n += 1;
+                }
+                if let Some(v) = sc.cross_page_stitch_rate {
+                    stitch_sum += v;
+                    stitch_n += 1;
+                }
+                if let Some(v) = sc.hf_leak_rate {
+                    hf_sum += v;
+                    hf_n += 1;
+                }
+                if let Some(v) = sc.sampled_text_nes {
+                    nes_sum += v;
+                    nes_n += 1;
+                }
                 fig += sc.figure_preservation_rate;
                 if matches!(sc.epubcheck_status, EpubCheckStatus::Passed) {
                     epub_pass += 1;
@@ -894,10 +979,10 @@ pub fn generate_book_markdown_report(runs: &[BookRunLedger]) -> String {
             ok_books,
             pages,
             comp: comp / n,
-            toc: toc / n,
-            stitch: stitch / n,
-            hf_leak: hf_leak / n,
-            text_nes: text_nes / n,
+            toc: (toc_n > 0).then(|| toc_sum / toc_n as f64),
+            stitch: (stitch_n > 0).then(|| stitch_sum / stitch_n as f64),
+            hf_leak: (hf_n > 0).then(|| hf_sum / hf_n as f64),
+            text_nes: (nes_n > 0).then(|| nes_sum / nes_n as f64),
             fig: fig / n,
             epub_pass,
             total_ms,
@@ -914,6 +999,9 @@ pub fn generate_book_markdown_report(runs: &[BookRunLedger]) -> String {
         "| Tool | Packaging | Books | Pages | **Mean Book/100** | TOC F1 | Stitch% | HF Leak% | Text NES | Fig% | EPUBCheck | Total Time | Sec/Page | API $/100p | NativeFast% |\n",
     );
     out.push_str("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+    let fmt_opt3 = |v: Option<f64>| v.map_or_else(|| "N/A".into(), |x| format!("{x:.3}"));
+    let fmt_opt_pct =
+        |v: Option<f64>| v.map_or_else(|| "N/A".into(), |x| format!("{:.1}%", x * 100.0));
     for a in &aggs {
         let label = book_display_tool(&a.tool, Some(&a.model));
         let pkg = book_packaging_badge(&a.tool);
@@ -927,15 +1015,15 @@ pub fn generate_book_markdown_report(runs: &[BookRunLedger]) -> String {
             "N/A".into()
         };
         out.push_str(&format!(
-            "| {label} | {pkg} | {}/{} | {} | **{:.2}** | {:.3} | {:.1}% | {:.1}% | {:.3} | {:.1}% | {}/{} | {} | {:.2}s | ${:.3} | {} |\n",
+            "| {label} | {pkg} | {}/{} | {} | **{:.2}** | {} | {} | {} | {} | {:.1}% | {}/{} | {} | {:.2}s | ${:.3} | {} |\n",
             a.ok_books,
             a.books,
             a.pages,
             a.comp,
-            a.toc,
-            a.stitch * 100.0,
-            a.hf_leak * 100.0,
-            a.text_nes,
+            fmt_opt3(a.toc),
+            fmt_opt_pct(a.stitch),
+            fmt_opt_pct(a.hf_leak),
+            fmt_opt3(a.text_nes),
             a.fig * 100.0,
             a.epub_pass,
             a.books,
@@ -1072,14 +1160,14 @@ pub fn generate_book_markdown_report(runs: &[BookRunLedger]) -> String {
                 EpubCheckStatus::SkippedNotInstalled => "SKIP".to_string(),
             };
             out.push_str(&format!(
-                "| {label} | `{}` | {} | **{:.2}** | {:.3} | {:.1}% | {:.1}% | {:.3} | {:.1}% | {:.1}% | {} | {} | {:.2}s | ${:.4} | ${:.3} | {} |\n",
+                "| {label} | `{}` | {} | **{:.2}** | {} | {} | {} | {} | {:.1}% | {:.1}% | {} | {} | {:.2}s | ${:.4} | ${:.3} | {} |\n",
                 r.book_id,
                 r.pages,
                 sc.book_composite_100,
-                sc.toc_chapter_f1,
-                sc.cross_page_stitch_rate * 100.0,
-                sc.hf_leak_rate * 100.0,
-                sc.sampled_text_nes,
+                fmt_opt3(sc.toc_chapter_f1),
+                fmt_opt_pct(sc.cross_page_stitch_rate),
+                fmt_opt_pct(sc.hf_leak_rate),
+                fmt_opt3(sc.sampled_text_nes),
                 sc.footnote_bijection_rate * 100.0,
                 sc.figure_preservation_rate * 100.0,
                 ec,
@@ -1250,15 +1338,17 @@ mod tests {
         let score = score_book_epub(&truth, &epub, EpubCheckStatus::Passed)?;
         let _ = fs::remove_dir_all(&dir);
 
-        assert!((score.toc_chapter_f1 - 1.0).abs() < 1e-9);
-        assert!((score.cross_page_stitch_rate - 0.5).abs() < 1e-9);
+        assert!((score.toc_chapter_f1.unwrap() - 1.0).abs() < 1e-9);
+        assert!((score.cross_page_stitch_rate.unwrap() - 0.5).abs() < 1e-9);
         assert_eq!(score.hf_leak_hits, 1);
-        assert!((score.hf_leak_rate - 0.1).abs() < 1e-9);
+        assert!((score.hf_leak_rate.unwrap() - 0.1).abs() < 1e-9);
         assert!((score.footnote_bijection_rate - 0.5).abs() < 1e-9);
         assert!((score.figure_preservation_rate - 1.0).abs() < 1e-9);
         assert!((score.caption_or_alt_rate - 1.0).abs() < 1e-9);
         assert!((score.table_preservation_rate - 1.0).abs() < 1e-9);
-        assert!((score.sampled_text_nes - 1.0).abs() < 1e-9);
+        assert!((score.sampled_text_nes.unwrap() - 1.0).abs() < 1e-9);
+        assert_eq!(score.ruler_version, RULER_VERSION);
+        assert_eq!(score.ruler_sha256.len(), 64);
         assert!(score.epubcheck_passed);
         assert!(score.book_composite_100 > 85.0 && score.book_composite_100 < 90.0);
 
@@ -1363,5 +1453,177 @@ mod tests {
         assert!(looks_like_regex(r"Page \d+"));
         assert!(looks_like_regex(r"Section (A)"));
         assert!(!looks_like_regex("Annual Report 2026"));
+    }
+
+    #[test]
+    fn stitch_uses_grapheme_gap_punct_fold_and_list_marker_stripping() {
+        // 18 CJK chars between tail and head = 54 UTF-8 bytes (> old 20-byte limit),
+        // but <= 24 grapheme chars -> MUST match identically to ASCII gap of 18 chars.
+        let gap_18_cjk = "一二三四五六七八九十一二三四五六七八";
+        assert_eq!(gap_18_cjk.chars().count(), 18);
+        assert_eq!(gap_18_cjk.len(), 54);
+        let para_cjk = format!("前文結尾處{gap_18_cjk}後文開頭處繼續。");
+        let seam_cjk = CrossPageSeam {
+            id: Some("cjk18".into()),
+            page_from: Some(1),
+            page_to: Some(2),
+            tail: "前文結尾處".into(),
+            head: "後文開頭處".into(),
+        };
+        assert_eq!(
+            compute_cross_page_stitch_rate(&[seam_cjk], &[para_cjk.as_str()], LangTag::ZhHant),
+            Some(1.0)
+        );
+
+        // 25 CJK chars gap exceeds STITCH_MAX_GAP_CHARS (24) -> MUST fail cleanly.
+        let gap_25_cjk = "一二三四五六七八九十一二三四五六七八九十甲乙丙丁戊";
+        assert_eq!(gap_25_cjk.chars().count(), 25);
+        let para_cjk_25 = format!("前文結尾處{gap_25_cjk}後文開頭處繼續。");
+        let seam_cjk_25 = CrossPageSeam {
+            id: Some("cjk25".into()),
+            page_from: Some(1),
+            page_to: Some(2),
+            tail: "前文結尾處".into(),
+            head: "後文開頭處".into(),
+        };
+        assert_eq!(
+            compute_cross_page_stitch_rate(&[seam_cjk_25], &[para_cjk_25.as_str()], LangTag::ZhHant),
+            Some(0.0)
+        );
+
+        // Fullwidth CJK punctuation folding (`．` vs `.`, `，` vs `,`, `：` vs `:`, `（` vs `(`, `）` vs `)`).
+        let para_punct = "結果は次の通りとした. 詳細(図1: 比較, 2026)を示す。";
+        let seam_punct = CrossPageSeam {
+            id: Some("punct".into()),
+            page_from: Some(7),
+            page_to: Some(8),
+            tail: "とした．".into(),
+            head: "詳細（図1：比較，2026）".into(),
+        };
+        assert_eq!(
+            compute_cross_page_stitch_rate(&[seam_punct], &[para_punct], LangTag::Ja),
+            Some(1.0)
+        );
+
+        // Leading list-marker stripping (`14. ` optional in stitched EPUB paragraph).
+        let seam_list = CrossPageSeam {
+            id: Some("list".into()),
+            page_from: Some(19),
+            page_to: Some(20),
+            tail: "Reference 13 end.".into(),
+            head: "14. Kim et al. Epidemiological Report.".into(),
+        };
+        assert_eq!(
+            compute_cross_page_stitch_rate(
+                &[seam_list],
+                &["Reference 13 end. Kim et al. Epidemiological Report."],
+                LangTag::En,
+            ),
+            Some(1.0)
+        );
+
+        // Multiple occurrences of tail: picks the minimum grapheme gap.
+        let seam_dup = CrossPageSeam {
+            id: Some("dup".into()),
+            page_from: Some(1),
+            page_to: Some(2),
+            tail: "alpha".into(),
+            head: "omega".into(),
+        };
+        let para_dup = "alpha xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx alpha ok omega";
+        assert_eq!(
+            compute_cross_page_stitch_rate(&[seam_dup], &[para_dup], LangTag::En),
+            Some(1.0)
+        );
+    }
+
+    #[test]
+    fn toc_f1_handles_cjk_prefixes_short_titles_and_rejects_noise() {
+        // CJK chapter prefixes: 제N장, 第N章, numeric `18 结论`, `壹、前言`, and 2-3 char CJK headings.
+        let expected = vec![
+            "18 结论".to_string(),
+            "제1장 서론".to_string(),
+            "第4章 実験".to_string(),
+            "壹、前言".to_string(),
+            "摘要".to_string(),
+            "결론".to_string(),
+        ];
+        let actual = vec![
+            "结论".to_string(),
+            "서론".to_string(),
+            "実験".to_string(),
+            "前言".to_string(),
+            "摘要".to_string(),
+            "결론 및 제언".to_string(),
+        ];
+        let f1 = compute_toc_f1(&expected, &actual, LangTag::ZhHans).unwrap();
+        assert!((f1 - 1.0).abs() < 1e-9, "expected 1.0, got {f1}");
+
+        // Reject noisy long body sentence containing 2-char CJK title, and reject 2-char ASCII substring.
+        let noisy_f1 = compute_toc_f1(
+            &["结论".to_string(), "in".to_string()],
+            &[
+                "这是关于结论如何被误用并导致错误判断的很长正文句子".to_string(),
+                "introduction".to_string(),
+            ],
+            LangTag::ZhHans,
+        )
+        .unwrap();
+        assert_eq!(noisy_f1, 0.0, "noise must not match short titles");
+
+        // Empty expected_chapters returns None (never vacuous 1.0!).
+        assert_eq!(compute_toc_f1(&[], &actual, LangTag::ZhHans), None);
+        // Empty seams returns None (never vacuous 1.0!).
+        assert_eq!(compute_cross_page_stitch_rate(&[], &["body"], LangTag::En), None);
+    }
+
+    #[test]
+    fn book_report_excludes_none_optional_metrics_from_averages() {
+        let mk = |bid: &str, toc: Option<f64>, stitch: Option<f64>, comp: f64| BookRunLedger {
+            tool: "tool_a".into(),
+            tool_version: "1.0".into(),
+            model_id: None,
+            provider: Some("local".into()),
+            book_id: bid.into(),
+            pages: 10,
+            total_ms: 1000,
+            api_usd: 0.0,
+            native_fast_pages: None,
+            tokens: 0,
+            exit_code: 0,
+            score: Some(BookScore {
+                book_id: bid.into(),
+                lang: LangTag::En,
+                pages: 10,
+                toc_chapter_f1: toc,
+                cross_page_stitch_rate: stitch,
+                hf_leak_rate: None,
+                hf_leak_hits: 0,
+                footnote_bijection_rate: 1.0,
+                figure_preservation_rate: 1.0,
+                caption_or_alt_rate: 1.0,
+                actual_figures: 0,
+                actual_tables: 0,
+                table_preservation_rate: 1.0,
+                sampled_text_nes: Some(0.9),
+                epubcheck_passed: true,
+                epubcheck_status: EpubCheckStatus::Passed,
+                tier_a_valid: true,
+                book_composite_100: comp,
+                ruler_version: RULER_VERSION.to_string(),
+                ruler_sha256: ruler_sha256(),
+                notes: Vec::new(),
+            }),
+        };
+        let md = generate_book_markdown_report(&[
+            mk("b1", Some(0.5), Some(0.4), 50.0),
+            mk("b2", None, None, 80.0),
+        ]);
+        assert!(md.contains(RULER_VERSION), "{md}");
+        assert!(md.contains(&ruler_sha256()), "{md}");
+        // Summary averages ONLY active books (b1): TOC=0.500 (not 0.750!), Stitch=40.0% (not 70.0%!).
+        assert!(md.contains("| 0.500 | 40.0% | N/A | 0.900 |"), "{md}");
+        // b2 row displays N/A for missing optional dimensions.
+        assert!(md.contains("`b2` | 10 | **80.00** | N/A | N/A | N/A | 0.900 |"), "{md}");
     }
 }

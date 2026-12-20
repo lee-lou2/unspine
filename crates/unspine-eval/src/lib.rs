@@ -16,8 +16,10 @@ pub use book::{
     generate_book_markdown_report, load_book_truth, score_book_epub,
 };
 pub use metrics::{
-    BinaryAssertions, DocScore, bootstrap_ci_95, canonicalize_cjk_text, compute_cer_and_nes,
-    compute_crit_tok_f1, grapheme_levenshtein, kendall_tau_norm, lcs_similarity, score_document,
+    BinaryAssertions, CerStats, DocScore, RULER_SPEC_CANONICAL, RULER_VERSION, bootstrap_ci_95,
+    canonicalize_cjk_text, compute_cer_and_nes, compute_cer_stats, compute_crit_tok_f1,
+    fold_kangxi_radicals_eval, fold_match_punctuation, grapheme_levenshtein, kendall_tau_norm,
+    lcs_similarity, ruler_sha256, score_document,
 };
 pub use report::{
     PairwiseComparison, RunLedger, compare_paired_tools, generate_markdown_report,
@@ -281,7 +283,10 @@ mod tests {
                     doc_id: "d1".into(),
                     lang: LangTag::Ko,
                     m1_text: 0.96,
-                    cer: 0.03,
+                    cer: Some(0.03),
+                    gt_chars: 100,
+                    edit_dist: 3,
+                    empty_gt_hallucination_chars: 0,
                     crit_tok_f1: 0.98,
                     m2_reading_order: 0.95,
                     m3_structure: 0.92,
@@ -298,6 +303,8 @@ mod tests {
                         zero_dot_leaders: true,
                         zero_raw_figure_placeholders: true,
                     },
+                    ruler_version: RULER_VERSION.to_string(),
+                    ruler_sha256: ruler_sha256(),
                     notes: vec![],
                 }),
             },
@@ -317,7 +324,10 @@ mod tests {
                     doc_id: "d1".into(),
                     lang: LangTag::Ko,
                     m1_text: 0.78,
-                    cer: 0.21,
+                    cer: Some(0.21),
+                    gt_chars: 100,
+                    edit_dist: 21,
+                    empty_gt_hallucination_chars: 0,
                     crit_tok_f1: 0.75,
                     m2_reading_order: 0.65,
                     m3_structure: 0.60,
@@ -334,6 +344,8 @@ mod tests {
                         zero_dot_leaders: false,
                         zero_raw_figure_placeholders: true,
                     },
+                    ruler_version: RULER_VERSION.to_string(),
+                    ruler_sha256: ruler_sha256(),
                     notes: vec![],
                 }),
             },
@@ -533,9 +545,9 @@ mod tests {
                 book_id: "b1".into(),
                 lang: LangTag::En,
                 pages: 10,
-                toc_chapter_f1: 0.9,
-                cross_page_stitch_rate: 1.0,
-                hf_leak_rate: 0.0,
+                toc_chapter_f1: Some(0.9),
+                cross_page_stitch_rate: Some(1.0),
+                hf_leak_rate: Some(0.0),
                 hf_leak_hits: 0,
                 footnote_bijection_rate: 0.75,
                 figure_preservation_rate: 1.0,
@@ -543,11 +555,13 @@ mod tests {
                 actual_figures: 1,
                 actual_tables: 0,
                 table_preservation_rate: 1.0,
-                sampled_text_nes: 0.95,
+                sampled_text_nes: Some(0.95),
                 epubcheck_passed: true,
                 epubcheck_status: unspine_core::EpubCheckStatus::Passed,
                 tier_a_valid: true,
                 book_composite_100: 92.0,
+                ruler_version: RULER_VERSION.to_string(),
+                ruler_sha256: ruler_sha256(),
                 notes: Vec::new(),
             }),
         }]);
@@ -593,5 +607,147 @@ mod tests {
         assert_eq!(doc.figures.len(), 1);
         assert_eq!(doc.figures[0].src, "OEBPS/f.png");
         Ok(())
+    }
+
+    #[test]
+    fn kangxi_folded_in_eval_canonicalization_but_strict_on_raw_output() {
+        // Raw Kangxi radicals U+2F00..=U+2FD5 + U+2E9F + U+2EF3 fold cleanly in eval text comparison.
+        let dirty_gt = "\u{2F00}\u{2F08}\u{2F24}\u{2FAE}\u{2F8F}\u{2F64}\u{2F3E}\u{2E9F}\u{2EF3}";
+        let clean_pred = "一人大非行用\u{6236}母龟";
+        assert_eq!(
+            canonicalize_cjk_text(dirty_gt, LangTag::ZhHans),
+            clean_pred
+        );
+        let stats = compute_cer_stats(
+            &canonicalize_cjk_text(dirty_gt, LangTag::ZhHans),
+            &canonicalize_cjk_text(clean_pred, LangTag::ZhHans),
+        );
+        assert_eq!(stats.cer, Some(0.0));
+        assert_eq!(stats.nes_sym, 1.0);
+
+        // Meanwhile raw output assertion `zero_kangxi` remains strictly false when output has Kangxi.
+        let gt = GroundTruthDoc {
+            doc_id: "kx_strict".into(),
+            lang: LangTag::ZhHans,
+            split: "dev".into(),
+            pages: 1,
+            has_tables: false,
+            has_figures: false,
+            noise_items: Vec::new(),
+            blocks: vec![GtBlock {
+                id: "b1".into(),
+                kind: EvalBlockKind::Paragraph,
+                level: None,
+                text: clean_pred.into(),
+                caption: None,
+                page: Some(1),
+                col: Some(0),
+            }],
+            reading_order: vec!["b1".into()],
+            critical_tokens: Vec::new(),
+            tables: Vec::new(),
+            figures: Vec::new(),
+            footnotes: Vec::new(),
+            ruby_pairs: Vec::new(),
+            assertions: Vec::new(),
+        };
+        let pred_with_kangxi = EvalDoc {
+            doc_id: "kx_strict".into(),
+            lang: LangTag::ZhHans,
+            source_format: "epub".into(),
+            blocks: vec![EvalBlock {
+                id: "b1".into(),
+                kind: EvalBlockKind::Paragraph,
+                level: None,
+                text: dirty_gt.into(),
+                page: Some(1),
+                col: Some(0),
+                raw_has_nfd: false,
+                raw_has_kangxi: true,
+                raw_has_pua: false,
+            }],
+            tables: Vec::new(),
+            figures: Vec::new(),
+            footnotes: Vec::new(),
+            ruby_pairs: Vec::new(),
+            pagebreaks: Vec::new(),
+            raw_nfd_jamo_count: 0,
+            raw_pua_count: 0,
+            raw_fffd_count: 0,
+            raw_kangxi_count: 7,
+            raw_dot_leader_hits: 0,
+            raw_figure_placeholder_hits: 0,
+            toc_entries: Vec::new(),
+        };
+        let sc = score_document(&gt, &pred_with_kangxi, 1.0);
+        assert!(!sc.binary_assertions.zero_kangxi, "raw zero_kangxi must stay strict");
+        assert_eq!(sc.cer, Some(0.0), "eval canonicalization folds Kangxi for text CER");
+        assert_eq!(sc.ruler_version, RULER_VERSION);
+        assert_eq!(sc.ruler_sha256, ruler_sha256());
+    }
+
+    #[test]
+    fn empty_gt_excluded_from_cer_macro_median_and_micro_and_reported_separately() {
+        let mk_doc = |id: &str, cer: Option<f64>, gt_c: usize, dist: usize, hall: usize| RunLedger {
+            tool: "t".into(),
+            tool_version: "1".into(),
+            model_id: None,
+            provider: Some("local".into()),
+            split: "dev".into(),
+            doc_id: id.into(),
+            cold_ms: 100,
+            warm_ms: 100,
+            api_usd: 0.0,
+            tokens: 0,
+            exit_code: 0,
+            score: Some(DocScore {
+                doc_id: id.into(),
+                lang: LangTag::En,
+                m1_text: if gt_c == 0 { 0.0 } else { 0.9 },
+                cer,
+                gt_chars: gt_c,
+                edit_dist: dist,
+                empty_gt_hallucination_chars: hall,
+                crit_tok_f1: 1.0,
+                m2_reading_order: 1.0,
+                m3_structure: 1.0,
+                m4_tables: 1.0,
+                m5_figures: 1.0,
+                m6_epub_valid: 1.0,
+                core_score_90: 80.0,
+                composite_100: 90.0,
+                binary_assertions: BinaryAssertions {
+                    zero_nfd_jamo: true,
+                    zero_pua_fffd: true,
+                    zero_kangxi: true,
+                    noteref_bijection: true,
+                    zero_dot_leaders: true,
+                    zero_raw_figure_placeholders: true,
+                },
+                ruler_version: RULER_VERSION.to_string(),
+                ruler_sha256: ruler_sha256(),
+                notes: Vec::new(),
+            }),
+        };
+        // 3 empty-GT hallucinating docs (3870 + 1804 + 136 = 5810 chars) + 2 normal docs.
+        let ledgers = vec![
+            mk_doc("empty1", None, 0, 3870, 3870),
+            mk_doc("empty2", None, 0, 1804, 1804),
+            mk_doc("empty3", None, 0, 136, 136),
+            mk_doc("ok1", Some(0.02), 100, 2, 0),
+            mk_doc("ok2", Some(0.04), 300, 12, 0),
+        ];
+        // Direct compute_cer_stats guard check:
+        let empty_stats = compute_cer_stats("", "hello");
+        assert_eq!(empty_stats.cer, None);
+        assert_eq!(empty_stats.gt_chars, 0);
+        assert_eq!(empty_stats.empty_gt_hallucination_chars, 5);
+        assert_eq!(empty_stats.nes_sym, 0.0);
+
+        let md = generate_markdown_report(&ledgers);
+        assert!(md.contains(RULER_VERSION), "{md}");
+        assert!(md.contains(&ruler_sha256()), "{md}");
+        // macro=0.030, median=0.030, micro=14/400=0.035, empty_gt=5810 (3d)
+        assert!(md.contains("| 0.030 | 0.030 | 0.035 | 5810 (3d) |"), "{md}");
     }
 }
