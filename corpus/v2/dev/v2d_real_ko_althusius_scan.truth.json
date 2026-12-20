@@ -23,14 +23,14 @@
     "origin_slice": "12-page excerpt (book pp. 3-14, Ch. I–II.1), verified 0 native text chars"
   },
   "expected_chapters": [
-    "I. 문제의 제기",
+    "I. 문제의 提起",
     "II. 근대 국가론과 법이론의 배경",
     "1. 서구 근대의 '國家性'(Staatlichkeit) 형성의 이론적 토대"
   ],
   "toc_hierarchy": [
     {
       "level": 1,
-      "title": "I. 문제의 제기",
+      "title": "I. 문제의 提起",
       "start_page": 1
     },
     {
@@ -107,7 +107,7 @@
     },
     {
       "page_num": 2,
-      "text": "은 20세기초 까지 매우 권위있는 것으로 받아드려 졌다.\n그러나 1932년에 하버드대학의 Carl Joachim Friedrich가 『요하네스 알투지우스의 정치학 방법론 개요』 (Politica Methodice Digesta of Johannes Althusius (Althaus) (Cambridge, 1932)의 序文에서 알투지우스의 정치공동체 내에서의 “共生”(symbiosis) 사상에 主眼하여 알투지우스를 20세기초에 히틀러의 국가 사회주의에서 볼 수 있는 바와 같은 ‘共同體 至上論者’요 심지어는 ‘사회주의자’라고까지 평가내리고 그를 서구 근대초기의 一聯의 국가절대주의자들, 예컨데 Machiavelli, Bodin ~ Grotius, 그리고 Hobbes 등의 사이에 포함시킴으로써(4) 알투지우스는 종전의 Gierke의 해석과는 달리 민주주의자가 아닌 절대군주론자 내지 절대 국가론자라는 새로운 관점이 부각되었다.\n이러한 새로운 해석의 출현으로 인해서 1940년대~1960년대간에는 P.S. Gerbrandy, (5) Josepf Bischof,(6) Erik Wolf,(7) Heinz Werner Antholz,(8) Ernst Reibstein,(9) Stanley Parry, ((10) Frederick S. Carney,(11) Peter J. Wint-"
+      "text": "은 20세기초 까지 매우 권위있는 것으로 받아드려 졌다.\n그러나 1932년에 하버드대학의 Carl Joachim Friedrich가 『요하네스 알투지우스의 정치학 방법론 개요』 (Politica Methodice Digesta of Johannes Althusius (Althaus) (Cambridge, 1932)의 序文에서 알투지우스의 정치공동체 내에서의 “共生”(symbiosis) 사상에 主眼하여 알투지우스를 20세기초에 히틀러의 국가 사회주의에서 볼 수 있는 바와 같은 ‘共同體 至上論者’요 심지어는 ‘사회주의자’라고까지 평가내리고 그를 서구 근대초기의 一聯의 국가절대주의자들, 예컨데 Machiavelli, Bodin ~ Grotius, 그리고 Hobbes 등의 사이에 포함시킴으로써(4) 알투지우스는 종전의 Gierke의 해석과는 달리 민주주의자가 아닌 절대군주론자 내지 절대 국가론자라는 새로운 관점이 부각되었다.\n이러한 새로운 해석의 출현으로 인해서 1940년대~1960년대간에는 P.S. Gerbrandy, (5) Josepf Bischof,(6) Erik Wolf,(7) Heinz Werner Antholz,(8) Ernst Reibstein,(9) Stanley Parry, (10) Frederick S. Carney,(11) Peter J. Wint-"
     },
     {
       "page_num": 9,

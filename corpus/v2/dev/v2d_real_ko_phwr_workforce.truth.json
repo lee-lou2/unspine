@@ -25,8 +25,7 @@
   "running_hf_patterns": [
     "www\\.phwr\\.org",
     "Vol\\.?\\s*18,?\\s*No\\.?\\s*1,?\\s*2025",
-    "^\\s*\\d{1,4}\\s*$",
-    "Vol\\ \\d+,\\ No\\ \\d+,\\ \\d+"
+    "^\\s*\\d{1,4}\\s*$"
   ],
   "min_expected_figures": 0,
   "min_expected_tables": 3,

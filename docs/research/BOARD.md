@@ -1,25 +1,29 @@
 # Mission 2 Research & Architecture Redesign Board
 
-> **Last Updated:** 2026-12-20 13:42 KST  
-> **Current Phase:** `Phase 1 (P1-3 Security/UX Patch Pushed for Deploy; A4 KO Real-Scan Complete; E3-DSL Impl Complete; Wave A Finishing)`  
-> **운영 SHA:** `5501750` *(P1-2 B1–B5 security & integrity patch deployed & verified 13:25 KST; rollback `e695b71`)*  
-> **P1-3 Security & UX Patch SHA (`advice-24` #1–#7):** `9a0d8d9` *(isolated runtime patch: bounded/interned font keys 10.91 MiB RSS, streaming lopdf decode_iter 0.06 MiB RSS, owned decode permit inside spawn_blocking, post-admission PDF page count + rollback, separate 20/day free quota, intentional vs degraded raster + 2-up dedup, blank_skipped & text_layer_fallback UI)*
+> **Last Updated:** 2026-12-20 13:53 KST  
+> **Current Phase:** `Phase 1 (P1-3 Deployed 9a0d8d9; P1-4 Poppler RLIMIT_AS & Preflight In Progress; M2 Candidate Integrating; BASE-v2.1/A5 Finishing)`  
+> **운영 SHA:** `9a0d8d9` *(P1-3 deployed 13:47 KST; rollback `5501750`; font-key 9KB 85Mi OK, free quota & 4 disclosures OK; `pdftotext` 2GB OOM on 33KB `q\n`×16.7M PDF being closed in `P1-4`)*
 
 ## Gate Status
 
 GATE-0: APPROVED_CONDITIONAL
 GATE-1: PENDING
 GATE-2: PENDING
-운영 SHA: 5501750
-배포 요청: 9a0d8d9
-- **P1-3 검증 (`9a0d8d9`)**: `cargo test --workspace` **214/214 PASS** (+6 new P1-3 tests incl. empirical RSS `10.91 MiB` on 4KB×120k Tj & `0.06 MiB` on 32 MiB `q\n` stream, client-abort permit retention, post-admission rollback, free vs paid quota split, intentional vs degraded raster & text-layer fallback disclosure), `cargo clippy --workspace --all-targets -- -D warnings` **0 warnings**, `node --check crates/unspine-app/web/app.js` **0 errors**, OSS hygiene **0 matches**.
+운영 SHA: 9a0d8d9
+- **P1-3 운영 배포 완료 (`9a0d8d9`, 롤백 `5501750`)**: `advice-27` 운영 점검에서 `pdftotext` 하위 프로세스 2GB OOM 재현 → **`P1-4`**(전 Poppler 하위 프로세스 `RLIMIT_AS` + 동시성 세마포어 + pre-Poppler `lopdf` 폭탄/거대 `/MediaBox`/중첩 Form XObject 사전 차단 + 실제 `unspine serve` 종단 재현 증명) 즉시 진행 중.
 
 - **Frozen Ruler (`eval-ruler-v2.1`, true source SHA-256)**:
   - `rust_ruler_sha256`: `a806ee9cc09cc1b9e00de21f0c71cc87072c782aaa7ec5053db0a7ebdaaf951f` (framed SHA-256 of `book.rs` + `metrics.rs` + `adapter.rs`, byte-identical in Rust & Python)
-  - `python_ruler_sha256`: `153947ac5df84647e2a7bba21c865202f10d83475803c10db00a706dff199fe6`
+  - `python_ruler_sha256`: `54c74e95a48a13ae5000986fb075c24389e2128521e2e9b75e8a102810054623`
   - Level-aware `toc_hierarchy` (`toc_h1_f1` + `toc_full_f1`), `negative_non_stitch_seams` scored in Book/100 (`0.65*pos + 0.35*neg`), timeouts separated from means (`timeouts == 0` gate), `reviews/100p` split `digital`/`scan` (`docs/research/p1_ruler_v2_1.md`).
-- **Frozen `dev-A` / `dev-B` Split**: `corpus/v2/dev_split.json` (expanding with authentic real Korean scans + long-doc stress tier in `P1-2A`).
-- **Sealed Test v2.1 (A5 true sealing in progress)**: `P1-2B` rebuilt all 8 `real_public` test books blindly (`FROZEN_V2.1.sha256`, `0` sealed evals); next step removes plaintext test truth/generators from git HEAD, regenerates fresh synthetic test content, runs Neon XHigh 30p+ independent GT audit, and hands encrypted sealed bundle to supervisor for supervisor-executed final eval.
+- **Frozen `dev-A` / `dev-B` Split**: `corpus/v2/dev_split.json` (`29` books / `300p`: `dev-A` `19b`/`194p`, `dev-B` `10b`/`106p` incl. 5 authentic 0-char real scans; SHA-256 `4d75fc4c7eeb7ab4596a64e314a3aa6abae626936770a39f4f6fd3e75801e75c`) + Long-Doc Stress Tier `corpus/v2/dev_long_manifest.json` (`21` books / `2,449p`).
+- **Sealed Test v2.1 (`advice-26` True A5 Sealing — COMPLETE, `0` sealed evals)**:
+  - **Independent Visual GT Audit (`docs/research/p1_gt_v2_1_audit.md`)**: `38` distinct pages (`16` dev across all 13 `real_public` books + `16` original test `real_public` + `6` from the 3 new `>= 60p` long test books) visually audited pre-seal → core 32p substantive defect rate **`50.0%` → `0.0%`** (incl. H/F dedup `75.0%` → `0.0%`); extended 6p long-doc defect rate **`0.0%`** (`38/38` clean).
+  - **Encrypted Supervisor Handoff (`age -R ~/dev/rust/unspine-sealed/supervisor.pub`, plaintext & git test truth/specs wiped)**:
+    - `test_v2.1_pdfs.tar.gz.age` (`53 MB`, `pdfs/` 27 PDFs + `SHA256SUMS`): SHA-256 `e6fd2a52c17a9c7ac14f2364b2f88197e3c8033e8017e05a5a0e2e987584e916`
+    - `test_v2.1_truth.tar.gz.age` (`162 KB`, `truth/` 27 `.truth.json` + `SHA256SUMS`): SHA-256 `bb2f6570753d48116d979367262a6564e083680ea9ac67a5ba09fe271bcaad25`
+    - `corpus/v2/FROZEN_V2.1.sha256` (`54` hash lines only): SHA-256 `42bf156c4d9fa4a6745d1115880292bc7562cc45d75a37f735d2261e8388aafa`
+  - **Non-Spoiler Stratum Breakdown**: **`27` books / `459` physical pages (`464` logical)** — Track: `16` brand-new `synthetic_exact` (`128p`, 100% fresh prose) + `11` `real_public` (`331p`) | Lang: **`ko` `13b` (`48.1%`) / `272p` (`59.3%`)**, `en` `5b`/`100p`, `ja` `3b`/`32p`, `zh_hans` `3b`/`29p`, `zh_hant` `3b`/`26p` | Scan type: `digital_native` `18b` (`322p`), **`authentic_real_scan` (0-char) `3b` (`92p`, `20.0%`)**, `synthetic_rasterized` `5b` (`39p`), `synthetic_2up` `1b` (`6p`/`11` logical) | Length: **`long (>= 60p)` `3b` (`223p`, `48.6%`: `66p` KO scan, `91p` KO digital, `66p` EN digital)**, `medium (11–59p)` `10b` (`132p`), `short (<= 10p)` `14b` (`104p`).
 
 ---
 
@@ -65,7 +69,7 @@ GATE-2: PENDING
 | `P1-0` | Prod Patch (`advice-18`) | Suppress full-page scan/image `Figure` slot + clean `invalid_file` error (`bbcd797` / deployed `d4affe8`) | `planner.rs`, `pipeline.rs`, `handlers.rs` | `182/182` tests, `0` clippy warns; live prod smoke: 100-DPI KO PNG `0` reviews, EPUBCheck `0/0`, `fake.png` → `400 invalid_file` | `$0.0012` | **DEPLOYED (`d4affe8`)** |
 | `P1-1` | Privacy Patch (`advice-22` #1) | Zero-retention public-mode cache (`<job_dir>/cache`, startup+reaper purge) + bomb PNG `400 invalid_file` (`e695b71`) | `cache.rs`, `pipeline.rs`, `handlers.rs`, `server/mod.rs` | `191/191` tests, `0` clippy warns; live prod verified: 12 legacy cache files purged on startup, global cache `0`, bomb PNG `400 invalid_file` | `$0.0000` | **DEPLOYED (`e695b71`)** |
 | `P1-2` | Security Patch (`advice-23` B1–B5) | Pause deadline/public disable, `dry_run`/replay admission + decode Semaphore(2) + PDF `q` stack 128, failed VLM cost ledger, visible raster warning + ink blank guard + multi-TIFF + 2-up review IDs, sanitized SSE repair reason (`5501750`) | `pipeline.rs`, `guard.rs`, `handlers.rs`, `client.rs`, `recovery.rs`, `inspect.rs`, `image_pack.rs`, `hitl.rs`, `web/app.js` | `203/203` tests (+12 B1–B5 regressions), `0` clippy warns, live prod smoke PASS (`advice-25`, 64MP 159Mi RSS, pause 403, 2p TIFF) | `$0.0000` | **DEPLOYED (`5501750`, rollback `e695b71`)** |
-| `P1-3` | Security & UX Patch (`advice-24` #1–#7) | Font key 127B intern (`10.91 MiB` RSS), streaming `decode_iter` (`0.06 MiB` RSS), owned decode permit in `spawn_blocking`, post-admission PDF page count + rollback, separate `20/day` free quota, intentional vs degraded raster + 2-up dedup, `blank_skipped`/`text_layer_fallback` UI (`9a0d8d9`) | `config.rs`, `event.rs`, `review.rs`, `inspect.rs`, `book_audit.rs`, `pipeline.rs`, `guard.rs`, `handlers.rs`, `server/mod.rs`, `web/{app.js,index.html}` | `214/214` tests PASS, `0` clippy warns, `node --check` 0 errors, OSS hygiene 0 hits | `$0.0000` | **PUSHED (`9a0d8d9`) — 배포 요청** |
+| `P1-3` | Security & UX Patch (`advice-24` #1–#7) | Font key 127B intern (`10.91 MiB` RSS), streaming `decode_iter` (`0.06 MiB` RSS), owned decode permit in `spawn_blocking`, post-admission PDF page count + rollback, separate `20/day` free quota, intentional vs degraded raster + 2-up dedup, `blank_skipped`/`text_layer_fallback` UI (`9a0d8d9`) | `config.rs`, `event.rs`, `review.rs`, `inspect.rs`, `book_audit.rs`, `pipeline.rs`, `guard.rs`, `handlers.rs`, `server/mod.rs`, `web/{app.js,index.html}` | `214/214` tests PASS, `0` clippy warns, `node --check` 0 errors; deployed `9a0d8d9` (font-key 85Mi OK; `pdftotext` OOM moved to `P1-4`) | `$0.0000` | **DEPLOYED (`9a0d8d9`, rollback `5501750`)** |
 | `P1-A4` | Aged KO Real Scans (`advice-23` A4) | 6 authentic 0-char KO scan pages × 3 models (`ember`/`spark`/`wonder`) × 3 DPIs (`150/200/300`) (`54/54` calls, `0` errors) | `run_a4_ko_scans.py`, `p1_a4_ko_real_scans.md` | Crisp 2007 flat (`0.31–0.52%` CER); **Aged 4p**: `ember 150→300` **`-31%` rel CER** (`5.03%→3.47%`, **SIG_LOWER**, `4-0-0`, `+$0.0002/p`!); `"illegible_scan"` flag `4/4` recall / `0/2` FP; `spark 300` tied `ember 300` (2.5× cost); `wonder 200` **`2.11%` CER** (**SIG_LOWER**) | `$0.4043` | **ADOPT for E5 (`illegible_scan → ember 300 DPI`; archival → `wonder 200 DPI`)** |
 | `P1-SCAN-REV` | `advice-21` Audit | Regression check (`eb8b160` vs `d4affe8`) + 14-item visual classification on `travel_scan` p1–3 | Read-only audit (`p1_scan_review_audit.md`) | `16 -> 14` reviews (`0` P1-0 regression, `-59.6%` Tier-1 cost); `2/14` (14.3%) true fix, **`7/14` (50.0%) pure false-alarm trigger**, `5/14` (35.7%) model-arbitrable | `$0.0162` | **PRUNED in `m2/base-v2-1`** |
 | `BASE-v2-LIVE` | Baseline (`d4affe8`) | Live AI baseline on `corpus/v2/dev` (24 books / 244p) + 10 Golden EPUBs (`ruler v2.1` `a806ee9c`) | `p1_base_v2_live.md`, `p1_ruler_v2_1.md`, `golden_manifest.json` | **`synthetic_exact` (16/16 ok): `91.93`** (`v2.0: 84.24`; TOC `0.751` [`H1 0.649`/`Full 0.853`], Stitch `92.2%` [`+88.3%`/`-97.9%`]); `real_public` *(pre-v2.1 GT, non-gating)*: `70.88` (`7/8` ok, `1` timeout `phwr_workforce`); **`253.07` rev/100p** (`Digital 262.58` / `Scan 232.88`); 10/10 Goldens EPUBCheck PASS | `$0.4415` | **Baseline locked (`v2.1` ruler)** *(re-score `real_public` @ `$0` after `P1-2A`)* |

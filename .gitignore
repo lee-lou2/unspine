@@ -21,7 +21,7 @@ bench/spend.jsonl
 bench/research/raw/
 bench/research/cache/
 corpus/v2/dev/*.pdf
-corpus/v2/test/*.pdf
+corpus/v2/test/
 corpus/v2/raw/
 *.epub
 !corpus/**/expected/*.epub
