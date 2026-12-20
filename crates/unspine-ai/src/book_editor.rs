@@ -535,6 +535,12 @@ fn assemble_skeleton_with_caps(
             let Some(e) = edge_label else {
                 continue;
             };
+            // Only offer blocks that pass the admissibility guard so BookEditor is never
+            // baited into emitting guaranteed-rejected `remove_running_hf` ops on cover imprints
+            // or non-repeating scan paragraphs (`f=1`, no bbox, non-folio/masthead).
+            if is_admissible_hf_removal(blk, geom, hf_counts).is_err() {
+                continue;
+            }
             if !seen_edge.insert(blk.id().to_string()) {
                 continue;
             }
@@ -681,6 +687,7 @@ pub fn apply_book_edit_plan(
     let mut seam_overrides: HashMap<(u32, u32), SeamAction> = HashMap::new();
     let mut admissible_hf_ids: HashSet<String> = HashSet::new();
     let mut merged_second_table_ids: HashSet<String> = HashSet::new();
+    let mut merged_table_target: HashMap<String, String> = HashMap::new();
     let mut table_skips: HashMap<String, TableSkipSpec> = HashMap::new();
 
     let total_ops = plan.ops.len();
@@ -916,7 +923,17 @@ pub fn apply_book_edit_plan(
                 first_block_id,
                 second_block_id,
             } => {
-                let first_id = resolve_block_id(first_block_id, alias_to_real);
+                // Chase union-find alias chain so multi-page chained merges like
+                // `(b10, b11), (b11, b12), (b12, b13)` fold cleanly into `b10` without rejection!
+                let mut first_id = resolve_block_id(first_block_id, alias_to_real);
+                let mut hops = 0usize;
+                while let Some(parent) = merged_table_target.get(&first_id) {
+                    first_id = parent.clone();
+                    hops += 1;
+                    if hops > 128 {
+                        break;
+                    }
+                }
                 let second_id = resolve_block_id(second_block_id, alias_to_real);
                 if first_id == second_id {
                     ops_rejected += 1;
@@ -1038,6 +1055,7 @@ pub fn apply_book_edit_plan(
                     }
                 }
                 merged_second_table_ids.insert(second_id.clone());
+                merged_table_target.insert(second_id.clone(), first_id);
                 table_skips.insert(
                     second_id,
                     TableSkipSpec {
@@ -2853,5 +2871,85 @@ mod tests {
             !out.seam_overrides.contains_key(&(3, 4)),
             "U+FF0E fullwidth period must block SetSeam::Merge"
         );
+    }
+
+    #[test]
+    fn chained_merge_tables_across_four_pages_commits_with_zero_rejections() {
+        let mut drafts = vec![
+            draft(
+                1,
+                vec![
+                    heading("p1_kicker", 1, 2, "中華人民共和國國務院公布"),
+                    heading("p1_title", 1, 1, "漢字簡化方案"),
+                ],
+            ),
+            draft(
+                2,
+                vec![
+                    heading("p2_h", 2, 2, "汉字简化第一表"),
+                    table_blk("p2_t", 2, &["簡", "繁"], &[&["万", "萬"]]),
+                ],
+            ),
+            draft(
+                3,
+                vec![table_blk("p3_t", 3, &["簡", "繁"], &[&["与", "與"]])],
+            ),
+            draft(
+                4,
+                vec![table_blk("p4_t", 4, &["簡", "繁"], &[&["专", "專"]])],
+            ),
+            draft(
+                5,
+                vec![table_blk("p5_t", 5, &["簡", "繁"], &[&["东", "東"]])],
+            ),
+        ];
+        let skel = build_book_skeleton("1956", LangTag::ZhHans, &[], &drafts, &[]);
+        // Non-repeating cover kicker without bbox must NOT appear in `edge` candidates.
+        assert!(skel.skeleton.pages[0].edge.is_empty());
+
+        let plan = BookEditPlan {
+            schema_version: 1,
+            ops: vec![
+                BookEditOp::DemoteHeadingToParagraph {
+                    block_id: "p1_kicker".into(),
+                },
+                BookEditOp::SetHeading {
+                    block_id: "p2_h".into(),
+                    level: 1,
+                },
+                BookEditOp::MergeTables {
+                    first_block_id: "p2_t".into(),
+                    second_block_id: "p3_t".into(),
+                },
+                BookEditOp::MergeTables {
+                    first_block_id: "p3_t".into(),
+                    second_block_id: "p4_t".into(),
+                },
+                BookEditOp::MergeTables {
+                    first_block_id: "p4_t".into(),
+                    second_block_id: "p5_t".into(),
+                },
+            ],
+        };
+        let out = apply_book_edit_plan(
+            &mut drafts,
+            &plan,
+            &skel.alias_to_real,
+            &skel.block_geoms,
+        );
+        assert!(
+            out.committed && !out.rolled_back,
+            "chained merge_tables must not roll back: {:?}",
+            out.rejected_reasons
+        );
+        assert_eq!(out.ops_rejected, 0);
+        assert_eq!(out.ops_applied, 5);
+        assert!((out.invariance_score - 1.0).abs() < 1e-6);
+        assert!(matches!(drafts[0].blocks[0], Block::Paragraph { .. }));
+        assert!(matches!(drafts[1].blocks[0], Block::Heading { level: 1, .. }));
+        let Block::Table { rows, .. } = &drafts[1].blocks[1] else {
+            panic!("expected merged table on page 2");
+        };
+        assert_eq!(rows.len(), 4);
     }
 }

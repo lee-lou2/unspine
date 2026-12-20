@@ -3,11 +3,12 @@
 //! Draws high-contrast 2px boxes and 5x7 bitmap slot labels onto a disposable copy of the
 //! rendered page image so the original high-DPI crop source is never mutated.
 
+use std::borrow::Cow;
 use std::io::Cursor;
 
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
-use image::{DynamicImage, Rgb, RgbImage};
+use image::{DynamicImage, ExtendedColorType, Rgb, RgbImage};
 use unspine_core::{AppError, RegionBox, RegionKind};
 
 pub const DEFAULT_VLM_MAX_LONG_EDGE: u32 = 1600;
@@ -85,17 +86,31 @@ pub fn draw_som_overlay_with_max_edge(
         }
     }
 
-    encode_jpeg_under_limit(&DynamicImage::ImageRgb8(canvas), MAX_VLM_JPEG_BYTES)
+    encode_rgb_jpeg_under_limit(&canvas, MAX_VLM_JPEG_BYTES)
 }
 
-/// Encode a clean (unannotated) image resized to `max_long_edge` as JPEG under `max_bytes`.
+/// Encode a clean (unannotated) image resized to `max_long_edge` as JPEG under `max_bytes`,
+/// borrowing `RgbImage` directly without full-resolution buffer cloning whenever possible.
 pub fn encode_clean_page_jpeg(
     page_img: &DynamicImage,
     max_long_edge: u32,
     max_bytes: usize,
 ) -> Result<Vec<u8>, AppError> {
+    let w = page_img.width();
+    let h = page_img.height();
+    if w == 0 || h == 0 {
+        return Err(AppError::InvalidPdf(
+            "zero-sized rendered page image".into(),
+        ));
+    }
+    let long = w.max(h);
+    if long <= max_long_edge
+        && let Some(rgb) = page_img.as_rgb8()
+    {
+        return encode_rgb_jpeg_under_limit(rgb, max_bytes);
+    }
     let rgb = resize_rgb_copy(page_img, max_long_edge)?;
-    encode_jpeg_under_limit(&DynamicImage::ImageRgb8(rgb), max_bytes)
+    encode_rgb_jpeg_under_limit(&rgb, max_bytes)
 }
 
 /// Split a page image into 2 overlapping tiles (left/right for 2-column, top 55%/bottom 55% otherwise).
@@ -188,26 +203,42 @@ fn resize_rgb_copy(page_img: &DynamicImage, max_long_edge: u32) -> Result<RgbIma
         .to_rgb8())
 }
 
-fn encode_jpeg_under_limit(img: &DynamicImage, max_bytes: usize) -> Result<Vec<u8>, AppError> {
-    let mut current_max_edge = img.width().max(img.height());
+fn resize_rgb_image(rgb: &RgbImage, max_long_edge: u32) -> RgbImage {
+    let (w, h) = rgb.dimensions();
+    let long = w.max(h);
+    if long <= max_long_edge {
+        return rgb.clone();
+    }
+    let scale = max_long_edge as f64 / long as f64;
+    let nw = ((w as f64 * scale).round() as u32).max(1);
+    let nh = ((h as f64 * scale).round() as u32).max(1);
+    image::imageops::resize(rgb, nw, nh, FilterType::Lanczos3)
+}
+
+fn encode_rgb_jpeg_under_limit(rgb: &RgbImage, max_bytes: usize) -> Result<Vec<u8>, AppError> {
+    let orig_long = rgb.width().max(rgb.height());
+    let mut current_max_edge = orig_long;
     let qualities: [u8; 5] = [86, 80, 72, 62, 50];
 
     loop {
-        let rgb = if img.width().max(img.height()) > current_max_edge {
-            resize_rgb_copy(img, current_max_edge)?
+        let work: Cow<'_, RgbImage> = if orig_long > current_max_edge {
+            Cow::Owned(resize_rgb_image(rgb, current_max_edge))
         } else {
-            img.to_rgb8()
+            Cow::Borrowed(rgb)
         };
+        let (w, h) = work.dimensions();
+        let raw = work.as_raw();
         for q in qualities {
             let mut buf = Vec::new();
             let mut encoder = JpegEncoder::new_with_quality(Cursor::new(&mut buf), q);
             encoder
-                .encode_image(&DynamicImage::ImageRgb8(rgb.clone()))
+                .encode(raw, w, h, ExtendedColorType::Rgb8)
                 .map_err(|e| AppError::Other(format!("JPEG encode failed: {e}")))?;
             if buf.len() <= max_bytes {
                 return Ok(buf);
             }
         }
+        drop(work);
         if current_max_edge <= MIN_RESIZE_LONG_EDGE {
             return Err(AppError::Other(format!(
                 "unable to encode page JPEG under {max_bytes} bytes"

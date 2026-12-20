@@ -9,6 +9,7 @@
 //! - Rung 4: Lossless Raster Fallback (`Block::Figure` full page, `DegradedReason::RasterFallback`)
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use image::DynamicImage;
 use unspine_core::{
@@ -48,7 +49,14 @@ pub struct RecoveryContext<'a> {
 
 pub struct RecoveryInput<'a> {
     pub page_num: u32,
-    pub page_img: &'a DynamicImage,
+    /// Optional in-memory `DynamicImage`. Pass `None` alongside `preencoded_jpeg: Some(...)`
+    /// and `lazy_image_path: Some(...)` so raw uncompressed pixel buffers are dropped BEFORE
+    /// any network `.await` (critical for Peak RSS on concurrent 300 DPI scan pages).
+    pub page_img: Option<&'a DynamicImage>,
+    /// Optional pre-encoded VLM JPEG bytes (clean or SoM-annotated) for Attempt 0 / Rung 1 / Rung 3.
+    pub preencoded_jpeg: Option<Vec<u8>>,
+    /// Optional disk path to reload the page PNG lazily ONLY if Rung 2 spatial tiling triggers.
+    pub lazy_image_path: Option<PathBuf>,
     pub plan: &'a PagePlan,
     pub signals: &'a PageSignals,
     pub asset_map: &'a HashMap<String, String>,
@@ -190,10 +198,34 @@ pub async fn transcribe_with_recovery(
     let max_long_edge = input
         .max_long_edge_override
         .unwrap_or(DEFAULT_VLM_MAX_LONG_EDGE);
-    let som_jpeg = if input.plan.regions.is_empty() {
-        encode_clean_page_jpeg(input.page_img, max_long_edge, MAX_VLM_JPEG_BYTES)?
+    let som_jpeg = if let Some(pre) = input.preencoded_jpeg {
+        pre
+    } else if let Some(img) = input.page_img {
+        if input.plan.regions.is_empty() {
+            encode_clean_page_jpeg(img, max_long_edge, MAX_VLM_JPEG_BYTES)?
+        } else {
+            draw_som_overlay_with_max_edge(img, &input.plan.regions, max_long_edge)?
+        }
+    } else if let Some(ref path) = input.lazy_image_path {
+        let p = path.clone();
+        let regions = input.plan.regions.clone();
+        tokio::task::spawn_blocking(move || -> Result<Vec<u8>, AppError> {
+            let img = image::open(&p)
+                .map_err(|e| AppError::InvalidPdf(format!("decode VLM image failed: {e}")))?;
+            let bytes = if regions.is_empty() {
+                encode_clean_page_jpeg(&img, max_long_edge, MAX_VLM_JPEG_BYTES)?
+            } else {
+                draw_som_overlay_with_max_edge(&img, &regions, max_long_edge)?
+            };
+            drop(img);
+            Ok(bytes)
+        })
+        .await
+        .map_err(|e| AppError::Other(format!("VLM JPEG encode task failed: {e}")))??
     } else {
-        draw_som_overlay_with_max_edge(input.page_img, &input.plan.regions, max_long_edge)?
+        return Err(AppError::InvalidPdf(
+            "RecoveryInput missing both preencoded_jpeg and page_img/lazy_image_path".into(),
+        ));
     };
     let allow_deferred_figures = input
         .context_hint
@@ -410,19 +442,64 @@ pub async fn transcribe_with_recovery(
     // Rung 2 — Spatial Split & Stitch (2 overlapping 55%/55% tiles)
     if !budget_hit && !upstream_down {
         let two_col = matches!(input.plan.column_layout, ColumnLayout::TwoColumn);
-        let (tile_a_img, tile_b_img) = split_page_tiles(input.page_img, two_col);
         let slots_a = project_regions_to_tile(&input.plan.regions, two_col, false);
         let slots_b = project_regions_to_tile(&input.plan.regions, two_col, true);
-        let jpeg_a = if slots_a.is_empty() {
-            encode_clean_page_jpeg(&tile_a_img, max_long_edge, MAX_VLM_JPEG_BYTES)?
+        let tile_jpegs: Option<(Vec<u8>, Vec<u8>)> = if let Some(img) = input.page_img {
+            let (tile_a_img, tile_b_img) = split_page_tiles(img, two_col);
+            let jpeg_a = if slots_a.is_empty() {
+                encode_clean_page_jpeg(&tile_a_img, max_long_edge, MAX_VLM_JPEG_BYTES)?
+            } else {
+                draw_som_overlay_with_max_edge(&tile_a_img, &slots_a, max_long_edge)?
+            };
+            drop(tile_a_img);
+            let jpeg_b = if slots_b.is_empty() {
+                encode_clean_page_jpeg(&tile_b_img, max_long_edge, MAX_VLM_JPEG_BYTES)?
+            } else {
+                draw_som_overlay_with_max_edge(&tile_b_img, &slots_b, max_long_edge)?
+            };
+            drop(tile_b_img);
+            Some((jpeg_a, jpeg_b))
+        } else if let Some(ref path) = input.lazy_image_path {
+            let p = path.clone();
+            let sa = slots_a.clone();
+            let sb = slots_b.clone();
+            match tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, Vec<u8>), AppError> {
+                let loaded = image::open(&p).map_err(|e| {
+                    AppError::InvalidPdf(format!("decode Rung 2 tile image failed: {e}"))
+                })?;
+                let (tile_a_img, tile_b_img) = split_page_tiles(&loaded, two_col);
+                drop(loaded);
+                let jpeg_a = if sa.is_empty() {
+                    encode_clean_page_jpeg(&tile_a_img, max_long_edge, MAX_VLM_JPEG_BYTES)?
+                } else {
+                    draw_som_overlay_with_max_edge(&tile_a_img, &sa, max_long_edge)?
+                };
+                drop(tile_a_img);
+                let jpeg_b = if sb.is_empty() {
+                    encode_clean_page_jpeg(&tile_b_img, max_long_edge, MAX_VLM_JPEG_BYTES)?
+                } else {
+                    draw_som_overlay_with_max_edge(&tile_b_img, &sb, max_long_edge)?
+                };
+                drop(tile_b_img);
+                Ok((jpeg_a, jpeg_b))
+            })
+            .await
+            {
+                Ok(Ok(pair)) => Some(pair),
+                Ok(Err(e)) => {
+                    tracing::warn!(page_num = input.page_num, error = %e, "rung2 lazy image load failed");
+                    None
+                }
+                Err(e) => {
+                    tracing::warn!(page_num = input.page_num, error = %e, "rung2 lazy image task failed");
+                    None
+                }
+            }
         } else {
-            draw_som_overlay_with_max_edge(&tile_a_img, &slots_a, max_long_edge)?
+            None
         };
-        let jpeg_b = if slots_b.is_empty() {
-            encode_clean_page_jpeg(&tile_b_img, max_long_edge, MAX_VLM_JPEG_BYTES)?
-        } else {
-            draw_som_overlay_with_max_edge(&tile_b_img, &slots_b, max_long_edge)?
-        };
+
+        if let Some((jpeg_a, jpeg_b)) = tile_jpegs {
         let (label_a, label_b) = if two_col {
             ("left_column", "right_column")
         } else {
@@ -562,6 +639,7 @@ pub async fn transcribe_with_recovery(
                     return Err(err);
                 }
             }
+        }
         }
         budget_hit |= !within_budget(running_spent);
     }

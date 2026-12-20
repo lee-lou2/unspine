@@ -156,6 +156,11 @@ pub struct PageVerifySummary {
     /// char count is `< 0.85` or `> 1.25` (when native `>= 100` chars).
     #[serde(default)]
     pub low_text_coverage: bool,
+    /// Zero-cost diagnostic advisory: page exhibits a mid-word or mid-sentence non-prose splice
+    /// (e.g., journal submission strip, folio, running header, or metadata box inserted between
+    /// broken prose fragments or prepended onto a continuing fragment).
+    #[serde(default)]
+    pub mid_word_splice_warning: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -227,5 +232,7 @@ pub struct VerifyReport {
     pub repetition_loop_fallback_pages: Vec<u32>,
     #[serde(default)]
     pub low_text_coverage_pages: Vec<u32>,
+    #[serde(default)]
+    pub mid_word_splice_warning_pages: Vec<u32>,
     pub caveats: Vec<String>,
 }

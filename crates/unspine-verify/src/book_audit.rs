@@ -254,6 +254,11 @@ pub fn run_tier3_book_audit(
         .filter(|p| p.low_text_coverage)
         .map(|p| p.page_num)
         .collect();
+    let mid_word_splice_warning_pages: Vec<u32> = page_summaries
+        .iter()
+        .filter(|p| p.mid_word_splice_warning)
+        .map(|p| p.page_num)
+        .collect();
 
     VerifyReport {
         schema_version: 1,
@@ -284,6 +289,7 @@ pub fn run_tier3_book_audit(
         tc_sc_mixed_warning_pages,
         repetition_loop_fallback_pages,
         low_text_coverage_pages,
+        mid_word_splice_warning_pages,
         caveats,
     }
 }

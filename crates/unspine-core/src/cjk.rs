@@ -2078,13 +2078,16 @@ pub fn is_ko_attached_continuation(prev_last: char, next_trim: &str) -> bool {
     if starts_with_ko_bound_suffix(next_trim) {
         return true;
     }
-    // Single-syllable sentence-final `다` immediately followed by punctuation (`다.`, `다,`, `다)`, `다”`)
-    // never starts an independent word (unlike `다 먹었다`).
-    if let Some(rest) = next_trim.strip_prefix('다')
-        && rest
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_punctuation() || is_cjk_close_punct(c) || matches!(c, '”' | '’'))
+    // Single-syllable Hangul tail immediately followed by punctuation (`다.`, `아,`, `요.`, `까?`)
+    // after a non-terminal Hangul syllable (excluding standalone discourse particles like `예,`).
+    let mut it = next_trim.chars();
+    if let (Some(c0), Some(c1)) = (it.next(), it.next())
+        && is_hangul_syllable_or_jamo(c0)
+        && !matches!(c0, '예' | '네' | '즉' | '단' | '또' | '더' | '곧')
+        && matches!(
+            c1,
+            ',' | '.' | '!' | '?' | ';' | '，' | '。' | '！' | '？' | '”' | '’' | ')' | '）'
+        )
     {
         return true;
     }
@@ -2287,38 +2290,491 @@ fn starts_with_numbered_cjk_label(t: &str, prefix: &str) -> bool {
     })
 }
 
-/// Returns true if a short paragraph looks like a table/figure caption label (`Table 1.`, `표 1.`, `그림 1.`, `Figure 1.`, `表 1`, `図 1`, `图 1`).
+fn parse_caption_label_prefix(t: &str) -> Option<(bool, &str)> {
+    // Bracketed Korean labels like `<표 1>`, `[그림 2]` carry an explicit closing bracket delimiter.
+    for (open, close) in [("<표", '>'), ("[표", ']'), ("<그림", '>'), ("[그림", ']')] {
+        if let Some(rest) = t.strip_prefix(open) {
+            if let Some(end) = rest.find(close) {
+                return Some((true, &rest[end + close.len_utf8()..]));
+            }
+            return Some((false, rest));
+        }
+    }
+
+    let after_kw = {
+        let lower = t.to_ascii_lowercase();
+        if let Some((prefix_len, _)) = [
+            "figure ", "fig. ", "fig.", "fig ", "table ", "tab. ", "tab.", "tab ", "chart ",
+            "diagram ",
+        ]
+        .iter()
+        .find_map(|&kw| lower.starts_with(kw).then_some((kw.len(), kw)))
+        {
+            &t[prefix_len..]
+        } else {
+            ["표", "그림", "表", "図", "图"].iter().find_map(|&kw| {
+                starts_with_numbered_cjk_label(t, kw).then(|| t.strip_prefix(kw).unwrap_or(""))
+            })?
+        }
+    };
+
+    let after_ws = after_kw.trim_start();
+    // Consume a figure/table identifier token like `1`, `2-1`, `2.1`, `A-1`, `S2`, `IV`.
+    let mut num_end = 0usize;
+    let mut saw_digit_or_roman = false;
+    for (idx, ch) in after_ws.char_indices() {
+        let is_num_part = ch.is_ascii_digit()
+            || ('０'..='９').contains(&ch)
+            || matches!(ch, '-' | '–' | '—' | '.')
+            || (num_end == 0 && ch.is_ascii_uppercase())
+            || (saw_digit_or_roman && ch.is_ascii_alphabetic());
+        if is_num_part {
+            if ch.is_ascii_digit()
+                || ('０'..='９').contains(&ch)
+                || matches!(ch, 'I' | 'V' | 'X')
+            {
+                saw_digit_or_roman = true;
+            }
+            num_end = idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if !saw_digit_or_roman {
+        return None;
+    }
+    let num_tok = &after_ws[..num_end];
+    let mut rest = &after_ws[num_end..];
+    // Trailing `.` consumed inside `num_tok` (e.g. `Table 1. Summary`) is an explicit delimiter.
+    let mut has_explicit_delim = num_tok.ends_with('.');
+    let rest_trim = rest.trim_start();
+    if let Some(after_d) = rest_trim
+        .strip_prefix(':')
+        .or_else(|| rest_trim.strip_prefix('：'))
+        .or_else(|| rest_trim.strip_prefix('.'))
+        .or_else(|| rest_trim.strip_prefix('—'))
+        .or_else(|| rest_trim.strip_prefix('–'))
+        .or_else(|| rest_trim.strip_prefix(')'))
+        .or_else(|| rest_trim.strip_prefix('）'))
+        .or_else(|| rest_trim.strip_prefix(']'))
+        .or_else(|| rest_trim.strip_prefix('>'))
+    {
+        has_explicit_delim = true;
+        rest = after_d;
+    }
+    Some((has_explicit_delim, rest))
+}
+
+fn looks_like_prose_reference_continuation(rest: &str) -> bool {
+    let mut s = rest.trim_start();
+    // Skip optional inline citation right after label, e.g. `그림 1 [4]은 ...`.
+    if let Some(after_open) = s.strip_prefix('[')
+        && let Some(close) = after_open.find(']')
+        && close > 0
+        && close <= 12
+        && after_open[..close]
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, ',' | '-' | '–' | ' '))
+    {
+        s = after_open[close + 1..].trim_start();
+    }
+    if s.is_empty() {
+        return false;
+    }
+
+    // Chinese / Japanese / Korean grammatical particles and prose reference verbs immediately
+    // following a figure/table label with no caption delimiter (e.g. `图 2-1 的现场...`,
+    // `그림 1 [4]은 ...`, `図 1 に示すように...`).
+    const CJK_PROSE_REF_LEADS: &[&str] = &[
+        "的", "中", "显示", "表明", "说明", "列出", "总结", "给出", "反映", "展示", "对比",
+        "统计", "所示", "可见", "进一步", "还", "也", "是", "为", "与", "和", "及", "均", "已",
+        "将", "对", "可", "由", "在", "按", "では", "には", "から", "より", "は", "が", "の",
+        "を", "に", "で", "と", "も", "에서", "으로", "처럼", "보다", "까지", "부터", "은", "는",
+        "이", "가", "을", "를", "의", "에", "과", "와", "도", "로",
+    ];
+    if CJK_PROSE_REF_LEADS.iter().any(|&p| s.starts_with(p)) {
+        return true;
+    }
+
+    // English lowercase prose-reference verbs/function words (e.g. `Figure 2 shows ...`,
+    // `Table 1 summarizes ...`, `Fig. 3 is ...`).
+    if s.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
+        let first_word: String = s
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .collect();
+        const EN_PROSE_REF_WORDS: &[&str] = &[
+            "shows",
+            "show",
+            "illustrates",
+            "illustrate",
+            "presents",
+            "present",
+            "summarizes",
+            "summarize",
+            "compares",
+            "compare",
+            "lists",
+            "list",
+            "depicts",
+            "depict",
+            "displays",
+            "display",
+            "demonstrates",
+            "demonstrate",
+            "reveals",
+            "reveal",
+            "confirms",
+            "confirm",
+            "indicates",
+            "indicate",
+            "provides",
+            "provide",
+            "gives",
+            "give",
+            "reports",
+            "report",
+            "contains",
+            "contain",
+            "describes",
+            "describe",
+            "outlines",
+            "outline",
+            "highlights",
+            "highlight",
+            "details",
+            "explains",
+            "explain",
+            "plots",
+            "plot",
+            "tracks",
+            "maps",
+            "is",
+            "was",
+            "are",
+            "were",
+            "can",
+            "will",
+            "has",
+            "have",
+            "had",
+            "also",
+            "further",
+            "furthermore",
+            "clearly",
+            "above",
+            "below",
+            "in",
+            "of",
+            "and",
+            "or",
+            "to",
+            "from",
+            "respectively",
+        ];
+        if EN_PROSE_REF_WORDS.contains(&first_word.as_str()) {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn has_multi_sentence_prose(t: &str) -> bool {
+    // Check for an internal sentence boundary followed by substantial continuation prose.
+    for (idx, ch) in t.char_indices() {
+        if matches!(ch, '。' | '！' | '？') {
+            let tail = t[idx + ch.len_utf8()..].trim();
+            if tail.chars().count() >= 8 {
+                return true;
+            }
+        } else if ch == '.' {
+            let tail = &t[idx + 1..];
+            if let Some(after_sp) = tail.strip_prefix(' ') {
+                let before = t[..idx].trim_end();
+                let last_tok = before.split_whitespace().last().unwrap_or("");
+                let is_abbrev = last_tok.len() <= 4
+                    || last_tok.chars().all(|c| c.is_ascii_digit() || c == '-' || c == '.');
+                if !is_abbrev && after_sp.trim().chars().count() >= 12 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns true if a short paragraph looks like a standalone table/figure caption label
+/// (`Table 1.`, `표 1.`, `그림 1.`, `Figure 1.`, `表 1`, `図 1`, `图 1`), while rejecting
+/// body prose sentences that reference a figure/table (`图 2-1 的现场...`, `Figure 2 shows...`,
+/// `그림 1 [4]은 ...`).
 pub fn is_caption_label_text(text: &str) -> bool {
     let t = text.trim();
     if t.is_empty() || t.chars().count() > 240 {
         return false;
     }
-    let lower = t.to_ascii_lowercase();
-    lower.starts_with("fig.")
-        || lower.starts_with("fig ")
-        || lower.starts_with("figure ")
-        || lower.starts_with("table ")
-        || lower.starts_with("tab.")
-        || lower.starts_with("tab ")
-        || lower.starts_with("chart ")
-        || lower.starts_with("diagram ")
-        || t.starts_with("<표")
-        || t.starts_with("[표")
-        || t.starts_with("<그림")
-        || t.starts_with("[그림")
-        || starts_with_numbered_cjk_label(t, "표")
-        || starts_with_numbered_cjk_label(t, "그림")
-        || starts_with_numbered_cjk_label(t, "表")
-        || starts_with_numbered_cjk_label(t, "図")
-        || starts_with_numbered_cjk_label(t, "图")
+    let Some((has_explicit_delim, rest)) = parse_caption_label_prefix(t) else {
+        return false;
+    };
+    if !has_explicit_delim && looks_like_prose_reference_continuation(rest) {
+        return false;
+    }
+    if has_multi_sentence_prose(rest.trim_start()) {
+        return false;
+    }
+    // Mid-sentence incomplete prose fragments with clause punctuation and no explicit caption
+    // delimiter (e.g. `图 2-1 ..., 抓好...热硫`) are body prose, never captions.
+    if !has_explicit_delim
+        && !ends_with_terminal_punct(t)
+        && t.chars().count() >= 20
+        && rest.contains(['，', '；', ';'])
+    {
+        return false;
+    }
+    true
+}
+
+/// Find the byte end of a leading academic journal submission/peer-review date strip
+/// (e.g., `Received August 11, 2025 Revised August 22, 2025 Accepted August 25, 2025`,
+/// `투고일 2025.08.11 수정일 2025.08.22 게재확정일 2025.08.25`, `收稿日期...录用日期...`).
+/// Returns `Some((strip_trimmed, remainder_trimmed))` when `text` starts with such a strip.
+pub fn split_leading_journal_submission_strip(text: &str) -> Option<(&str, &str)> {
+    let trimmed = text.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+
+    // English journal date strips: require at least 2 date-event keywords starting at index 0.
+    const EN_START_KWS: &[&str] = &[
+        "received",
+        "submitted",
+        "revised",
+        "accepted",
+        "date received",
+        "manuscript received",
+    ];
+    let starts_en = EN_START_KWS.iter().any(|&kw| {
+        lower.starts_with(kw)
+            && lower[kw.len()..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_whitespace() || matches!(c, ':' | ';'))
+    });
+
+    // Korean / Chinese / Japanese journal submission keywords.
+    const CJK_START_KWS: &[&str] = &[
+        "투고일",
+        "접수일",
+        "원고접수",
+        "논문접수",
+        "수정일",
+        "심사일",
+        "게재확정일",
+        "게재 확정일",
+        "收稿日期",
+        "修回日期",
+        "录用日期",
+        "受付日",
+        "受理日",
+    ];
+    let starts_cjk = CJK_START_KWS.iter().any(|&kw| trimmed.starts_with(kw));
+
+    if !starts_en && !starts_cjk {
+        return None;
+    }
+
+    if starts_en {
+        // Walk across `Received/Revised/Accepted/Published/Available online ... <year>` clauses.
+        // Require at least 2 distinct keywords (or 1 keyword + year when standalone).
+        const EN_EVENT_KWS: &[&str] = &[
+            "received",
+            "submitted",
+            "revised",
+            "accepted",
+            "published online",
+            "available online",
+            "published",
+        ];
+        let mut kw_hits = 0usize;
+        let mut last_date_end = 0usize;
+        let mut scan_pos = 0usize;
+        let bytes = lower.as_bytes();
+        while scan_pos < lower.len().min(260) {
+            let slice = &lower[scan_pos..];
+            if let Some(&kw) = EN_EVENT_KWS.iter().find(|&&kw| {
+                slice.starts_with(kw)
+                    && (scan_pos == 0 || !bytes[scan_pos - 1].is_ascii_alphanumeric())
+                    && slice[kw.len()..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_whitespace() || matches!(c, ':' | ';'))
+            }) {
+                let after_kw = scan_pos + kw.len();
+                // Look for a 4-digit year (`19xx` or `20xx`) within 40 bytes after the keyword.
+                let window_end = trimmed.len().min(after_kw + 48);
+                let mut search_end = window_end;
+                while search_end > after_kw && !trimmed.is_char_boundary(search_end) {
+                    search_end -= 1;
+                }
+                if let Some(year_end) = find_first_year_end(&trimmed[after_kw..search_end]) {
+                    kw_hits += 1;
+                    last_date_end = after_kw + year_end;
+                    scan_pos = last_date_end;
+                    // Skip trailing punctuation/separators between date clauses (`;`, `,`, `·`, `|`, `/`, `.`, spaces).
+                    while scan_pos < trimmed.len() {
+                        let ch = trimmed[scan_pos..].chars().next().unwrap();
+                        if ch.is_whitespace() || matches!(ch, ';' | ',' | '·' | '|' | '/' | '.') {
+                            scan_pos += ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            }
+            break;
+        }
+        if kw_hits >= 2 && last_date_end > 0 {
+            let strip = trimmed[..last_date_end].trim();
+            let rem = trimmed[last_date_end..]
+                .trim_start_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, ';' | '|' | '·' | '/')
+                })
+                .trim_start();
+            return Some((strip, rem));
+        }
+        return None;
+    }
+
+    // CJK/Korean submission date strip: walk across `투고일/수정일/게재확정일/심사일/접수일 ... <date>` clauses.
+    let mut kw_hits = 0usize;
+    let mut last_date_end = 0usize;
+    let mut scan_pos = 0usize;
+    while scan_pos < trimmed.len().min(320) {
+        let slice = &trimmed[scan_pos..];
+        if let Some(&kw) = CJK_START_KWS.iter().find(|&&kw| slice.starts_with(kw)) {
+            let after_kw = scan_pos + kw.len();
+            let mut window_end = trimmed.len().min(after_kw + 48);
+            while window_end > after_kw && !trimmed.is_char_boundary(window_end) {
+                window_end -= 1;
+            }
+            if let Some(date_end) = find_cjk_date_end(&trimmed[after_kw..window_end]) {
+                kw_hits += 1;
+                last_date_end = after_kw + date_end;
+                scan_pos = last_date_end;
+                while scan_pos < trimmed.len() {
+                    let ch = trimmed[scan_pos..].chars().next().unwrap();
+                    if ch.is_whitespace() || matches!(ch, ';' | ',' | '·' | '|' | '/') {
+                        scan_pos += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+        break;
+    }
+    if kw_hits >= 2 && last_date_end > 0 {
+        let strip = trimmed[..last_date_end].trim();
+        let rem = trimmed[last_date_end..]
+            .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '·' | '/'))
+            .trim_start();
+        return Some((strip, rem));
+    }
+    None
+}
+
+fn find_first_year_end(window: &str) -> Option<usize> {
+    let b = window.as_bytes();
+    if b.len() < 4 {
+        return None;
+    }
+    for i in 0..=b.len() - 4 {
+        let is_year = (b[i] == b'1' && b[i + 1] == b'9' || b[i] == b'2' && b[i + 1] == b'0')
+            && b[i + 2].is_ascii_digit()
+            && b[i + 3].is_ascii_digit();
+        let left_ok = i == 0 || !b[i - 1].is_ascii_digit();
+        let right_ok = i + 4 == b.len() || !b[i + 4].is_ascii_digit();
+        if is_year && left_ok && right_ok {
+            // Also include ISO `-MM-DD` / `.MM.DD` / `/MM/DD` if the year comes first (`2025-08-25`).
+            let mut end = i + 4;
+            let rest = &b[end..];
+            if rest.len() >= 4
+                && matches!(rest[0], b'-' | b'.' | b'/')
+                && rest[1].is_ascii_digit()
+            {
+                let mut p = 1;
+                while p < rest.len()
+                    && (rest[p].is_ascii_digit() || matches!(rest[p], b'-' | b'.' | b'/'))
+                {
+                    p += 1;
+                }
+                while p > 0 && matches!(rest[p - 1], b'-' | b'.' | b'/') {
+                    p -= 1;
+                }
+                end += p;
+            }
+            return Some(end);
+        }
+    }
+    None
+}
+
+fn find_cjk_date_end(window: &str) -> Option<usize> {
+    // Match `YYYY.MM.DD` / `YYYY-MM-DD` / `YYYY년 M월 D일` / `YYYY年M月D日`
+    let mut end = 0usize;
+    let mut seen_digit = false;
+    for (idx, ch) in window.char_indices() {
+        if ch.is_ascii_digit() {
+            seen_digit = true;
+            end = idx + ch.len_utf8();
+        } else if !seen_digit && (ch.is_whitespace() || matches!(ch, ':' | '：')) {
+            continue;
+        } else if seen_digit
+            && (ch.is_whitespace()
+                || matches!(ch, '.' | '-' | '/' | '년' | '월' | '일' | '年' | '月' | '日'))
+        {
+            if matches!(ch, '일' | '日') {
+                return Some(idx + ch.len_utf8());
+            }
+            if !ch.is_whitespace() {
+                end = idx + ch.len_utf8();
+            }
+        } else {
+            break;
+        }
+    }
+    if seen_digit && end > 0 {
+        // Trim trailing `.` / `-` / `/`
+        let mut s = &window[..end];
+        s = s.trim_end_matches(['.', '-', '/', ' ']);
+        (!s.is_empty()).then_some(s.len())
+    } else {
+        None
+    }
+}
+
+/// Returns true when the entire paragraph is a standalone academic journal submission/review
+/// date strip (`Received ... Revised ... Accepted ...`, `투고일 ... 수정일 ... 게재확정일 ...`, etc.).
+pub fn is_journal_submission_strip(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() || t.chars().count() > 260 {
+        return false;
+    }
+    split_leading_journal_submission_strip(t).is_some_and(|(_, rem)| rem.trim().is_empty())
 }
 
 /// Returns true if a short paragraph is an explicit table/figure note, legend, source, or
-/// correspondence/copyright footer rather than main body prose.
+/// correspondence/copyright/affiliation/submission footer rather than main body prose.
 pub fn is_explicit_float_note_text(text: &str) -> bool {
     let t = text.trim();
-    if t.is_empty() || t.chars().count() > 280 {
+    if t.is_empty() || t.chars().count() > 320 {
         return false;
+    }
+    if is_journal_submission_strip(t) {
+        return true;
     }
     if t.starts_with(['※', '▲', '▽', '△', '▼', '†', '‡'])
         || t.starts_with("* ")
@@ -2329,6 +2785,16 @@ pub fn is_explicit_float_note_text(text: &str) -> bool {
         return true;
     }
     let lower = t.to_ascii_lowercase();
+    if lower.starts_with("this is an open access")
+        || (lower.contains("open access")
+            && (lower.contains("creative commons") || lower.contains("distributed under the terms")))
+        || (t.chars().count() <= 240
+            && (t.contains("현재 소속:")
+                || t.contains("현재소속:")
+                || lower.contains("current affiliation:")))
+    {
+        return true;
+    }
     if lower.starts_with("note:")
         || lower.starts_with("notes:")
         || lower.starts_with("source:")
@@ -3319,5 +3785,64 @@ mod tests {
         ];
         assert_eq!(find_first_seam_prose_idx(&blocks), Some(5));
         assert_eq!(find_last_seam_prose_idx(&blocks), Some(5));
+    }
+
+    #[test]
+    fn caption_label_distinguishes_true_captions_from_prose_figure_references() {
+        // Real captions -> true
+        assert!(is_caption_label_text(
+            "图 2-1 国内二十四条运营管廊渗漏隐患部位分布统计 (%)"
+        ));
+        assert!(is_caption_label_text(
+            "表 1-1 典型四舱式干线综合管廊断面净尺寸与收纳管线配置标准"
+        ));
+        assert!(is_caption_label_text("Table 1. Summary of baseline metrics, 2020–2025"));
+        assert!(is_caption_label_text("그림 1. 세계보건기구의 모형"));
+        assert!(is_caption_label_text("<표 1> 연도별 현황"));
+
+        // Prose sentences referencing a figure/table -> false (regression guard for v2d_zhs_book_digital!)
+        assert!(!is_caption_label_text(
+            "图 2-1 的现场普查结果进一步印证，抓好变形缝橡胶止水带接头热硫"
+        ));
+        assert!(!is_caption_label_text(
+            "그림 1 [4]은 연구를 통해 도출된 지역의 낮은 걷기실천율과 관련된 요인이다."
+        ));
+        assert!(!is_caption_label_text(
+            "Figure 2 shows the error distribution across all cohorts."
+        ));
+        assert!(!is_caption_label_text(
+            "Table 1 summarizes the baseline results across languages."
+        ));
+        assert!(!is_caption_label_text("図 1 に示すように、誤差は大幅に減少した。"));
+    }
+
+    #[test]
+    fn journal_submission_strip_splits_inline_and_marks_float_notes() {
+        let inline = "Received August 11, 2025 Revised August 22, 2025 Accepted August 25, 2025 아, 뎅기열, 장티푸스";
+        let (strip, rem) = split_leading_journal_submission_strip(inline).expect("strip found");
+        assert_eq!(
+            strip,
+            "Received August 11, 2025 Revised August 22, 2025 Accepted August 25, 2025"
+        );
+        assert_eq!(rem, "아, 뎅기열, 장티푸스");
+        assert!(is_journal_submission_strip(strip));
+        assert!(is_explicit_float_note_text(strip));
+
+        let ko_strip = "투고일: 2025.08.11 수정일: 2025.08.22 게재확정일: 2025.08.25";
+        assert!(is_journal_submission_strip(ko_strip));
+        assert!(is_explicit_float_note_text(ko_strip));
+
+        assert!(is_explicit_float_note_text(
+            "주효준 현재 소속: 질병관리청 기획조정관 정보통계데이터담당관"
+        ));
+        assert!(is_explicit_float_note_text(
+            "Hyojun Ju’s current affiliation: Division of Information, Statistics and Data"
+        ));
+        assert!(is_explicit_float_note_text(
+            "This is an Open Access aritcle distributed under the terms of the Creative Commons Attribution License"
+        ));
+        assert!(is_ko_attached_continuation('리', "아, 뎅기열"));
+        assert!(is_ko_attached_continuation('있', "다. 지역사회건강조사의"));
+        assert!(is_ko_attached_continuation('되', "었다. 강한"));
     }
 }

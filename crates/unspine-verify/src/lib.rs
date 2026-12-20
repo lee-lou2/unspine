@@ -16,8 +16,8 @@ pub use hitl::{
     build_review_items_for_spread, ensure_not_human_locked, validate_resolution,
 };
 pub use tier0::{
-    collect_all_draft_text, compute_proxy_score, draft_plain_text, extract_critical_tokens,
-    find_dangling_placeholders, has_composable_nfd, run_tier0_checks,
+    collect_all_draft_text, compute_proxy_score, detect_mid_word_splice_warning, draft_plain_text,
+    extract_critical_tokens, find_dangling_placeholders, has_composable_nfd, run_tier0_checks,
 };
 pub use tier1::{
     CropHaloJudgment, Tier1Judge, Tier1Judgment, is_tier1_routing_only_check, run_tier1_verify,
@@ -796,6 +796,7 @@ mod tests {
             tc_sc_mixed_warning: false,
             repetition_loop_fallback: false,
             low_text_coverage: false,
+            mid_word_splice_warning: false,
         }];
         let report = run_tier3_book_audit(
             "job_audit",

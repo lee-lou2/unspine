@@ -1601,6 +1601,204 @@ pub(crate) fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
+fn is_hangul_char(c: char) -> bool {
+    matches!(c as u32, 0xAC00..=0xD7A3 | 0x1100..=0x11FF | 0x3131..=0x318E)
+}
+
+fn is_cjk_han_or_kana(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x3040..=0x30FF
+    )
+}
+
+fn looks_like_list_or_outline_line(t: &str) -> bool {
+    let s = t.trim_start();
+    if s.starts_with(['○', '●', '▪', '▫', '•', '·', '※', '–', '—', '-', '*'])
+        || s.starts_with("《")
+        || s.starts_with("「")
+        || s.starts_with("『")
+    {
+        return true;
+    }
+    if let Some(first) = s.chars().next()
+        && ('①'..='⑳').contains(&first)
+    {
+        return true;
+    }
+    // Korean outline items like `가. `, `나. `, `다. ` or `(1) ` or `1. `.
+    let mut chars = s.chars();
+    if let (Some(c0), Some(c1)) = (chars.next(), chars.next()) {
+        if c0 == '(' && c1.is_ascii_digit() {
+            return true;
+        }
+        if (c0.is_ascii_digit() || matches!(c0, '가' | '나' | '다' | '라' | '마' | '바' | '사'))
+            && matches!(c1, '.' | ')')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_mid_word_open_prose_para(blk: &Block) -> Option<String> {
+    let Block::Paragraph { content, .. } = blk else {
+        return None;
+    };
+    let raw: String = content.iter().map(Inline::plain_text).collect();
+    let trimmed = raw.trim();
+    if trimmed.chars().count() < 15 {
+        return None;
+    }
+    if unspine_core::cjk::is_explicit_float_note_text(trimmed)
+        || unspine_core::cjk::is_caption_label_text(trimmed)
+        || looks_like_list_or_outline_line(trimmed)
+    {
+        return None;
+    }
+    if unspine_core::cjk::inlines_end_with_terminal_punct(content) {
+        return None;
+    }
+    let last = trimmed.chars().last()?;
+    if matches!(
+        last,
+        ':' | '：' | ';' | '；' | '…' | ')' | '）' | ']' | '】' | '”' | '’' | '」' | '』'
+    ) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn is_splice_non_prose_block(blk: &Block) -> bool {
+    match blk {
+        Block::Callout { .. } => true,
+        Block::Paragraph { content, .. } => {
+            let txt: String = content.iter().map(Inline::plain_text).collect();
+            let t = txt.trim();
+            if t.is_empty() || t.chars().count() > 260 {
+                return false;
+            }
+            unspine_core::cjk::is_journal_submission_strip(t)
+                || unspine_core::cjk::is_explicit_float_note_text(t)
+                || unspine_core::cjk::is_caption_label_text(t)
+                || looks_like_page_number(t)
+                || looks_like_titled_page_folio(t)
+                || looks_like_bibliographic_journal_hf(t)
+        }
+        _ => false,
+    }
+}
+
+fn continues_broken_word_or_sentence(prev_trim: &str, next_trim: &str) -> bool {
+    let (Some(prev_last), Some(next_first)) =
+        (prev_trim.chars().last(), next_trim.chars().next())
+    else {
+        return false;
+    };
+    if unspine_core::cjk::is_explicit_float_note_text(next_trim)
+        || unspine_core::cjk::is_caption_label_text(next_trim)
+        || looks_like_list_or_outline_line(next_trim)
+    {
+        return false;
+    }
+    if matches!(prev_last, '-' | '\u{00AD}' | '\u{2010}')
+        && (next_first.is_ascii_lowercase() || is_hangul_char(next_first))
+    {
+        return true;
+    }
+    if prev_last.is_ascii_alphabetic() && next_first.is_ascii_lowercase() {
+        return true;
+    }
+    if is_hangul_char(prev_last) && is_hangul_char(next_first) {
+        if unspine_core::cjk::is_ko_attached_continuation(prev_last, next_trim) {
+            return true;
+        }
+        // Short 1-2 syllable Hangul fragment ending a broken word before punctuation or space
+        // (e.g. `말라리` + `아, ...` or `귀솟음 기` + `법이 ...`).
+        let first_tok = next_trim.split_whitespace().next().unwrap_or("");
+        let hangul_prefix = first_tok
+            .chars()
+            .take_while(|&c| is_hangul_char(c))
+            .count();
+        let after_hangul = first_tok
+            .chars()
+            .nth(hangul_prefix)
+            .is_none_or(|c| matches!(c, ',' | '.' | '!' | '?' | ';' | '，' | '。'));
+        if (1..=2).contains(&hangul_prefix) && after_hangul {
+            return true;
+        }
+    }
+    if is_cjk_han_or_kana(prev_last)
+        && is_cjk_han_or_kana(next_first)
+        && !matches!(
+            next_first,
+            '「' | '『' | '（' | '【' | '《' | '※' | '○' | '●'
+        )
+    {
+        return true;
+    }
+    false
+}
+
+/// Deterministic zero-cost detector for mid-word / mid-sentence non-prose splices on a page:
+/// 1. Inline-prepended journal submission strip inside a continuing paragraph right after an open
+///    mid-word paragraph (e.g., `...말라리` + `Received ... Accepted ... 아, 뎅기열...`).
+/// 2. One or more non-prose metadata/folio/running-HF/callout blocks (`k+1..=k+m`) sandwiched
+///    between a mid-word open paragraph `k` and its continuing prose paragraph `k+m+1`.
+pub fn detect_mid_word_splice_warning(blocks: &[Block]) -> Option<String> {
+    let n = blocks.len();
+    for k in 0..n {
+        let Some(prev_txt) = is_mid_word_open_prose_para(&blocks[k]) else {
+            continue;
+        };
+
+        // Pattern 1: inline-prepended journal submission strip at the start of block k+1.
+        if k + 1 < n
+            && let Block::Paragraph { content, .. } = &blocks[k + 1]
+        {
+            let next_raw: String = content.iter().map(Inline::plain_text).collect();
+            if let Some((strip, rem)) =
+                unspine_core::cjk::split_leading_journal_submission_strip(next_raw.trim())
+                && !rem.trim().is_empty()
+                && continues_broken_word_or_sentence(&prev_txt, rem.trim())
+            {
+                return Some(format!(
+                    "inline metadata splice between {} and {}: {}",
+                    blocks[k].id(),
+                    blocks[k + 1].id(),
+                    truncate_chars(strip, 60)
+                ));
+            }
+        }
+
+        // Pattern 2: 1..=6 non-prose metadata/folio/callout blocks inserted between k and k+m+1.
+        let mut m = 0usize;
+        while k + 1 + m < n && m < 6 && is_splice_non_prose_block(&blocks[k + 1 + m]) {
+            m += 1;
+        }
+        if m > 0
+            && k + 1 + m < n
+            && let Block::Paragraph { content, .. } = &blocks[k + 1 + m]
+        {
+            let next_raw: String = content.iter().map(Inline::plain_text).collect();
+            let next_trim = next_raw.trim();
+            if next_trim.chars().count() >= 4
+                && continues_broken_word_or_sentence(&prev_txt, next_trim)
+            {
+                let mid_preview = blocks[k + 1].plain_text();
+                return Some(format!(
+                    "non-prose block {} spliced between {} and {}: {}",
+                    blocks[k + 1].id(),
+                    blocks[k].id(),
+                    blocks[k + 1 + m].id(),
+                    truncate_chars(mid_preview.trim(), 60)
+                ));
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1639,5 +1837,62 @@ mod tests {
             );
             assert!(check.detail.contains("composable_nfd"));
         }
+    }
+
+    #[test]
+    fn mid_word_splice_warning_detects_inline_and_block_splices_with_zero_fp_on_clean_pages() {
+        use unspine_core::OriginTier;
+        let mk_p = |id: &str, text: &str| Block::Paragraph {
+            id: id.into(),
+            content: vec![Inline::Text { text: text.into() }],
+            source_page: 1,
+            origin: OriginTier::VlmPrimary,
+            human_locked: false,
+        };
+
+        // 1. Inline-prepended journal submission strip (travel_scan p1 exact pattern).
+        let inline_case = vec![
+            mk_p("p1_b12", "여행 중 감염될 수 있는 질환으로는 말라리"),
+            mk_p(
+                "p1_b13",
+                "Received August 11, 2025 Revised August 22, 2025 Accepted August 25, 2025 아, 뎅기열, 장티푸스 등이 포함된다.",
+            ),
+        ];
+        assert!(detect_mid_word_splice_warning(&inline_case).is_some());
+
+        // 2. Standalone metadata block sandwiched between broken Hangul word fragments.
+        let block_case = vec![
+            mk_p("p1_b12", "여행 중 감염될 수 있는 질환으로는 말라리"),
+            mk_p(
+                "p1_b13",
+                "Received August 11, 2025 Revised August 22, 2025 Accepted August 25, 2025",
+            ),
+            mk_p("p1_b14", "아, 뎅기열, 장티푸스 등이 포함된다."),
+        ];
+        assert!(detect_mid_word_splice_warning(&block_case).is_some());
+
+        // 3. Clean page with normal sentence breaks, cover frontmatter, or equation mid-sentence -> None!
+        let clean_case = vec![
+            mk_p("p1_b1", "다중 도메인 평가 결과에서 유의미한 향상을 확인하였다."),
+            mk_p(
+                "p1_b2",
+                "Received August 11, 2025 Revised August 22, 2025 Accepted August 25, 2025",
+            ),
+            mk_p("p1_b3", "후속 연구에서는 장기 추적 데이터를 확보할 예정이다."),
+        ];
+        assert!(detect_mid_word_splice_warning(&clean_case).is_none());
+
+        let equation_case = vec![
+            mk_p("p5_b1", "本文将个体选民偏好量子态规范表达为："),
+            Block::Equation {
+                id: "p5_b2".into(),
+                latex: "|\\psi\\rangle = \\alpha|S\\rangle".into(),
+                label: None,
+                fallback_asset_id: None,
+                source_page: 5,
+            },
+            mk_p("p5_b3", "式中，表示选民的偏好量子态。"),
+        ];
+        assert!(detect_mid_word_splice_warning(&equation_case).is_none());
     }
 }

@@ -626,6 +626,7 @@ mod tests {
                 tc_sc_mixed_warning_pages: vec![],
                 repetition_loop_fallback_pages: vec![],
                 low_text_coverage_pages: vec![],
+                mid_word_splice_warning_pages: vec![],
                 caveats: vec![],
             })
         }
