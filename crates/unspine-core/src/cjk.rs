@@ -93,6 +93,16 @@ const KANGXI_TO_UNIFIED: [u32; 214] = [
     0x9EFD, 0x9F0E, 0x9F13, 0x9F20, 0x9F3B, 0x9F4A, 0x9F52, 0x9F8D, 0x9F9C, 0x9FA0,
 ];
 
+/// Map a Unicode Kangxi Radical (`U+2F00..=U+2FD5`) to its Unified CJK Ideograph equivalent.
+pub fn normalize_kangxi_radical(ch: char) -> Option<char> {
+    let cp = ch as u32;
+    if (0x2F00..=0x2FD5).contains(&cp) {
+        char::from_u32(KANGXI_TO_UNIFIED[(cp - 0x2F00) as usize])
+    } else {
+        None
+    }
+}
+
 /// KS X 1001 common 2,350 Hangul syllables bitset indexed by `(cp - 0xAC00)`.
 /// Total modern Hangul syllables = 11,172 bits = 175 x u64.
 const KSX1001_HANGUL_BITS: [u64; 175] = [
@@ -405,9 +415,8 @@ pub fn normalize_span(raw: &str, ctx: &NormCtx) -> (String, CjkNormStats) {
                 .is_some_and(|&n| is_variation_selector(n as u32));
 
         // Step 3a: All 214 Kangxi Radicals (U+2F00..=U+2FD5) -> Unified CJK Ideograph.
-        if (0x2F00..=0x2FD5).contains(&cp)
-            && !followed_by_vs
-            && let Some(mapped) = char::from_u32(KANGXI_TO_UNIFIED[(cp - 0x2F00) as usize])
+        if !followed_by_vs
+            && let Some(mapped) = normalize_kangxi_radical(ch)
         {
             stage.push(mapped);
             protected.push(false);
@@ -2123,6 +2132,7 @@ const KO_STANDALONE_SINGLE_SYLLABLES: &[char] = &[
     '항', '호', '목', '건', '회', '번', '년', '월', '주', '초', '살', '만', '억', '권', '대', '척',
     '채', '켤', '쌍', '송', '마', '포', '잔', '나', '너', '왜', '좀', '막', '참', '꽤', '퍽', '썩',
     '영', '덜', '갓', '딱', '쭉', '확', '푹', '싹', '뚝', '탁', '톡', '툭', '열', '백', '천',
+    '본', '후', '데', '간', '할', '될', '된', '몇', '첫', '볼', '뿐', '바', '갈', '긴',
 ];
 
 /// Richer context-aware Korean cross-page seam attachment check:
@@ -3919,5 +3929,30 @@ mod tests {
         assert!(!is_ko_attached_continuation_pair("한", "명이 참여하였다."));
         assert!(!is_ko_attached_continuation_pair("그", "날이 다가왔다."));
         assert!(!is_ko_attached_continuation_pair("체험할 수", "있는 공간"));
+        for (prev, next) in [
+            ("본", "연구에서는"),
+            ("후", "조치를 취하였다."),
+            ("데", "필요한 자료이다."),
+            ("간", "차이가 나타났다."),
+            ("할", "수 있다."),
+            ("될", "것이다."),
+            ("된", "결과를 보고한다."),
+            ("몇", "가지 기준을"),
+            ("첫", "번째 단계"),
+            ("볼", "수 있다."),
+            ("뿐", "아니라"),
+            ("바", "있다."),
+            ("갈", "수 있다."),
+            ("긴", "시간 동안"),
+        ] {
+            assert!(
+                !is_ko_attached_continuation_pair(prev, next),
+                "standalone monosyllable should stay spaced: ({prev:?}, {next:?})"
+            );
+        }
+        // Bound suffixes after standalone-listed monosyllables MUST still attach.
+        assert!(is_ko_attached_continuation_pair("뿐", "이다."));
+        assert!(is_ko_attached_continuation_pair("바", "를 "));
+        assert!(is_ko_attached_continuation_pair("데", "에 "));
     }
 }

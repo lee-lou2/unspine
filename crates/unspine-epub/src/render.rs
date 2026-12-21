@@ -644,24 +644,124 @@ fn render_html_table_inner(
     }
     if !headers.is_empty() {
         out.push_str("    <thead>\n");
-        for row in headers {
-            render_table_row(ctx, row, true, out);
+        let sanitized = sanitize_table_section(headers);
+        for row in sanitized {
+            render_table_row(ctx, &row, true, out);
         }
         out.push_str("    </thead>\n");
     }
     if !rows.is_empty() {
         out.push_str("    <tbody>\n");
-        for row in rows {
-            render_table_row(ctx, row, false, out);
+        let sanitized = sanitize_table_section(rows);
+        for row in sanitized {
+            render_table_row(ctx, &row, false, out);
         }
         out.push_str("    </tbody>\n");
     }
     out.push_str("  </table>\n");
 }
 
-fn render_table_row(ctx: &mut RenderCtx<'_>, row: &TableRow, in_head: bool, out: &mut String) {
+struct SanitizedTableCell<'a> {
+    cell: &'a unspine_core::TableCell,
+    colspan: u16,
+    rowspan: u16,
+}
+
+fn cell_is_whitespace_only(cell: &unspine_core::TableCell) -> bool {
+    cell.content
+        .iter()
+        .all(|inl| matches!(inl, Inline::Text { text } if text.trim().is_empty()))
+}
+
+fn sanitize_table_section<'a>(rows: &'a [TableRow]) -> Vec<Vec<SanitizedTableCell<'a>>> {
+    let total_rows = rows.len();
+    if total_rows == 0 {
+        return Vec::new();
+    }
+    let mut section_width: usize = rows[0]
+        .cells
+        .iter()
+        .map(|c| c.colspan.max(1) as usize)
+        .sum();
+    let mut occ: Vec<Vec<bool>> = vec![Vec::new(); total_rows];
+    let mut out_rows = Vec::with_capacity(total_rows);
+
+    let ensure_col = |occ_row: &mut Vec<bool>, target: usize| {
+        if occ_row.len() <= target {
+            occ_row.resize(target + 1, false);
+        }
+    };
+
+    for (r, row) in rows.iter().enumerate() {
+        let occupied_in_row = occ[r].iter().filter(|&&used| used).count();
+        let raw_colspan_sum: usize = row
+            .cells
+            .iter()
+            .map(|c| c.colspan.max(1) as usize)
+            .sum();
+        if occupied_in_row == 0 {
+            section_width = section_width.max(raw_colspan_sum);
+        }
+        let drop_placeholders =
+            occupied_in_row > 0 && section_width > 0 && raw_colspan_sum == section_width;
+
+        let mut out_cells = Vec::with_capacity(row.cells.len());
+        let mut col = 0usize;
+        let mut raw_col = 0usize;
+        for cell in &row.cells {
+            let raw_c = cell.colspan.max(1) as usize;
+            let raw_r = cell.rowspan.max(1) as usize;
+            if drop_placeholders
+                && raw_c == 1
+                && raw_r == 1
+                && occ[r].get(raw_col).copied().unwrap_or(false)
+                && cell_is_whitespace_only(cell)
+            {
+                raw_col += 1;
+                continue;
+            }
+            if drop_placeholders && col < raw_col {
+                col = raw_col;
+            }
+            while occ[r].get(col).copied().unwrap_or(false) {
+                col += 1;
+            }
+            let mut eff_c = raw_c;
+            for offset in 1..raw_c {
+                if occ[r].get(col + offset).copied().unwrap_or(false) {
+                    eff_c = offset;
+                    break;
+                }
+            }
+            let eff_r = raw_r.min(total_rows - r);
+            for occ_row in occ.iter_mut().skip(r).take(eff_r) {
+                ensure_col(occ_row, col + eff_c - 1);
+                for slot in occ_row.iter_mut().skip(col).take(eff_c) {
+                    *slot = true;
+                }
+            }
+            out_cells.push(SanitizedTableCell {
+                cell,
+                colspan: eff_c as u16,
+                rowspan: eff_r as u16,
+            });
+            col += eff_c;
+            raw_col += raw_c;
+        }
+        out_rows.push(out_cells);
+    }
+    out_rows
+}
+
+fn render_table_row(
+    ctx: &mut RenderCtx<'_>,
+    cells: &[SanitizedTableCell<'_>],
+    in_head: bool,
+    out: &mut String,
+) {
     out.push_str("      <tr>");
-    for cell in &row.cells {
+    for sc in cells {
+        let cell = sc.cell;
         let is_th = in_head || cell.is_header;
         let tag = if is_th { "th" } else { "td" };
         let scope = if in_head {
@@ -671,13 +771,13 @@ fn render_table_row(ctx: &mut RenderCtx<'_>, row: &TableRow, in_head: bool, out:
         } else {
             ""
         };
-        let colspan = if cell.colspan > 1 {
-            format!(" colspan=\"{}\"", cell.colspan)
+        let colspan = if sc.colspan > 1 {
+            format!(" colspan=\"{}\"", sc.colspan)
         } else {
             String::new()
         };
-        let rowspan = if cell.rowspan > 1 {
-            format!(" rowspan=\"{}\"", cell.rowspan)
+        let rowspan = if sc.rowspan > 1 {
+            format!(" rowspan=\"{}\"", sc.rowspan)
         } else {
             String::new()
         };
@@ -796,6 +896,10 @@ fn render_equation(
             "<div id=\"{dom_id}\" class=\"equation\"{pattrs}><img class=\"{cls}\" src=\"{}\" alt=\"{}\"/>{label_html}</div>\n",
             escape_xml_attr(&src),
             escape_xml_attr(alt_text),
+        ));
+    } else if let Some(math_html) = render_simple_latex_to_html(&clean_latex) {
+        out.push_str(&format!(
+            "<div id=\"{dom_id}\" class=\"equation\"{pattrs}><span class=\"math-inline\">{math_html}</span>{label_html}</div>\n",
         ));
     } else {
         out.push_str(&format!(
@@ -1165,6 +1269,10 @@ fn render_inlines(ctx: &mut RenderCtx<'_>, inlines: &[Inline], out: &mut String)
                         escape_xml_attr(&src),
                         escape_xml_attr(clean_latex.trim()),
                     ));
+                } else if let Some(math_html) = render_simple_latex_to_html(&clean_latex) {
+                    out.push_str(&format!(
+                        "<span class=\"math-inline\">{math_html}</span>",
+                    ));
                 } else {
                     out.push_str(&format!(
                         "<span class=\"math-fallback\">{}</span>",
@@ -1268,7 +1376,8 @@ pub fn normalize_text_for_epub(s: &str) -> String {
             continue;
         }
 
-        seg.push(ch);
+        let mapped = unspine_core::cjk::normalize_kangxi_radical(ch).unwrap_or(ch);
+        seg.push(mapped);
         i += 1;
     }
 
@@ -1397,4 +1506,567 @@ fn is_safe_href(href: &str) -> bool {
     }
     let lower = t.to_ascii_lowercase();
     lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
+}
+
+/// Pure-Rust, zero-dependency, XHTML5-safe converter for simple inline/display LaTeX expressions.
+/// Returns `None` on complex/nested constructs (`\frac`, `\begin`, `\matrix`, `\sqrt`, unknown
+/// commands, unbalanced braces) so callers fall back cleanly to escaped `<span class="math-fallback">`.
+pub fn render_simple_latex_to_html(latex: &str) -> Option<String> {
+    let trimmed = latex.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut pos = 0usize;
+    let out = parse_latex_seq(&chars, &mut pos, false, 0, false)?;
+    if pos != chars.len() {
+        return None;
+    }
+    Some(out)
+}
+
+fn latex_symbol_to_unicode(cmd: &str) -> Option<&'static str> {
+    Some(match cmd {
+        // Lowercase Greek
+        "alpha" => "α",
+        "beta" => "β",
+        "gamma" => "γ",
+        "delta" => "δ",
+        "epsilon" => "ϵ",
+        "varepsilon" => "ε",
+        "zeta" => "ζ",
+        "eta" => "η",
+        "theta" => "θ",
+        "vartheta" => "ϑ",
+        "iota" => "ι",
+        "kappa" => "κ",
+        "lambda" => "λ",
+        "mu" => "μ",
+        "nu" => "ν",
+        "xi" => "ξ",
+        "omicron" => "ο",
+        "pi" => "π",
+        "varpi" => "ϖ",
+        "rho" => "ρ",
+        "varrho" => "ϱ",
+        "sigma" => "σ",
+        "varsigma" => "ς",
+        "tau" => "τ",
+        "upsilon" => "υ",
+        "phi" => "ϕ",
+        "varphi" => "φ",
+        "chi" => "χ",
+        "psi" => "ψ",
+        "omega" => "ω",
+        // Uppercase Greek
+        "Alpha" => "Α",
+        "Beta" => "Β",
+        "Gamma" => "Γ",
+        "Delta" => "Δ",
+        "Epsilon" => "Ε",
+        "Zeta" => "Ζ",
+        "Eta" => "Η",
+        "Theta" => "Θ",
+        "Iota" => "Ι",
+        "Kappa" => "Κ",
+        "Lambda" => "Λ",
+        "Mu" => "Μ",
+        "Nu" => "Ν",
+        "Xi" => "Ξ",
+        "Omicron" => "Ο",
+        "Pi" => "Π",
+        "Rho" => "Ρ",
+        "Sigma" => "Σ",
+        "Tau" => "Τ",
+        "Upsilon" => "Υ",
+        "Phi" => "Φ",
+        "Chi" => "Χ",
+        "Psi" => "Ψ",
+        "Omega" => "Ω",
+        // Common math symbols & operators
+        "hbar" => "ℏ",
+        "le" | "leq" => "≤",
+        "ge" | "geq" => "≥",
+        "ne" | "neq" => "≠",
+        "times" => "×",
+        "cdot" => "·",
+        "pm" => "±",
+        "mp" => "∓",
+        "approx" => "≈",
+        "sim" => "∼",
+        "equiv" => "≡",
+        "in" => "∈",
+        "notin" => "∉",
+        "subset" => "⊂",
+        "subseteq" => "⊆",
+        "supset" => "⊃",
+        "supseteq" => "⊇",
+        "cup" => "∪",
+        "cap" => "∩",
+        "infty" => "∞",
+        "partial" => "∂",
+        "nabla" => "∇",
+        "to" | "rightarrow" => "→",
+        "leftarrow" => "←",
+        "leftrightarrow" => "↔",
+        "Rightarrow" => "⇒",
+        "Leftarrow" => "⇐",
+        "Leftrightarrow" => "⇔",
+        "langle" => "⟨",
+        "rangle" => "⟩",
+        "cdots" => "⋯",
+        "ldots" | "dots" => "…",
+        "forall" => "∀",
+        "exists" => "∃",
+        "emptyset" | "varnothing" => "∅",
+        "propto" => "∝",
+        "perp" => "⊥",
+        "parallel" => "∥",
+        "angle" => "∠",
+        "prime" => "′",
+        "ell" => "ℓ",
+        "oplus" => "⊕",
+        "otimes" => "⊗",
+        "setminus" => "∖",
+        "ll" => "≪",
+        "gg" => "≫",
+        "mid" => "∣",
+        // Standard upright operator/function names
+        "log" => "log",
+        "ln" => "ln",
+        "exp" => "exp",
+        "sin" => "sin",
+        "cos" => "cos",
+        "tan" => "tan",
+        "max" => "max",
+        "min" => "min",
+        "arg" => "arg",
+        "Pr" => "Pr",
+        _ => return None,
+    })
+}
+
+fn latex_accent_mark(cmd: &str) -> Option<char> {
+    match cmd {
+        "hat" => Some('\u{0302}'),
+        "tilde" => Some('\u{0303}'),
+        "bar" => Some('\u{0304}'),
+        "vec" => Some('\u{20D7}'),
+        _ => None,
+    }
+}
+
+fn skip_latex_ws(chars: &[char], pos: &mut usize) {
+    while *pos < chars.len() && chars[*pos].is_whitespace() {
+        *pos += 1;
+    }
+}
+
+fn parse_latex_script_arg(
+    chars: &[char],
+    pos: &mut usize,
+    depth: u8,
+    in_sup: bool,
+) -> Option<String> {
+    skip_latex_ws(chars, pos);
+    if *pos >= chars.len() || depth > 2 {
+        return None;
+    }
+    match chars[*pos] {
+        '{' => {
+            *pos += 1;
+            parse_latex_seq(chars, pos, true, depth + 1, in_sup)
+        }
+        '\\' => parse_latex_command(chars, pos, depth + 1, in_sup),
+        '}' => None,
+        c => {
+            *pos += 1;
+            if in_sup && c == '-' {
+                Some("−".into())
+            } else {
+                Some(escape_xml_text(&c.to_string()))
+            }
+        }
+    }
+}
+
+fn parse_latex_command(
+    chars: &[char],
+    pos: &mut usize,
+    depth: u8,
+    in_sup: bool,
+) -> Option<String> {
+    debug_assert_eq!(chars[*pos], '\\');
+    *pos += 1;
+    if *pos >= chars.len() {
+        return None;
+    }
+    let next = chars[*pos];
+    if !next.is_ascii_alphabetic() {
+        *pos += 1;
+        return match next {
+            ',' | ';' | '!' | ' ' | ':' => Some(String::new()),
+            '{' => Some("{".into()),
+            '}' => Some("}".into()),
+            '%' => Some("%".into()),
+            '_' => Some("_".into()),
+            '$' => Some("$".into()),
+            '|' => Some("∥".into()),
+            _ => None,
+        };
+    }
+
+    let start = *pos;
+    while *pos < chars.len() && chars[*pos].is_ascii_alphabetic() {
+        *pos += 1;
+    }
+    let cmd: String = chars[start..*pos].iter().collect();
+
+    if matches!(cmd.as_str(), "quad" | "qquad") {
+        return Some(" ".into());
+    }
+    if cmd == "sum" {
+        let mut look = *pos;
+        skip_latex_ws(chars, &mut look);
+        if look < chars.len() && matches!(chars[look], '_' | '^') {
+            return None;
+        }
+        return Some("∑".into());
+    }
+    if matches!(
+        cmd.as_str(),
+        "mathrm" | "text" | "mathbf" | "mathit" | "mathsf" | "mathcal" | "mathtt" | "mathbb"
+    ) {
+        skip_latex_ws(chars, pos);
+        if chars.get(*pos) != Some(&'{') {
+            return None;
+        }
+        *pos += 1;
+        return parse_latex_seq(chars, pos, true, depth + 1, in_sup);
+    }
+    if let Some(mark) = latex_accent_mark(&cmd) {
+        let inner = parse_latex_script_arg(chars, pos, depth, in_sup)?;
+        if inner.is_empty() {
+            return None;
+        }
+        let mut out = inner;
+        out.push(mark);
+        return Some(out);
+    }
+    latex_symbol_to_unicode(&cmd).map(str::to_string)
+}
+
+fn parse_latex_seq(
+    chars: &[char],
+    pos: &mut usize,
+    stop_on_brace: bool,
+    depth: u8,
+    in_sup: bool,
+) -> Option<String> {
+    if depth > 3 {
+        return None;
+    }
+    let mut out = String::new();
+    while *pos < chars.len() {
+        let ch = chars[*pos];
+        match ch {
+            '}' => {
+                if stop_on_brace {
+                    *pos += 1;
+                    return Some(out);
+                }
+                return None;
+            }
+            '{' => {
+                *pos += 1;
+                out.push_str(&parse_latex_seq(chars, pos, true, depth + 1, in_sup)?);
+            }
+            '\\' => {
+                out.push_str(&parse_latex_command(chars, pos, depth, in_sup)?);
+            }
+            '^' => {
+                *pos += 1;
+                let inner = parse_latex_script_arg(chars, pos, depth + 1, true)?;
+                out.push_str("<sup>");
+                out.push_str(&inner);
+                out.push_str("</sup>");
+            }
+            '_' => {
+                *pos += 1;
+                let inner = parse_latex_script_arg(chars, pos, depth + 1, false)?;
+                out.push_str("<sub>");
+                out.push_str(&inner);
+                out.push_str("</sub>");
+            }
+            '-' if in_sup => {
+                *pos += 1;
+                out.push('−');
+            }
+            c => {
+                *pos += 1;
+                match c {
+                    '&' => out.push_str("&amp;"),
+                    '<' => out.push_str("&lt;"),
+                    '>' => out.push_str("&gt;"),
+                    _ => out.push(c),
+                }
+            }
+        }
+    }
+    if stop_on_brace { None } else { Some(out) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pack::{PackOptions, pack_epub_bytes};
+    use crate::validate::validate_epub_bytes;
+    use unspine_core::{BookMetadata, LangTag, OriginTier, TableCell};
+
+    fn tc(text: &str, colspan: u16, rowspan: u16) -> TableCell {
+        TableCell {
+            content: if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![Inline::Text { text: text.into() }]
+            },
+            colspan,
+            rowspan,
+            is_header: false,
+        }
+    }
+
+    fn make_ir(blocks: Vec<Block>) -> BookIr {
+        BookIr {
+            schema_version: 1,
+            metadata: BookMetadata {
+                identifier: "urn:uuid:test-render".into(),
+                title: "Render Test".into(),
+                subtitle: None,
+                authors: vec!["Author".into()],
+                language: LangTag::Ko,
+                writing_direction: WritingDirection::LtrHorizontal,
+                cover_asset_id: None,
+                source_filename: "test.pdf".into(),
+                source_pages: 1,
+                modified_utc: "2026-01-01T00:00:00Z".into(),
+            },
+            chapters: vec![Chapter {
+                id: "ch-001".into(),
+                title: "Ch 1".into(),
+                language: None,
+                writing_direction: None,
+                start_page: 1,
+                end_page: 1,
+                blocks,
+                footnotes: Vec::new(),
+                is_titlepage: false,
+            }],
+            assets: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn table_sanitizer_fixes_ko_table4_placeholders_sparse_rows_and_clamps() {
+        // (a) KO Table 4: rowspan=2 at cols 0,4,5 + polluted row 2 with 3 empty "" placeholders.
+        let ko_tbl = Block::Table {
+            id: "tbl-4".into(),
+            caption: None,
+            headers: vec![
+                TableRow {
+                    cells: vec![
+                        tc("구분", 1, 2),
+                        tc("연도별 현황", 3, 1),
+                        tc("합계", 1, 2),
+                        tc("비고", 1, 2),
+                    ],
+                },
+                TableRow {
+                    cells: vec![
+                        tc("", 1, 1),
+                        tc("2022", 1, 1),
+                        tc("2023", 1, 1),
+                        tc("2024", 1, 1),
+                        tc("", 1, 1),
+                        tc("", 1, 1),
+                    ],
+                },
+            ],
+            rows: vec![TableRow {
+                cells: vec![
+                    tc("계", 1, 1),
+                    tc("1", 1, 1),
+                    tc("2", 1, 1),
+                    tc("3", 1, 1),
+                    tc("6", 1, 1),
+                    tc("-", 1, 1),
+                ],
+            }],
+            render_mode: TableRenderMode::NativeHtml,
+            fallback_asset_id: None,
+            source_page: 1,
+        };
+        let ir = make_ir(vec![ko_tbl]);
+        let html = render_blocks_fragment(
+            &ir.chapters[0].blocks,
+            &ir,
+            RenderTarget::Epub,
+            ReaderProfile::Universal,
+            "",
+        );
+        let thead_start = html.find("<thead>").unwrap();
+        let thead_end = html.find("</thead>").unwrap();
+        let thead = &html[thead_start..thead_end];
+        let trs: Vec<&str> = thead.split("<tr>").skip(1).collect();
+        assert_eq!(trs.len(), 2);
+        assert_eq!(
+            trs[1].matches("<th ").count(),
+            3,
+            "row 2 must emit exact 3 <th> cells (zero 9-col overflow): {thead}"
+        );
+        assert!(trs[1].contains(">2022</th>"));
+        assert!(trs[1].contains(">2023</th>"));
+        assert!(trs[1].contains(">2024</th>"));
+
+        // (b) Valid sparse row 2 stays intact.
+        let sparse_headers = vec![
+            TableRow {
+                cells: vec![tc("Group", 2, 1), tc("Total", 1, 2)],
+            },
+            TableRow {
+                cells: vec![tc("Q1", 1, 1), tc("Q2", 1, 1)],
+            },
+        ];
+        let san_sparse = sanitize_table_section(&sparse_headers);
+        assert_eq!(san_sparse[1].len(), 2);
+        assert_eq!(san_sparse[1][0].colspan, 1);
+
+        // (c) thead rowspan=99 clamped to thead.len().
+        let overflow_head = vec![
+            TableRow {
+                cells: vec![tc("A", 1, 99), tc("B", 1, 1)],
+            },
+            TableRow {
+                cells: vec![tc("B2", 1, 1)],
+            },
+        ];
+        let san_head = sanitize_table_section(&overflow_head);
+        assert_eq!(san_head[0][0].rowspan, 2);
+
+        // (d) tbody spanning collision clamped cleanly.
+        let collide_body = vec![
+            TableRow {
+                cells: vec![tc("a0", 1, 1), tc("a1", 1, 1), tc("a2", 1, 2), tc("a3", 1, 1)],
+            },
+            TableRow {
+                cells: vec![tc("b0", 1, 1), tc("wide", 3, 1)],
+            },
+        ];
+        let san_body = sanitize_table_section(&collide_body);
+        assert_eq!(
+            san_body[1][1].colspan, 1,
+            "colspan colliding with row 0's rowspan at col 2 must clamp to 1"
+        );
+    }
+
+    #[test]
+    fn simple_latex_renders_xhtml_safe_and_passes_validator() {
+        assert_eq!(
+            render_simple_latex_to_html(r"\hat{M}_i \le 10^{-3}").as_deref(),
+            Some("M\u{0302}<sub>i</sub> ≤ 10<sup>−3</sup>")
+        );
+        assert_eq!(
+            render_simple_latex_to_html(r"\alpha + \beta = \Delta \Psi").as_deref(),
+            Some("α + β = Δ Ψ")
+        );
+        assert_eq!(
+            render_simple_latex_to_html(r"\mathrm{p} < 0.05").as_deref(),
+            Some("p &lt; 0.05")
+        );
+        assert_eq!(
+            render_simple_latex_to_html(r"\tilde{x} + \bar{y} + \vec{v}").as_deref(),
+            Some("x\u{0303} + y\u{0304} + v\u{20D7}")
+        );
+        assert_eq!(
+            render_simple_latex_to_html(r"\mathcal{D} \in \mathbb{R}, \mathtt{id}").as_deref(),
+            Some("D ∈ R, id")
+        );
+        assert_eq!(
+            render_simple_latex_to_html(
+                r"\log \ln \exp \sin \cos \tan \max \min \arg \Pr"
+            )
+            .as_deref(),
+            Some("log ln exp sin cos tan max min arg Pr")
+        );
+        assert_eq!(render_simple_latex_to_html(r"\sum x_i").as_deref(), Some("∑ x<sub>i</sub>"));
+        assert!(render_simple_latex_to_html(r"\frac{1}{N}\sum_{i=1}^{N} x_i").is_none());
+        assert!(render_simple_latex_to_html(r"\begin{matrix}1&2\\3&4\end{matrix}").is_none());
+        assert!(render_simple_latex_to_html(r"\sqrt{x + 1}").is_none());
+        assert!(render_simple_latex_to_html(r"\sum_{i=1}^{n} x_i").is_none());
+
+        let ir = make_ir(vec![
+            Block::Paragraph {
+                id: "p-math".into(),
+                content: vec![
+                    Inline::Text { text: "Result: ".into() },
+                    Inline::InlineMath {
+                        latex: r"\hat{M}_i \le 10^{-3}".into(),
+                        fallback_asset_id: None,
+                    },
+                ],
+                source_page: 1,
+                origin: OriginTier::VlmPrimary,
+                human_locked: false,
+            },
+            Block::Equation {
+                id: "eq-complex".into(),
+                latex: r"\frac{1}{N}\sum_{i=1}^{N} x_i".into(),
+                label: Some("(1)".into()),
+                fallback_asset_id: None,
+                source_page: 1,
+            },
+        ]);
+        let epub = pack_epub_bytes(&ir, &HashMap::new(), &PackOptions::default()).unwrap();
+        let report = validate_epub_bytes(&epub, ReaderProfile::Universal);
+        assert!(report.valid, "validation errors: {:?}", report.issues);
+        assert!(
+            report.issues.iter().all(|i| i.layer != 7),
+            "expected zero L7 NFC/CJK warnings, got: {:?}",
+            report.issues
+        );
+    }
+
+    #[test]
+    fn normalize_text_for_epub_maps_kangxi_and_preserves_protected_glyphs() {
+        let sample = "\u{2F8F}\u{2F45}\u{FA0E}\u{FA2D}\u{FA6B}葛\u{E0100}\u{1100}\u{1161} \u{1113}\u{119E}\u{11AB}";
+        let normalized = normalize_text_for_epub(sample);
+        assert!(normalized.starts_with("行方"), "got {normalized:?}");
+        assert!(normalized.contains('\u{FA0E}'));
+        assert!(normalized.contains('\u{FA2D}'));
+        assert!(normalized.contains('\u{FA6B}'));
+        assert!(normalized.contains("葛\u{E0100}"));
+        assert!(normalized.contains('가'), "modern Hangul must compose to NFC");
+        assert!(
+            normalized.contains("\u{1113}\u{119E}\u{11AB}"),
+            "Old Hangul archaic jamo cluster must be preserved verbatim"
+        );
+
+        let ir = make_ir(vec![Block::Paragraph {
+            id: "p-kx".into(),
+            content: vec![Inline::Text {
+                text: "본문 \u{2F8F}\u{2F45} 예시 \u{FA0E} 葛\u{E0100}".into(),
+            }],
+            source_page: 1,
+            origin: OriginTier::VlmPrimary,
+            human_locked: false,
+        }]);
+        let epub = pack_epub_bytes(&ir, &HashMap::new(), &PackOptions::default()).unwrap();
+        let report = validate_epub_bytes(&epub, ReaderProfile::Universal);
+        assert!(report.valid, "EPUB must be valid: {:?}", report.issues);
+        assert!(
+            report.issues.iter().all(|i| i.code != "CJK-003"),
+            "zero CJK-003 Kangxi errors allowed: {:?}",
+            report.issues
+        );
+    }
 }

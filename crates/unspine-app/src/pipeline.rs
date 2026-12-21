@@ -29,8 +29,10 @@ use unspine_ai::vlm::{
     DEFAULT_VLM_MAX_LONG_EDGE, MAX_VLM_JPEG_BYTES, OpenAiVlmClient, PENDING_VLM_ASSET_PREFIX,
     PageContextHint, PageTranscriptionV1, RecoveryContext, RecoveryInput, RecoveryRung,
     RollingState, Tier2EscalationTarget, Tier2TriggerInput, VlmPageOutcome, VlmPageRequest,
-    VlmProvider, adaptive_attempt0_max_tokens, build_book_context_seed, draft_non_ws_chars,
-    encode_clean_page_jpeg, has_aged_scan_flag, lower_to_page_draft_with_options,
+    VlmProvider, adaptive_attempt0_max_tokens, build_book_context_seed,
+    collect_visual_exclusion_boxes, count_non_figure_text_bands, draft_effective_non_ws_chars,
+    draft_non_ws_chars, encode_clean_page_jpeg, has_aged_scan_flag, has_full_page_visual_block,
+    lower_to_page_draft_with_options,
     max_tier2_escalations, reconcile_special_cjk_from_anchor, release_tier2_escalation_slot,
     resolve_spark_escalation_config, resolve_wonder_escalation_config, seed_chunk_rolling_state,
     select_tier2_escalation, should_accept_dpi300_retry, should_accept_tier2_escalation,
@@ -1030,7 +1032,7 @@ impl PipelineEngine {
         //    sequential RollingState updates within each chunk, parallel across chunks
         //    bounded by `page_concurrency`.
         let mut processed_pages: Vec<ProcessedPhysicalPage> = Vec::with_capacity(work_items.len());
-        let chunk_size = compute_vlm_first_chunk_size(work_items.len(), page_concurrency);
+        let chunk_size = compute_vlm_first_chunk_size(work_items.len());
         let mut chunk_batches: Vec<(RollingState, Vec<PageWorkItem>)> = Vec::new();
         let mut offset = 0usize;
         let mut remaining = work_items.into_iter();
@@ -4562,10 +4564,43 @@ async fn process_physical_page(
 
         // 2f. Tier 0 deterministic verification checks.
         wait_while_paused_or_cancelled(&ctx.job).await?;
-        let checks = run_tier0_checks(&draft, &lp_sig, &lp_plan.regions);
+        let mut checks = run_tier0_checks(&draft, &lp_sig, &lp_plan.regions);
         let tiers_run = vec![0u8];
 
-        let proxy_score = compute_proxy_score(&checks);
+        let mut low_text_coverage = compute_low_text_coverage(&draft, &lp_sig);
+        let mut proxy_score = compute_proxy_score(&checks);
+        let eff_chars = draft_effective_non_ws_chars(&draft);
+        if draft.route != PageRoute::SkipBlank
+            && eff_chars < 150
+            && !has_full_page_visual_block(&draft, &lp_plan)
+            && lp_image_path.exists()
+        {
+            let excluded = collect_visual_exclusion_boxes(&draft, &lp_plan);
+            let img_path = lp_image_path.clone();
+            let bands = tokio::task::spawn_blocking(move || {
+                image::open(&img_path)
+                    .ok()
+                    .map(|img| count_non_figure_text_bands(&img, &excluded))
+                    .unwrap_or(0)
+            })
+            .await
+            .unwrap_or(0);
+            if bands >= 12 {
+                low_text_coverage = true;
+                checks.push(VerifyCheck {
+                    name: "visual_text_coverage".into(),
+                    tier: 0,
+                    passed: false,
+                    score: Some(0.0),
+                    threshold: Some(150.0),
+                    detail: format!(
+                        "silent under-extraction: {} non-ws chars (effective {eff_chars}) across {bands} non-figure text bands",
+                        draft_non_ws_chars(&draft)
+                    ),
+                });
+                proxy_score = compute_proxy_score(&checks).min(60.0);
+            }
+        }
         let char_basis = if draft.anchor_trust == AnchorTrust::None {
             "scan_unverified".to_string()
         } else {
@@ -4601,7 +4636,6 @@ async fn process_physical_page(
 
         let tc_sc_mixed_warning = draft.route != PageRoute::SkipBlank
             && unspine_core::cjk::has_tc_sc_mixed_warning(&draft_plain_text(&draft));
-        let low_text_coverage = compute_low_text_coverage(&draft, &lp_sig);
         let mid_word_splice_warning = draft.route != PageRoute::SkipBlank
             && detect_mid_word_splice_warning(&draft.blocks).is_some();
         let summary = PageVerifySummary {
@@ -4769,13 +4803,10 @@ fn check_job_wall_deadline(job: &JobState) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Choose dynamic chunk size (`1..=8`) so chunk-parallel rolling state preserves full worker
-/// concurrency on short/medium books while capping chunks at 8 pages on long books.
-fn compute_vlm_first_chunk_size(total_pages: usize, concurrency: usize) -> usize {
-    if total_pages <= 1 {
-        return 1;
-    }
-    total_pages.div_ceil(concurrency.max(1)).clamp(1, 8)
+/// Choose chunk size (`1..=8`) purely from page count so chunk-parallel rolling state
+/// stays deterministic across concurrency settings.
+fn compute_vlm_first_chunk_size(total_pages: usize) -> usize {
+    total_pages.clamp(1, 8)
 }
 
 /// Extract representative running header/footer texts appearing in top/bottom margin bands
@@ -5396,6 +5427,16 @@ fn build_vlm_first_review_items(
         primary_rule_key.get_or_insert("vlm_first:repetition_or_refusal");
         reasons.push(format!("Severe output defect: {}", rep_chk.detail));
         evidence.push(rep_chk.clone());
+    }
+
+    if let Some(cov_chk) = checks
+        .iter()
+        .find(|c| c.name == "visual_text_coverage" && !c.passed)
+    {
+        primary_kind.get_or_insert(ReviewKind::Tier0Mismatch);
+        primary_rule_key.get_or_insert("vlm_first:silent_under_extraction");
+        reasons.push("Silent under-extraction on dense text page".into());
+        evidence.push(cov_chk.clone());
     }
 
     if vlm_failed_unrecovered && evidence.is_empty() && draft.degraded.is_some() {
@@ -10002,10 +10043,82 @@ fn starts_with_chapter_or_section_marker(title: &str) -> bool {
     )
 }
 
+/// Matches explicit chapter/section heading prefixes so real chapters are never
+/// mistaken for standalone frontmatter titlepages:
+/// - Korean: `제\s*\d+\s*[장절편부화]`
+/// - CJK: `第\s*[0-9一二三四五六七八九十百千]+\s*[章節篇部回]`
+/// - English: `(?i)^(chapter|part|section|appendix)\s+[0-9ivx]+`
+/// - Numeric: `^\d+[\.\)]\s+\S`
+fn matches_chapter_section_prefix(title: &str) -> bool {
+    let t = title.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if let Some(rest) = t.strip_prefix('제') {
+        let rest = rest.trim_start();
+        let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+        if digits > 0 {
+            let after = rest[digits..].trim_start();
+            if after
+                .chars()
+                .next()
+                .is_some_and(|c| matches!(c, '장' | '절' | '편' | '부' | '화'))
+            {
+                return true;
+            }
+        }
+    }
+    if let Some(rest) = t.strip_prefix('第') {
+        let rest = rest.trim_start();
+        let is_cjk_num = |c: char| {
+            c.is_ascii_digit()
+                || matches!(
+                    c,
+                    '一' | '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十' | '百' | '千'
+                )
+        };
+        let mut chars = rest.chars();
+        if chars.next().is_some_and(is_cjk_num) {
+            let next = chars.find(|c| !is_cjk_num(*c) && !c.is_whitespace());
+            if next.is_some_and(|c| matches!(c, '章' | '節' | '篇' | '部' | '回')) {
+                return true;
+            }
+        }
+    }
+    let lower = t.to_ascii_lowercase();
+    for kw in ["chapter", "part", "section", "appendix"] {
+        if let Some(rest) = lower.strip_prefix(kw) {
+            let ws_len = rest.len() - rest.trim_start().len();
+            if ws_len > 0 {
+                let after = rest.trim_start();
+                if after
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_digit() || matches!(c, 'i' | 'v' | 'x'))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    let digits = t.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits > 0 {
+        let after = &t[digits..];
+        if let Some(rest) = after.strip_prefix('.').or_else(|| after.strip_prefix(')')) {
+            let ws_len = rest.len() - rest.trim_start().len();
+            if ws_len > 0 && !rest.trim_start().is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Returns `true` when `ch0` is a standalone page-1 cover/titlepage (or academic title/frontmatter
 /// header without H2/H3 body subheadings) preceding the first body chapter `ch1`.
 fn is_standalone_titlepage_chapter(ch0: &Chapter, ch1: &Chapter, book_title: &str) -> bool {
-    if starts_with_chapter_or_section_marker(&ch0.title) {
+    if matches_chapter_section_prefix(&ch0.title) || starts_with_chapter_or_section_marker(&ch0.title)
+    {
         return false;
     }
     if ch0.start_page != 1 || ch0.end_page > 2 {
@@ -10022,13 +10135,27 @@ fn is_standalone_titlepage_chapter(ch0: &Chapter, ch1: &Chapter, book_title: &st
 
     let mut non_heading_chars = 0usize;
     let mut max_para_chars = 0usize;
+    let mut prose_para_count = 0usize;
+    let mut prose_para_non_ws = 0usize;
     let mut has_cover_figure = false;
     for blk in &ch0.blocks {
         match blk {
+            Block::Blockquote { .. }
+            | Block::CodeBlock { .. }
+            | Block::Table { .. }
+            | Block::List { .. }
+            | Block::FootnoteDef { .. }
+            | Block::Callout { .. } => return false,
             Block::Heading { .. } | Block::PageBreak { .. } | Block::ThematicBreak { .. } => {}
             Block::Figure { .. } => has_cover_figure = true,
             Block::Paragraph { .. } => {
-                let len = blk.plain_text().trim().chars().count();
+                let text = blk.plain_text();
+                let len = text.trim().chars().count();
+                let nws = text.chars().filter(|c| !c.is_whitespace()).count();
+                if nws > 0 {
+                    prose_para_count += 1;
+                    prose_para_non_ws += nws;
+                }
                 non_heading_chars += len;
                 max_para_chars = max_para_chars.max(len);
             }
@@ -10036,6 +10163,9 @@ fn is_standalone_titlepage_chapter(ch0: &Chapter, ch1: &Chapter, book_title: &st
                 non_heading_chars += blk.plain_text().trim().chars().count();
             }
         }
+    }
+    if prose_para_count >= 2 && prose_para_non_ws >= 220 {
+        return false;
     }
 
     let nk_ch0 = norm_toc_heading_key(&ch0.title);
@@ -13720,13 +13850,130 @@ mod tests {
             serde_json::from_str(r#"{"vlm_first":false}"#).expect("serde false");
         assert!(!deser_false.vlm_first);
 
-        // Chunk sizing preserves concurrency on short/medium books and caps at 8 on long books.
-        assert_eq!(compute_vlm_first_chunk_size(1, 6), 1);
-        assert_eq!(compute_vlm_first_chunk_size(10, 6), 2);
-        assert_eq!(compute_vlm_first_chunk_size(24, 6), 4);
-        assert_eq!(compute_vlm_first_chunk_size(48, 6), 8);
-        assert_eq!(compute_vlm_first_chunk_size(120, 6), 8);
-        assert_eq!(compute_vlm_first_chunk_size(12, 1), 8);
+        // Chunk sizing is a pure deterministic function of page count clamped to 1..=8.
+        assert_eq!(compute_vlm_first_chunk_size(0), 1);
+        assert_eq!(compute_vlm_first_chunk_size(1), 1);
+        assert_eq!(compute_vlm_first_chunk_size(5), 5);
+        assert_eq!(compute_vlm_first_chunk_size(8), 8);
+        assert_eq!(compute_vlm_first_chunk_size(24), 8);
+        assert_eq!(compute_vlm_first_chunk_size(120), 8);
+    }
+
+    #[test]
+    fn cross_page_seam_stitches_around_floating_figure_on_prev_page() {
+        let cfg = AppConfig::default();
+        let meta = unspine_core::PdfMetadata {
+            title: Some("Seam Test".into()),
+            author: None,
+            subject: None,
+            language: Some("en".into()),
+            page_count: 2,
+            has_embedded_fonts: true,
+            outline: Vec::new(),
+        };
+        let p11 = PageDraft {
+            page_num: 11,
+            revision: 1,
+            route: PageRoute::VlmImageOnly,
+            anchor_trust: AnchorTrust::None,
+            verify_state: PageVerifyState::Verified,
+            human_locked: false,
+            writing_direction: WritingDirection::LtrHorizontal,
+            printed_folio: Some("11".into()),
+            is_chapter_break: false,
+            continues_prev_page: false,
+            continues_next_page: true,
+            blocks: vec![
+                Block::Paragraph {
+                    id: "p11_b1".into(),
+                    content: vec![Inline::Text {
+                        text: "The clinical cohort demonstrated a sustained reduction across the initial observation".into(),
+                    }],
+                    source_page: 11,
+                    origin: OriginTier::VlmPrimary,
+                    human_locked: false,
+                },
+                Block::Figure {
+                    id: "p11_fig2".into(),
+                    slot_id: "fig_2".into(),
+                    asset_id: "asset_fig_2".into(),
+                    alt: "Figure 2 chart".into(),
+                    caption: Some(vec![Inline::Text {
+                        text: "Figure 2. Cohort trend.".into(),
+                    }]),
+                    placement: FigurePlacement::FullWidth,
+                    original_bbox: Some(NormBox::from([0.55, 0.85, 0.1, 0.9])),
+                    source_page: 11,
+                },
+            ],
+            slot_accounting: Vec::new(),
+            dropped_elements: Vec::new(),
+            anchor_discrepancies: Vec::new(),
+            uncertainty_flags: Vec::new(),
+            degraded: None,
+        };
+        let p12 = PageDraft {
+            page_num: 12,
+            revision: 1,
+            route: PageRoute::VlmImageOnly,
+            anchor_trust: AnchorTrust::None,
+            verify_state: PageVerifyState::Verified,
+            human_locked: false,
+            writing_direction: WritingDirection::LtrHorizontal,
+            printed_folio: Some("12".into()),
+            is_chapter_break: false,
+            continues_prev_page: true,
+            continues_next_page: false,
+            blocks: vec![Block::Paragraph {
+                id: "p12_b1".into(),
+                content: vec![Inline::Text {
+                    text: "window spanning twenty-four consecutive weeks.".into(),
+                }],
+                source_page: 12,
+                origin: OriginTier::VlmPrimary,
+                human_locked: false,
+            }],
+            slot_accounting: Vec::new(),
+            dropped_elements: Vec::new(),
+            anchor_discrepancies: Vec::new(),
+            uncertainty_flags: Vec::new(),
+            degraded: None,
+        };
+        let ir = assemble_book_ir(
+            "job-seam",
+            "seam.pdf",
+            &meta,
+            LangTag::En,
+            &[p11, p12],
+            Vec::new(),
+            &cfg,
+        );
+        let blocks = &ir.chapters[0].blocks;
+        let prose_idx = blocks
+            .iter()
+            .position(|b| matches!(b, Block::Paragraph { .. }))
+            .expect("stitched paragraph");
+        let fig_idx = blocks
+            .iter()
+            .position(|b| matches!(b, Block::Figure { .. }))
+            .expect("figure 2 preserved");
+        assert!(
+            prose_idx < fig_idx,
+            "stitched prose must appear before Figure 2"
+        );
+        let stitched_text = blocks[prose_idx].plain_text();
+        assert!(
+            stitched_text.contains("observation window spanning twenty-four consecutive weeks."),
+            "expected continuous stitched text across Figure 2, got: {stitched_text:?}"
+        );
+        assert_eq!(
+            blocks
+                .iter()
+                .filter(|b| matches!(b, Block::Paragraph { .. }))
+                .count(),
+            1,
+            "continuation must merge into the single paragraph before Figure 2"
+        );
     }
 
     #[test]
@@ -15685,7 +15932,7 @@ mod tests {
             return;
         }
 
-        // Helper: build an N-page 0-native-char scanned PDF (612x792 pt with a dark vector rectangle).
+        // Helper: build an N-page 0-native-char aged scanned PDF (612x792 pt with darkened sepia paper).
         let build_scan_pdf = |pages: usize| -> Vec<u8> {
             let mut doc = Document::with_version("1.5");
             let pages_id = doc.new_object_id();
@@ -15693,6 +15940,9 @@ mod tests {
             for i in 0..pages {
                 let ops = vec![
                     Operation::new("q", vec![]),
+                    Operation::new("rg", vec![0.85.into(), 0.81.into(), 0.72.into()]),
+                    Operation::new("re", vec![0.into(), 0.into(), 612.into(), 792.into()]),
+                    Operation::new("f", vec![]),
                     Operation::new("rg", vec![0.15.into(), 0.15.into(), 0.15.into()]),
                     Operation::new(
                         "re",
@@ -16604,6 +16854,109 @@ mod tests {
                 panic!("EPUBCheck failed on titlepage EPUB: errors={errors}, warnings={warnings}");
             }
         }
+    }
+
+    #[test]
+    fn is_standalone_titlepage_chapter_protects_real_chapters_and_blog_openings() {
+        let mk_h = |id: &str, text: &str| Block::Heading {
+            id: id.into(),
+            level: 1,
+            content: vec![Inline::Text { text: text.into() }],
+            source_page: 1,
+            origin: OriginTier::VlmPrimary,
+        };
+        let mk_p = |id: &str, text: &str| Block::Paragraph {
+            id: id.into(),
+            content: vec![Inline::Text { text: text.into() }],
+            source_page: 1,
+            origin: OriginTier::VlmPrimary,
+            human_locked: false,
+        };
+        let mk_ch = |id: &str, title: &str, blocks: Vec<Block>| Chapter {
+            id: id.into(),
+            title: title.into(),
+            blocks,
+            footnotes: Vec::new(),
+            language: None,
+            start_page: 1,
+            end_page: 1,
+            writing_direction: Some(WritingDirection::LtrHorizontal),
+            is_titlepage: false,
+        };
+        let ch1 = mk_ch("ch-002", "제5장 다음 이야기", vec![mk_h("h2", "제5장 다음 이야기")]);
+
+        // (a) Genuine book titlepage (Title + Subtitle + Author + Publisher, 0 prose paragraphs) -> true.
+        let genuine_tp = mk_ch(
+            "ch-001",
+            "모던 아키텍처 입문",
+            vec![
+                mk_h("h1", "모던 아키텍처 입문"),
+                Block::Heading {
+                    id: "hsub".into(),
+                    level: 1,
+                    content: vec![Inline::Text {
+                        text: "실전 설계 가이드 — 홍길동 · 한빛출판".into(),
+                    }],
+                    source_page: 1,
+                    origin: OriginTier::VlmPrimary,
+                },
+            ],
+        );
+        assert!(is_standalone_titlepage_chapter(&genuine_tp, &ch1, "모던 아키텍처 입문"));
+
+        // (b) Korean chapter 4 with 2 paragraphs + blockquote -> false.
+        let real_ch4 = mk_ch(
+            "ch-001",
+            "제4장 오래된 도서관의 기록",
+            vec![
+                mk_h("h1", "제4장 오래된 도서관의 기록"),
+                mk_p("p1", "오래된 서고의 문을 열자 묵은 종이 냄새가 밀려왔다."),
+                mk_p("p2", "서가는 천장까지 닿아 있었고, 먼지 쌓인 목록표가 놓여 있었다."),
+                Block::Blockquote {
+                    id: "bq1".into(),
+                    blocks: vec![mk_p("bqp", "기록은 사라지지 않는다.")],
+                    source_page: 1,
+                },
+            ],
+        );
+        assert!(!is_standalone_titlepage_chapter(&real_ch4, &ch1, "오래된 도서관"));
+
+        // Also reject CJK / English / numeric prefixes even without body blocks.
+        assert!(!matches_chapter_section_prefix("모던 아키텍처 입문"));
+        assert!(matches_chapter_section_prefix("제4장 오래된 도서관의 기록"));
+        assert!(matches_chapter_section_prefix("第十二章 旅の終わり"));
+        assert!(matches_chapter_section_prefix("Chapter IV Introduction"));
+        assert!(matches_chapter_section_prefix("3. Overview"));
+
+        // (c) Blog opening with callout/prose -> false.
+        let blog_open = mk_ch(
+            "ch-001",
+            "AI 에이전트 운영기",
+            vec![
+                mk_h("h1", "AI 에이전트 운영기"),
+                mk_p("p1", "지난 6개월 동안 실제 서비스에 에이전트를 운영하며 겪은 기록입니다."),
+                Block::Callout {
+                    id: "c1".into(),
+                    callout_kind: unspine_core::CalloutKind::Note,
+                    title: Some("핵심 요약".into()),
+                    blocks: vec![mk_p("cp1", "실패를 빨리 감지하는 가드가 핵심입니다.")],
+                    source_page: 1,
+                },
+            ],
+        );
+        assert!(!is_standalone_titlepage_chapter(&blog_open, &ch1, "AI 에이전트 운영기"));
+
+        // Also reject >= 2 prose paragraphs totaling >= 220 non-ws chars even without special blocks.
+        let long_prose = mk_ch(
+            "ch-001",
+            "들어가며",
+            vec![
+                mk_h("h1", "들어가며"),
+                mk_p("p1", &"가".repeat(120)),
+                mk_p("p2", &"나".repeat(110)),
+            ],
+        );
+        assert!(!is_standalone_titlepage_chapter(&long_prose, &ch1, "들어가며"));
     }
 
     #[test]

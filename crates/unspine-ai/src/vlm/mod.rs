@@ -11,9 +11,10 @@ pub mod schema;
 pub use cascade::{
     CASCADE_SPARK_INPUT_USD_PER_1M, CASCADE_SPARK_MODEL_SUFFIX, CASCADE_SPARK_OUTPUT_USD_PER_1M,
     CASCADE_WONDER_INPUT_USD_PER_1M, CASCADE_WONDER_MODEL_SUFFIX, CASCADE_WONDER_OUTPUT_USD_PER_1M,
-    CascadeMode, Tier2EscalationTarget, Tier2TriggerInput, draft_non_ws_chars, has_aged_scan_flag,
-    has_critical_tier0_mismatch, has_structural_escalation_flag, is_scan_or_low_char_page,
-    max_tier2_escalations, release_tier2_escalation_slot, resolve_spark_escalation_config,
+    CascadeMode, Tier2EscalationTarget, Tier2TriggerInput, draft_effective_non_ws_chars,
+    draft_non_ws_chars, has_aged_scan_flag, has_critical_tier0_mismatch,
+    has_structural_escalation_flag, is_scan_or_low_char_page, max_tier2_escalations,
+    release_tier2_escalation_slot, resolve_spark_escalation_config,
     resolve_wonder_escalation_config, select_tier2_escalation, should_accept_dpi300_retry,
     should_accept_tier2_escalation, should_trigger_dpi300_retry, try_reserve_tier2_escalation_slot,
 };
@@ -28,7 +29,8 @@ pub use context::{
 };
 pub use recovery::{
     RecoveryContext, RecoveryInput, RecoveryOutput, RecoveryRung, adaptive_attempt0_max_tokens,
-    classify_error_message, classify_recovery_error, transcribe_with_recovery,
+    classify_error_message, classify_recovery_error, collect_visual_exclusion_boxes,
+    has_full_page_visual_block, transcribe_with_recovery,
 };
 pub use schema::{
     PENDING_VLM_ASSET_PREFIX, PageTranscriptionV1, VlmAnchorDiscrepancy, VlmBlock,
@@ -40,15 +42,17 @@ pub use schema::{
 };
 pub use image_encode::{
     CASCADE_DPI200_MAX_LONG_EDGE, CASCADE_DPI300_MAX_LONG_EDGE, DEFAULT_VLM_MAX_LONG_EDGE,
-    MAX_VLM_JPEG_BYTES, encode_clean_page_jpeg, encode_image_for_vlm_with_cap,
-    project_regions_to_tile, requires_slot_accounting, split_page_tiles,
+    MAX_VLM_JPEG_BYTES, TileSplitMode, count_non_figure_text_bands, encode_clean_page_jpeg,
+    encode_image_for_vlm_with_cap, has_vertical_gutter, project_regions_to_tile,
+    project_regions_to_tile_for_mode, requires_slot_accounting, split_page_tiles,
+    split_page_tiles_for_mode,
 };
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
 
-    use image::{DynamicImage, Rgb, RgbImage};
+    use image::{DynamicImage, GenericImageView, Rgb, RgbImage};
     use unspine_core::{
         AnchorTrust, AppError, BboxPrecision, Block, BoxSource, ColumnLayout, DegradedReason,
         Inline, LangTag, NormBox, PagePlan, PageRoute, PageSignals, PageTextHealth, PageTransform,
@@ -165,6 +169,38 @@ mod tests {
         let (left, right) = split_page_tiles(&img, true);
         assert_eq!(left.width(), 550);
         assert_eq!(right.width(), 550);
+
+        // VerticalRl: Tile A is the RIGHT 55% (read first in RTL), Tile B is the LEFT 55% (read second).
+        let mut bi = RgbImage::from_pixel(1000, 2000, Rgb([255, 255, 255]));
+        for y in 0..2000 {
+            for x in 0..500 {
+                bi.put_pixel(x, y, Rgb([20, 40, 200])); // left = blue
+            }
+            for x in 500..1000 {
+                bi.put_pixel(x, y, Rgb([200, 40, 20])); // right = red
+            }
+        }
+        let bi_dyn = DynamicImage::ImageRgb8(bi);
+        let (tile_a, tile_b) =
+            split_page_tiles_for_mode(&bi_dyn, TileSplitMode::VerticalRightLeft);
+        assert_eq!(tile_a.width(), 550);
+        assert_eq!(tile_b.width(), 550);
+        assert_eq!(tile_a.height(), 2000);
+        assert_eq!(tile_b.height(), 2000);
+        // Far right edge of Tile A is red; far left edge of Tile B is blue.
+        assert_eq!(tile_a.get_pixel(540, 1000).0, [200, 40, 20, 255]);
+        assert_eq!(tile_b.get_pixel(10, 1000).0, [20, 40, 200, 255]);
+
+        let right_fig = make_region("fig_r", RegionKind::Figure, [0.1, 0.3, 0.70, 0.90]);
+        let proj_a = project_regions_to_tile_for_mode(
+            std::slice::from_ref(&right_fig),
+            TileSplitMode::VerticalRightLeft,
+            false,
+        );
+        let proj_b =
+            project_regions_to_tile_for_mode(&[right_fig], TileSplitMode::VerticalRightLeft, true);
+        assert_eq!(proj_a.len(), 1);
+        assert!(proj_b.is_empty());
     }
 
     #[test]
@@ -564,6 +600,436 @@ mod tests {
             3,
             "overlap paragraph must be deduped"
         );
+    }
+
+    fn make_dense_text_scan(w: u32, h: u32, line_count: u32) -> DynamicImage {
+        let mut img = RgbImage::from_pixel(w, h, Rgb([255, 255, 255]));
+        let top_margin = h / 12;
+        let line_pitch = ((h - top_margin * 2) / line_count.max(1)).max(8);
+        let x0 = w / 10;
+        let x1 = w - w / 10;
+        for line_idx in 0..line_count {
+            let y0 = top_margin + line_idx * line_pitch;
+            for dy in 0..4.min(line_pitch.saturating_sub(2)) {
+                let y = y0 + dy;
+                if y >= h {
+                    break;
+                }
+                let mut x = x0;
+                while x + 6 < x1 {
+                    for dx in 0..6 {
+                        img.put_pixel(x + dx, y, Rgb([25, 25, 25]));
+                    }
+                    x += 12;
+                }
+            }
+        }
+        DynamicImage::ImageRgb8(img)
+    }
+
+    #[test]
+    fn vertical_gutter_distinguishes_two_column_from_full_width_prose() {
+        let single_col = make_dense_text_scan(800, 1200, 20);
+        assert!(
+            !has_vertical_gutter(&single_col),
+            "full-width single-column prose must not report a vertical gutter"
+        );
+
+        let mut two_col = RgbImage::from_pixel(800, 1200, Rgb([255, 255, 255]));
+        for line_idx in 0..24u32 {
+            let y = 100 + line_idx * 40;
+            for (xa, xb) in [(60u32, 340u32), (460u32, 740u32)] {
+                let mut x = xa;
+                while x + 6 < xb {
+                    for dy in 0..4 {
+                        for dx in 0..6 {
+                            two_col.put_pixel(x + dx, y + dy, Rgb([20, 20, 20]));
+                        }
+                    }
+                    x += 12;
+                }
+            }
+        }
+        assert!(
+            has_vertical_gutter(&DynamicImage::ImageRgb8(two_col)),
+            "true two-column page with clean center whitespace must report a vertical gutter"
+        );
+    }
+
+    struct TileRetryMock {
+        full_calls: std::sync::Mutex<usize>,
+        tile_a_calls: std::sync::Mutex<usize>,
+        tile_b_calls: std::sync::Mutex<usize>,
+        recorded: std::sync::Mutex<Vec<VlmPageRequest>>,
+        tile_a_json: String,
+        tile_b_ok_json: String,
+    }
+
+    #[async_trait::async_trait]
+    impl VlmProvider for TileRetryMock {
+        async fn transcribe_page(&self, req: VlmPageRequest) -> Result<VlmPageOutcome, AppError> {
+            self.recorded.lock().unwrap().push(req.clone());
+            let cost = unspine_core::CostEntry {
+                provider: "mock".into(),
+                model: "m".into(),
+                stage: "vlm_mock".into(),
+                calls: 1,
+                input_tokens: 100,
+                output_tokens: 50,
+                reasoning_tokens: 0,
+                cached_tokens: 0,
+                estimated_usd: 0.0001,
+            };
+            match req.tile_label.as_deref() {
+                None => {
+                    *self.full_calls.lock().unwrap() += 1;
+                    Err(AppError::VlmInvalidOutput {
+                        kind: "invalid_json".into(),
+                        message: "bad full page json".into(),
+                        billed_cost: Some(Box::new(cost)),
+                    })
+                }
+                Some("top_55pct") | Some("left_column") => {
+                    *self.tile_a_calls.lock().unwrap() += 1;
+                    Ok(VlmPageOutcome {
+                        raw_content: self.tile_a_json.clone(),
+                        transcription: parse_transcription_json(&self.tile_a_json)?,
+                        finish_reason: "stop".into(),
+                        cost,
+                        used_model: "m".into(),
+                        used_reasoning_effort: None,
+                        downgraded_params: Vec::new(),
+                    })
+                }
+                Some("bottom_55pct") | Some("right_column") => {
+                    let mut n = self.tile_b_calls.lock().unwrap();
+                    *n += 1;
+                    if *n == 1 {
+                        Err(AppError::VlmInvalidOutput {
+                            kind: "invalid_json".into(),
+                            message: "bad tile b json".into(),
+                            billed_cost: Some(Box::new(cost)),
+                        })
+                    } else {
+                        Ok(VlmPageOutcome {
+                            raw_content: self.tile_b_ok_json.clone(),
+                            transcription: parse_transcription_json(&self.tile_b_ok_json)?,
+                            finish_reason: "stop".into(),
+                            cost,
+                            used_model: "m".into(),
+                            used_reasoning_effort: None,
+                            downgraded_params: Vec::new(),
+                        })
+                    }
+                }
+                other => Err(AppError::Transient(format!("unexpected tile {other:?}"))),
+            }
+        }
+
+        async fn probe(&self) -> Result<String, AppError> {
+            Ok("ok".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_rung2_retries_only_single_failing_tile_without_rerunning_passing_tile() {
+        let primary_cfg = VisionConfig {
+            max_tokens: 4096,
+            max_tokens_ceiling: 16384,
+            ..Default::default()
+        };
+        let provider = TileRetryMock {
+            full_calls: std::sync::Mutex::new(0),
+            tile_a_calls: std::sync::Mutex::new(0),
+            tile_b_calls: std::sync::Mutex::new(0),
+            recorded: std::sync::Mutex::new(Vec::new()),
+            tile_a_json: r#"{"blocks":[{"type":"paragraph","content":["첫 번째 타일 텍스트."]}]}"#
+                .into(),
+            tile_b_ok_json:
+                r#"{"blocks":[{"type":"paragraph","content":["두 번째 타일 복구 텍스트."]}]}"#
+                    .into(),
+        };
+        // Intentionally flag TwoColumn on a single-column full-width prose page to also
+        // verify the vertical-gutter check falls back to top/bottom horizontal tiling!
+        let img = make_dense_text_scan(800, 1200, 20);
+        let plan = make_plan(9, AnchorTrust::None, ColumnLayout::TwoColumn, Vec::new());
+        let signals = make_signals(9, "");
+        let assets = HashMap::new();
+
+        let out = transcribe_with_recovery(
+            RecoveryContext {
+                primary: &provider,
+                supervisor: None,
+                primary_cfg: &primary_cfg,
+                supervisor_cfg: None,
+                max_cost_usd: 5.0,
+                spent_usd: 0.0,
+            },
+            RecoveryInput {
+                page_num: 9,
+                page_img: Some(&img),
+                preencoded_jpeg: None,
+                lazy_image_path: None,
+                plan: &plan,
+                signals: &signals,
+                asset_map: &assets,
+                prev_tail: None,
+                open_thead_hint: None,
+                context_hint: None,
+                full_page_raster_asset_id: None,
+                max_long_edge_override: None,
+            },
+        )
+        .await
+        .expect("rung 2 single-tile retry should succeed");
+
+        assert_eq!(out.rung_used, RecoveryRung::Rung2SplitStitch);
+        assert_eq!(*provider.full_calls.lock().unwrap(), 2);
+        assert_eq!(
+            *provider.tile_a_calls.lock().unwrap(),
+            1,
+            "passing tile A must NOT be re-run"
+        );
+        assert_eq!(*provider.tile_b_calls.lock().unwrap(), 2);
+        let recorded = provider.recorded.lock().unwrap();
+        let retry_req = recorded.last().unwrap();
+        assert_eq!(retry_req.tile_label.as_deref(), Some("bottom_55pct"));
+        assert!((retry_req.temperature - 0.1).abs() < f32::EPSILON);
+        assert!(retry_req.max_tokens > 8192);
+        assert!(
+            out.attempts
+                .iter()
+                .any(|a| a.contains("gutter_check_horizontal_fallback"))
+        );
+    }
+
+    #[tokio::test]
+    async fn silent_under_extraction_guard_escalates_dense_scan_and_ignores_sparse_title() {
+        let primary_cfg = VisionConfig {
+            max_tokens: 4096,
+            max_tokens_ceiling: 16384,
+            ..Default::default()
+        };
+        let short_stub = r#"{"blocks":[{"type":"heading","level":2,"content":["Discussion"]}]}"#;
+        let full_text = "This is a fully recovered dense scanned document body paragraph that comfortably exceeds the one hundred fifty non-whitespace character threshold for verified extraction completion on page twelve.";
+        let recovered = format!(r#"{{"blocks":[{{"type":"paragraph","content":["{full_text}"]}}]}}"#);
+
+        // (a) Dense scan (18 text bands) where attempt0 returns only <h2>Discussion</h2> MUST escalate.
+        let dense_img = make_dense_text_scan(800, 1200, 18);
+        assert!(count_non_figure_text_bands(&dense_img, &[]) >= 12);
+        let provider_dense = ReplayVlmProvider::new("m").with_sequence(
+            12,
+            vec![
+                ReplayVlmStep::Ok {
+                    raw_content: short_stub.into(),
+                    finish_reason: "stop".into(),
+                    input_tokens: 100,
+                    output_tokens: 20,
+                    reasoning_tokens: 0,
+                    cached_tokens: 0,
+                },
+                ReplayVlmStep::Ok {
+                    raw_content: recovered,
+                    finish_reason: "stop".into(),
+                    input_tokens: 100,
+                    output_tokens: 120,
+                    reasoning_tokens: 0,
+                    cached_tokens: 0,
+                },
+            ],
+        );
+        let plan_dense = make_plan(12, AnchorTrust::None, ColumnLayout::Single, Vec::new());
+        let sig_dense = make_signals(12, "");
+        let assets = HashMap::new();
+        let out_dense = transcribe_with_recovery(
+            RecoveryContext {
+                primary: &provider_dense,
+                supervisor: None,
+                primary_cfg: &primary_cfg,
+                supervisor_cfg: None,
+                max_cost_usd: 5.0,
+                spent_usd: 0.0,
+            },
+            RecoveryInput {
+                page_num: 12,
+                page_img: Some(&dense_img),
+                preencoded_jpeg: None,
+                lazy_image_path: None,
+                plan: &plan_dense,
+                signals: &sig_dense,
+                asset_map: &assets,
+                prev_tail: None,
+                open_thead_hint: None,
+                context_hint: None,
+                full_page_raster_asset_id: None,
+                max_long_edge_override: None,
+            },
+        )
+        .await
+        .expect("dense scan under-extraction recovery");
+        assert_eq!(out_dense.rung_used, RecoveryRung::Rung1BudgetOrFlip);
+        assert!(out_dense.failure_codes.contains(&"under_extraction"));
+        assert!(draft_non_ws_chars(&out_dense.draft) >= 150);
+
+        // (b) Sparse chapter opener (3 text bands) must NOT false-trigger.
+        let sparse_img = make_dense_text_scan(800, 1200, 3);
+        assert!(count_non_figure_text_bands(&sparse_img, &[]) < 12);
+        let provider_sparse = ReplayVlmProvider::new("m").with_page(13, short_stub);
+        let plan_sparse = make_plan(13, AnchorTrust::None, ColumnLayout::Single, Vec::new());
+        let sig_sparse = make_signals(13, "");
+        let out_sparse = transcribe_with_recovery(
+            RecoveryContext {
+                primary: &provider_sparse,
+                supervisor: None,
+                primary_cfg: &primary_cfg,
+                supervisor_cfg: None,
+                max_cost_usd: 5.0,
+                spent_usd: 0.0,
+            },
+            RecoveryInput {
+                page_num: 13,
+                page_img: Some(&sparse_img),
+                preencoded_jpeg: None,
+                lazy_image_path: None,
+                plan: &plan_sparse,
+                signals: &sig_sparse,
+                asset_map: &assets,
+                prev_tail: None,
+                open_thead_hint: None,
+                context_hint: None,
+                full_page_raster_asset_id: None,
+                max_long_edge_override: None,
+            },
+        )
+        .await
+        .expect("sparse page should stay on attempt0");
+        assert_eq!(out_sparse.rung_used, RecoveryRung::Attempt0Primary);
+        assert_eq!(provider_sparse.recorded_requests().len(), 1);
+
+        // (c) Sparse 70-char vertical Japanese draft on dense pixel bands MUST NOT false-trigger.
+        let ja_70 = "雨あがりの石畳を歩くと軒先から滴が落ちた。硝子戸の向こうに柔らかな灯りが見えていた。店主は眼鏡を直しながら古い文庫本を静かに閉じて微笑んだ。";
+        assert_eq!(ja_70.chars().filter(|c| !c.is_whitespace()).count(), 70);
+        let ja_raw = format!(r#"{{"blocks":[{{"type":"paragraph","content":["{ja_70}"]}}]}}"#);
+        let provider_ja = ReplayVlmProvider::new("m").with_page(14, &ja_raw);
+        let mut plan_ja = make_plan(14, AnchorTrust::None, ColumnLayout::Single, Vec::new());
+        plan_ja.writing_direction = WritingDirection::VerticalRl;
+        let sig_ja = make_signals(14, "");
+        let out_ja = transcribe_with_recovery(
+            RecoveryContext {
+                primary: &provider_ja,
+                supervisor: None,
+                primary_cfg: &primary_cfg,
+                supervisor_cfg: None,
+                max_cost_usd: 5.0,
+                spent_usd: 0.0,
+            },
+            RecoveryInput {
+                page_num: 14,
+                page_img: Some(&dense_img),
+                preencoded_jpeg: None,
+                lazy_image_path: None,
+                plan: &plan_ja,
+                signals: &sig_ja,
+                asset_map: &assets,
+                prev_tail: None,
+                open_thead_hint: None,
+                context_hint: None,
+                full_page_raster_asset_id: None,
+                max_long_edge_override: None,
+            },
+        )
+        .await
+        .expect("70-char Japanese vertical page must not trigger silent under-extraction");
+        assert_eq!(out_ja.rung_used, RecoveryRung::Attempt0Primary);
+        assert!(draft_effective_non_ws_chars(&out_ja.draft) >= 150);
+        assert_eq!(provider_ja.recorded_requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rung2_vertical_rl_splits_right_half_first_left_half_second() {
+        let primary_cfg = VisionConfig {
+            max_tokens: 4096,
+            max_tokens_ceiling: 16384,
+            ..Default::default()
+        };
+        let mut img = RgbImage::from_pixel(1000, 1400, Rgb([255, 255, 255]));
+        for y in 0..1400 {
+            for x in 0..500 {
+                img.put_pixel(x, y, Rgb([20, 40, 200]));
+            }
+            for x in 500..1000 {
+                img.put_pixel(x, y, Rgb([200, 40, 20]));
+            }
+        }
+        let img_dyn = DynamicImage::ImageRgb8(img);
+        let provider = ReplayVlmProvider::new("m").with_sequence(
+            3,
+            vec![
+                ReplayVlmStep::TokenBudgetExhausted {
+                    reasoning_tokens: None,
+                    completion_tokens: 4096,
+                    input_tokens: 50,
+                    estimated_usd: 0.001,
+                },
+                ReplayVlmStep::TokenBudgetExhausted {
+                    reasoning_tokens: None,
+                    completion_tokens: 8192,
+                    input_tokens: 50,
+                    estimated_usd: 0.001,
+                },
+                ReplayVlmStep::Ok {
+                    raw_content: r#"{"blocks":[{"type":"paragraph","content":["右列の本文テキスト。"]}]}"#.into(),
+                    finish_reason: "stop".into(),
+                    input_tokens: 50,
+                    output_tokens: 20,
+                    reasoning_tokens: 0,
+                    cached_tokens: 0,
+                },
+                ReplayVlmStep::Ok {
+                    raw_content: r#"{"blocks":[{"type":"paragraph","content":["左列の本文テキスト。"]}]}"#.into(),
+                    finish_reason: "stop".into(),
+                    input_tokens: 50,
+                    output_tokens: 20,
+                    reasoning_tokens: 0,
+                    cached_tokens: 0,
+                },
+            ],
+        );
+        let mut plan = make_plan(3, AnchorTrust::None, ColumnLayout::Single, Vec::new());
+        plan.writing_direction = WritingDirection::VerticalRl;
+        let sig = make_signals(3, "");
+        let assets = HashMap::new();
+        let out = transcribe_with_recovery(
+            RecoveryContext {
+                primary: &provider,
+                supervisor: None,
+                primary_cfg: &primary_cfg,
+                supervisor_cfg: None,
+                max_cost_usd: 5.0,
+                spent_usd: 0.0,
+            },
+            RecoveryInput {
+                page_num: 3,
+                page_img: Some(&img_dyn),
+                preencoded_jpeg: None,
+                lazy_image_path: None,
+                plan: &plan,
+                signals: &sig,
+                asset_map: &assets,
+                prev_tail: None,
+                open_thead_hint: None,
+                context_hint: None,
+                full_page_raster_asset_id: None,
+                max_long_edge_override: None,
+            },
+        )
+        .await
+        .expect("rung2 vertical rl split-stitch must succeed");
+        assert_eq!(out.rung_used, RecoveryRung::Rung2SplitStitch);
+        let reqs = provider.recorded_requests();
+        assert_eq!(reqs.len(), 4);
+        assert_eq!(reqs[2].tile_label.as_deref(), Some("right_55pct"));
+        assert_eq!(reqs[3].tile_label.as_deref(), Some("left_55pct"));
     }
 
     #[tokio::test]
@@ -1504,7 +1970,22 @@ mod tests {
         let provider = ParallelBarrierTileProvider {
             barrier: Arc::new(Barrier::new(2)),
         };
-        let img = white_page(800, 1200);
+        let mut two_col_img = RgbImage::from_pixel(800, 1200, Rgb([255, 255, 255]));
+        for line_idx in 0..20u32 {
+            let y = 120 + line_idx * 45;
+            for (xa, xb) in [(60u32, 340u32), (460u32, 740u32)] {
+                let mut x = xa;
+                while x + 6 < xb {
+                    for dy in 0..4 {
+                        for dx in 0..6 {
+                            two_col_img.put_pixel(x + dx, y + dy, Rgb([20, 20, 20]));
+                        }
+                    }
+                    x += 12;
+                }
+            }
+        }
+        let img = DynamicImage::ImageRgb8(two_col_img);
         let plan = make_plan(1, AnchorTrust::None, ColumnLayout::TwoColumn, Vec::new());
         let signals = make_signals(1, "");
         let out = transcribe_with_recovery(

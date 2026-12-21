@@ -965,7 +965,8 @@ mod tests {
             let _ = axum::serve(listener, router).await;
         });
 
-        // Client A submits a replay sample job -> receives HttpOnly; Secure; SameSite=Lax owner cookie.
+        // Client A submits a replay sample job -> receives HttpOnly; SameSite=Lax owner cookie
+        // (Secure is omitted on plain HTTP localhost and included on HTTPS / non-loopback hosts).
         let sample_body = r#"{"sample_id":"ko-novel-essay","mode":"replay"}"#;
         let sample_req = format!(
             "POST /api/jobs/sample HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sample_body}",
@@ -982,7 +983,10 @@ mod tests {
             full_set_cookie_a.contains("HttpOnly"),
             "{full_set_cookie_a}"
         );
-        assert!(full_set_cookie_a.contains("Secure"), "{full_set_cookie_a}");
+        assert!(
+            !full_set_cookie_a.contains("Secure"),
+            "plain HTTP localhost should omit Secure: {full_set_cookie_a}"
+        );
         assert!(
             full_set_cookie_a.contains("SameSite=Lax"),
             "{full_set_cookie_a}"
@@ -1014,10 +1018,18 @@ mod tests {
             "Client A replay job did not reach epub_ready in time"
         );
 
-        // Client B submits its own job -> receives a DIFFERENT owner cookie.
-        let resp_b = raw_request(addr, &sample_req).await;
+        // Client B (behind HTTPS proxy) submits its own job -> receives a DIFFERENT owner cookie with Secure.
+        let https_req = format!(
+            "POST /api/jobs/sample HTTP/1.1\r\nHost: pdf2epub.lou2.kr\r\nX-Forwarded-Proto: https\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sample_body}",
+            sample_body.len()
+        );
+        let resp_b = raw_request(addr, &https_req).await;
         assert!(resp_b.starts_with("HTTP/1.1 201 Created"), "{resp_b}");
-        let (cookie_b, _) = extract_set_cookie_pair(&resp_b);
+        let (cookie_b, full_set_cookie_b) = extract_set_cookie_pair(&resp_b);
+        assert!(
+            full_set_cookie_b.contains("Secure"),
+            "{full_set_cookie_b}"
+        );
         assert_ne!(cookie_a, cookie_b);
         let job_b_id = extract_json_body(&resp_b)["job_id"]
             .as_str()

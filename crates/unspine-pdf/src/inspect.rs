@@ -2854,19 +2854,75 @@ fn detect_two_column(spans: &[RawTextSpan]) -> bool {
     const BINS: usize = 40;
     let mut hist = [0u32; BINS];
     let mut total_body = 0u32;
+    let mut body_spans: Vec<&RawTextSpan> = Vec::new();
 
     for s in spans {
-        // Ignore running headers/footers and wide spanning headings/abstracts.
-        if s.bbox.top < 0.08 || s.bbox.bottom > 0.92 || s.bbox.width() > 0.55 {
+        // Ignore running headers/footers.
+        if s.bbox.top < 0.08 || s.bbox.bottom > 0.92 {
             continue;
         }
         if matches!(s.trust, SpanTrust::LegacyOcrTr3 | SpanTrust::Occluded) {
+            continue;
+        }
+        body_spans.push(s);
+        if s.bbox.width() > 0.55 {
             continue;
         }
         let cx = ((s.bbox.left + s.bbox.right) * 0.5).clamp(0.0, 0.9999);
         let bin = (cx * BINS as f32) as usize;
         hist[bin.min(BINS - 1)] += 1;
         total_body += 1;
+    }
+
+    // Reconstruct contiguous horizontal text runs from word-level `pdftotext -bbox-layout`
+    // spans so full-width single-column prose lines are detected accurately without bridging
+    // genuine two-column gutters (typically >= 0.029 of page width).
+    let mut sorted = body_spans;
+    sorted.sort_by(|a, b| {
+        let acy = (a.bbox.top + a.bbox.bottom) * 0.5;
+        let bcy = (b.bbox.top + b.bbox.bottom) * 0.5;
+        acy.total_cmp(&bcy)
+            .then_with(|| a.bbox.left.total_cmp(&b.bbox.left))
+    });
+    struct HorizRun {
+        cy: f32,
+        left: f32,
+        right: f32,
+        chars: usize,
+    }
+    let mut runs: Vec<HorizRun> = Vec::new();
+    for s in sorted {
+        let cy = (s.bbox.top + s.bbox.bottom) * 0.5;
+        let chars = s.text.chars().filter(|c| !c.is_whitespace()).count();
+        if chars == 0 {
+            continue;
+        }
+        if let Some(run) = runs
+            .iter_mut()
+            .rev()
+            .take_while(|r| (cy - r.cy).abs() <= 0.008)
+            .find(|r| s.bbox.left <= r.right + 0.025 && s.bbox.right >= r.left - 0.025)
+        {
+            run.left = run.left.min(s.bbox.left);
+            run.right = run.right.max(s.bbox.right);
+            run.chars += chars;
+        } else {
+            runs.push(HorizRun {
+                cy,
+                left: s.bbox.left,
+                right: s.bbox.right,
+                chars,
+            });
+        }
+    }
+    let total_body_chars: usize = runs.iter().map(|r| r.chars).sum();
+    let wide_body_chars: usize = runs
+        .iter()
+        .filter(|r| (r.right - r.left) > 0.55)
+        .map(|r| r.chars)
+        .sum();
+    if total_body_chars > 0 && (wide_body_chars as f32 / total_body_chars as f32) >= 0.35 {
+        return false;
     }
     if total_body < 18 {
         return false;

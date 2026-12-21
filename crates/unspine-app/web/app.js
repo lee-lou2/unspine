@@ -594,7 +594,7 @@ function populateConfigForm(cfg) {
     r.checked = r.value === activePreset;
     r.closest(".preset-card")?.classList.toggle("is-selected", r.checked);
   });
-  $("cfgHitlMode").value = state.localJobOpts?.hitl_mode || cfg.hitl_mode || "ask_on_uncertain";
+  $("cfgHitlMode").value = state.localJobOpts?.hitl_mode || cfg.hitl_mode || "review_later";
   $("cfgMaxCost").value = cfg.max_cost_usd ?? 5;
   $("cfgVisionBase").value = cfg.vision?.base_url || "";
   $("cfgVisionModel").value = cfg.vision?.model || "";

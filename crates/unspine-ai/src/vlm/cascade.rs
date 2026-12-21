@@ -197,6 +197,44 @@ pub fn draft_non_ws_chars(draft: &PageDraft) -> usize {
         .sum()
 }
 
+fn is_cjk_content_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        // Hangul Jamo / Compat Jamo / Ext A / Syllables / Ext B
+        0x1100..=0x11FF
+            | 0x3130..=0x318F
+            | 0xA960..=0xA97F
+            | 0xAC00..=0xD7AF
+            | 0xD7B0..=0xD7FF
+            // Hiragana / Katakana / Katakana Phonetic Ext / Halfwidth Katakana
+            | 0x3040..=0x30FF
+            | 0x31F0..=0x31FF
+            | 0xFF65..=0xFF9F
+            // CJK Unified Ideographs Ext A / Unified / Compat / Ext B-F / Ext G-H
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2EBEF
+            | 0x30000..=0x323AF
+    )
+}
+
+/// CJK-weighted non-whitespace character count (`non_ws_chars + 2 * cjk_chars`), since
+/// one Han/Kana/Hangul character conveys roughly 2.5–3x the content density of an ASCII char.
+pub fn draft_effective_non_ws_chars(draft: &PageDraft) -> usize {
+    draft
+        .blocks
+        .iter()
+        .map(|b| {
+            b.plain_text()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .map(|c| if is_cjk_content_char(c) { 3 } else { 1 })
+                .sum::<usize>()
+        })
+        .sum()
+}
+
 /// Returns true when Tier-0 deterministic invariants detect a critical defect
 /// (missing digits/currency, empty prose on a high-ink page, repetition/refusal, mojibake, or broken slots).
 pub fn has_critical_tier0_mismatch(

@@ -677,4 +677,152 @@ mod tests {
         assert!(matches!(err, AppError::InvalidPdf(_)));
         assert!(err.to_string().contains("exceeds the 2 page limit"));
     }
+
+    fn make_exif_oriented_jpeg(orientation: u8) -> Vec<u8> {
+        // Landscape 120x80 image with 4 distinct solid quadrants:
+        // TL=red, TR=green, BL=blue, BR=yellow
+        let mut rgb = RgbImage::new(120, 80);
+        for y in 0..80u32 {
+            for x in 0..120u32 {
+                let px = match (x < 60, y < 40) {
+                    (true, true) => Rgb([255, 0, 0]),
+                    (false, true) => Rgb([0, 255, 0]),
+                    (true, false) => Rgb([0, 0, 255]),
+                    (false, false) => Rgb([255, 255, 0]),
+                };
+                rgb.put_pixel(x, y, px);
+            }
+        }
+        let raw_jpeg = encode_image(&DynamicImage::ImageRgb8(rgb), ImageFormat::Jpeg);
+        assert_eq!(&raw_jpeg[..2], &[0xFF, 0xD8]);
+
+        // Minimal valid APP1 Exif segment (little-endian TIFF header + IFD0 Orientation tag 0x0112).
+        let app1_payload: Vec<u8> = vec![
+            b'E', b'x', b'i', b'f', 0x00, 0x00, // Exif identifier
+            b'I', b'I', 0x2A, 0x00, // Little-endian TIFF magic
+            0x08, 0x00, 0x00, 0x00, // Offset to IFD0
+            0x01, 0x00, // 1 IFD entry
+            0x12, 0x01, // Tag: Orientation (0x0112)
+            0x03, 0x00, // Type: SHORT
+            0x01, 0x00, 0x00, 0x00, // Count: 1
+            orientation, 0x00, 0x00, 0x00, // Value
+            0x00, 0x00, 0x00, 0x00, // Next IFD offset: 0
+        ];
+        let seg_len = (app1_payload.len() + 2) as u16;
+        let mut out = Vec::with_capacity(raw_jpeg.len() + app1_payload.len() + 4);
+        out.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xE1]);
+        out.extend_from_slice(&seg_len.to_be_bytes());
+        out.extend_from_slice(&app1_payload);
+        out.extend_from_slice(&raw_jpeg[2..]);
+        out
+    }
+
+    fn extract_single_page_jpeg(pdf_bytes: &[u8]) -> RgbImage {
+        let doc = Document::load_mem(pdf_bytes).expect("load packed pdf");
+        let stream = doc
+            .objects
+            .values()
+            .find_map(|obj| match obj {
+                Object::Stream(s)
+                    if s.dict.get(b"Subtype").ok().and_then(|v| v.as_name().ok())
+                        == Some(b"Image") =>
+                {
+                    Some(s)
+                }
+                _ => None,
+            })
+            .expect("image XObject present");
+        image::load_from_memory(&stream.content)
+            .expect("decode embedded JPEG")
+            .to_rgb8()
+    }
+
+    fn assert_rgb_close(actual: Rgb<u8>, expected: [u8; 3], label: &str) {
+        let diff = |a: u8, b: u8| a.abs_diff(b);
+        assert!(
+            diff(actual.0[0], expected[0]) <= 25
+                && diff(actual.0[1], expected[1]) <= 25
+                && diff(actual.0[2], expected[2]) <= 25,
+            "{label}: expected ~{expected:?}, got {:?}",
+            actual.0
+        );
+    }
+
+    #[test]
+    fn exif_rotated_jpegs_rotate_dimensions_and_pixels_upright() {
+        // Orientation 3 (180°): stays landscape 120x80; TL becomes yellow (old BR).
+        let pdf3 = pack_images_to_pdf(&[("o3.jpg".into(), make_exif_oriented_jpeg(3))])
+            .expect("pack exif 3");
+        let tmp3 = NamedTempFile::new().expect("tmp3");
+        std::fs::write(tmp3.path(), &pdf3).expect("write3");
+        let (_, p3) = inspect_pdf(tmp3.path()).expect("inspect3");
+        assert!(p3[0].transform.width_pt > p3[0].transform.height_pt);
+        let img3 = extract_single_page_jpeg(&pdf3);
+        assert_eq!(img3.dimensions(), (120, 80));
+        assert_rgb_close(*img3.get_pixel(10, 10), [255, 255, 0], "o3 TL");
+        assert_rgb_close(*img3.get_pixel(110, 70), [255, 0, 0], "o3 BR");
+
+        // Orientation 6 (90° CW): becomes portrait 80x120; TL=blue, TR=red, BL=yellow, BR=green.
+        let pdf6 = pack_images_to_pdf(&[("o6.jpg".into(), make_exif_oriented_jpeg(6))])
+            .expect("pack exif 6");
+        let tmp6 = NamedTempFile::new().expect("tmp6");
+        std::fs::write(tmp6.path(), &pdf6).expect("write6");
+        let (_, p6) = inspect_pdf(tmp6.path()).expect("inspect6");
+        assert!(p6[0].transform.height_pt > p6[0].transform.width_pt);
+        let img6 = extract_single_page_jpeg(&pdf6);
+        assert_eq!(img6.dimensions(), (80, 120));
+        assert_rgb_close(*img6.get_pixel(10, 10), [0, 0, 255], "o6 TL");
+        assert_rgb_close(*img6.get_pixel(70, 10), [255, 0, 0], "o6 TR");
+        assert_rgb_close(*img6.get_pixel(10, 110), [255, 255, 0], "o6 BL");
+        assert_rgb_close(*img6.get_pixel(70, 110), [0, 255, 0], "o6 BR");
+
+        // Orientation 8 (270° CW / 90° CCW): becomes portrait 80x120; TL=green, TR=yellow, BL=red, BR=blue.
+        let pdf8 = pack_images_to_pdf(&[("o8.jpg".into(), make_exif_oriented_jpeg(8))])
+            .expect("pack exif 8");
+        let tmp8 = NamedTempFile::new().expect("tmp8");
+        std::fs::write(tmp8.path(), &pdf8).expect("write8");
+        let (_, p8) = inspect_pdf(tmp8.path()).expect("inspect8");
+        assert!(p8[0].transform.height_pt > p8[0].transform.width_pt);
+        let img8 = extract_single_page_jpeg(&pdf8);
+        assert_eq!(img8.dimensions(), (80, 120));
+        assert_rgb_close(*img8.get_pixel(10, 10), [0, 255, 0], "o8 TL");
+        assert_rgb_close(*img8.get_pixel(70, 10), [255, 255, 0], "o8 TR");
+        assert_rgb_close(*img8.get_pixel(10, 110), [255, 0, 0], "o8 BL");
+        assert_rgb_close(*img8.get_pixel(70, 110), [0, 0, 255], "o8 BR");
+    }
+
+    #[test]
+    fn natural_cmp_and_corrupt_image_hardening() {
+        let mut names = vec![
+            "ch10_p1.png",
+            "ch2_p10.png",
+            "Ch2_p2.png",
+            "페이지_10.png",
+            "페이지_2.png",
+        ];
+        names.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(
+            names,
+            vec![
+                "Ch2_p2.png",
+                "ch2_p10.png",
+                "ch10_p1.png",
+                "페이지_2.png",
+                "페이지_10.png"
+            ]
+        );
+        // Truncated JPEG header and empty bytes must fail cleanly without panicking.
+        assert!(matches!(
+            pack_images_to_pdf(&[("empty.jpg".into(), Vec::new())]),
+            Err(AppError::InvalidPdf(_))
+        ));
+        assert!(matches!(
+            pack_images_to_pdf(&[("trunc.jpg".into(), vec![0xFF, 0xD8, 0xFF])]),
+            Err(AppError::InvalidPdf(_))
+        ));
+        assert!(matches!(
+            pack_images_to_pdf(&[]),
+            Err(AppError::InvalidPdf(_))
+        ));
+    }
 }

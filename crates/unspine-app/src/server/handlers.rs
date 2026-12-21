@@ -214,9 +214,50 @@ fn extract_owner_cookie(headers: &HeaderMap) -> Option<String> {
     None
 }
 
-fn build_owner_set_cookie(token: &str) -> HeaderValue {
+fn is_loopback_host(host_header: &str) -> bool {
+    let raw = host_header.trim();
+    let host = if let Some(rest) = raw.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(raw)
+    } else {
+        raw.split(':').next().unwrap_or(raw)
+    };
+    let h = host.trim().to_ascii_lowercase();
+    matches!(h.as_str(), "localhost" | "127.0.0.1" | "::1")
+}
+
+fn should_set_secure_cookie(headers: &HeaderMap) -> bool {
+    if let Some(proto) = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        && proto.trim().eq_ignore_ascii_case("https")
+    {
+        return true;
+    }
+    if let Some(fwd) = headers.get("forwarded").and_then(|v| v.to_str().ok()) {
+        for entry in fwd.split(',') {
+            for part in entry.split(';') {
+                let p = part.trim();
+                if let Some((k, v)) = p.split_once('=')
+                    && k.trim().eq_ignore_ascii_case("proto")
+                    && v.trim().trim_matches('"').eq_ignore_ascii_case("https")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    match headers.get("host").and_then(|v| v.to_str().ok()) {
+        Some(host) if !host.trim().is_empty() => !is_loopback_host(host),
+        // Fail-closed: emit Secure when Host is absent.
+        _ => true,
+    }
+}
+
+fn build_owner_set_cookie(token: &str, secure: bool) -> HeaderValue {
+    let secure_attr = if secure { "; Secure" } else { "" };
     let val = format!(
-        "{OWNER_COOKIE_NAME}={token}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={OWNER_COOKIE_MAX_AGE_SECS}"
+        "{OWNER_COOKIE_NAME}={token}; HttpOnly{secure_attr}; SameSite=Lax; Path=/; Max-Age={OWNER_COOKIE_MAX_AGE_SECS}"
     );
     HeaderValue::from_str(&val).expect("valid hex cookie value")
 }
@@ -289,7 +330,7 @@ fn resolve_or_mint_owner(
         (Some(existing), None)
     } else {
         let minted = generate_owner_token();
-        let cookie = build_owner_set_cookie(&minted);
+        let cookie = build_owner_set_cookie(&minted, should_set_secure_cookie(headers));
         (Some(minted), Some(cookie))
     }
 }
@@ -1303,4 +1344,48 @@ fn percent_encode_utf8(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owner_cookie_secure_flag_matches_https_or_non_loopback_host() {
+        let tok = "a".repeat(64);
+
+        // Plain HTTP loopback omits Secure while keeping HttpOnly; SameSite=Lax.
+        let mut h_local = HeaderMap::new();
+        h_local.insert("host", HeaderValue::from_static("127.0.0.1:8787"));
+        let c_local = build_owner_set_cookie(&tok, should_set_secure_cookie(&h_local))
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(c_local.contains("HttpOnly") && c_local.contains("SameSite=Lax"));
+        assert!(!c_local.contains("Secure"), "{c_local}");
+
+        let mut h_localhost = HeaderMap::new();
+        h_localhost.insert("host", HeaderValue::from_static("localhost:8787"));
+        assert!(!should_set_secure_cookie(&h_localhost));
+
+        // Production domain ALWAYS emits Secure.
+        let mut h_prod = HeaderMap::new();
+        h_prod.insert("host", HeaderValue::from_static("pdf2epub.lou2.kr"));
+        let c_prod = build_owner_set_cookie(&tok, should_set_secure_cookie(&h_prod))
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(c_prod.contains("HttpOnly") && c_prod.contains("Secure") && c_prod.contains("SameSite=Lax"));
+
+        // X-Forwarded-Proto: https and Forwarded: proto=https emit Secure even on loopback Host.
+        let mut h_xfp = HeaderMap::new();
+        h_xfp.insert("host", HeaderValue::from_static("127.0.0.1:8787"));
+        h_xfp.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        assert!(should_set_secure_cookie(&h_xfp));
+
+        let mut h_fwd = HeaderMap::new();
+        h_fwd.insert("host", HeaderValue::from_static("localhost"));
+        h_fwd.insert("forwarded", HeaderValue::from_static("for=1.2.3.4;proto=https"));
+        assert!(should_set_secure_cookie(&h_fwd));
+    }
 }

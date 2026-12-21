@@ -1156,15 +1156,17 @@ impl Default for AgedScanMetrics {
 
 /// Fast deterministic pixel-statistics detector (`R4b`) for aged/degraded scans.
 ///
-/// Measured on the 5%-margin interior crop (`lum = 0.299R + 0.587G + 0.114B`):
+/// Measured on the 10%-margin interior crop (`x in 0.10..0.90, y in 0.10..0.90`,
+/// ignoring black scanner borders and warm wooden desk borders on phone photos),
+/// with `lum = 0.299R + 0.587G + 0.114B`:
+/// - `p50 < 120`: rejected immediately (dark-mode / inverted digital screenshots)
 /// - `p90 < 235`: darkened/sepia/woodblock archival paper background
-/// - `bg_rb_spread >= 4.0`: mean `|R - B|` on background pixels (`lum >= p75`)
-/// - `offwhite_rb_spread >= 3.0`: mean `|R - B|` on off-white pixels (`160..=248` when `> 1%` of crop)
-/// - `n_unique_lum <= 16`: quantized 1-bit CCITT/JBIG2 or 4-bit archival scans whose background
-///   was thresholded to pure white (`p50=p90=255`, `|R-B|=0`)
-///
-/// Empirically calibrated across 191 scanned pages (20 real/synthetic docs): `99.1%` aged-scan
-/// recall (`105/106`, `11/11` aged docs) and `0/53` FP on synthetic scans.
+/// - `bg_rb_spread >= 4.0 && bg_grain >= 0.04`: warm/yellowed (`mean(R - B)`) background pixels
+///   (`lum >= p75`) with real paper/sensor grain (rejects flat digital cream PDFs & blue UI accents)
+/// - `offwhite_rb_spread >= 3.0 && bg_rb_spread < 2.0 && p90 >= 252`: white-thresholded scan with
+///   yellowed off-white (`160..=248`, `> 1%` of crop) bleed/header tint (e.g. archival scans)
+/// - `n_unique_lum <= 16 && speckle_ratio >= 0.001`: quantized 1-bit CCITT/JBIG2 archival scans
+///   with isolated scan speckle (rejects clean flat-shape digital B&W slides/diagrams)
 pub fn detect_aged_scan_low_contrast(img: &DynamicImage) -> AgedScanMetrics {
     let rgb = img.to_rgb8();
     let (w, h) = rgb.dimensions();
@@ -1172,11 +1174,11 @@ pub fn detect_aged_scan_low_contrast(img: &DynamicImage) -> AgedScanMetrics {
         return AgedScanMetrics::default();
     }
 
-    // 5%-margin interior crop avoids black scanner edges while retaining aged margin paper.
-    let x0 = ((w as u64 * 5) / 100) as u32;
-    let x1 = (((w as u64 * 95) / 100) as u32).max(x0 + 1).min(w);
-    let y0 = ((h as u64 * 5) / 100) as u32;
-    let y1 = (((h as u64 * 95) / 100) as u32).max(y0 + 1).min(h);
+    // 10%-margin interior crop ignores black scanner edges and warm desk borders on phone photos.
+    let x0 = ((w as u64 * 10) / 100) as u32;
+    let x1 = (((w as u64 * 90) / 100) as u32).max(x0 + 1).min(w);
+    let y0 = ((h as u64 * 10) / 100) as u32;
+    let y1 = (((h as u64 * 90) / 100) as u32).max(y0 + 1).min(h);
     let iw = (x1 - x0) as usize;
     let ih = (y1 - y0) as usize;
     let total_inner = (iw * ih) as u64;
@@ -1184,12 +1186,19 @@ pub fn detect_aged_scan_low_contrast(img: &DynamicImage) -> AgedScanMetrics {
         return AgedScanMetrics::default();
     }
 
-    // Single pass: accumulate luminance histogram AND per-luminance `|R - B|` sums so `bg_rb_spread`
-    // (`lum >= p75`) and `offwhite_rb_spread` (`160..=248`) need ZERO extra heap allocation!
+    // Single pass: accumulate luminance histogram AND signed per-luminance `(R - B)` sums so
+    // `bg_rb_spread` (`lum >= p75`) and `offwhite_rb_spread` (`160..=248`) need ZERO heap alloc.
     let mut hist = [0u64; 256];
-    let mut abs_rb_by_lum = [0u64; 256];
+    let mut signed_rb_by_lum = [0i64; 256];
     let raw = rgb.as_raw();
     let stride = (w as usize) * 3;
+    let lum_at = |x: u32, y: u32| -> u8 {
+        let p_off = (y as usize) * stride + (x as usize) * 3;
+        ((299u32 * raw[p_off] as u32
+            + 587u32 * raw[p_off + 1] as u32
+            + 114u32 * raw[p_off + 2] as u32)
+            / 1000) as u8
+    };
     for y in y0..y1 {
         let row_off = (y as usize) * stride;
         for x in x0..x1 {
@@ -1199,7 +1208,7 @@ pub fn detect_aged_scan_low_contrast(img: &DynamicImage) -> AgedScanMetrics {
             let b = raw[p_off + 2];
             let luma = ((299u32 * r as u32 + 587u32 * g as u32 + 114u32 * b as u32) / 1000) as usize;
             hist[luma] += 1;
-            abs_rb_by_lum[luma] += u64::from(r.abs_diff(b));
+            signed_rb_by_lum[luma] += i64::from(r) - i64::from(b);
         }
     }
 
@@ -1240,7 +1249,7 @@ pub fn detect_aged_scan_low_contrast(img: &DynamicImage) -> AgedScanMetrics {
     };
 
     let bg_cnt: u64 = hist[p75 as usize..].iter().sum();
-    let bg_rb_sum: u64 = abs_rb_by_lum[p75 as usize..].iter().sum();
+    let bg_rb_sum: i64 = signed_rb_by_lum[p75 as usize..].iter().sum();
     let bg_rb_spread = if bg_cnt > 0 {
         bg_rb_sum as f32 / bg_cnt as f32
     } else {
@@ -1248,15 +1257,78 @@ pub fn detect_aged_scan_low_contrast(img: &DynamicImage) -> AgedScanMetrics {
     };
 
     let offw_cnt: u64 = hist[160..=248].iter().sum();
-    let offw_rb_sum: u64 = abs_rb_by_lum[160..=248].iter().sum();
-    let offwhite_rb_spread = if offw_cnt * 100 > total_inner {
+    let offw_rb_sum: i64 = signed_rb_by_lum[160..=248].iter().sum();
+    let offw_significant = offw_cnt * 100 > total_inner;
+    let offwhite_rb_spread = if offw_significant {
         offw_rb_sum as f32 / offw_cnt as f32
     } else {
         0.0
     };
 
+    // Never flag dark-mode / inverted digital screenshots (aged paper is bright/mid-tone).
+    if p50 < 120 {
+        return AgedScanMetrics {
+            p05,
+            p50,
+            p75,
+            p90,
+            contrast_gap,
+            n_unique_lum,
+            bg_rb_spread,
+            offwhite_rb_spread,
+            midtone_ratio,
+            is_aged_scan_low_contrast: false,
+        };
+    }
+
+    let darkened_paper = p90 < 235;
+    // Only compute background grain / speckle when needed to disambiguate warm bg or bitonal scans.
+    let yellowed_noisy_bg = if !darkened_paper && bg_rb_spread >= 4.0 {
+        let mut bg_pairs = 0u64;
+        let mut bg_diffs = 0u64;
+        for y in y0..y1 {
+            let mut prev = lum_at(x0, y);
+            for x in (x0 + 1)..x1 {
+                let curr = lum_at(x, y);
+                if prev >= p75 && curr >= p75 {
+                    bg_pairs += 1;
+                    if prev != curr {
+                        bg_diffs += 1;
+                    }
+                }
+                prev = curr;
+            }
+        }
+        bg_pairs > 0 && (bg_diffs as f32 / bg_pairs as f32) >= 0.04
+    } else {
+        false
+    };
+
+    let yellowed_offwhite_bleed =
+        offw_significant && offwhite_rb_spread >= 3.0 && bg_rb_spread < 2.0 && p90 >= 252;
+
+    let bitonal_noisy_archival = if !darkened_paper && n_unique_lum <= 16 && iw >= 3 && ih >= 3 {
+        let mut speckles = 0u64;
+        let inner_checked = ((iw - 2) * (ih - 2)) as u64;
+        for y in (y0 + 1)..(y1 - 1) {
+            for x in (x0 + 1)..(x1 - 1) {
+                let mid = lum_at(x, y);
+                if mid.abs_diff(lum_at(x, y - 1)) > 80
+                    && mid.abs_diff(lum_at(x, y + 1)) > 80
+                    && mid.abs_diff(lum_at(x - 1, y)) > 80
+                    && mid.abs_diff(lum_at(x + 1, y)) > 80
+                {
+                    speckles += 1;
+                }
+            }
+        }
+        inner_checked > 0 && (speckles as f32 / inner_checked as f32) >= 0.001
+    } else {
+        false
+    };
+
     let is_aged_scan_low_contrast =
-        p90 < 235 || bg_rb_spread >= 4.0 || offwhite_rb_spread >= 3.0 || n_unique_lum <= 16;
+        darkened_paper || yellowed_noisy_bg || yellowed_offwhite_bleed || bitonal_noisy_archival;
 
     AgedScanMetrics {
         p05,

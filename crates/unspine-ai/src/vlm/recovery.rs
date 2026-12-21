@@ -18,15 +18,89 @@ use unspine_core::{
     RegionKind, SlotDisposition, SlotLedgerEntry, VisionConfig, WritingDirection,
 };
 
+use super::cascade::{draft_effective_non_ws_chars, draft_non_ws_chars};
 use super::client::{VlmPageRequest, VlmProvider};
 use super::context::PageContextHint;
 use super::schema::{
     lower_to_page_draft_with_options, reconcile_special_cjk_from_anchor, stitch_tile_transcriptions,
 };
 use super::image_encode::{
-    DEFAULT_VLM_MAX_LONG_EDGE, encode_image_for_vlm_with_cap, project_regions_to_tile,
-    requires_slot_accounting, split_page_tiles,
+    DEFAULT_VLM_MAX_LONG_EDGE, TileSplitMode, count_non_figure_text_bands,
+    encode_image_for_vlm_with_cap, has_vertical_gutter, project_regions_to_tile_for_mode,
+    requires_slot_accounting, split_page_tiles_for_mode,
 };
+
+const UNDER_EXTRACTION_MAX_CHARS: usize = 150;
+const UNDER_EXTRACTION_MIN_TEXT_BANDS: usize = 12;
+
+/// Collect normalized boxes of Figure/Table/Chart/Diagram blocks and planned regions
+/// so text-band density guards ignore genuine non-prose visual regions.
+pub fn collect_visual_exclusion_boxes(draft: &PageDraft, plan: &PagePlan) -> Vec<NormBox> {
+    let mut boxes = Vec::new();
+    for r in &plan.regions {
+        if matches!(
+            r.kind,
+            RegionKind::Figure | RegionKind::Chart | RegionKind::Diagram | RegionKind::Table
+        ) {
+            boxes.push(r.snapped_bbox);
+        }
+    }
+    for blk in &draft.blocks {
+        if let Block::Figure {
+            original_bbox: Some(b),
+            ..
+        } = blk
+        {
+            boxes.push(*b);
+        }
+    }
+    boxes
+}
+
+/// Returns `true` if a planned or emitted Figure/Table/Chart/Diagram region covers
+/// at least half the page area, suppressing the prose under-extraction guard.
+pub fn has_full_page_visual_block(draft: &PageDraft, plan: &PagePlan) -> bool {
+    collect_visual_exclusion_boxes(draft, plan)
+        .iter()
+        .any(|b| b.area() >= 0.50)
+}
+
+async fn detect_silent_under_extraction(
+    draft: &PageDraft,
+    plan: &PagePlan,
+    page_img: Option<&DynamicImage>,
+    page_jpeg: &[u8],
+) -> Option<usize> {
+    if draft_effective_non_ws_chars(draft) >= UNDER_EXTRACTION_MAX_CHARS
+        || has_full_page_visual_block(draft, plan)
+    {
+        return None;
+    }
+    let excluded = collect_visual_exclusion_boxes(draft, plan);
+    let bands = if let Some(img) = page_img {
+        count_non_figure_text_bands(img, &excluded)
+    } else {
+        let bytes = page_jpeg.to_vec();
+        tokio::task::spawn_blocking(move || {
+            image::load_from_memory(&bytes)
+                .ok()
+                .map(|img| count_non_figure_text_bands(&img, &excluded))
+                .unwrap_or(0)
+        })
+        .await
+        .unwrap_or(0)
+    };
+    (bands >= UNDER_EXTRACTION_MIN_TEXT_BANDS).then_some(bands)
+}
+
+fn is_retryable_tile_error(err: &AppError) -> bool {
+    !is_fatal_auth_or_quota(err)
+        && !is_upstream_unavailable(err)
+        && matches!(
+            classify_recovery_error(err),
+            "invalid_json" | "token_budget_exhausted"
+        )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoveryRung {
@@ -259,6 +333,7 @@ pub async fn transcribe_with_recovery(
     };
 
     let mut upstream_down = false;
+    let mut best_under_extracted: Option<(PageDraft, RecoveryRung, usize)> = None;
     match ctx.primary.transcribe_page(req0).await {
         Ok(outcome) => {
             running_spent += outcome.cost.estimated_usd;
@@ -275,20 +350,43 @@ pub async fn transcribe_with_recovery(
                 allow_deferred_figures,
             ) {
                 Ok(mut draft) => {
-                    if anchor_available {
-                        reconcile_special_cjk_from_anchor(
-                            &mut draft,
-                            &input.signals.sanitized_text,
+                    if let Some(bands) = detect_silent_under_extraction(
+                        &draft,
+                        input.plan,
+                        input.page_img,
+                        &page_jpeg,
+                    )
+                    .await
+                    {
+                        let chars = draft_non_ws_chars(&draft);
+                        tracing::warn!(
+                            page_num = input.page_num,
+                            chars,
+                            bands,
+                            "attempt0 silent under-extraction detected; escalating"
                         );
+                        record_failure_code(&mut failure_codes, "under_extraction");
+                        attempts.push(format!(
+                            "attempt0:under_extracted(chars={chars},bands={bands})"
+                        ));
+                        best_under_extracted =
+                            Some((draft, RecoveryRung::Attempt0Primary, chars));
+                    } else {
+                        if anchor_available {
+                            reconcile_special_cjk_from_anchor(
+                                &mut draft,
+                                &input.signals.sanitized_text,
+                            );
+                        }
+                        attempts.push("attempt0:ok".into());
+                        return Ok(RecoveryOutput {
+                            draft,
+                            costs,
+                            rung_used: RecoveryRung::Attempt0Primary,
+                            attempts,
+                            failure_codes,
+                        });
                     }
-                    attempts.push("attempt0:ok".into());
-                    return Ok(RecoveryOutput {
-                        draft,
-                        costs,
-                        rung_used: RecoveryRung::Attempt0Primary,
-                        attempts,
-                        failure_codes,
-                    });
                 }
                 Err(e) => {
                     let code = classify_recovery_error(&e);
@@ -381,20 +479,42 @@ pub async fn transcribe_with_recovery(
                     allow_deferred_figures,
                 ) {
                     Ok(mut draft) => {
-                        if anchor_available {
-                            reconcile_special_cjk_from_anchor(
-                                &mut draft,
-                                &input.signals.sanitized_text,
-                            );
+                        if let Some(bands) = detect_silent_under_extraction(
+                            &draft,
+                            input.plan,
+                            input.page_img,
+                            &page_jpeg,
+                        )
+                        .await
+                        {
+                            let chars = draft_non_ws_chars(&draft);
+                            record_failure_code(&mut failure_codes, "under_extraction");
+                            attempts.push(format!(
+                                "rung1:under_extracted(chars={chars},bands={bands})"
+                            ));
+                            if best_under_extracted
+                                .as_ref()
+                                .is_none_or(|(_, _, prev_chars)| chars > *prev_chars)
+                            {
+                                best_under_extracted =
+                                    Some((draft, RecoveryRung::Rung1BudgetOrFlip, chars));
+                            }
+                        } else {
+                            if anchor_available {
+                                reconcile_special_cjk_from_anchor(
+                                    &mut draft,
+                                    &input.signals.sanitized_text,
+                                );
+                            }
+                            attempts.push(format!("rung1:ok(max_tokens={bumped_tokens})"));
+                            return Ok(RecoveryOutput {
+                                draft,
+                                costs,
+                                rung_used: RecoveryRung::Rung1BudgetOrFlip,
+                                attempts,
+                                failure_codes,
+                            });
                         }
-                        attempts.push(format!("rung1:ok(max_tokens={bumped_tokens})"));
-                        return Ok(RecoveryOutput {
-                            draft,
-                            costs,
-                            rung_used: RecoveryRung::Rung1BudgetOrFlip,
-                            attempts,
-                            failure_codes,
-                        });
                     }
                     Err(e) => {
                         let code = classify_recovery_error(&e);
@@ -432,33 +552,57 @@ pub async fn transcribe_with_recovery(
 
     // Rung 2 — Spatial Split & Stitch (2 overlapping 55%/55% tiles)
     if !budget_hit && !upstream_down {
-        let two_col = matches!(input.plan.column_layout, ColumnLayout::TwoColumn);
-        let slots_a = project_regions_to_tile(&input.plan.regions, two_col, false);
-        let slots_b = project_regions_to_tile(&input.plan.regions, two_col, true);
-        let tile_jpegs: Option<(Vec<u8>, Vec<u8>)> = if let Some(img) = input.page_img {
-            let (tile_a_img, tile_b_img) = split_page_tiles(img, two_col);
+        let is_vertical_rl = input.plan.writing_direction == WritingDirection::VerticalRl;
+        let planned_two_col = matches!(input.plan.column_layout, ColumnLayout::TwoColumn);
+        let tile_jpegs: Option<(Vec<u8>, Vec<u8>, TileSplitMode)> = if let Some(img) = input.page_img {
+            let split_mode = if is_vertical_rl {
+                TileSplitMode::VerticalRightLeft
+            } else if planned_two_col && has_vertical_gutter(img) {
+                TileSplitMode::VerticalLeftRight
+            } else {
+                if planned_two_col {
+                    attempts.push("rung2:gutter_check_horizontal_fallback".into());
+                }
+                TileSplitMode::HorizontalTopBottom
+            };
+            let (tile_a_img, tile_b_img) = split_page_tiles_for_mode(img, split_mode);
             let jpeg_a = encode_image_for_vlm_with_cap(&tile_a_img, max_long_edge)?;
             drop(tile_a_img);
             let jpeg_b = encode_image_for_vlm_with_cap(&tile_b_img, max_long_edge)?;
             drop(tile_b_img);
-            Some((jpeg_a, jpeg_b))
+            Some((jpeg_a, jpeg_b, split_mode))
         } else if let Some(ref path) = input.lazy_image_path {
             let p = path.clone();
-            match tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, Vec<u8>), AppError> {
+            match tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, Vec<u8>, TileSplitMode), AppError> {
                 let loaded = image::open(&p).map_err(|e| {
                     AppError::InvalidPdf(format!("decode Rung 2 tile image failed: {e}"))
                 })?;
-                let (tile_a_img, tile_b_img) = split_page_tiles(&loaded, two_col);
+                let split_mode = if is_vertical_rl {
+                    TileSplitMode::VerticalRightLeft
+                } else if planned_two_col && has_vertical_gutter(&loaded) {
+                    TileSplitMode::VerticalLeftRight
+                } else {
+                    TileSplitMode::HorizontalTopBottom
+                };
+                let (tile_a_img, tile_b_img) = split_page_tiles_for_mode(&loaded, split_mode);
                 drop(loaded);
                 let jpeg_a = encode_image_for_vlm_with_cap(&tile_a_img, max_long_edge)?;
                 drop(tile_a_img);
                 let jpeg_b = encode_image_for_vlm_with_cap(&tile_b_img, max_long_edge)?;
                 drop(tile_b_img);
-                Ok((jpeg_a, jpeg_b))
+                Ok((jpeg_a, jpeg_b, split_mode))
             })
             .await
             {
-                Ok(Ok(pair)) => Some(pair),
+                Ok(Ok(triple)) => {
+                    if !is_vertical_rl
+                        && planned_two_col
+                        && triple.2 == TileSplitMode::HorizontalTopBottom
+                    {
+                        attempts.push("rung2:gutter_check_horizontal_fallback".into());
+                    }
+                    Some(triple)
+                }
                 Ok(Err(e)) => {
                     tracing::warn!(page_num = input.page_num, error = %e, "rung2 lazy image load failed");
                     None
@@ -472,12 +616,23 @@ pub async fn transcribe_with_recovery(
             None
         };
 
-        if let Some((jpeg_a, jpeg_b)) = tile_jpegs {
-        let (label_a, label_b) = if two_col {
-            ("left_column", "right_column")
-        } else {
-            ("top_55pct", "bottom_55pct")
+        if let Some((jpeg_a, jpeg_b, split_mode)) = tile_jpegs {
+        let slots_a = project_regions_to_tile_for_mode(&input.plan.regions, split_mode, false);
+        let slots_b = project_regions_to_tile_for_mode(&input.plan.regions, split_mode, true);
+        let (label_a, label_b) = match split_mode {
+            TileSplitMode::VerticalRightLeft => ("right_55pct", "left_55pct"),
+            TileSplitMode::VerticalLeftRight => ("left_column", "right_column"),
+            TileSplitMode::HorizontalTopBottom => ("top_55pct", "bottom_55pct"),
         };
+        let two_col = matches!(
+            split_mode,
+            TileSplitMode::VerticalLeftRight | TileSplitMode::VerticalRightLeft
+        );
+        let ceiling = ctx
+            .primary_cfg
+            .max_tokens_ceiling
+            .max(ctx.primary_cfg.max_tokens)
+            .max(16_384);
         let tile_max_tokens = ctx.primary_cfg.max_tokens.max(8192);
         let tile_effort = ctx
             .primary_cfg
@@ -526,35 +681,208 @@ pub async fn transcribe_with_recovery(
             is_supervisor: false,
         };
 
+        let req_a_retry = req_a.clone();
+        let req_b_retry = req_b.clone();
         let (res_a, res_b) = tokio::join!(
             ctx.primary.transcribe_page(req_a),
             ctx.primary.transcribe_page(req_b),
         );
+
+        let mut pair_ok = None;
+        let mut retried_tag: Option<&'static str> = None;
         match (res_a, res_b) {
             (Ok(out_a), Ok(out_b)) => {
                 running_spent += out_a.cost.estimated_usd + out_b.cost.estimated_usd;
                 costs.push(out_a.cost);
                 costs.push(out_b.cost);
-                let merged = stitch_tile_transcriptions(out_a.transcription, out_b.transcription);
-                match lower_to_page_draft_with_options(
-                    merged,
-                    input.page_num,
-                    PageRoute::VlmImageOnly,
-                    AnchorTrust::None,
-                    OriginTier::VlmRepaired,
-                    input.plan.writing_direction,
-                    &input.plan.regions,
-                    input.asset_map,
-                    allow_deferred_figures,
-                ) {
-                    Ok(mut draft) => {
+                pair_ok = Some((out_a.transcription, out_b.transcription));
+            }
+            (Ok(out_a), Err(mut err_b)) => {
+                running_spent += out_a.cost.estimated_usd;
+                costs.push(out_a.cost);
+                if let Some(billed) = err_b.take_billed_cost() {
+                    running_spent += billed.estimated_usd;
+                    costs.push(billed);
+                }
+                let code = classify_recovery_error(&err_b);
+                tracing::warn!(page_num = input.page_num, tag = "rung2_b", code, error = %err_b, "rung2 tile failed");
+                record_failure_code(&mut failure_codes, code);
+                if matches!(err_b, AppError::NonRetryable { status: 402, .. }) {
+                    budget_hit = true;
+                    upstream_down = true;
+                    attempts.push(format!("rung2_b:err({code});short_circuit=quota"));
+                } else if is_fatal_auth_or_quota(&err_b) {
+                    upstream_down = true;
+                    attempts.push(format!("rung2_b:err({code});short_circuit=auth"));
+                } else if is_upstream_unavailable(&err_b) {
+                    upstream_down = true;
+                    attempts.push(format!("rung2_b:err({code})"));
+                } else if within_budget(running_spent) && is_retryable_tile_error(&err_b) {
+                    attempts.push(format!("rung2_b:err({code});retrying_single_tile"));
+                    let mut retry_req = req_b_retry;
+                    retry_req.temperature = 0.1;
+                    retry_req.max_tokens = tile_max_tokens.saturating_add(4096).min(ceiling);
+                    match ctx.primary.transcribe_page(retry_req).await {
+                        Ok(out_b2) => {
+                            running_spent += out_b2.cost.estimated_usd;
+                            costs.push(out_b2.cost);
+                            retried_tag = Some("rung2_b");
+                            pair_ok = Some((out_a.transcription, out_b2.transcription));
+                        }
+                        Err(mut e2) => {
+                            if let Some(billed) = e2.take_billed_cost() {
+                                running_spent += billed.estimated_usd;
+                                costs.push(billed);
+                            }
+                            let code2 = classify_recovery_error(&e2);
+                            record_failure_code(&mut failure_codes, code2);
+                            attempts.push(format!("rung2_b_retry:err({code2})"));
+                            if matches!(e2, AppError::NonRetryable { status: 402, .. }) {
+                                budget_hit = true;
+                                upstream_down = true;
+                            } else if is_fatal_auth_or_quota(&e2) || is_upstream_unavailable(&e2) {
+                                upstream_down = true;
+                            }
+                        }
+                    }
+                } else {
+                    attempts.push(format!("rung2_b:err({code})"));
+                }
+            }
+            (Err(mut err_a), Ok(out_b)) => {
+                running_spent += out_b.cost.estimated_usd;
+                costs.push(out_b.cost);
+                if let Some(billed) = err_a.take_billed_cost() {
+                    running_spent += billed.estimated_usd;
+                    costs.push(billed);
+                }
+                let code = classify_recovery_error(&err_a);
+                tracing::warn!(page_num = input.page_num, tag = "rung2_a", code, error = %err_a, "rung2 tile failed");
+                record_failure_code(&mut failure_codes, code);
+                if matches!(err_a, AppError::NonRetryable { status: 402, .. }) {
+                    budget_hit = true;
+                    upstream_down = true;
+                    attempts.push(format!("rung2_a:err({code});short_circuit=quota"));
+                } else if is_fatal_auth_or_quota(&err_a) {
+                    upstream_down = true;
+                    attempts.push(format!("rung2_a:err({code});short_circuit=auth"));
+                } else if is_upstream_unavailable(&err_a) {
+                    upstream_down = true;
+                    attempts.push(format!("rung2_a:err({code})"));
+                } else if within_budget(running_spent) && is_retryable_tile_error(&err_a) {
+                    attempts.push(format!("rung2_a:err({code});retrying_single_tile"));
+                    let mut retry_req = req_a_retry;
+                    retry_req.temperature = 0.1;
+                    retry_req.max_tokens = tile_max_tokens.saturating_add(4096).min(ceiling);
+                    match ctx.primary.transcribe_page(retry_req).await {
+                        Ok(out_a2) => {
+                            running_spent += out_a2.cost.estimated_usd;
+                            costs.push(out_a2.cost);
+                            retried_tag = Some("rung2_a");
+                            pair_ok = Some((out_a2.transcription, out_b.transcription));
+                        }
+                        Err(mut e2) => {
+                            if let Some(billed) = e2.take_billed_cost() {
+                                running_spent += billed.estimated_usd;
+                                costs.push(billed);
+                            }
+                            let code2 = classify_recovery_error(&e2);
+                            record_failure_code(&mut failure_codes, code2);
+                            attempts.push(format!("rung2_a_retry:err({code2})"));
+                            if matches!(e2, AppError::NonRetryable { status: 402, .. }) {
+                                budget_hit = true;
+                                upstream_down = true;
+                            } else if is_fatal_auth_or_quota(&e2) || is_upstream_unavailable(&e2) {
+                                upstream_down = true;
+                            }
+                        }
+                    }
+                } else {
+                    attempts.push(format!("rung2_a:err({code})"));
+                }
+            }
+            (Err(err_a), Err(err_b)) => {
+                let mut fatal_err: Option<AppError> = None;
+                for (tag, mut e) in [("rung2_a", err_a), ("rung2_b", err_b)] {
+                    if let Some(billed) = e.take_billed_cost() {
+                        running_spent += billed.estimated_usd;
+                        costs.push(billed);
+                    }
+                    let code = classify_recovery_error(&e);
+                    tracing::warn!(page_num = input.page_num, tag, code, error = %e, "rung2 tile failed");
+                    record_failure_code(&mut failure_codes, code);
+                    if matches!(e, AppError::NonRetryable { status: 402, .. }) {
+                        budget_hit = true;
+                        upstream_down = true;
+                        attempts.push(format!("{tag}:err({code});short_circuit=quota"));
+                    } else if is_fatal_auth_or_quota(&e) {
+                        upstream_down = true;
+                        attempts.push(format!("{tag}:err({code});short_circuit=auth"));
+                        if fatal_err.is_none() {
+                            fatal_err = Some(e);
+                        }
+                    } else {
+                        if is_upstream_unavailable(&e) {
+                            upstream_down = true;
+                        }
+                        attempts.push(format!("{tag}:err({code})"));
+                    }
+                }
+                if let Some(err) = fatal_err
+                    && costs.is_empty()
+                {
+                    return Err(err);
+                }
+            }
+        }
+
+        if let Some((tx_a, tx_b)) = pair_ok {
+            let merged = stitch_tile_transcriptions(tx_a, tx_b);
+            match lower_to_page_draft_with_options(
+                merged,
+                input.page_num,
+                PageRoute::VlmImageOnly,
+                AnchorTrust::None,
+                OriginTier::VlmRepaired,
+                input.plan.writing_direction,
+                &input.plan.regions,
+                input.asset_map,
+                allow_deferred_figures,
+            ) {
+                Ok(mut draft) => {
+                    if let Some(bands) = detect_silent_under_extraction(
+                        &draft,
+                        input.plan,
+                        input.page_img,
+                        &page_jpeg,
+                    )
+                    .await
+                    {
+                        let chars = draft_non_ws_chars(&draft);
+                        record_failure_code(&mut failure_codes, "under_extraction");
+                        attempts.push(format!(
+                            "rung2:under_extracted(chars={chars},bands={bands})"
+                        ));
+                        if best_under_extracted
+                            .as_ref()
+                            .is_none_or(|(_, _, prev_chars)| chars > *prev_chars)
+                        {
+                            best_under_extracted =
+                                Some((draft, RecoveryRung::Rung2SplitStitch, chars));
+                        }
+                    } else {
                         if anchor_available {
                             reconcile_special_cjk_from_anchor(
                                 &mut draft,
                                 &input.signals.sanitized_text,
                             );
                         }
-                        attempts.push(format!("rung2:ok(two_col={two_col})"));
+                        match retried_tag {
+                            Some(tag) => attempts.push(format!(
+                                "rung2:ok(two_col={two_col};retried_tile={tag})"
+                            )),
+                            None => attempts.push(format!("rung2:ok(two_col={two_col})")),
+                        }
                         return Ok(RecoveryOutput {
                             draft,
                             costs,
@@ -563,53 +891,12 @@ pub async fn transcribe_with_recovery(
                             failure_codes,
                         });
                     }
-                    Err(e) => {
-                        let code = classify_recovery_error(&e);
-                        tracing::warn!(page_num = input.page_num, code, error = %e, "rung2 lower failed");
-                        record_failure_code(&mut failure_codes, code);
-                        attempts.push(format!("rung2:lower_err({code})"));
-                    }
                 }
-            }
-            (res_a, res_b) => {
-                let mut fatal_err: Option<AppError> = None;
-                for (tag, res) in [("rung2_a", res_a), ("rung2_b", res_b)] {
-                    match res {
-                        Ok(out) => {
-                            running_spent += out.cost.estimated_usd;
-                            costs.push(out.cost);
-                        }
-                        Err(mut e) => {
-                            if let Some(billed) = e.take_billed_cost() {
-                                running_spent += billed.estimated_usd;
-                                costs.push(billed);
-                            }
-                            let code = classify_recovery_error(&e);
-                            tracing::warn!(page_num = input.page_num, tag, code, error = %e, "rung2 tile failed");
-                            record_failure_code(&mut failure_codes, code);
-                            if matches!(e, AppError::NonRetryable { status: 402, .. }) {
-                                budget_hit = true;
-                                upstream_down = true;
-                                attempts.push(format!("{tag}:err({code});short_circuit=quota"));
-                            } else if is_fatal_auth_or_quota(&e) {
-                                upstream_down = true;
-                                attempts.push(format!("{tag}:err({code});short_circuit=auth"));
-                                if fatal_err.is_none() {
-                                    fatal_err = Some(e);
-                                }
-                            } else {
-                                if is_upstream_unavailable(&e) {
-                                    upstream_down = true;
-                                }
-                                attempts.push(format!("{tag}:err({code})"));
-                            }
-                        }
-                    }
-                }
-                if let Some(err) = fatal_err
-                    && costs.is_empty()
-                {
-                    return Err(err);
+                Err(e) => {
+                    let code = classify_recovery_error(&e);
+                    tracing::warn!(page_num = input.page_num, code, error = %e, "rung2 lower failed");
+                    record_failure_code(&mut failure_codes, code);
+                    attempts.push(format!("rung2:lower_err({code})"));
                 }
             }
         }
@@ -624,7 +911,7 @@ pub async fn transcribe_with_recovery(
     {
         let req_sup = VlmPageRequest {
             page_num: input.page_num,
-            image_jpeg: page_jpeg,
+            image_jpeg: page_jpeg.clone(),
             anchor_text: None,
             anchor_trust: AnchorTrust::None,
             expected_slots: input.plan.regions.clone(),
@@ -654,14 +941,36 @@ pub async fn transcribe_with_recovery(
                     allow_deferred_figures,
                 ) {
                     Ok(draft) => {
-                        attempts.push("rung3_supervisor:ok".into());
-                        return Ok(RecoveryOutput {
-                            draft,
-                            costs,
-                            rung_used: RecoveryRung::Rung3Supervisor,
-                            attempts,
-                            failure_codes,
-                        });
+                        if let Some(bands) = detect_silent_under_extraction(
+                            &draft,
+                            input.plan,
+                            input.page_img,
+                            &page_jpeg,
+                        )
+                        .await
+                        {
+                            let chars = draft_non_ws_chars(&draft);
+                            record_failure_code(&mut failure_codes, "under_extraction");
+                            attempts.push(format!(
+                                "rung3_supervisor:under_extracted(chars={chars},bands={bands})"
+                            ));
+                            if best_under_extracted
+                                .as_ref()
+                                .is_none_or(|(_, _, prev_chars)| chars > *prev_chars)
+                            {
+                                best_under_extracted =
+                                    Some((draft, RecoveryRung::Rung3Supervisor, chars));
+                            }
+                        } else {
+                            attempts.push("rung3_supervisor:ok".into());
+                            return Ok(RecoveryOutput {
+                                draft,
+                                costs,
+                                rung_used: RecoveryRung::Rung3Supervisor,
+                                attempts,
+                                failure_codes,
+                            });
+                        }
                     }
                     Err(e) => {
                         let code = classify_recovery_error(&e);
@@ -685,6 +994,21 @@ pub async fn transcribe_with_recovery(
                 attempts.push(format!("rung3_supervisor:err({code})"));
             }
         }
+    }
+
+    // If every recovery attempt still returned a valid but under-extracted draft, preserve
+    // the richest draft so downstream marks `low_text_coverage = true` & attaches a review card.
+    if let Some((mut draft, rung_used, _)) = best_under_extracted {
+        if anchor_available {
+            reconcile_special_cjk_from_anchor(&mut draft, &input.signals.sanitized_text);
+        }
+        return Ok(RecoveryOutput {
+            draft,
+            costs,
+            rung_used,
+            attempts,
+            failure_codes,
+        });
     }
 
     let degraded_reason = if budget_hit {

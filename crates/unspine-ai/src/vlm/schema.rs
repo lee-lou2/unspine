@@ -52,7 +52,7 @@ SCHEMA `PageTranscriptionV1`:
   - `{"type":"blockquote","blocks":[...blocks]}`
   - `{"type":"code","language":"py","code":"..."}`
   - `{"type":"table","slot":"tbl_1","caption":[...runs],"headers":["A","B"],"rows":[["1","2"],[{"t":"Sum","c":2}]],"render_hint":"html"|"image_fallback"}`
-    - Compact table rules: emit each plain cell as a bare string (`"120"`) or bare inline object (`{"math":"O(n)"}`). Use a compact cell object `{"t":"Total"|[...runs],"c":colspan,"r":rowspan,"h":true}` ONLY when `colspan > 1`, `rowspan > 1`, a body cell is a header (`h:true`), or a cell combines multiple inline runs — ALWAYS omit default `c:1`, `r:1`, `h:false`. For a single header row emit `"headers":["Col1","Col2"]`; for multi-row or spanned headers emit `"headers":[[{"t":"Group","c":2},"Total"],["Q1","Q2",""]]`.
+    - Compact table rules: emit each plain cell as a bare string (`"120"`) or bare inline object (`{"math":"O(n)"}`). Use a compact cell object `{"t":"Total"|[...runs],"c":colspan,"r":rowspan,"h":true}` ONLY when `colspan > 1`, `rowspan > 1`, a body cell is a header (`h:true`), or a cell combines multiple inline runs — ALWAYS omit default `c:1`, `r:1`, `h:false`. For a single header row emit `"headers":["Col1","Col2"]`; for multi-row or spanned headers emit `"headers":[[{"t":"Group","c":2},{"t":"Total","r":2}],["Q1","Q2"]]` (omit cells covered by a prior rowspan — never emit `""` placeholders for spanned slots).
   - `{"type":"figure","slot":"fig_1","placeholder":"{{FIGURE:fig_1}}","alt":"concise visual description","caption":[...runs],"status":"keep"|"discard","discard_reason":null|"decorative_rule"|"logo"|"text_only_misboxed"|"duplicate_crop"}`
   - `{"type":"equation","slot":"eq_1","label":"(3.1)","latex":"\\frac{1}{N}\\sum_{i=1}^{N} x_i"}`
   - `{"type":"callout","callout_kind":"note"|"tip"|"warning"|"sidebar"|"pull_quote","title":"...","blocks":[...blocks]}`
@@ -112,7 +112,7 @@ SCHEMA `PageTranscriptionV1`:
   - `{"type":"blockquote","blocks":[...blocks]}`
   - `{"type":"code","language":"py","code":"..."}`
   - `{"type":"table","caption":[...runs],"headers":["A","B"],"rows":[["1","2"],[{"t":"Sum","c":2}]],"render_hint":"html"|"image_fallback"}`
-    - Compact table rules: emit each plain cell as a bare string (`"120"`) or bare inline object (`{"math":"O(n)"}`). Use a compact cell object `{"t":"Total"|[...runs],"c":colspan,"r":rowspan,"h":true}` ONLY when `colspan > 1`, `rowspan > 1`, a body cell is a header (`h:true`), or a cell combines multiple inline runs — ALWAYS omit default `c:1`, `r:1`, `h:false`. For a single header row emit `"headers":["Col1","Col2"]`; for multi-row or spanned headers emit `"headers":[[{"t":"Group","c":2},"Total"],["Q1","Q2",""]]`.
+    - Compact table rules: emit each plain cell as a bare string (`"120"`) or bare inline object (`{"math":"O(n)"}`). Use a compact cell object `{"t":"Total"|[...runs],"c":colspan,"r":rowspan,"h":true}` ONLY when `colspan > 1`, `rowspan > 1`, a body cell is a header (`h:true`), or a cell combines multiple inline runs — ALWAYS omit default `c:1`, `r:1`, `h:false`. For a single header row emit `"headers":["Col1","Col2"]`; for multi-row or spanned headers emit `"headers":[[{"t":"Group","c":2},{"t":"Total","r":2}],["Q1","Q2"]]` (omit cells covered by a prior rowspan — never emit `""` placeholders for spanned slots).
   - `{"type":"figure","slot":"fig_1","bbox":[0.18,0.52,0.08,0.92],"alt":"concise visual description","caption":[...runs],"status":"keep"}`
   - `{"type":"equation","label":"(3.1)","latex":"\\frac{1}{N}\\sum_{i=1}^{N} x_i"}`
   - `{"type":"callout","callout_kind":"note"|"tip"|"warning"|"sidebar"|"pull_quote","title":"...","blocks":[...blocks]}`
@@ -293,7 +293,14 @@ fn parse_table_cell_value(value: serde_json::Value) -> Result<VlmTableCell, Stri
             content: vec![VlmInline::Text(b.to_string())],
             ..VlmTableCell::default()
         }),
-        serde_json::Value::Array(arr) => {
+        serde_json::Value::Array(mut arr) => {
+            if arr.len() == 1
+                && arr[0]
+                    .as_object()
+                    .is_some_and(|map| map.keys().any(|k| is_table_cell_object_key(k)))
+            {
+                return parse_table_cell_value(arr.remove(0));
+            }
             let runs: Vec<VlmInline> =
                 serde_json::from_value(serde_json::Value::Array(arr)).map_err(|e| e.to_string())?;
             Ok(VlmTableCell {
@@ -841,12 +848,17 @@ pub fn parse_transcription_json(raw: &str) -> Result<PageTranscriptionV1, AppErr
         vec![candidate]
     };
 
-    let mut last_err = None;
+    let mut last_err: Option<(String, String)> = None;
+    let mut final_repair_err: Option<(String, String, String)> = None;
     for span in spans {
         let base = strip_trailing_commas(&repair_unescaped_backslashes(span));
         match serde_json::from_str::<PageTranscriptionV1>(&base) {
             Ok(parsed) => return Ok(parsed),
-            Err(e) => last_err = Some(e),
+            Err(e) => {
+                let ctx = json_error_context(&base, &e);
+                let msg = e.to_string();
+                last_err = Some((msg, ctx));
+            }
         }
 
         let comma_fixed = repair_missing_commas(&base);
@@ -860,27 +872,58 @@ pub fn parse_transcription_json(raw: &str) -> Result<PageTranscriptionV1, AppErr
         let drop_fixed = repair_missing_commas(&strip_trailing_commas(&repair_bracket_balance(
             &base, false,
         )));
-        if let Ok(parsed) = serde_json::from_str::<PageTranscriptionV1>(&drop_fixed) {
-            return Ok(parsed);
+        match serde_json::from_str::<PageTranscriptionV1>(&drop_fixed) {
+            Ok(parsed) => return Ok(parsed),
+            Err(e) => {
+                final_repair_err = Some((
+                    "bracket_drop".into(),
+                    e.to_string(),
+                    json_error_context(&drop_fixed, &e),
+                ));
+            }
         }
 
         // Strategy 2: also recover mistyped `}` for `]` (`}}}` / `}}]`) before dropping extras.
         let close_fixed =
             repair_missing_commas(&strip_trailing_commas(&repair_bracket_balance(&base, true)));
-        if close_fixed != drop_fixed
-            && let Ok(parsed) = serde_json::from_str::<PageTranscriptionV1>(&close_fixed)
-        {
-            return Ok(parsed);
+        if close_fixed != drop_fixed {
+            match serde_json::from_str::<PageTranscriptionV1>(&close_fixed) {
+                Ok(parsed) => return Ok(parsed),
+                Err(e) => {
+                    final_repair_err = Some((
+                        "bracket_close".into(),
+                        e.to_string(),
+                        json_error_context(&close_fixed, &e),
+                    ));
+                }
+            }
         }
     }
 
     let preview: String = candidate.chars().take(180).collect();
-    let err_msg = last_err
-        .map(|e| e.to_string())
-        .unwrap_or_else(|| "invalid JSON".into());
+    let (err_msg, ctx_snippet) = last_err.unwrap_or_else(|| ("invalid JSON".into(), String::new()));
+    let final_repair_detail = match final_repair_err {
+        Some((stage, msg, ctx)) => format!("; final_repair[{stage}]: {msg} | context: {ctx}"),
+        None => String::new(),
+    };
     Err(AppError::model_output_defect(format!(
-        "failed to parse PageTranscriptionV1 JSON: {err_msg} (preview: {preview})"
+        "failed to parse PageTranscriptionV1 JSON: {err_msg} | context: {ctx_snippet}{final_repair_detail} (preview: {preview})"
     )))
+}
+
+fn json_error_context(src: &str, err: &serde_json::Error) -> String {
+    let target_line = err.line().saturating_sub(1);
+    let line_str = src.split('\n').nth(target_line).unwrap_or(src);
+    let col_byte = err.column().saturating_sub(1).min(line_str.len());
+    let mut start = col_byte.saturating_sub(80);
+    while start > 0 && !line_str.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = (col_byte + 80).min(line_str.len());
+    while end < line_str.len() && !line_str.is_char_boundary(end) {
+        end += 1;
+    }
+    line_str[start..end].to_string()
 }
 
 pub(crate) fn strip_markdown_fence(s: &str) -> &str {
@@ -1160,6 +1203,52 @@ fn looks_like_object_member_ahead(chars: &[char], start: usize) -> bool {
     next_non_ws_idx(chars, idx).is_some_and(|colon_idx| chars[colon_idx] == ':')
 }
 
+/// Returns `true` when `chars[start..]` looks like continuation elements of an array
+/// rather than object members/closing braces — e.g. `, "を..."`, `, {"ruby":...}`, or `"を..."`
+/// immediately after a stray premature `]` inside an object's array field.
+fn looks_like_array_continuation_ahead(chars: &[char], start: usize) -> bool {
+    let Some(mut idx) = next_non_ws_idx(chars, start) else {
+        return false;
+    };
+    let had_comma = if chars[idx] == ',' {
+        let Some(after_comma) = next_non_ws_idx(chars, idx + 1) else {
+            return false;
+        };
+        idx = after_comma;
+        true
+    } else {
+        false
+    };
+    match chars[idx] {
+        '}' | ']' => false,
+        '{' | '[' | '-' | '0'..='9' => true,
+        't' | 'f' | 'n' if had_comma => true,
+        '"' => {
+            idx += 1;
+            let mut escape = false;
+            let mut closed = false;
+            while idx < chars.len() {
+                let c = chars[idx];
+                idx += 1;
+                if escape {
+                    escape = false;
+                } else if c == '\\' {
+                    escape = true;
+                } else if c == '"' {
+                    closed = true;
+                    break;
+                }
+            }
+            if !closed {
+                return false;
+            }
+            // If followed by `:`, this is an object member (`"next_key": ...`), NOT array text.
+            next_non_ws_idx(chars, idx).is_none_or(|n| chars[n] != ':')
+        }
+        _ => false,
+    }
+}
+
 /// Stack-aware JSON brace/bracket repair pass (invoked ONLY after strict JSON parsing fails).
 ///
 /// Never mutates characters inside JSON string literals and never fabricates missing closing
@@ -1167,6 +1256,7 @@ fn looks_like_object_member_ahead(chars: &[char], start: usize) -> bool {
 /// - Drops spurious extra `}` / `]` that do not match the top of the nesting stack.
 /// - Drops premature root `}` when more JSON tokens follow.
 /// - Drops premature object `}` inside an array when immediately followed by `"key":`.
+/// - Drops premature array `]` inside an object when immediately followed by non-key array items.
 /// - When `close_mismatched_array` is `true`, recovers mistyped `}` used where `]` belonged
 ///   to close an inner array inside an object (`}}}` -> `]}` or `}}]` -> `]}`).
 pub(crate) fn repair_bracket_balance(input: &str, close_mismatched_array: bool) -> String {
@@ -1255,6 +1345,13 @@ pub(crate) fn repair_bracket_balance(input: &str, close_mismatched_array: bool) 
             },
             ']' => match stack.last().copied() {
                 Some(JsonContainer::Array) => {
+                    if stack.len() >= 2
+                        && stack[stack.len() - 2] == JsonContainer::Object
+                        && looks_like_array_continuation_ahead(&chars, i + 1)
+                    {
+                        i += 1;
+                        continue;
+                    }
                     stack.pop();
                     out.push(']');
                     i += 1;
@@ -2483,5 +2580,76 @@ pub fn reconcile_special_cjk_from_anchor(draft: &mut PageDraft, anchor_text: &st
     }
     for block in &mut draft.blocks {
         reconcile_block(block, &rules);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_transcription_json_error_includes_column_context_and_final_repair_error() {
+        let padding = "a".repeat(120);
+        let raw = format!(
+            r#"{{"blocks":[{{"type":"paragraph","content":["{padding}"]}}, {{"type":"paragraph","content":[BROKEN_TOKEN_HERE]}}]}}"#
+        );
+        let err = parse_transcription_json(&raw).expect_err("must fail on unquoted token");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("BROKEN_TOKEN_HERE"),
+            "error must include context around failing column: {msg}"
+        );
+        assert!(
+            msg.contains("final_repair["),
+            "error must include final repair-attempt error: {msg}"
+        );
+    }
+
+    #[test]
+    fn parse_table_cell_unwraps_single_object_array_wrapper() {
+        let raw = r#"{
+            "blocks":[{
+                "type":"table",
+                "headers":[[{"t":"Group","c":2},{"t":"Total","r":2}],["Q1","Q2"]],
+                "rows":[[[{"t":["Wrapped cell"]}], "42", "99"]]
+            }]
+        }"#;
+        let tx = parse_transcription_json(raw).expect("wrapped table cell array must parse");
+        match &tx.blocks[0] {
+            VlmBlock::Table { headers, rows, .. } => {
+                assert_eq!(headers.len(), 2);
+                assert_eq!(headers[1].cells.len(), 2);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].cells.len(), 3);
+                assert_eq!(runs_plain_text(&rows[0].cells[0].content), "Wrapped cell");
+            }
+            other => panic!("expected Table, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_repairs_stray_closing_bracket_inside_inline_ruby_array() {
+        let raw = r#"{"blocks":[{"type":"paragraph","content":[{"ruby":"取","rt":"と"}], "を..."]}]}"#;
+        let tx = parse_transcription_json(raw).expect("stray ] inside ruby content array must repair");
+        match &tx.blocks[0] {
+            VlmBlock::Paragraph { content, .. } => {
+                assert_eq!(content.len(), 2);
+                assert_eq!(runs_plain_text(content), "取を...");
+            }
+            other => panic!("expected Paragraph, got {other:?}"),
+        }
+
+        // Also handles a stray ] with a missing comma before the next inline string.
+        let raw_no_comma =
+            r#"{"blocks":[{"type":"paragraph","content":[{"ruby":"取","rt":"と"}] "を..."]}]}"#;
+        let tx2 = parse_transcription_json(raw_no_comma)
+            .expect("stray ] without comma inside ruby content array must repair");
+        match &tx2.blocks[0] {
+            VlmBlock::Paragraph { content, .. } => {
+                assert_eq!(content.len(), 2);
+                assert_eq!(runs_plain_text(content), "取を...");
+            }
+            other => panic!("expected Paragraph, got {other:?}"),
+        }
     }
 }

@@ -912,6 +912,132 @@ end end";
     }
 
     #[test]
+    fn test_two_column_wide_prose_guard_distinguishes_table_page_from_academic_paper() {
+        use lopdf::content::{Content, Operation};
+        use lopdf::{Document, Object, Stream, dictionary};
+
+        let build_pdf = |ops: Vec<Operation>| {
+            let mut doc = Document::with_version("1.5");
+            let pages_id = doc.new_object_id();
+            let font_id = doc.add_object(dictionary! {
+                "Type" => "Font",
+                "Subtype" => "Type1",
+                "BaseFont" => "Helvetica",
+            });
+            let resources_id = doc.add_object(dictionary! {
+                "Font" => dictionary! { "F1" => font_id },
+            });
+            let content_id = doc.add_object(Stream::new(
+                dictionary! {},
+                Content { operations: ops }.encode().expect("enc"),
+            ));
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Resources" => resources_id,
+                "Contents" => content_id,
+            });
+            doc.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Kids" => vec![page_id.into()],
+                    "Count" => 1,
+                }),
+            );
+            let catalog_id = doc.add_object(dictionary! {
+                "Type" => "Catalog",
+                "Pages" => pages_id,
+            });
+            doc.trailer.set("Root", catalog_id);
+            let tmp = tempfile::NamedTempFile::new().expect("tmp");
+            doc.save(tmp.path()).expect("save");
+            inspect_pdf(tmp.path()).expect("inspect")
+        };
+
+        // 1. Single-column page with wide prose + centered 2-column table cells => MUST be false!
+        let mut sc_ops = vec![
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec!["F1".into(), 11.into()]),
+        ];
+        for i in 0..8 {
+            let y = 700 - i * 18;
+            sc_ops.push(Operation::new(
+                "Tm",
+                vec![1.into(), 0.into(), 0.into(), 1.into(), 54.into(), y.into()],
+            ));
+            sc_ops.push(Operation::new(
+                "Tj",
+                vec![Object::string_literal(
+                    "Wide single column prose paragraph spanning across the entire page width cleanly.",
+                )],
+            ));
+        }
+        for i in 0..12 {
+            let y = 500 - i * 18;
+            sc_ops.push(Operation::new(
+                "Tm",
+                vec![1.into(), 0.into(), 0.into(), 1.into(), 90.into(), y.into()],
+            ));
+            sc_ops.push(Operation::new("Tj", vec![Object::string_literal("Metric")]));
+            sc_ops.push(Operation::new(
+                "Tm",
+                vec![1.into(), 0.into(), 0.into(), 1.into(), 430.into(), y.into()],
+            ));
+            sc_ops.push(Operation::new("Tj", vec![Object::string_literal("99.4%")]));
+        }
+        sc_ops.push(Operation::new("ET", vec![]));
+        let (_m1, p1) = build_pdf(sc_ops);
+        assert!(
+            !p1[0].likely_two_column,
+            "single-column prose with centered table must NOT false-positive as 2-column"
+        );
+
+        // 2. True 2-column academic paper with brief full-width title/abstract => MUST be true!
+        let mut tc_ops = vec![
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec!["F1".into(), 14.into()]),
+            Operation::new(
+                "Tm",
+                vec![1.into(), 0.into(), 0.into(), 1.into(), 72.into(), 710.into()],
+            ),
+            Operation::new(
+                "Tj",
+                vec![Object::string_literal(
+                    "A Full Width Title Spanning Across Both Academic Paper Columns Here",
+                )],
+            ),
+            Operation::new("Tf", vec!["F1".into(), 10.into()]),
+        ];
+        for i in 0..20 {
+            let y = 660 - i * 18;
+            tc_ops.push(Operation::new(
+                "Tm",
+                vec![1.into(), 0.into(), 0.into(), 1.into(), 54.into(), y.into()],
+            ));
+            tc_ops.push(Operation::new(
+                "Tj",
+                vec![Object::string_literal("Left column academic body line text.")],
+            ));
+            tc_ops.push(Operation::new(
+                "Tm",
+                vec![1.into(), 0.into(), 0.into(), 1.into(), 325.into(), y.into()],
+            ));
+            tc_ops.push(Operation::new(
+                "Tj",
+                vec![Object::string_literal("Right column academic body line text.")],
+            ));
+        }
+        tc_ops.push(Operation::new("ET", vec![]));
+        let (_m2, p2) = build_pdf(tc_ops);
+        assert!(
+            p2[0].likely_two_column,
+            "true 2-column academic paper with full-width title must remain 2-column"
+        );
+    }
+
+    #[test]
     fn test_env_timeouts_and_dpi_scaling() {
         use std::time::Duration;
 
@@ -1420,11 +1546,14 @@ end end";
             "dark aged paper must be true: {m_dark:?}"
         );
 
-        // 3. Yellowed background paper (bg_rb_spread >= 4.0) -> TRUE.
+        // 3. Yellowed grainy scanned background paper (bg_rb_spread >= 4.0 && bg_grain >= 0.04) -> TRUE.
         let mut yellowed_bg = crisp.clone();
-        for p in yellowed_bg.pixels_mut() {
-            if p[0] >= 240 {
-                *p = Rgb([252, 248, 240]); // |R - B| = 12 >= 4.0
+        for (y, row) in yellowed_bg.enumerate_rows_mut() {
+            for (x, _, p) in row {
+                if p[0] >= 240 {
+                    let g = ((x + y * 3) % 5) as u8;
+                    *p = Rgb([250 - g, 246 - g, 236 - g]); // |R - B| = 14 >= 4.0 with paper grain
+                }
             }
         }
         let m_yel_bg = detect_aged_scan_low_contrast(&DynamicImage::ImageRgb8(yellowed_bg));
@@ -1435,9 +1564,9 @@ end end";
 
         // 4. White interior + yellowed off-white bleed/margin band (offwhite_rb_spread >= 3.0) -> TRUE.
         let mut yellowed_offw = crisp.clone();
-        for y in 30..90 {
+        for y in 30..100 {
             for x in 30..370 {
-                yellowed_offw.put_pixel(x, y, Rgb([235, 228, 218])); // lum ~229 in 160..=248, |R-B| = 17
+                yellowed_offw.put_pixel(x, y, Rgb([235, 228, 218])); // lum ~229 in 160..=248, R-B = +17
             }
         }
         let m_yel_ow = detect_aged_scan_low_contrast(&DynamicImage::ImageRgb8(yellowed_offw));
@@ -1446,7 +1575,7 @@ end end";
             "yellowed off-white scan must be true: {m_yel_ow:?}"
         );
 
-        // 5. Quantized 1-bit CCITT/JBIG2 archival scan (p50=p90=255, |R-B|=0, n_unique_lum <= 16) -> TRUE.
+        // 5. Quantized 1-bit CCITT/JBIG2 archival scan with isolated dust speckle -> TRUE.
         let mut bitonal = RgbImage::from_pixel(400, 600, Rgb([255, 255, 255]));
         for row in 0..15 {
             let y0 = 60 + row * 30;
@@ -1459,10 +1588,70 @@ end end";
                 }
             }
         }
+        // Add isolated 1px archival speckles (~0.0025 density inside inner 80%).
+        for sy in (80..520).step_by(20) {
+            for sx in (60..340).step_by(20) {
+                bitonal.put_pixel(sx, sy, Rgb([0, 0, 0]));
+            }
+        }
         let m_bitonal = detect_aged_scan_low_contrast(&DynamicImage::ImageRgb8(bitonal));
         assert!(
             m_bitonal.is_aged_scan_low_contrast && m_bitonal.n_unique_lum <= 16,
             "1-bit quantized archival scan must trigger R4b: {m_bitonal:?}"
+        );
+
+        // 6. Dark-mode digital screenshot (p50 < 120) -> FALSE.
+        let mut dark_ui = RgbImage::from_pixel(400, 600, Rgb([22, 24, 34]));
+        for y in 100..112 {
+            for x in 80..320 {
+                dark_ui.put_pixel(x, y, Rgb([220, 226, 240]));
+            }
+        }
+        let m_dark_ui = detect_aged_scan_low_contrast(&DynamicImage::ImageRgb8(dark_ui));
+        assert!(
+            !m_dark_ui.is_aged_scan_low_contrast,
+            "dark-mode digital screenshot must be false: {m_dark_ui:?}"
+        );
+
+        // 7. Flat uniform crisp cream digital PDF (no background grain, p90=248) -> FALSE.
+        let mut cream_pdf = RgbImage::from_pixel(400, 600, Rgb([252, 248, 240]));
+        for y in 100..112 {
+            for x in 80..320 {
+                cream_pdf.put_pixel(x, y, Rgb([30, 30, 30]));
+            }
+        }
+        let m_cream = detect_aged_scan_low_contrast(&DynamicImage::ImageRgb8(cream_pdf));
+        assert!(
+            !m_cream.is_aged_scan_low_contrast,
+            "flat crisp digital cream PDF must be false: {m_cream:?}"
+        );
+
+        // 8. Clean digital flat B&W slide (n_unique_lum <= 16, zero speckle) -> FALSE.
+        let mut flat_bw = RgbImage::from_pixel(400, 600, Rgb([255, 255, 255]));
+        for y in 100..140 {
+            for x in 80..320 {
+                flat_bw.put_pixel(x, y, Rgb([20, 20, 20]));
+            }
+        }
+        let m_flat_bw = detect_aged_scan_low_contrast(&DynamicImage::ImageRgb8(flat_bw));
+        assert!(
+            !m_flat_bw.is_aged_scan_low_contrast,
+            "flat digital B&W slide must be false: {m_flat_bw:?}"
+        );
+
+        // 9. Crisp white page with warm wooden desk border outside inner 80% -> FALSE.
+        let mut wood_border = crisp.clone();
+        for y in 0..600 {
+            for x in 0..400 {
+                if !(35..365).contains(&x) || !(50..550).contains(&y) {
+                    wood_border.put_pixel(x, y, Rgb([140, 96, 58]));
+                }
+            }
+        }
+        let m_wood = detect_aged_scan_low_contrast(&DynamicImage::ImageRgb8(wood_border));
+        assert!(
+            !m_wood.is_aged_scan_low_contrast,
+            "outer wooden desk border must be ignored by inner 80% crop: {m_wood:?}"
         );
     }
 }
