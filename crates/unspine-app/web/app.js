@@ -19,7 +19,7 @@ const I18N = {
     chooseFiles: "Choose PDF / Image",
     modeConvert: "Convert directly",
     modePreflight: "Estimate only ($0)",
-    trySample: "Or try a live sample",
+    trySample: "Or try an instant showcase ($0 · pre-analyzed)",
     recentQueue: "Recent Conversions",
     openStudio: "Open Studio →",
     hlReflow: "Side-by-side optical scan & reflow",
@@ -133,6 +133,8 @@ const I18N = {
       footer: "Footer",
       watermark: "Watermark",
       footnote: "Footnote",
+      callout: "Callout",
+      caption: "Caption",
     },
     moreOptions: "More ▾",
     reviewKinds: {
@@ -166,7 +168,7 @@ const I18N = {
     chooseFiles: "PDF · 이미지 선택",
     modeConvert: "바로 변환",
     modePreflight: "사전 견적만 ($0)",
-    trySample: "또는 샘플로 바로 체험하기",
+    trySample: "또는 사전 분석된 샘플로 즉시 체험하기 ($0)",
     recentQueue: "최근 변환 작업",
     openStudio: "스튜디오 열기 →",
     hlReflow: "원본·EPUB 나란히 실시간 비교",
@@ -280,6 +282,8 @@ const I18N = {
       footer: "꼬리말",
       watermark: "워터마크",
       footnote: "각주",
+      callout: "콜아웃",
+      caption: "캡션",
     },
     moreOptions: "기타 옵션 ▾",
     reviewKinds: {
@@ -305,10 +309,12 @@ const READER_THEMES = {
 };
 
 const DEFAULT_SAMPLES = [
-  { id: "ko-essay", title: "한국어 에세이", language: "ko", description: "머리말·꼬리말 & 한글 조판", pages: 2 },
-  { id: "en-paper", title: "English 2-Col Paper", language: "en", description: "Charts, figures & 2-col layout", pages: 2 },
-  { id: "ja-novel-vertical", title: "日本語 縦書き", language: "ja", description: "Vertical-rl & ruby furigana", pages: 2 },
-  { id: "zh-illustrated", title: "中文 财务报告", language: "zh-Hans", description: "Tables, numbers & CJK", pages: 2 },
+  { id: "ko-annual-report", title: "2026 지속가능경영 연차보고서", language: "ko", description: "KPI cards, bar chart figure extraction, and rowspan/colspan ESG table", pages: 2 },
+  { id: "en-math-code", title: "Lecture 7: Variational Inference & Sparse Attention", language: "en", description: "Equations, dark code block, and spanned benchmark table", pages: 2 },
+  { id: "ja-tategaki-ruby", title: "夕暮れの古書店で", language: "ja", description: "Japanese vertical-rl novel with furigana ruby annotations", pages: 2 },
+  { id: "ko-aged-scan", title: "도서관과 기억의 기록", language: "ko", description: "Yellowed, skewed archival scan restored into 3 chapters, blockquote, and footnotes", pages: 3 },
+  { id: "img-ko-novel-phone", title: "바닷마을의 편지 (사진 4장)", language: "ko", description: "4 smartphone photos with EXIF rotation restored into clean reflowable prose", pages: 4 },
+  { id: "img-ko-blog-shots", title: "엔지니어링 노트 (스크린샷 2장)", language: "ko", description: "Light mobile article and dark desktop Rust code with callouts and nested TOC", pages: 2 },
 ];
 
 const state = {
@@ -366,38 +372,46 @@ function isPublicMode() {
 }
 
 const SAMPLE_LOCALIZED = {
-  "ko-novel-essay": {
-    badge: "KO",
-    ko: { title: "한국어 수필", description: "한글 조판 · 머리말/꼬리말 제거" },
-    en: { title: "Korean Essay", description: "Hangul typography & header cleanup" },
+  "ko-annual-report": {
+    ko: { badge: "PDF · 표/차트", title: "지속가능경영 연차보고서", description: "KPI 카드 · 막대 차트 추출 · 병합 표" },
+    en: { badge: "PDF · Chart", title: "Korean ESG Report", description: "KPI cards, bar chart & spanned table" },
   },
-  "en-arxiv-2col": {
-    badge: "EN",
-    ko: { title: "영어 2단 논문", description: "다단 레이아웃 · 그림 · 수식" },
-    en: { title: "English 2-Col Paper", description: "Two-column layout, figures & math" },
+  "en-math-code": {
+    ko: { badge: "PDF · 수식/코드", title: "CS 강의노트 (수식·코드)", description: "수식 · 다크 코드 블록 · 벤치마크 표" },
+    en: { badge: "PDF · Math/Code", title: "CS Lecture Notes", description: "Equations, code block & benchmark table" },
   },
-  "ja-ruby-article": {
-    badge: "JA",
-    ko: { title: "일본어 세로쓰기", description: "세로 조판 · 후리가나 루비" },
-    en: { title: "Japanese Vertical", description: "Vertical-rl & furigana ruby" },
+  "ja-tategaki-ruby": {
+    ko: { badge: "PDF · 세로/루비", title: "일본어 세로쓰기 소설", description: "세로 조판 · 후리가나 루비 완벽 복원" },
+    en: { badge: "PDF · Ruby", title: "Japanese Vertical Novel", description: "Vertical-rl prose & furigana ruby" },
   },
-  "zh-hans-finance": {
-    badge: "ZH",
-    ko: { title: "중국어 재무 보고서", description: "복합 표 · 핵심 수치 검증" },
-    en: { title: "Chinese Finance Report", description: "Financial tables & numeric check" },
+  "ko-aged-scan": {
+    ko: { badge: "PDF · 낡은 스캔", title: "오래된 도서관 스캔본", description: "변색·기울어짐 · 3장 분리 · 인용·각주" },
+    en: { badge: "PDF · Scan", title: "Aged Archival Scan", description: "Skewed 0-char scan · 3 chapters & notes" },
+  },
+  "img-ko-novel-phone": {
+    ko: { badge: "사진 4장 · EXIF", title: "책 촬영 사진 (바닷마을의 편지)", description: "회전된 폰 사진 4장을 한 권의 본문으로" },
+    en: { badge: "4 Photos · EXIF", title: "Phone Book Photos", description: "EXIF-rotated desk photos → clean EPUB" },
+  },
+  "img-ko-blog-shots": {
+    ko: { badge: "스크린샷 · 코드", title: "기술 블로그 캡처 2장", description: "라이트 모바일 글 · 다크 Rust 코드 · 콜아웃" },
+    en: { badge: "Shots · Code", title: "Blog Screenshots", description: "Light article + dark Rust code & callouts" },
   },
 };
 
 function normalizeSampleMeta(s) {
   const idKey = String(s.id || "").replaceAll("_", "-");
   const mapped = SAMPLE_LOCALIZED[idKey] || SAMPLE_LOCALIZED[s.id];
+  const pages = Number(s.pages || 0);
+  const tag = pages > 0
+    ? (state.lang === "ko" ? `${pages}쪽 · 즉시` : `${pages}p · Instant`)
+    : (state.lang === "ko" ? "즉시" : "Instant");
   if (mapped) {
     const loc = mapped[state.lang] || mapped.en;
-    return { badge: mapped.badge, title: loc.title, description: loc.description };
+    return { badge: loc.badge, tag, title: loc.title, description: loc.description };
   }
   const rawLang = String(s.language || "").toUpperCase();
   const badge = rawLang.startsWith("ZH") ? "ZH" : rawLang.slice(0, 2) || "PDF";
-  return { badge, title: s.title || s.id, description: s.description || (s.pages ? `${s.pages} pp` : "") };
+  return { badge, tag, title: s.title || s.id, description: s.description || (pages ? `${pages} pp` : "") };
 }
 
 function applyI18n() {
@@ -498,15 +512,19 @@ function renderSamples() {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "sample-card";
+    btn.dataset.sampleId = s.id;
     btn.innerHTML = `
-      <div class="sample-card-main">
+      <div class="sample-card-top">
         <span class="sample-lang">${escapeHtml(meta.badge)}</span>
-        <div class="sample-text">
-          <span class="sample-title">${escapeHtml(meta.title)}</span>
-          ${meta.description ? `<span class="sample-desc">${escapeHtml(meta.description)}</span>` : ""}
-        </div>
+        <span class="sample-meta">
+          <span class="sample-instant">${escapeHtml(meta.tag)}</span>
+          <span class="sample-arrow" aria-hidden="true">→</span>
+        </span>
       </div>
-      <span class="sample-arrow" aria-hidden="true">→</span>
+      <div class="sample-text">
+        <span class="sample-title">${escapeHtml(meta.title)}</span>
+        ${meta.description ? `<span class="sample-desc">${escapeHtml(meta.description)}</span>` : ""}
+      </div>
     `;
     btn.addEventListener("click", () => launchSample(s.id));
     root.appendChild(btn);

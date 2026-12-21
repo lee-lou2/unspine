@@ -1,0 +1,348 @@
+{
+  "id": "img-ko-blog-shots",
+  "filename": "img-ko-blog-shots-2p.png",
+  "title": "엔지니어링 노트 (스크린샷 2장)",
+  "language": "ko",
+  "description": "Light mobile article and dark desktop Rust code with callouts and nested TOC",
+  "pages": 2,
+  "kind": "image",
+  "epub_css": "@charset \"UTF-8\";\n\n/* Theme-neutral root: reader controls Light / Sepia / Dark canvas and ink. */\nhtml {\n  -webkit-text-size-adjust: 100%;\n  text-size-adjust: 100%;\n}\n\nbody {\n  margin: 0 5%;\n  padding: 0;\n  line-height: 1.62;\n  orphans: 2;\n  widows: 2;\n}\n\nh1, h2, h3, h4, h5, h6 {\n  font-weight: 700;\n  line-height: 1.28;\n  text-align: start;\n  hyphens: none;\n  -webkit-hyphens: none;\n  break-after: avoid;\n  page-break-after: avoid;\n  margin: 1.7em 0 0.6em 0;\n}\n\nh1 { font-size: 1.62em; margin-top: 1.1em; }\nh2 { font-size: 1.32em; }\nh3 { font-size: 1.14em; }\nh4, h5, h6 { font-size: 1em; }\n\np {\n  margin: 0 0 0.78em 0;\n  text-indent: 0;\n}\n\nul, ol {\n  margin: 0.7em 0 0.9em 0;\n  padding-inline-start: 1.6em;\n}\n\nli {\n  margin: 0.28em 0;\n}\n\na {\n  text-decoration: underline;\n  text-decoration-thickness: 0.06em;\n  text-underline-offset: 0.14em;\n}\n\nblockquote {\n  margin: 1.15em 0;\n  padding: 0.55em 0 0.55em 1em;\n  border-left: 3px solid rgba(128, 128, 128, 0.45);\n  opacity: 0.92;\n}\n\naside.callout {\n  margin: 1.25em 0;\n  padding: 0.8em 1em;\n  background-color: rgba(128, 128, 128, 0.08);\n  border-left: 3px solid rgba(128, 128, 128, 0.55);\n  border-radius: 3px;\n  break-inside: avoid;\n  page-break-inside: avoid;\n}\n\naside.callout-warning {\n  border-left-width: 4px;\n  border-left-style: double;\n}\n\naside.callout-pull-quote {\n  background-color: transparent;\n  border-left: 2px solid rgba(128, 128, 128, 0.4);\n  font-size: 1.08em;\n  font-style: italic;\n  margin: 1.3em 6%;\n}\n\naside.callout > .callout-title {\n  font-weight: 700;\n  font-size: 0.92em;\n  margin: 0 0 0.35em 0;\n}\n\naside.margin-note {\n  margin: 0.9em 0 0.9em 1.2em;\n  padding: 0.45em 0.75em;\n  font-size: 0.86em;\n  line-height: 1.5;\n  border-left: 2px solid rgba(128, 128, 128, 0.35);\n  opacity: 0.88;\n}\n\ncode {\n  font-family: ui-monospace, \"SF Mono\", Menlo, Consolas, monospace;\n  font-size: 0.88em;\n  background-color: rgba(128, 128, 128, 0.10);\n  padding: 0.08em 0.24em;\n  border-radius: 2px;\n  white-space: pre-wrap;\n  word-break: normal;\n  overflow-wrap: anywhere;\n}\n\npre {\n  margin: 1.1em 0;\n  padding: 0.75em 0.9em;\n  background-color: rgba(128, 128, 128, 0.08);\n  border: 1px solid rgba(128, 128, 128, 0.22);\n  border-radius: 3px;\n  font-family: ui-monospace, \"SF Mono\", Menlo, Consolas, monospace;\n  font-size: 0.82em;\n  line-height: 1.48;\n  white-space: pre-wrap;\n  word-break: normal;\n  overflow-wrap: anywhere;\n  overflow-x: auto;\n  break-inside: avoid;\n  page-break-inside: avoid;\n}\n\npre code {\n  background-color: transparent;\n  padding: 0;\n  font-size: inherit;\n}\n\n.underline { text-decoration: underline; }\n.small-caps { font-variant: small-caps; }\n\n.em-dot {\n  text-emphasis-style: filled dot;\n  -webkit-text-emphasis: filled dot;\n  text-emphasis-position: over right;\n  -webkit-text-emphasis-position: over right;\n}\n\n.tcy {\n  text-combine-upright: all;\n  -webkit-text-combine: horizontal;\n}\n\nfigure {\n  margin: 1.25em 0;\n  padding: 0;\n  text-align: center;\n  break-inside: avoid;\n  page-break-inside: avoid;\n}\n\nfigure.figure-full {\n  margin: 1.4em 0;\n}\n\nimg {\n  max-width: 100%;\n  height: auto;\n}\n\nfigure img {\n  max-width: 100%;\n  max-height: 85vh;\n  width: auto;\n  height: auto;\n  display: block;\n  margin: 0 auto;\n}\n\nspan.inline-figure img,\nimg.inline-icon {\n  display: inline;\n  height: 1.1em;\n  width: auto;\n  vertical-align: -0.15em;\n}\n\nfigcaption {\n  margin-top: 0.45em;\n  font-size: 0.85em;\n  line-height: 1.45;\n  opacity: 0.78;\n  text-align: start;\n}\n\nfigure.table-wrap {\n  margin: 1.2em 0;\n  text-align: start;\n  break-inside: auto;\n  page-break-inside: auto;\n}\n\ntable {\n  width: 100%;\n  border-collapse: collapse;\n  font-size: 0.86em;\n  line-height: 1.42;\n  margin: 0.45em 0;\n  font-variant-numeric: tabular-nums;\n}\n\ntable caption {\n  caption-side: top;\n  text-align: start;\n  font-size: 0.92em;\n  font-weight: 600;\n  margin-bottom: 0.4em;\n  opacity: 0.85;\n}\n\nthead {\n  display: table-header-group;\n}\n\ntr {\n  break-inside: avoid;\n  page-break-inside: avoid;\n}\n\nth, td {\n  padding: 0.42em 0.5em;\n  border-bottom: 1px solid rgba(128, 128, 128, 0.28);\n  text-align: start;\n  vertical-align: top;\n  word-break: normal;\n  overflow-wrap: anywhere;\n}\n\nth {\n  font-weight: 700;\n  background-color: rgba(128, 128, 128, 0.10);\n  border-bottom: 1.5px solid rgba(128, 128, 128, 0.45);\n}\n\ntbody tr:nth-child(even) {\n  background-color: rgba(128, 128, 128, 0.04);\n}\n\ntable.compact {\n  font-size: 0.76em;\n  line-height: 1.35;\n}\n\ntable.compact th,\ntable.compact td {\n  padding: 0.28em 0.32em;\n}\n\ndetails.table-fallback-text {\n  margin-top: 0.5em;\n  font-size: 0.82em;\n  opacity: 0.9;\n}\n\ndetails.table-fallback-text > summary {\n  cursor: pointer;\n  font-weight: 600;\n}\n\ndiv.equation {\n  margin: 1.1em 0;\n  text-align: center;\n  break-inside: avoid;\n  page-break-inside: avoid;\n  overflow-x: auto;\n}\n\ndiv.equation img.eq-img {\n  display: block;\n  margin: 0 auto;\n  max-width: 94%;\n  height: auto;\n}\n\ndiv.equation span.eq-label {\n  margin-inline-start: 0.75em;\n  font-size: 0.92em;\n  opacity: 0.85;\n  white-space: nowrap;\n}\n\n.math-fallback {\n  font-family: ui-monospace, \"SF Mono\", Menlo, Consolas, monospace;\n  font-size: 0.9em;\n}\n\nhr.scene-break {\n  border: 0;\n  border-top: 1px solid rgba(128, 128, 128, 0.35);\n  width: 35%;\n  margin: 1.6em auto;\n}\n\na.noteref {\n  font-size: 0.74em;\n  vertical-align: super;\n  line-height: 0;\n  text-decoration: none;\n  padding: 0 0.12em;\n}\n\nsection.footnotes {\n  margin-top: 2.2em;\n  padding-top: 0.8em;\n  border-top: 1px solid rgba(128, 128, 128, 0.32);\n  font-size: 0.86em;\n  line-height: 1.55;\n}\n\naside.footnote {\n  margin: 0.55em 0;\n}\n\naside.footnote p {\n  margin: 0 0 0.35em 0;\n}\n\n.pagebreak-hidden {\n  display: inline;\n  width: 0;\n  height: 0;\n  overflow: hidden;\n  font-size: 0;\n  line-height: 0;\n}\n\nsvg.cover-svg {\n  display: block;\n  width: 100%;\n  height: 100%;\n  margin: 0;\n  padding: 0;\n}\n\n@media (prefers-color-scheme: dark) {\n  img.dark-invert {\n    filter: invert(0.92) hue-rotate(180deg);\n  }\n  img.dark-plate {\n    background-color: #f4f4f2;\n    padding: 0.38em;\n    border-radius: 4px;\n  }\n}\n\n:lang(ko) {\n  word-break: keep-all;\n  -webkit-word-break: keep-all;\n  overflow-wrap: anywhere;\n  line-break: strict;\n  line-height: 1.74;\n  letter-spacing: -0.01em;\n  text-align: start;\n}\n\n:lang(ko) h1,\n:lang(ko) h2,\n:lang(ko) h3 {\n  word-break: keep-all;\n  line-height: 1.34;\n}\n\n:lang(ko) td,\n:lang(ko) th {\n  word-break: normal;\n  overflow-wrap: anywhere;\n}\n\n:lang(ko) pre,\n:lang(ko) code {\n  word-break: normal;\n  overflow-wrap: anywhere;\n  white-space: pre-wrap;\n}\n\n:lang(ja) {\n  word-break: normal;\n  line-break: strict;\n  line-height: 1.78;\n}\n\nruby {\n  ruby-position: over;\n  -webkit-ruby-position: before;\n  ruby-align: center;\n}\n\nrt {\n  font-size: 0.5em;\n  line-height: 1.1;\n  letter-spacing: 0;\n}\n\n:lang(zh) {\n  word-break: normal;\n  line-break: strict;\n  line-height: 1.76;\n}\n",
+  "chapters": [
+    {
+      "id": "ch-001",
+      "title": "Start",
+      "start_page": 1,
+      "end_page": 2,
+      "writing_direction": "LtrHorizontal",
+      "body_html": "<p id=\"p0001_b001\" data-region-id=\"p0001_b001\" class=\"prose\">엔지니어링 노트</p>\n<h1 id=\"p0001_b002\" data-region-id=\"p0001_b002\">PDF를 전자책으로 바꿀 때 읽기 순서가 무너지는 3가지 이유</h1>\n<p id=\"p0001_b003\" data-region-id=\"p0001_b003\" class=\"prose\">작성자: 김도현 · 2026년 12월 18일 · 읽는 시간 6분</p>\n<p id=\"p0001_b004\" data-region-id=\"p0001_b004\" class=\"prose\">많은 문서는 겉보기엔 단순해 보여도 내부에는 2단 컬럼, 떠 있는 사이드바, 각주 영역이 얽혀 있습니다. 텍스트 스트림을 단순히 위에서 아래로 읽으면 왼쪽 단과 오른쪽 단이 섞여 문맥이 완전히 파괴됩니다.</p>\n<aside id=\"p0001_b005\" data-region-id=\"p0001_b005\" class=\"callout callout-tip\" epub:type=\"tip\" role=\"note\">\n  <p class=\"callout-title\">핵심 요약 (Key Takeaway)</p>\n<p id=\"p0001_b006\" data-region-id=\"p0001_b006\" class=\"prose\">레이아웃 감지 → 읽기 순서 그래프 정렬 → 머리말·꼬리말 분리 순서로 파이프라인을 구성하면 오독률을 크게 줄일 수 있습니다.</p>\n</aside>\n<h2 id=\"p0001_b007\" data-region-id=\"p0001_b007\">1. 머리말·쪽번호 패턴 제거</h2>\n<p id=\"p0001_b008\" data-region-id=\"p0001_b008\" class=\"prose\">모든 페이지 상단·하단에 반복되는 러닝 헤더와 페이지 번호는 본문 문단을 끊어 버립니다. 문서 전체 통계를 활용해 반복 블록을 먼저 태깅해야 페이지 경계 문장을 매끄럽게 이어 붙일 수 있습니다.</p>\n<span id=\"pb-p0002\" class=\"pagebreak-hidden\" epub:type=\"pagebreak\" role=\"doc-pagebreak\" aria-label=\"2\"></span>\n<h2 id=\"p0002_b001\" data-region-id=\"p0002_b001\">끊어진 단락 감지 알고리즘</h2>\n<p id=\"p0002_b002\" data-region-id=\"p0002_b002\" class=\"prose\">이전 페이지의 마지막 문장이 마침표 없이 끝나고 다음 페이지 첫 문장이 들여쓰기 없이 시작하면 하나의 문단으로 합칩니다.</p>\n<pre id=\"p0002_b003\" data-region-id=\"p0002_b003\"><code class=\"language-rust\">fn should_stitch_seam(prev_tail: &amp;str, next_head: &amp;str) -&gt; bool {\n    let end_open = !prev_tail.ends_with(['.', '。', '!', '?', '\"']);\n    let no_heading = !next_head.starts_with('#');\n    let continues = next_head.chars().next()\n        .is_some_and(|c| !c.is_whitespace());\n    end_open &amp;&amp; no_heading &amp;&amp; continues\n}</code></pre>\n<aside id=\"p0002_b004\" data-region-id=\"p0002_b004\" class=\"callout callout-tip\" epub:type=\"tip\" role=\"note\">\n  <p class=\"callout-title\">벤치마크 팁</p>\n<p id=\"p0002_b005\" data-region-id=\"p0002_b005\" class=\"prose\">다크 모드 스크린샷은 반전 대비가 높아 저조도 환경에서 OCR 문장 부호('。', '\"') 검증에 유리합니다.</p>\n</aside>"
+    }
+  ],
+  "report": {
+    "pages_total": 2,
+    "pages_completed": 2,
+    "structure_proxy_score": 100.0,
+    "ground_truth_basis": "scan_unverified",
+    "epubcheck_passed": true,
+    "cost_usd": 0.0,
+    "degraded_raster_pages": [],
+    "review_requests": 0
+  },
+  "pages_data": [
+    {
+      "page_num": 1,
+      "width_px": 920,
+      "height_px": 1680,
+      "route": "vlm_image_only",
+      "chapter_id": "ch-001",
+      "chapter_title": "Start",
+      "html_fragment": "<p id=\"p0001_b001\" data-region-id=\"p0001_b001\" class=\"prose\">엔지니어링 노트</p>\n<h1 id=\"p0001_b002\" data-region-id=\"p0001_b002\">PDF를 전자책으로 바꿀 때 읽기 순서가 무너지는 3가지 이유</h1>\n<p id=\"p0001_b003\" data-region-id=\"p0001_b003\" class=\"prose\">작성자: 김도현 · 2026년 12월 18일 · 읽는 시간 6분</p>\n<p id=\"p0001_b004\" data-region-id=\"p0001_b004\" class=\"prose\">많은 문서는 겉보기엔 단순해 보여도 내부에는 2단 컬럼, 떠 있는 사이드바, 각주 영역이 얽혀 있습니다. 텍스트 스트림을 단순히 위에서 아래로 읽으면 왼쪽 단과 오른쪽 단이 섞여 문맥이 완전히 파괴됩니다.</p>\n<aside id=\"p0001_b005\" data-region-id=\"p0001_b005\" class=\"callout callout-tip\" epub:type=\"tip\" role=\"note\">\n  <p class=\"callout-title\">핵심 요약 (Key Takeaway)</p>\n<p id=\"p0001_b006\" data-region-id=\"p0001_b006\" class=\"prose\">레이아웃 감지 → 읽기 순서 그래프 정렬 → 머리말·꼬리말 분리 순서로 파이프라인을 구성하면 오독률을 크게 줄일 수 있습니다.</p>\n</aside>\n<h2 id=\"p0001_b007\" data-region-id=\"p0001_b007\">1. 머리말·쪽번호 패턴 제거</h2>\n<p id=\"p0001_b008\" data-region-id=\"p0001_b008\" class=\"prose\">모든 페이지 상단·하단에 반복되는 러닝 헤더와 페이지 번호는 본문 문단을 끊어 버립니다. 문서 전체 통계를 활용해 반복 블록을 먼저 태깅해야 페이지 경계 문장을 매끄럽게 이어 붙일 수 있습니다.</p>",
+      "block_count": 9,
+      "figure_count": 0,
+      "proxy_score": 100.0,
+      "char_check_basis": "scan_unverified",
+      "regions": [
+        {
+          "id": "p0001_r01",
+          "kind": "header",
+          "raw_bbox": {
+            "top": 0.015,
+            "bottom": 0.055,
+            "left": 0.07,
+            "right": 0.93
+          },
+          "snapped_bbox": {
+            "top": 0.015,
+            "bottom": 0.055,
+            "left": 0.07,
+            "right": 0.93
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 0,
+          "confidence": 0.98,
+          "source": "vlm_fallback",
+          "anomalies": []
+        },
+        {
+          "id": "p0001_b001",
+          "kind": "caption",
+          "raw_bbox": {
+            "top": 0.078,
+            "bottom": 0.105,
+            "left": 0.068,
+            "right": 0.29
+          },
+          "snapped_bbox": {
+            "top": 0.078,
+            "bottom": 0.105,
+            "left": 0.068,
+            "right": 0.29
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 1,
+          "confidence": 0.98,
+          "source": "vlm_fallback",
+          "anomalies": []
+        },
+        {
+          "id": "p0001_b002",
+          "kind": "heading",
+          "raw_bbox": {
+            "top": 0.116,
+            "bottom": 0.188,
+            "left": 0.068,
+            "right": 0.875
+          },
+          "snapped_bbox": {
+            "top": 0.116,
+            "bottom": 0.188,
+            "left": 0.068,
+            "right": 0.875
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 2,
+          "confidence": 0.99,
+          "source": "vlm_fallback",
+          "anomalies": []
+        },
+        {
+          "id": "p0001_b003",
+          "kind": "text",
+          "raw_bbox": {
+            "top": 0.198,
+            "bottom": 0.218,
+            "left": 0.068,
+            "right": 0.62
+          },
+          "snapped_bbox": {
+            "top": 0.198,
+            "bottom": 0.218,
+            "left": 0.068,
+            "right": 0.62
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 3,
+          "confidence": 0.98,
+          "source": "vlm_fallback",
+          "anomalies": []
+        },
+        {
+          "id": "p0001_b004",
+          "kind": "text",
+          "raw_bbox": {
+            "top": 0.256,
+            "bottom": 0.34,
+            "left": 0.068,
+            "right": 0.915
+          },
+          "snapped_bbox": {
+            "top": 0.256,
+            "bottom": 0.34,
+            "left": 0.068,
+            "right": 0.915
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 4,
+          "confidence": 0.98,
+          "source": "vlm_fallback",
+          "anomalies": []
+        },
+        {
+          "id": "p0001_b005",
+          "kind": "callout",
+          "raw_bbox": {
+            "top": 0.358,
+            "bottom": 0.455,
+            "left": 0.068,
+            "right": 0.93
+          },
+          "snapped_bbox": {
+            "top": 0.358,
+            "bottom": 0.455,
+            "left": 0.068,
+            "right": 0.93
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 5,
+          "confidence": 0.98,
+          "source": "vlm_fallback",
+          "anomalies": []
+        },
+        {
+          "id": "p0001_b007",
+          "kind": "heading",
+          "raw_bbox": {
+            "top": 0.478,
+            "bottom": 0.505,
+            "left": 0.068,
+            "right": 0.515
+          },
+          "snapped_bbox": {
+            "top": 0.478,
+            "bottom": 0.505,
+            "left": 0.068,
+            "right": 0.515
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 6,
+          "confidence": 0.99,
+          "source": "vlm_fallback",
+          "anomalies": []
+        },
+        {
+          "id": "p0001_b008",
+          "kind": "text",
+          "raw_bbox": {
+            "top": 0.514,
+            "bottom": 0.598,
+            "left": 0.068,
+            "right": 0.92
+          },
+          "snapped_bbox": {
+            "top": 0.514,
+            "bottom": 0.598,
+            "left": 0.068,
+            "right": 0.92
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 7,
+          "confidence": 0.98,
+          "source": "vlm_fallback",
+          "anomalies": []
+        }
+      ]
+    },
+    {
+      "page_num": 2,
+      "width_px": 920,
+      "height_px": 613,
+      "route": "vlm_image_only",
+      "chapter_id": "ch-001",
+      "chapter_title": "Start",
+      "html_fragment": "<h2 id=\"p0002_b001\" data-region-id=\"p0002_b001\">끊어진 단락 감지 알고리즘</h2>\n<p id=\"p0002_b002\" data-region-id=\"p0002_b002\" class=\"prose\">이전 페이지의 마지막 문장이 마침표 없이 끝나고 다음 페이지 첫 문장이 들여쓰기 없이 시작하면 하나의 문단으로 합칩니다.</p>\n<pre id=\"p0002_b003\" data-region-id=\"p0002_b003\"><code class=\"language-rust\">fn should_stitch_seam(prev_tail: &amp;str, next_head: &amp;str) -&gt; bool {\n    let end_open = !prev_tail.ends_with(['.', '。', '!', '?', '\"']);\n    let no_heading = !next_head.starts_with('#');\n    let continues = next_head.chars().next()\n        .is_some_and(|c| !c.is_whitespace());\n    end_open &amp;&amp; no_heading &amp;&amp; continues\n}</code></pre>\n<aside id=\"p0002_b004\" data-region-id=\"p0002_b004\" class=\"callout callout-tip\" epub:type=\"tip\" role=\"note\">\n  <p class=\"callout-title\">벤치마크 팁</p>\n<p id=\"p0002_b005\" data-region-id=\"p0002_b005\" class=\"prose\">다크 모드 스크린샷은 반전 대비가 높아 저조도 환경에서 OCR 문장 부호('。', '\"') 검증에 유리합니다.</p>\n</aside>",
+      "block_count": 6,
+      "figure_count": 0,
+      "proxy_score": 100.0,
+      "char_check_basis": "scan_unverified",
+      "regions": [
+        {
+          "id": "p0002_r01",
+          "kind": "header",
+          "raw_bbox": {
+            "top": 0.032,
+            "bottom": 0.095,
+            "left": 0.03,
+            "right": 0.56
+          },
+          "snapped_bbox": {
+            "top": 0.032,
+            "bottom": 0.095,
+            "left": 0.03,
+            "right": 0.56
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 0,
+          "confidence": 0.98,
+          "source": "vlm_fallback",
+          "anomalies": []
+        },
+        {
+          "id": "p0002_b001",
+          "kind": "heading",
+          "raw_bbox": {
+            "top": 0.145,
+            "bottom": 0.205,
+            "left": 0.055,
+            "right": 0.38
+          },
+          "snapped_bbox": {
+            "top": 0.145,
+            "bottom": 0.205,
+            "left": 0.055,
+            "right": 0.38
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 1,
+          "confidence": 0.99,
+          "source": "vlm_fallback",
+          "anomalies": []
+        },
+        {
+          "id": "p0002_b002",
+          "kind": "text",
+          "raw_bbox": {
+            "top": 0.22,
+            "bottom": 0.268,
+            "left": 0.055,
+            "right": 0.88
+          },
+          "snapped_bbox": {
+            "top": 0.22,
+            "bottom": 0.268,
+            "left": 0.055,
+            "right": 0.88
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 2,
+          "confidence": 0.98,
+          "source": "vlm_fallback",
+          "anomalies": []
+        },
+        {
+          "id": "p0002_b003",
+          "kind": "callout",
+          "raw_bbox": {
+            "top": 0.335,
+            "bottom": 0.735,
+            "left": 0.055,
+            "right": 0.945
+          },
+          "snapped_bbox": {
+            "top": 0.335,
+            "bottom": 0.735,
+            "left": 0.055,
+            "right": 0.945
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 3,
+          "confidence": 0.98,
+          "source": "vlm_fallback",
+          "anomalies": []
+        },
+        {
+          "id": "p0002_b004",
+          "kind": "callout",
+          "raw_bbox": {
+            "top": 0.785,
+            "bottom": 0.938,
+            "left": 0.055,
+            "right": 0.945
+          },
+          "snapped_bbox": {
+            "top": 0.785,
+            "bottom": 0.938,
+            "left": 0.055,
+            "right": 0.945
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 4,
+          "confidence": 0.98,
+          "source": "vlm_fallback",
+          "anomalies": []
+        }
+      ]
+    }
+  ]
+}

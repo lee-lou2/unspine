@@ -1,0 +1,304 @@
+{
+  "id": "ko-annual-report",
+  "filename": "ko-annual-report.pdf",
+  "title": "2026 지속가능경영 연차보고서",
+  "language": "ko",
+  "description": "KPI cards, bar chart figure extraction, and rowspan/colspan ESG table",
+  "pages": 2,
+  "kind": "pdf",
+  "epub_css": "@charset \"UTF-8\";\n\n/* Theme-neutral root: reader controls Light / Sepia / Dark canvas and ink. */\nhtml {\n  -webkit-text-size-adjust: 100%;\n  text-size-adjust: 100%;\n}\n\nbody {\n  margin: 0 5%;\n  padding: 0;\n  line-height: 1.62;\n  orphans: 2;\n  widows: 2;\n}\n\nh1, h2, h3, h4, h5, h6 {\n  font-weight: 700;\n  line-height: 1.28;\n  text-align: start;\n  hyphens: none;\n  -webkit-hyphens: none;\n  break-after: avoid;\n  page-break-after: avoid;\n  margin: 1.7em 0 0.6em 0;\n}\n\nh1 { font-size: 1.62em; margin-top: 1.1em; }\nh2 { font-size: 1.32em; }\nh3 { font-size: 1.14em; }\nh4, h5, h6 { font-size: 1em; }\n\np {\n  margin: 0 0 0.78em 0;\n  text-indent: 0;\n}\n\nul, ol {\n  margin: 0.7em 0 0.9em 0;\n  padding-inline-start: 1.6em;\n}\n\nli {\n  margin: 0.28em 0;\n}\n\na {\n  text-decoration: underline;\n  text-decoration-thickness: 0.06em;\n  text-underline-offset: 0.14em;\n}\n\nblockquote {\n  margin: 1.15em 0;\n  padding: 0.55em 0 0.55em 1em;\n  border-left: 3px solid rgba(128, 128, 128, 0.45);\n  opacity: 0.92;\n}\n\naside.callout {\n  margin: 1.25em 0;\n  padding: 0.8em 1em;\n  background-color: rgba(128, 128, 128, 0.08);\n  border-left: 3px solid rgba(128, 128, 128, 0.55);\n  border-radius: 3px;\n  break-inside: avoid;\n  page-break-inside: avoid;\n}\n\naside.callout-warning {\n  border-left-width: 4px;\n  border-left-style: double;\n}\n\naside.callout-pull-quote {\n  background-color: transparent;\n  border-left: 2px solid rgba(128, 128, 128, 0.4);\n  font-size: 1.08em;\n  font-style: italic;\n  margin: 1.3em 6%;\n}\n\naside.callout > .callout-title {\n  font-weight: 700;\n  font-size: 0.92em;\n  margin: 0 0 0.35em 0;\n}\n\naside.margin-note {\n  margin: 0.9em 0 0.9em 1.2em;\n  padding: 0.45em 0.75em;\n  font-size: 0.86em;\n  line-height: 1.5;\n  border-left: 2px solid rgba(128, 128, 128, 0.35);\n  opacity: 0.88;\n}\n\ncode {\n  font-family: ui-monospace, \"SF Mono\", Menlo, Consolas, monospace;\n  font-size: 0.88em;\n  background-color: rgba(128, 128, 128, 0.10);\n  padding: 0.08em 0.24em;\n  border-radius: 2px;\n  white-space: pre-wrap;\n  word-break: normal;\n  overflow-wrap: anywhere;\n}\n\npre {\n  margin: 1.1em 0;\n  padding: 0.75em 0.9em;\n  background-color: rgba(128, 128, 128, 0.08);\n  border: 1px solid rgba(128, 128, 128, 0.22);\n  border-radius: 3px;\n  font-family: ui-monospace, \"SF Mono\", Menlo, Consolas, monospace;\n  font-size: 0.82em;\n  line-height: 1.48;\n  white-space: pre-wrap;\n  word-break: normal;\n  overflow-wrap: anywhere;\n  overflow-x: auto;\n  break-inside: avoid;\n  page-break-inside: avoid;\n}\n\npre code {\n  background-color: transparent;\n  padding: 0;\n  font-size: inherit;\n}\n\n.underline { text-decoration: underline; }\n.small-caps { font-variant: small-caps; }\n\n.em-dot {\n  text-emphasis-style: filled dot;\n  -webkit-text-emphasis: filled dot;\n  text-emphasis-position: over right;\n  -webkit-text-emphasis-position: over right;\n}\n\n.tcy {\n  text-combine-upright: all;\n  -webkit-text-combine: horizontal;\n}\n\nfigure {\n  margin: 1.25em 0;\n  padding: 0;\n  text-align: center;\n  break-inside: avoid;\n  page-break-inside: avoid;\n}\n\nfigure.figure-full {\n  margin: 1.4em 0;\n}\n\nimg {\n  max-width: 100%;\n  height: auto;\n}\n\nfigure img {\n  max-width: 100%;\n  max-height: 85vh;\n  width: auto;\n  height: auto;\n  display: block;\n  margin: 0 auto;\n}\n\nspan.inline-figure img,\nimg.inline-icon {\n  display: inline;\n  height: 1.1em;\n  width: auto;\n  vertical-align: -0.15em;\n}\n\nfigcaption {\n  margin-top: 0.45em;\n  font-size: 0.85em;\n  line-height: 1.45;\n  opacity: 0.78;\n  text-align: start;\n}\n\nfigure.table-wrap {\n  margin: 1.2em 0;\n  text-align: start;\n  break-inside: auto;\n  page-break-inside: auto;\n}\n\ntable {\n  width: 100%;\n  border-collapse: collapse;\n  font-size: 0.86em;\n  line-height: 1.42;\n  margin: 0.45em 0;\n  font-variant-numeric: tabular-nums;\n}\n\ntable caption {\n  caption-side: top;\n  text-align: start;\n  font-size: 0.92em;\n  font-weight: 600;\n  margin-bottom: 0.4em;\n  opacity: 0.85;\n}\n\nthead {\n  display: table-header-group;\n}\n\ntr {\n  break-inside: avoid;\n  page-break-inside: avoid;\n}\n\nth, td {\n  padding: 0.42em 0.5em;\n  border-bottom: 1px solid rgba(128, 128, 128, 0.28);\n  text-align: start;\n  vertical-align: top;\n  word-break: normal;\n  overflow-wrap: anywhere;\n}\n\nth {\n  font-weight: 700;\n  background-color: rgba(128, 128, 128, 0.10);\n  border-bottom: 1.5px solid rgba(128, 128, 128, 0.45);\n}\n\ntbody tr:nth-child(even) {\n  background-color: rgba(128, 128, 128, 0.04);\n}\n\ntable.compact {\n  font-size: 0.76em;\n  line-height: 1.35;\n}\n\ntable.compact th,\ntable.compact td {\n  padding: 0.28em 0.32em;\n}\n\ndetails.table-fallback-text {\n  margin-top: 0.5em;\n  font-size: 0.82em;\n  opacity: 0.9;\n}\n\ndetails.table-fallback-text > summary {\n  cursor: pointer;\n  font-weight: 600;\n}\n\ndiv.equation {\n  margin: 1.1em 0;\n  text-align: center;\n  break-inside: avoid;\n  page-break-inside: avoid;\n  overflow-x: auto;\n}\n\ndiv.equation img.eq-img {\n  display: block;\n  margin: 0 auto;\n  max-width: 94%;\n  height: auto;\n}\n\ndiv.equation span.eq-label {\n  margin-inline-start: 0.75em;\n  font-size: 0.92em;\n  opacity: 0.85;\n  white-space: nowrap;\n}\n\n.math-fallback {\n  font-family: ui-monospace, \"SF Mono\", Menlo, Consolas, monospace;\n  font-size: 0.9em;\n}\n\nhr.scene-break {\n  border: 0;\n  border-top: 1px solid rgba(128, 128, 128, 0.35);\n  width: 35%;\n  margin: 1.6em auto;\n}\n\na.noteref {\n  font-size: 0.74em;\n  vertical-align: super;\n  line-height: 0;\n  text-decoration: none;\n  padding: 0 0.12em;\n}\n\nsection.footnotes {\n  margin-top: 2.2em;\n  padding-top: 0.8em;\n  border-top: 1px solid rgba(128, 128, 128, 0.32);\n  font-size: 0.86em;\n  line-height: 1.55;\n}\n\naside.footnote {\n  margin: 0.55em 0;\n}\n\naside.footnote p {\n  margin: 0 0 0.35em 0;\n}\n\n.pagebreak-hidden {\n  display: inline;\n  width: 0;\n  height: 0;\n  overflow: hidden;\n  font-size: 0;\n  line-height: 0;\n}\n\nsvg.cover-svg {\n  display: block;\n  width: 100%;\n  height: 100%;\n  margin: 0;\n  padding: 0;\n}\n\n@media (prefers-color-scheme: dark) {\n  img.dark-invert {\n    filter: invert(0.92) hue-rotate(180deg);\n  }\n  img.dark-plate {\n    background-color: #f4f4f2;\n    padding: 0.38em;\n    border-radius: 4px;\n  }\n}\n\n:lang(ko) {\n  word-break: keep-all;\n  -webkit-word-break: keep-all;\n  overflow-wrap: anywhere;\n  line-break: strict;\n  line-height: 1.74;\n  letter-spacing: -0.01em;\n  text-align: start;\n}\n\n:lang(ko) h1,\n:lang(ko) h2,\n:lang(ko) h3 {\n  word-break: keep-all;\n  line-height: 1.34;\n}\n\n:lang(ko) td,\n:lang(ko) th {\n  word-break: normal;\n  overflow-wrap: anywhere;\n}\n\n:lang(ko) pre,\n:lang(ko) code {\n  word-break: normal;\n  overflow-wrap: anywhere;\n  white-space: pre-wrap;\n}\n\n:lang(ja) {\n  word-break: normal;\n  line-break: strict;\n  line-height: 1.78;\n}\n\nruby {\n  ruby-position: over;\n  -webkit-ruby-position: before;\n  ruby-align: center;\n}\n\nrt {\n  font-size: 0.5em;\n  line-height: 1.1;\n  letter-spacing: 0;\n}\n\n:lang(zh) {\n  word-break: normal;\n  line-break: strict;\n  line-height: 1.76;\n}\n",
+  "chapters": [
+    {
+      "id": "ch-001",
+      "title": "Start",
+      "start_page": 1,
+      "end_page": 2,
+      "writing_direction": "LtrHorizontal",
+      "body_html": "<h1 id=\"p0001_b001\" data-region-id=\"p0001_b001\">2026 지속가능경영 요약 보고서</h1>\n<p id=\"p0001_b002\" data-region-id=\"p0001_b002\" class=\"prose\">청람에너지는 2026년 한 해 동안 재생에너지 비중 확대, 사업장 탄소배출 절감, 공급망 ESG 실사 강화를 통해 중장기 탄소중립 로드맵을 차질 없이 이행했습니다.</p>\n<figure id=\"p0001_b003\" data-region-id=\"p0001_b003\" class=\"table-wrap\">\n  <table>\n    <caption></caption>\n    <thead>\n      <tr><th scope=\"col\">온실가스 절감률</th><th scope=\"col\">재생에너지 전환율</th><th scope=\"col\">매출액 (연결)</th><th scope=\"col\">안전사고율 (LTIR)</th></tr>\n    </thead>\n    <tbody>\n      <tr><td>-28.4%</td><td>64.2%</td><td>₩4,812억</td><td>0.14</td></tr>\n      <tr><td>2021년 기준 대비</td><td>전년 대비 +11.8%p</td><td>친환경 부문 58%</td><td>업계 평균 0.42</td></tr>\n    </tbody>\n  </table>\n</figure>\n<figure id=\"p0001_b004\" data-region-id=\"p0001_b004\" class=\"figure\">\n  <img src=\"/api/jobs/{{JOB_ID}}/assets/a_fig_1_77fab990.png\" alt=\"Bar chart of annual greenhouse gas emissions 2022-2026: 412, 386, 355, 322, 295 ktCO2e\" class=\"dark-plate\"/>\n  <figcaption>그림 1. 연도별 온실가스 배출량 추이 (단위: ktCO2e)</figcaption>\n</figure>\n<span id=\"pb-p0002\" class=\"pagebreak-hidden\" epub:type=\"pagebreak\" role=\"doc-pagebreak\" aria-label=\"2\"></span>\n<figure id=\"p0002_b001\" data-region-id=\"p0002_b001\" class=\"table-wrap\">\n  <table class=\"compact\">\n    <caption>표 1. 사업장별 에너지 사용 및 배출 현황 (2025-2026)</caption>\n    <thead>\n      <tr><th scope=\"col\" rowspan=\"2\">구분</th><th scope=\"col\" rowspan=\"2\">사업장</th><th scope=\"col\" colspan=\"2\">전력 사용량 (GWh)</th><th scope=\"col\" colspan=\"2\">Scope 1+2 (ktCO2e)</th></tr>\n      <tr><th scope=\"col\">2025</th><th scope=\"col\">2026</th><th scope=\"col\">2025</th><th scope=\"col\">2026</th></tr>\n    </thead>\n    <tbody>\n      <tr><td rowspan=\"2\">제조</td><td>울산 1공장</td><td>184.2</td><td>171.6</td><td>98.4</td><td>86.1</td></tr>\n      <tr><td>군산 2공장</td><td>142.8</td><td>139.0</td><td>81.2</td><td>74.3</td></tr>\n      <tr><td>발전</td><td>영광 태양광</td><td>68.5</td><td>92.4</td><td>1.4</td><td>1.1</td></tr>\n      <tr><td>합계</td><td>전사 합계</td><td>395.5</td><td>403.0</td><td>181.0</td><td>161.5</td></tr>\n    </tbody>\n  </table>\n</figure>\n<p id=\"p0002_b002\" data-region-id=\"p0002_b002\" class=\"prose\">주: 온실가스 배출량은 환경부 검증 지침(ISO 14064-1)에 따라 외부 제3자 검증을 완료함.</p>\n<h2 id=\"p0002_b003\" data-region-id=\"p0002_b003\">2. 향후 중장기 투자 계획 (2027-2029)</h2>\n<ul id=\"p0002_b004\" data-region-id=\"p0002_b004\">\n  <li>해상풍력 연계 에너지저장장치(ESS) 증설: 총 1,240억 원 투자 예정</li>\n  <li>폐배터리 재활용 파일럿 라인 가동: 군산 2공장 내 연간 8,000톤 처리 규모</li>\n  <li>협력사 탄소배출 공시 지원: 1차 협력사 120개사 대상 Scope 3 측정 도구 무상 보급</li>\n</ul>"
+    }
+  ],
+  "report": {
+    "pages_total": 2,
+    "pages_completed": 2,
+    "structure_proxy_score": 96.78,
+    "ground_truth_basis": "native_diff",
+    "epubcheck_passed": true,
+    "cost_usd": 0.0,
+    "degraded_raster_pages": [],
+    "review_requests": 0
+  },
+  "pages_data": [
+    {
+      "page_num": 1,
+      "width_px": 920,
+      "height_px": 1301,
+      "route": "vlm_anchored",
+      "chapter_id": "ch-001",
+      "chapter_title": "Start",
+      "html_fragment": "<h1 id=\"p0001_b001\" data-region-id=\"p0001_b001\">2026 지속가능경영 요약 보고서</h1>\n<p id=\"p0001_b002\" data-region-id=\"p0001_b002\" class=\"prose\">청람에너지는 2026년 한 해 동안 재생에너지 비중 확대, 사업장 탄소배출 절감, 공급망 ESG 실사 강화를 통해 중장기 탄소중립 로드맵을 차질 없이 이행했습니다.</p>\n<figure id=\"p0001_b003\" data-region-id=\"p0001_b003\" class=\"table-wrap\">\n  <table>\n    <caption></caption>\n    <thead>\n      <tr><th scope=\"col\">온실가스 절감률</th><th scope=\"col\">재생에너지 전환율</th><th scope=\"col\">매출액 (연결)</th><th scope=\"col\">안전사고율 (LTIR)</th></tr>\n    </thead>\n    <tbody>\n      <tr><td>-28.4%</td><td>64.2%</td><td>₩4,812억</td><td>0.14</td></tr>\n      <tr><td>2021년 기준 대비</td><td>전년 대비 +11.8%p</td><td>친환경 부문 58%</td><td>업계 평균 0.42</td></tr>\n    </tbody>\n  </table>\n</figure>\n<figure id=\"p0001_b004\" data-region-id=\"p0001_b004\" class=\"figure\">\n  <img src=\"/api/jobs/{{JOB_ID}}/assets/a_fig_1_77fab990.png\" alt=\"Bar chart of annual greenhouse gas emissions 2022-2026: 412, 386, 355, 322, 295 ktCO2e\" class=\"dark-plate\"/>\n  <figcaption>그림 1. 연도별 온실가스 배출량 추이 (단위: ktCO2e)</figcaption>\n</figure>",
+      "block_count": 4,
+      "figure_count": 1,
+      "proxy_score": 95.0,
+      "char_check_basis": "native_match",
+      "regions": [
+        {
+          "id": "p0001_r01",
+          "kind": "header",
+          "raw_bbox": {
+            "top": 0.03,
+            "bottom": 0.05,
+            "left": 0.095,
+            "right": 0.905
+          },
+          "snapped_bbox": {
+            "top": 0.03,
+            "bottom": 0.05,
+            "left": 0.095,
+            "right": 0.905
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 0,
+          "confidence": 0.99,
+          "source": "native_object",
+          "anomalies": []
+        },
+        {
+          "id": "p0001_b001",
+          "kind": "heading",
+          "raw_bbox": {
+            "top": 0.088,
+            "bottom": 0.125,
+            "left": 0.095,
+            "right": 0.66
+          },
+          "snapped_bbox": {
+            "top": 0.088,
+            "bottom": 0.125,
+            "left": 0.095,
+            "right": 0.66
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 1,
+          "confidence": 0.99,
+          "source": "native_object",
+          "anomalies": []
+        },
+        {
+          "id": "p0001_b002",
+          "kind": "text",
+          "raw_bbox": {
+            "top": 0.152,
+            "bottom": 0.198,
+            "left": 0.095,
+            "right": 0.895
+          },
+          "snapped_bbox": {
+            "top": 0.152,
+            "bottom": 0.198,
+            "left": 0.095,
+            "right": 0.895
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 2,
+          "confidence": 0.98,
+          "source": "native_object",
+          "anomalies": []
+        },
+        {
+          "id": "p0001_b003",
+          "kind": "table",
+          "raw_bbox": {
+            "top": 0.228,
+            "bottom": 0.33,
+            "left": 0.095,
+            "right": 0.905
+          },
+          "snapped_bbox": {
+            "top": 0.228,
+            "bottom": 0.33,
+            "left": 0.095,
+            "right": 0.905
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 3,
+          "confidence": 0.97,
+          "source": "native_vector",
+          "anomalies": []
+        },
+        {
+          "id": "p0001_b004",
+          "kind": "chart",
+          "raw_bbox": {
+            "top": 0.372,
+            "bottom": 0.655,
+            "left": 0.088,
+            "right": 0.875
+          },
+          "snapped_bbox": {
+            "top": 0.372,
+            "bottom": 0.655,
+            "left": 0.088,
+            "right": 0.875
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 4,
+          "confidence": 0.98,
+          "source": "native_vector",
+          "anomalies": []
+        }
+      ]
+    },
+    {
+      "page_num": 2,
+      "width_px": 920,
+      "height_px": 1301,
+      "route": "vlm_anchored",
+      "chapter_id": "ch-001",
+      "chapter_title": "Start",
+      "html_fragment": "<figure id=\"p0002_b001\" data-region-id=\"p0002_b001\" class=\"table-wrap\">\n  <table class=\"compact\">\n    <caption>표 1. 사업장별 에너지 사용 및 배출 현황 (2025-2026)</caption>\n    <thead>\n      <tr><th scope=\"col\" rowspan=\"2\">구분</th><th scope=\"col\" rowspan=\"2\">사업장</th><th scope=\"col\" colspan=\"2\">전력 사용량 (GWh)</th><th scope=\"col\" colspan=\"2\">Scope 1+2 (ktCO2e)</th></tr>\n      <tr><th scope=\"col\">2025</th><th scope=\"col\">2026</th><th scope=\"col\">2025</th><th scope=\"col\">2026</th></tr>\n    </thead>\n    <tbody>\n      <tr><td rowspan=\"2\">제조</td><td>울산 1공장</td><td>184.2</td><td>171.6</td><td>98.4</td><td>86.1</td></tr>\n      <tr><td>군산 2공장</td><td>142.8</td><td>139.0</td><td>81.2</td><td>74.3</td></tr>\n      <tr><td>발전</td><td>영광 태양광</td><td>68.5</td><td>92.4</td><td>1.4</td><td>1.1</td></tr>\n      <tr><td>합계</td><td>전사 합계</td><td>395.5</td><td>403.0</td><td>181.0</td><td>161.5</td></tr>\n    </tbody>\n  </table>\n</figure>\n<p id=\"p0002_b002\" data-region-id=\"p0002_b002\" class=\"prose\">주: 온실가스 배출량은 환경부 검증 지침(ISO 14064-1)에 따라 외부 제3자 검증을 완료함.</p>\n<h2 id=\"p0002_b003\" data-region-id=\"p0002_b003\">2. 향후 중장기 투자 계획 (2027-2029)</h2>\n<ul id=\"p0002_b004\" data-region-id=\"p0002_b004\">\n  <li>해상풍력 연계 에너지저장장치(ESS) 증설: 총 1,240억 원 투자 예정</li>\n  <li>폐배터리 재활용 파일럿 라인 가동: 군산 2공장 내 연간 8,000톤 처리 규모</li>\n  <li>협력사 탄소배출 공시 지원: 1차 협력사 120개사 대상 Scope 3 측정 도구 무상 보급</li>\n</ul>",
+      "block_count": 4,
+      "figure_count": 0,
+      "proxy_score": 98.56,
+      "char_check_basis": "native_match",
+      "regions": [
+        {
+          "id": "p0002_r01",
+          "kind": "header",
+          "raw_bbox": {
+            "top": 0.03,
+            "bottom": 0.05,
+            "left": 0.095,
+            "right": 0.905
+          },
+          "snapped_bbox": {
+            "top": 0.03,
+            "bottom": 0.05,
+            "left": 0.095,
+            "right": 0.905
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 0,
+          "confidence": 0.99,
+          "source": "native_object",
+          "anomalies": []
+        },
+        {
+          "id": "p0002_r02",
+          "kind": "heading",
+          "raw_bbox": {
+            "top": 0.084,
+            "bottom": 0.108,
+            "left": 0.095,
+            "right": 0.745
+          },
+          "snapped_bbox": {
+            "top": 0.084,
+            "bottom": 0.108,
+            "left": 0.095,
+            "right": 0.745
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 1,
+          "confidence": 0.99,
+          "source": "native_object",
+          "anomalies": []
+        },
+        {
+          "id": "p0002_b001",
+          "kind": "table",
+          "raw_bbox": {
+            "top": 0.152,
+            "bottom": 0.35,
+            "left": 0.095,
+            "right": 0.905
+          },
+          "snapped_bbox": {
+            "top": 0.152,
+            "bottom": 0.35,
+            "left": 0.095,
+            "right": 0.905
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 2,
+          "confidence": 0.99,
+          "source": "native_vector",
+          "anomalies": []
+        },
+        {
+          "id": "p0002_b002",
+          "kind": "footnote",
+          "raw_bbox": {
+            "top": 0.358,
+            "bottom": 0.376,
+            "left": 0.095,
+            "right": 0.66
+          },
+          "snapped_bbox": {
+            "top": 0.358,
+            "bottom": 0.376,
+            "left": 0.095,
+            "right": 0.66
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 3,
+          "confidence": 0.97,
+          "source": "native_object",
+          "anomalies": []
+        },
+        {
+          "id": "p0002_b003",
+          "kind": "heading",
+          "raw_bbox": {
+            "top": 0.415,
+            "bottom": 0.438,
+            "left": 0.095,
+            "right": 0.56
+          },
+          "snapped_bbox": {
+            "top": 0.415,
+            "bottom": 0.438,
+            "left": 0.095,
+            "right": 0.56
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 4,
+          "confidence": 0.99,
+          "source": "native_object",
+          "anomalies": []
+        },
+        {
+          "id": "p0002_b004",
+          "kind": "text",
+          "raw_bbox": {
+            "top": 0.465,
+            "bottom": 0.55,
+            "left": 0.105,
+            "right": 0.84
+          },
+          "snapped_bbox": {
+            "top": 0.465,
+            "bottom": 0.55,
+            "left": 0.105,
+            "right": 0.84
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 5,
+          "confidence": 0.98,
+          "source": "native_object",
+          "anomalies": []
+        }
+      ]
+    }
+  ]
+}

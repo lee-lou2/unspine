@@ -3,6 +3,7 @@ pub mod engine_api;
 mod pipeline;
 #[cfg(feature = "web")]
 mod server;
+mod showcase;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {

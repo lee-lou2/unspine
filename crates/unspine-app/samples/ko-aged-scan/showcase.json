@@ -1,0 +1,489 @@
+{
+  "id": "ko-aged-scan",
+  "filename": "ko-aged-scan.pdf",
+  "title": "도서관과 기억의 기록",
+  "language": "ko",
+  "description": "Yellowed, skewed archival scan restored into 3 chapters, blockquote, and footnotes",
+  "pages": 3,
+  "kind": "pdf",
+  "epub_css": "@charset \"UTF-8\";\n\n/* Theme-neutral root: reader controls Light / Sepia / Dark canvas and ink. */\nhtml {\n  -webkit-text-size-adjust: 100%;\n  text-size-adjust: 100%;\n}\n\nbody {\n  margin: 0 5%;\n  padding: 0;\n  line-height: 1.62;\n  orphans: 2;\n  widows: 2;\n}\n\nh1, h2, h3, h4, h5, h6 {\n  font-weight: 700;\n  line-height: 1.28;\n  text-align: start;\n  hyphens: none;\n  -webkit-hyphens: none;\n  break-after: avoid;\n  page-break-after: avoid;\n  margin: 1.7em 0 0.6em 0;\n}\n\nh1 { font-size: 1.62em; margin-top: 1.1em; }\nh2 { font-size: 1.32em; }\nh3 { font-size: 1.14em; }\nh4, h5, h6 { font-size: 1em; }\n\np {\n  margin: 0 0 0.78em 0;\n  text-indent: 0;\n}\n\nul, ol {\n  margin: 0.7em 0 0.9em 0;\n  padding-inline-start: 1.6em;\n}\n\nli {\n  margin: 0.28em 0;\n}\n\na {\n  text-decoration: underline;\n  text-decoration-thickness: 0.06em;\n  text-underline-offset: 0.14em;\n}\n\nblockquote {\n  margin: 1.15em 0;\n  padding: 0.55em 0 0.55em 1em;\n  border-left: 3px solid rgba(128, 128, 128, 0.45);\n  opacity: 0.92;\n}\n\naside.callout {\n  margin: 1.25em 0;\n  padding: 0.8em 1em;\n  background-color: rgba(128, 128, 128, 0.08);\n  border-left: 3px solid rgba(128, 128, 128, 0.55);\n  border-radius: 3px;\n  break-inside: avoid;\n  page-break-inside: avoid;\n}\n\naside.callout-warning {\n  border-left-width: 4px;\n  border-left-style: double;\n}\n\naside.callout-pull-quote {\n  background-color: transparent;\n  border-left: 2px solid rgba(128, 128, 128, 0.4);\n  font-size: 1.08em;\n  font-style: italic;\n  margin: 1.3em 6%;\n}\n\naside.callout > .callout-title {\n  font-weight: 700;\n  font-size: 0.92em;\n  margin: 0 0 0.35em 0;\n}\n\naside.margin-note {\n  margin: 0.9em 0 0.9em 1.2em;\n  padding: 0.45em 0.75em;\n  font-size: 0.86em;\n  line-height: 1.5;\n  border-left: 2px solid rgba(128, 128, 128, 0.35);\n  opacity: 0.88;\n}\n\ncode {\n  font-family: ui-monospace, \"SF Mono\", Menlo, Consolas, monospace;\n  font-size: 0.88em;\n  background-color: rgba(128, 128, 128, 0.10);\n  padding: 0.08em 0.24em;\n  border-radius: 2px;\n  white-space: pre-wrap;\n  word-break: normal;\n  overflow-wrap: anywhere;\n}\n\npre {\n  margin: 1.1em 0;\n  padding: 0.75em 0.9em;\n  background-color: rgba(128, 128, 128, 0.08);\n  border: 1px solid rgba(128, 128, 128, 0.22);\n  border-radius: 3px;\n  font-family: ui-monospace, \"SF Mono\", Menlo, Consolas, monospace;\n  font-size: 0.82em;\n  line-height: 1.48;\n  white-space: pre-wrap;\n  word-break: normal;\n  overflow-wrap: anywhere;\n  overflow-x: auto;\n  break-inside: avoid;\n  page-break-inside: avoid;\n}\n\npre code {\n  background-color: transparent;\n  padding: 0;\n  font-size: inherit;\n}\n\n.underline { text-decoration: underline; }\n.small-caps { font-variant: small-caps; }\n\n.em-dot {\n  text-emphasis-style: filled dot;\n  -webkit-text-emphasis: filled dot;\n  text-emphasis-position: over right;\n  -webkit-text-emphasis-position: over right;\n}\n\n.tcy {\n  text-combine-upright: all;\n  -webkit-text-combine: horizontal;\n}\n\nfigure {\n  margin: 1.25em 0;\n  padding: 0;\n  text-align: center;\n  break-inside: avoid;\n  page-break-inside: avoid;\n}\n\nfigure.figure-full {\n  margin: 1.4em 0;\n}\n\nimg {\n  max-width: 100%;\n  height: auto;\n}\n\nfigure img {\n  max-width: 100%;\n  max-height: 85vh;\n  width: auto;\n  height: auto;\n  display: block;\n  margin: 0 auto;\n}\n\nspan.inline-figure img,\nimg.inline-icon {\n  display: inline;\n  height: 1.1em;\n  width: auto;\n  vertical-align: -0.15em;\n}\n\nfigcaption {\n  margin-top: 0.45em;\n  font-size: 0.85em;\n  line-height: 1.45;\n  opacity: 0.78;\n  text-align: start;\n}\n\nfigure.table-wrap {\n  margin: 1.2em 0;\n  text-align: start;\n  break-inside: auto;\n  page-break-inside: auto;\n}\n\ntable {\n  width: 100%;\n  border-collapse: collapse;\n  font-size: 0.86em;\n  line-height: 1.42;\n  margin: 0.45em 0;\n  font-variant-numeric: tabular-nums;\n}\n\ntable caption {\n  caption-side: top;\n  text-align: start;\n  font-size: 0.92em;\n  font-weight: 600;\n  margin-bottom: 0.4em;\n  opacity: 0.85;\n}\n\nthead {\n  display: table-header-group;\n}\n\ntr {\n  break-inside: avoid;\n  page-break-inside: avoid;\n}\n\nth, td {\n  padding: 0.42em 0.5em;\n  border-bottom: 1px solid rgba(128, 128, 128, 0.28);\n  text-align: start;\n  vertical-align: top;\n  word-break: normal;\n  overflow-wrap: anywhere;\n}\n\nth {\n  font-weight: 700;\n  background-color: rgba(128, 128, 128, 0.10);\n  border-bottom: 1.5px solid rgba(128, 128, 128, 0.45);\n}\n\ntbody tr:nth-child(even) {\n  background-color: rgba(128, 128, 128, 0.04);\n}\n\ntable.compact {\n  font-size: 0.76em;\n  line-height: 1.35;\n}\n\ntable.compact th,\ntable.compact td {\n  padding: 0.28em 0.32em;\n}\n\ndetails.table-fallback-text {\n  margin-top: 0.5em;\n  font-size: 0.82em;\n  opacity: 0.9;\n}\n\ndetails.table-fallback-text > summary {\n  cursor: pointer;\n  font-weight: 600;\n}\n\ndiv.equation {\n  margin: 1.1em 0;\n  text-align: center;\n  break-inside: avoid;\n  page-break-inside: avoid;\n  overflow-x: auto;\n}\n\ndiv.equation img.eq-img {\n  display: block;\n  margin: 0 auto;\n  max-width: 94%;\n  height: auto;\n}\n\ndiv.equation span.eq-label {\n  margin-inline-start: 0.75em;\n  font-size: 0.92em;\n  opacity: 0.85;\n  white-space: nowrap;\n}\n\n.math-fallback {\n  font-family: ui-monospace, \"SF Mono\", Menlo, Consolas, monospace;\n  font-size: 0.9em;\n}\n\nhr.scene-break {\n  border: 0;\n  border-top: 1px solid rgba(128, 128, 128, 0.35);\n  width: 35%;\n  margin: 1.6em auto;\n}\n\na.noteref {\n  font-size: 0.74em;\n  vertical-align: super;\n  line-height: 0;\n  text-decoration: none;\n  padding: 0 0.12em;\n}\n\nsection.footnotes {\n  margin-top: 2.2em;\n  padding-top: 0.8em;\n  border-top: 1px solid rgba(128, 128, 128, 0.32);\n  font-size: 0.86em;\n  line-height: 1.55;\n}\n\naside.footnote {\n  margin: 0.55em 0;\n}\n\naside.footnote p {\n  margin: 0 0 0.35em 0;\n}\n\n.pagebreak-hidden {\n  display: inline;\n  width: 0;\n  height: 0;\n  overflow: hidden;\n  font-size: 0;\n  line-height: 0;\n}\n\nsvg.cover-svg {\n  display: block;\n  width: 100%;\n  height: 100%;\n  margin: 0;\n  padding: 0;\n}\n\n@media (prefers-color-scheme: dark) {\n  img.dark-invert {\n    filter: invert(0.92) hue-rotate(180deg);\n  }\n  img.dark-plate {\n    background-color: #f4f4f2;\n    padding: 0.38em;\n    border-radius: 4px;\n  }\n}\n\n:lang(ko) {\n  word-break: keep-all;\n  -webkit-word-break: keep-all;\n  overflow-wrap: anywhere;\n  line-break: strict;\n  line-height: 1.74;\n  letter-spacing: -0.01em;\n  text-align: start;\n}\n\n:lang(ko) h1,\n:lang(ko) h2,\n:lang(ko) h3 {\n  word-break: keep-all;\n  line-height: 1.34;\n}\n\n:lang(ko) td,\n:lang(ko) th {\n  word-break: normal;\n  overflow-wrap: anywhere;\n}\n\n:lang(ko) pre,\n:lang(ko) code {\n  word-break: normal;\n  overflow-wrap: anywhere;\n  white-space: pre-wrap;\n}\n\n:lang(ja) {\n  word-break: normal;\n  line-break: strict;\n  line-height: 1.78;\n}\n\nruby {\n  ruby-position: over;\n  -webkit-ruby-position: before;\n  ruby-align: center;\n}\n\nrt {\n  font-size: 0.5em;\n  line-height: 1.1;\n  letter-spacing: 0;\n}\n\n:lang(zh) {\n  word-break: normal;\n  line-break: strict;\n  line-height: 1.76;\n}\n",
+  "chapters": [
+    {
+      "id": "ch-001",
+      "title": "Start",
+      "start_page": 1,
+      "end_page": 1,
+      "writing_direction": "LtrHorizontal",
+      "body_html": "<h1 id=\"p0001_b001\" data-region-id=\"p0001_b001\">제4장 오래된 도서관의 기록</h1>\n<p id=\"p0001_b002\" data-region-id=\"p0001_b002\" class=\"prose\">1978년 가을, 시립 도서관의 지하 서고에서는 낡은 신문 철과 지방 사료들을 정리하는 작업이 시작되었다. 습기를 머금은 종이에서는 특유의 묵직한 향기가 났고, 연필로 표시한 대출 날짜들이 책장 귀퉁이에 남아 있었다.</p>\n<p id=\"p0001_b003\" data-region-id=\"p0001_b003\" class=\"prose\">사서들은 돋보기를 들고 빛바랜 활자를 하나씩 판독하여 목록 카드에 옮겨 적었다. 어떤 문장은 인쇄 상태가 흐릿하여 앞뒤 맥락으로 짐작해야 했고, 뒷면의 잉크가 얇은 한지 너머로 비쳐 보이기도 했다.</p>\n<blockquote id=\"p0001_b004\" data-region-id=\"p0001_b004\">\n<p id=\"p0001_b005\" data-region-id=\"p0001_b005\" class=\"prose\">“기록은 사라지기 직전에 가장 선명한 가치를 드러낸다.”</p>\n</blockquote>\n<section class=\"footnotes\" epub:type=\"footnotes\" role=\"doc-endnotes\">\n  <aside id=\"fn-p0001_fn_1\" class=\"footnote\" epub:type=\"footnote\" role=\"doc-footnote\"><p><span>1</span> 1978년 시립 도서관 연차 일지 제14쪽에서 재인용.</p></aside>\n</section>"
+    },
+    {
+      "id": "ch-002",
+      "title": "제5장  목록 카드에서 디지털 서가로",
+      "start_page": 2,
+      "end_page": 2,
+      "writing_direction": "LtrHorizontal",
+      "body_html": "<h1 id=\"p0002_b001\" data-region-id=\"p0002_b001\">제5장  목록 카드에서 디지털 서가로</h1>\n<p id=\"p0002_b002\" data-region-id=\"p0002_b002\" class=\"prose\">세월이 흘러 수기 목록 카드는 전산 데이터베이스로 옮겨졌다. 검색어 몇 글자만 입력해도 수십 년 전의 지방 기사를 찾을 수 있는 시대가 되었지만, 정작 원본 스캔 이미지를 읽기 편한 전자책으로 변환하는 일은 여전히 까다롭다.</p>\n<p id=\"p0002_b003\" data-region-id=\"p0002_b003\" class=\"prose\">기울어진 스캔면, 누렇게 변색된 바탕, 그리고 페이지 가장자리의 그림자는 OCR 모델에게 큰 시험대가 된다. 그러나 정성스레 보정하고 검수한 한 권의 디지털 책은 또 다른 반세기 동안 독자들과 호흡하게 된다.</p>\n<section class=\"footnotes\" epub:type=\"footnotes\" role=\"doc-endnotes\">\n  <aside id=\"fn-p0002_fn_2\" class=\"footnote\" epub:type=\"footnote\" role=\"doc-footnote\"><p><span>2</span> 디지털 아카이빙 실무 지침 (개정판) 요약.</p></aside>\n</section>"
+    },
+    {
+      "id": "ch-003",
+      "title": "제6장 다시 펼치는 독서",
+      "start_page": 3,
+      "end_page": 3,
+      "writing_direction": "LtrHorizontal",
+      "body_html": "<h1 id=\"p0003_b001\" data-region-id=\"p0003_b001\">제6장 다시 펼치는 독서</h1>\n<p id=\"p0003_b002\" data-region-id=\"p0003_b002\" class=\"prose\">기술은 눈부시게 발전했지만, 결국 독자가 바라는 것은 단순하다. 눈이 피로하지 않은 글줄과 정확한 띄어쓰기, 그리고 다음 쪽으로 자연스럽게 이어지는 이야기의 흐름이다.</p>\n<p id=\"p0003_b003\" data-region-id=\"p0003_b003\" class=\"prose\">나는 서고의 작은 창 너머로 스며드는 오후의 햇빛을 바라보며 오늘 정리한 마지막 상자의 뚜껑을 닫았다.</p>"
+    }
+  ],
+  "report": {
+    "pages_total": 3,
+    "pages_completed": 3,
+    "structure_proxy_score": 91.11,
+    "ground_truth_basis": "scan_unverified",
+    "epubcheck_passed": true,
+    "cost_usd": 0.0,
+    "degraded_raster_pages": [],
+    "review_requests": 0
+  },
+  "pages_data": [
+    {
+      "page_num": 1,
+      "width_px": 920,
+      "height_px": 1301,
+      "route": "vlm_image_only",
+      "chapter_id": "ch-001",
+      "chapter_title": "Start",
+      "html_fragment": "<h1 id=\"p0001_b001\" data-region-id=\"p0001_b001\">제4장 오래된 도서관의 기록</h1>\n<p id=\"p0001_b002\" data-region-id=\"p0001_b002\" class=\"prose\">1978년 가을, 시립 도서관의 지하 서고에서는 낡은 신문 철과 지방 사료들을 정리하는 작업이 시작되었다. 습기를 머금은 종이에서는 특유의 묵직한 향기가 났고, 연필로 표시한 대출 날짜들이 책장 귀퉁이에 남아 있었다.</p>\n<p id=\"p0001_b003\" data-region-id=\"p0001_b003\" class=\"prose\">사서들은 돋보기를 들고 빛바랜 활자를 하나씩 판독하여 목록 카드에 옮겨 적었다. 어떤 문장은 인쇄 상태가 흐릿하여 앞뒤 맥락으로 짐작해야 했고, 뒷면의 잉크가 얇은 한지 너머로 비쳐 보이기도 했다.</p>\n<blockquote id=\"p0001_b004\" data-region-id=\"p0001_b004\">\n<p id=\"p0001_b005\" data-region-id=\"p0001_b005\" class=\"prose\">“기록은 사라지기 직전에 가장 선명한 가치를 드러낸다.”</p>\n</blockquote>\n<section class=\"footnotes\" epub:type=\"footnotes\" role=\"doc-endnotes\">\n  <aside id=\"fn-p0001_fn_1\" class=\"footnote\" epub:type=\"footnote\" role=\"doc-footnote\"><p><span>1</span> 1978년 시립 도서관 연차 일지 제14쪽에서 재인용.</p></aside>\n</section>",
+      "block_count": 7,
+      "figure_count": 0,
+      "proxy_score": 86.67,
+      "char_check_basis": "scan_unverified",
+      "regions": [
+        {
+          "id": "p0001_r01",
+          "kind": "header",
+          "raw_bbox": {
+            "top": 0.048,
+            "bottom": 0.072,
+            "left": 0.09,
+            "right": 0.3
+          },
+          "snapped_bbox": {
+            "top": 0.048,
+            "bottom": 0.072,
+            "left": 0.09,
+            "right": 0.3
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 0,
+          "confidence": 0.96,
+          "source": "vlm_fallback",
+          "anomalies": []
+        },
+        {
+          "id": "p0001_b001",
+          "kind": "heading",
+          "raw_bbox": {
+            "top": 0.098,
+            "bottom": 0.145,
+            "left": 0.095,
+            "right": 0.56
+          },
+          "snapped_bbox": {
+            "top": 0.098,
+            "bottom": 0.145,
+            "left": 0.095,
+            "right": 0.56
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 1,
+          "confidence": 0.97,
+          "source": "vlm_fallback",
+          "anomalies": []
+        },
+        {
+          "id": "p0001_b002",
+          "kind": "text",
+          "raw_bbox": {
+            "top": 0.162,
+            "bottom": 0.258,
+            "left": 0.095,
+            "right": 0.83
+          },
+          "snapped_bbox": {
+            "top": 0.162,
+            "bottom": 0.258,
+            "left": 0.095,
+            "right": 0.83
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 2,
+          "confidence": 0.96,
+          "source": "vlm_fallback",
+          "anomalies": []
+        },
+        {
+          "id": "p0001_b003",
+          "kind": "text",
+          "raw_bbox": {
+            "top": 0.275,
+            "bottom": 0.37,
+            "left": 0.095,
+            "right": 0.835
+          },
+          "snapped_bbox": {
+            "top": 0.275,
+            "bottom": 0.37,
+            "left": 0.095,
+            "right": 0.835
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 3,
+          "confidence": 0.96,
+          "source": "vlm_fallback",
+          "anomalies": []
+        },
+        {
+          "id": "p0001_b004",
+          "kind": "callout",
+          "raw_bbox": {
+            "top": 0.382,
+            "bottom": 0.43,
+            "left": 0.11,
+            "right": 0.765
+          },
+          "snapped_bbox": {
+            "top": 0.382,
+            "bottom": 0.43,
+            "left": 0.11,
+            "right": 0.765
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 4,
+          "confidence": 0.95,
+          "source": "vlm_fallback",
+          "anomalies": []
+        },
+        {
+          "id": "p0001_fn_1",
+          "kind": "footnote",
+          "raw_bbox": {
+            "top": 0.835,
+            "bottom": 0.865,
+            "left": 0.095,
+            "right": 0.56
+          },
+          "snapped_bbox": {
+            "top": 0.835,
+            "bottom": 0.865,
+            "left": 0.095,
+            "right": 0.56
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 5,
+          "confidence": 0.94,
+          "source": "vlm_fallback",
+          "anomalies": []
+        },
+        {
+          "id": "p0001_r06",
+          "kind": "footer",
+          "raw_bbox": {
+            "top": 0.905,
+            "bottom": 0.928,
+            "left": 0.46,
+            "right": 0.53
+          },
+          "snapped_bbox": {
+            "top": 0.905,
+            "bottom": 0.928,
+            "left": 0.46,
+            "right": 0.53
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 6,
+          "confidence": 0.97,
+          "source": "vlm_fallback",
+          "anomalies": []
+        }
+      ]
+    },
+    {
+      "page_num": 2,
+      "width_px": 920,
+      "height_px": 1301,
+      "route": "vlm_image_only",
+      "chapter_id": "ch-002",
+      "chapter_title": "제5장  목록 카드에서 디지털 서가로",
+      "html_fragment": "<h1 id=\"p0002_b001\" data-region-id=\"p0002_b001\">제5장  목록 카드에서 디지털 서가로</h1>\n<p id=\"p0002_b002\" data-region-id=\"p0002_b002\" class=\"prose\">세월이 흘러 수기 목록 카드는 전산 데이터베이스로 옮겨졌다. 검색어 몇 글자만 입력해도 수십 년 전의 지방 기사를 찾을 수 있는 시대가 되었지만, 정작 원본 스캔 이미지를 읽기 편한 전자책으로 변환하는 일은 여전히 까다롭다.</p>\n<p id=\"p0002_b003\" data-region-id=\"p0002_b003\" class=\"prose\">기울어진 스캔면, 누렇게 변색된 바탕, 그리고 페이지 가장자리의 그림자는 OCR 모델에게 큰 시험대가 된다. 그러나 정성스레 보정하고 검수한 한 권의 디지털 책은 또 다른 반세기 동안 독자들과 호흡하게 된다.</p>\n<section class=\"footnotes\" epub:type=\"footnotes\" role=\"doc-endnotes\">\n  <aside id=\"fn-p0002_fn_2\" class=\"footnote\" epub:type=\"footnote\" role=\"doc-footnote\"><p><span>2</span> 디지털 아카이빙 실무 지침 (개정판) 요약.</p></aside>\n</section>",
+      "block_count": 5,
+      "figure_count": 0,
+      "proxy_score": 86.67,
+      "char_check_basis": "scan_unverified",
+      "regions": [
+        {
+          "id": "p0002_r01",
+          "kind": "header",
+          "raw_bbox": {
+            "top": 0.052,
+            "bottom": 0.076,
+            "left": 0.095,
+            "right": 0.3
+          },
+          "snapped_bbox": {
+            "top": 0.052,
+            "bottom": 0.076,
+            "left": 0.095,
+            "right": 0.3
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 0,
+          "confidence": 0.96,
+          "source": "vlm_fallback",
+          "anomalies": []
+        },
+        {
+          "id": "p0002_b001",
+          "kind": "heading",
+          "raw_bbox": {
+            "top": 0.105,
+            "bottom": 0.145,
+            "left": 0.1,
+            "right": 0.695
+          },
+          "snapped_bbox": {
+            "top": 0.105,
+            "bottom": 0.145,
+            "left": 0.1,
+            "right": 0.695
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 1,
+          "confidence": 0.97,
+          "source": "vlm_fallback",
+          "anomalies": []
+        },
+        {
+          "id": "p0002_b002",
+          "kind": "text",
+          "raw_bbox": {
+            "top": 0.162,
+            "bottom": 0.258,
+            "left": 0.1,
+            "right": 0.84
+          },
+          "snapped_bbox": {
+            "top": 0.162,
+            "bottom": 0.258,
+            "left": 0.1,
+            "right": 0.84
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 2,
+          "confidence": 0.96,
+          "source": "vlm_fallback",
+          "anomalies": []
+        },
+        {
+          "id": "p0002_b003",
+          "kind": "text",
+          "raw_bbox": {
+            "top": 0.278,
+            "bottom": 0.375,
+            "left": 0.1,
+            "right": 0.835
+          },
+          "snapped_bbox": {
+            "top": 0.278,
+            "bottom": 0.375,
+            "left": 0.1,
+            "right": 0.835
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 3,
+          "confidence": 0.96,
+          "source": "vlm_fallback",
+          "anomalies": []
+        },
+        {
+          "id": "p0002_fn_2",
+          "kind": "footnote",
+          "raw_bbox": {
+            "top": 0.832,
+            "bottom": 0.865,
+            "left": 0.095,
+            "right": 0.48
+          },
+          "snapped_bbox": {
+            "top": 0.832,
+            "bottom": 0.865,
+            "left": 0.095,
+            "right": 0.48
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 4,
+          "confidence": 0.94,
+          "source": "vlm_fallback",
+          "anomalies": []
+        },
+        {
+          "id": "p0002_r05",
+          "kind": "footer",
+          "raw_bbox": {
+            "top": 0.902,
+            "bottom": 0.925,
+            "left": 0.46,
+            "right": 0.53
+          },
+          "snapped_bbox": {
+            "top": 0.902,
+            "bottom": 0.925,
+            "left": 0.46,
+            "right": 0.53
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 5,
+          "confidence": 0.97,
+          "source": "vlm_fallback",
+          "anomalies": []
+        }
+      ]
+    },
+    {
+      "page_num": 3,
+      "width_px": 920,
+      "height_px": 1301,
+      "route": "vlm_image_only",
+      "chapter_id": "ch-003",
+      "chapter_title": "제6장 다시 펼치는 독서",
+      "html_fragment": "<h1 id=\"p0003_b001\" data-region-id=\"p0003_b001\">제6장 다시 펼치는 독서</h1>\n<p id=\"p0003_b002\" data-region-id=\"p0003_b002\" class=\"prose\">기술은 눈부시게 발전했지만, 결국 독자가 바라는 것은 단순하다. 눈이 피로하지 않은 글줄과 정확한 띄어쓰기, 그리고 다음 쪽으로 자연스럽게 이어지는 이야기의 흐름이다.</p>\n<p id=\"p0003_b003\" data-region-id=\"p0003_b003\" class=\"prose\">나는 서고의 작은 창 너머로 스며드는 오후의 햇빛을 바라보며 오늘 정리한 마지막 상자의 뚜껑을 닫았다.</p>",
+      "block_count": 3,
+      "figure_count": 0,
+      "proxy_score": 100.0,
+      "char_check_basis": "scan_unverified",
+      "regions": [
+        {
+          "id": "p0003_r01",
+          "kind": "header",
+          "raw_bbox": {
+            "top": 0.052,
+            "bottom": 0.074,
+            "left": 0.095,
+            "right": 0.3
+          },
+          "snapped_bbox": {
+            "top": 0.052,
+            "bottom": 0.074,
+            "left": 0.095,
+            "right": 0.3
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 0,
+          "confidence": 0.96,
+          "source": "vlm_fallback",
+          "anomalies": []
+        },
+        {
+          "id": "p0003_b001",
+          "kind": "heading",
+          "raw_bbox": {
+            "top": 0.105,
+            "bottom": 0.145,
+            "left": 0.095,
+            "right": 0.495
+          },
+          "snapped_bbox": {
+            "top": 0.105,
+            "bottom": 0.145,
+            "left": 0.095,
+            "right": 0.495
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 1,
+          "confidence": 0.98,
+          "source": "vlm_fallback",
+          "anomalies": []
+        },
+        {
+          "id": "p0003_b002",
+          "kind": "text",
+          "raw_bbox": {
+            "top": 0.162,
+            "bottom": 0.238,
+            "left": 0.095,
+            "right": 0.84
+          },
+          "snapped_bbox": {
+            "top": 0.162,
+            "bottom": 0.238,
+            "left": 0.095,
+            "right": 0.84
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 2,
+          "confidence": 0.97,
+          "source": "vlm_fallback",
+          "anomalies": []
+        },
+        {
+          "id": "p0003_b003",
+          "kind": "text",
+          "raw_bbox": {
+            "top": 0.248,
+            "bottom": 0.305,
+            "left": 0.095,
+            "right": 0.82
+          },
+          "snapped_bbox": {
+            "top": 0.248,
+            "bottom": 0.305,
+            "left": 0.095,
+            "right": 0.82
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 3,
+          "confidence": 0.97,
+          "source": "vlm_fallback",
+          "anomalies": []
+        },
+        {
+          "id": "p0003_r04",
+          "kind": "footer",
+          "raw_bbox": {
+            "top": 0.905,
+            "bottom": 0.928,
+            "left": 0.46,
+            "right": 0.53
+          },
+          "snapped_bbox": {
+            "top": 0.905,
+            "bottom": 0.928,
+            "left": 0.46,
+            "right": 0.53
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 4,
+          "confidence": 0.97,
+          "source": "vlm_fallback",
+          "anomalies": []
+        }
+      ]
+    }
+  ]
+}

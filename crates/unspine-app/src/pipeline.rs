@@ -378,6 +378,7 @@ struct JobMutable {
     crop_cache: HashMap<String, Vec<u8>>,
     crop_order: Vec<String>,
     seam_overrides: HashMap<(u32, u32), SeamAction>,
+    showcase: Option<crate::showcase::ShowcaseManifest>,
 }
 
 struct JobState {
@@ -603,6 +604,7 @@ impl PipelineEngine {
                 crop_cache: HashMap::new(),
                 crop_order: Vec::new(),
                 seam_overrides: HashMap::new(),
+                showcase: None,
             }),
         });
         Ok(state)
@@ -1508,6 +1510,10 @@ impl PipelineEngine {
         page_num: u32,
         hd: bool,
     ) -> Result<(Vec<u8>, &'static str), AppError> {
+        let showcase_jpg = job.job_dir.join("pages").join(format!("p{page_num:04}.jpg"));
+        if let Ok(bytes) = tokio::fs::read(&showcase_jpg).await {
+            return Ok((bytes, "image/jpeg"));
+        }
         let filename = if hd {
             format!("p{page_num:04}_hd.png")
         } else {
@@ -1989,10 +1995,7 @@ impl EngineHandle for PipelineEngine {
     }
 
     async fn list_samples(&self) -> Vec<SampleInfo> {
-        builtin_samples()
-            .into_iter()
-            .map(|(info, _)| info)
-            .collect()
+        crate::showcase::list_sample_infos()
     }
 
     async fn submit_sample(&self, sample_id: &str, mode: &str) -> Result<JobSnapshot, AppError> {
@@ -2005,13 +2008,6 @@ impl EngineHandle for PipelineEngine {
         mode: &str,
         owner_token: Option<String>,
     ) -> Result<JobSnapshot, AppError> {
-        let samples = builtin_samples();
-        let (info, rel_path) = samples
-            .into_iter()
-            .find(|(info, _)| info.id == sample_id || info.id.replace('-', "_") == sample_id)
-            .ok_or_else(|| AppError::Other(format!("unknown sample: {sample_id}")))?;
-
-        let pdf_bytes = load_sample_pdf_bytes(rel_path, &info.title);
         let run_mode = if mode.eq_ignore_ascii_case("live") {
             "live"
         } else {
@@ -2036,6 +2032,54 @@ impl EngineHandle for PipelineEngine {
         let cfg = self.config.read().await.clone();
         let is_live = run_mode == "live";
         let should_admit = is_live || cfg.server.public_mode;
+
+        if !is_live
+            && let Some(canonical_id) = crate::showcase::resolve_sample_id(sample_id)
+            && let Some(manifest) = crate::showcase::load_manifest(canonical_id)
+            && let Some(epub_bytes) = crate::showcase::load_epub_bytes(canonical_id)
+        {
+            if should_admit {
+                self.guard
+                    .try_admit_jobs_with_options(
+                        &cfg.server,
+                        &client_ip,
+                        std::slice::from_ref(&job_id),
+                        false,
+                    )
+                    .await?;
+            }
+            let job = match self.create_showcase_job(
+                job_id.clone(),
+                manifest.clone(),
+                epub_bytes,
+                cfg,
+                owner_token,
+            ) {
+                Ok(j) => j,
+                Err(err) => {
+                    if should_admit {
+                        self.guard
+                            .rollback_admitted_jobs(std::slice::from_ref(&job_id))
+                            .await;
+                    }
+                    return Err(err);
+                }
+            };
+            return Ok(self.register_and_spawn_showcase(job, manifest).await);
+        }
+
+        let samples = builtin_samples();
+        let (info, rel_path) = samples
+            .into_iter()
+            .find(|(info, _)| {
+                info.id == sample_id
+                    || info.id.replace('-', "_") == sample_id
+                    || crate::showcase::resolve_sample_id(sample_id)
+                        .is_some_and(|cid| info.id == cid)
+            })
+            .ok_or_else(|| AppError::Other(format!("unknown sample: {sample_id}")))?;
+
+        let pdf_bytes = load_sample_pdf_bytes(rel_path, &info.title);
         if should_admit {
             self.guard
                 .try_admit_jobs_with_options(
@@ -2652,6 +2696,19 @@ impl EngineHandle for PipelineEngine {
     async fn list_chapters(&self, job_id: &str) -> Result<Vec<ChapterSummary>, AppError> {
         let job = self.get_job_arc(job_id).await?;
         let inner = job.inner.lock().await;
+        if let Some(ref sc) = inner.showcase {
+            return Ok(sc
+                .chapters
+                .iter()
+                .map(|c| ChapterSummary {
+                    id: c.id.clone(),
+                    title: c.title.clone(),
+                    start_page: c.start_page,
+                    end_page: c.end_page,
+                    writing_direction: c.writing_direction.clone(),
+                })
+                .collect());
+        }
         let Some(ref ir) = inner.ir else {
             return Ok(Vec::new());
         };
@@ -2679,6 +2736,14 @@ impl EngineHandle for PipelineEngine {
         let job = self.get_job_arc(job_id).await?;
         let profile = job.config.epub.reader_profile;
         let inner = job.inner.lock().await;
+        if let Some(ref sc) = inner.showcase {
+            let chapter = sc
+                .chapters
+                .iter()
+                .find(|c| c.id == chapter_id)
+                .ok_or_else(|| AppError::Other(format!("chapter not found: {chapter_id}")))?;
+            return Ok(crate::showcase::render_chapter_html(job_id, sc, chapter));
+        }
         let ir = inner
             .ir
             .as_ref()
@@ -2701,6 +2766,9 @@ impl EngineHandle for PipelineEngine {
         let job = self.get_job_arc(job_id).await?;
         let profile = job.config.epub.reader_profile;
         let inner = job.inner.lock().await;
+        if let Some(ref sc) = inner.showcase {
+            return Ok(sc.epub_css.clone());
+        }
         if let Some(ref ir) = inner.ir {
             Ok(build_css_bundle(ir, profile))
         } else {
@@ -2786,6 +2854,490 @@ impl PipelineEngine {
             .telemetry
             .clone()
             .ok_or_else(|| AppError::Other("conversion telemetry not ready yet".into()))
+    }
+
+    fn create_showcase_job(
+        &self,
+        job_id: String,
+        manifest: crate::showcase::ShowcaseManifest,
+        epub_bytes: Vec<u8>,
+        mut config: AppConfig,
+        owner_token: Option<String>,
+    ) -> Result<Arc<JobState>, AppError> {
+        let job_dir = self.data_dir.join(&job_id);
+        let pages_dir = job_dir.join("pages");
+        let assets_dir = job_dir.join("assets");
+        let output_dir = job_dir.join("output");
+        std::fs::create_dir_all(&pages_dir)?;
+        std::fs::create_dir_all(&assets_dir)?;
+        std::fs::create_dir_all(&output_dir)?;
+
+        let epub_filename = epub_output_filename(&manifest.filename);
+        atomic_write_bytes(&output_dir.join(&epub_filename), &epub_bytes)?;
+
+        for p in &manifest.pages_data {
+            if let Some(jpg) = crate::showcase::load_page_jpeg(&manifest.id, p.page_num) {
+                atomic_write_bytes(&pages_dir.join(format!("p{:04}.jpg", p.page_num)), &jpg)?;
+            }
+        }
+
+        let extracted = crate::showcase::extract_epub_images(&epub_bytes, &assets_dir)?;
+        let mut assets_map: BTreeMap<String, AssetEntry> = BTreeMap::new();
+        for (fname, media_type, _disk_path) in extracted {
+            let entry = AssetEntry {
+                id: fname.clone(),
+                filename: fname.clone(),
+                media_type,
+                width_px: 0,
+                height_px: 0,
+                sha256: String::new(),
+                dark_mode_hint: DarkModeHint::NaturalPhoto,
+                source_page: 1,
+                original_bbox: None,
+                storage_path: format!("assets/{fname}"),
+            };
+            assets_map.insert(fname.clone(), entry.clone());
+            if let Some(stem) = Path::new(&fname).file_stem().and_then(|s| s.to_str()) {
+                assets_map.entry(stem.to_string()).or_insert(entry);
+            }
+        }
+
+        let options = PipelineOptions::from(&config);
+        config.pipeline = options.clone();
+        let now = now_ms();
+        let snapshot = JobSnapshot {
+            job_id: job_id.clone(),
+            batch_id: None,
+            filename: manifest.filename.clone(),
+            status: JobStatus::Queued,
+            total_pages: manifest.pages,
+            completed_pages: 0,
+            current_page: 0,
+            pending_reviews: 0,
+            structure_proxy_score: None,
+            cost_usd: 0.0,
+            epub_ready: false,
+            error: None,
+            degraded_raster_pages: Vec::new(),
+            intentional_raster_pages: Vec::new(),
+            blank_skipped_pages: Vec::new(),
+            text_layer_fallback_pages: Vec::new(),
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        let (tx, _) = broadcast::channel(DEFAULT_JOB_CHANNEL_CAP);
+        let input_pdf_path = job_dir.join("input.pdf");
+        Ok(Arc::new(JobState {
+            job_id,
+            owner_token,
+            job_dir,
+            input_pdf_path,
+            filename: manifest.filename.clone(),
+            dry_run: false,
+            mode: "replay".into(),
+            config,
+            options,
+            started_at: Instant::now(),
+            paused: AtomicBool::new(false),
+            paused_since_ms: AtomicI64::new(0),
+            cancelled: AtomicBool::new(false),
+            telemetry_emitted: AtomicBool::new(false),
+            stage_inspect_ms: AtomicU64::new(0),
+            stage_render_ms: AtomicU64::new(0),
+            stage_vlm_ms: AtomicU64::new(0),
+            stage_pack_ms: AtomicU64::new(0),
+            esc_budget_or_flip: AtomicU32::new(0),
+            esc_tile_splits: AtomicU32::new(0),
+            esc_supervisor: AtomicU32::new(0),
+            esc_native_fallbacks: AtomicU32::new(0),
+            esc_raster_fallbacks: AtomicU32::new(0),
+            suppressed_auto_reviews: AtomicU32::new(0),
+            fusion_pages_applied: AtomicU32::new(0),
+            fusion_pages_rejected_untrusted: AtomicU32::new(0),
+            fusion_char_edits: AtomicU32::new(0),
+            cascade_dpi300_retries: AtomicU32::new(0),
+            cascade_spark_escalations: AtomicU32::new(0),
+            cascade_wonder_escalations: AtomicU32::new(0),
+            cascade_accepted: AtomicU32::new(0),
+            tx,
+            guard: Arc::clone(&self.guard),
+            inner: Mutex::new(JobMutable {
+                snapshot,
+                events: Vec::new(),
+                seq: 0,
+                signals: Vec::new(),
+                metadata: unspine_core::PdfMetadata::default(),
+                plans: BTreeMap::new(),
+                drafts: BTreeMap::new(),
+                summaries: BTreeMap::new(),
+                reviews: BTreeMap::new(),
+                assets: assets_map,
+                asset_sha_to_id: HashMap::new(),
+                ir: None,
+                report: None,
+                telemetry: None,
+                source_to_logical: HashMap::new(),
+                ledger: CostLedger::default(),
+                reserved_usd: 0.0,
+                tier_costs: TierCostBreakdown::default(),
+                degraded: Vec::new(),
+                crop_cache: HashMap::new(),
+                crop_order: Vec::new(),
+                seam_overrides: HashMap::new(),
+                showcase: Some(manifest),
+            }),
+        }))
+    }
+
+    async fn register_and_spawn_showcase(
+        &self,
+        job: Arc<JobState>,
+        manifest: crate::showcase::ShowcaseManifest,
+    ) -> JobSnapshot {
+        let snap = job.inner.lock().await.snapshot.clone();
+        self.jobs
+            .write()
+            .await
+            .insert(job.job_id.clone(), Arc::clone(&job));
+        persist_snapshot(&job).await;
+
+        let Some(engine) = self.self_ref.upgrade() else {
+            return snap;
+        };
+        let job_clone = Arc::clone(&job);
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        tokio::spawn(
+            async move {
+                let res = engine.run_showcase_replay(Arc::clone(&job_clone), manifest).await;
+                engine.guard.finish_active_job(&job_clone.job_id).await;
+                if let Err(err) = res {
+                    let is_cancelled = job_clone.cancelled.load(Ordering::SeqCst);
+                    let mut inner = job_clone.inner.lock().await;
+                    if is_cancelled || inner.snapshot.status == JobStatus::Cancelled {
+                        inner.snapshot.status = JobStatus::Cancelled;
+                        inner.snapshot.updated_at_ms = now_ms();
+                        let s = inner.snapshot.clone();
+                        drop(inner);
+                        persist_snapshot_raw(&job_clone.job_dir, &s);
+                    } else {
+                        let msg = err.to_string();
+                        inner.snapshot.status = JobStatus::Failed;
+                        inner.snapshot.error = Some(msg.clone());
+                        inner.snapshot.updated_at_ms = now_ms();
+                        let s = inner.snapshot.clone();
+                        drop(inner);
+                        persist_snapshot_raw(&job_clone.job_dir, &s);
+                        engine
+                            .emit(&job_clone, None, 0, JobEventKind::JobFailed { message: msg })
+                            .await;
+                    }
+                }
+            }
+            .with_subscriber(dispatch),
+        );
+        snap
+    }
+
+    async fn sleep_showcase_step(job: &JobState, total_ms: u64) -> Result<(), AppError> {
+        let mut slept = 0u64;
+        loop {
+            if job.cancelled.load(Ordering::SeqCst) {
+                return Err(AppError::Other("cancelled".into()));
+            }
+            if job.paused.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                continue;
+            }
+            if slept >= total_ms {
+                return Ok(());
+            }
+            let chunk = (total_ms - slept).min(40);
+            tokio::time::sleep(Duration::from_millis(chunk)).await;
+            slept += chunk;
+        }
+    }
+
+    async fn run_showcase_replay(
+        &self,
+        job: Arc<JobState>,
+        manifest: crate::showcase::ShowcaseManifest,
+    ) -> Result<(), AppError> {
+        {
+            let mut inner = job.inner.lock().await;
+            inner.snapshot.status = JobStatus::Running;
+            inner.snapshot.updated_at_ms = now_ms();
+            persist_snapshot_raw(&job.job_dir, &inner.snapshot);
+        }
+
+        self.emit(
+            &job,
+            None,
+            0,
+            JobEventKind::JobStarted {
+                filename: manifest.filename.clone(),
+                total_pages: manifest.pages,
+                language: manifest.language.clone(),
+            },
+        )
+        .await;
+        self.emit(
+            &job,
+            None,
+            0,
+            JobEventKind::PreflightReady {
+                total_pages: manifest.pages,
+                estimated_native_pages: 0,
+                estimated_vlm_pages: manifest.pages,
+                estimated_cost_usd: 0.0,
+            },
+        )
+        .await;
+
+        let total_pages = manifest.pages;
+        for (idx, p) in manifest.pages_data.iter().enumerate() {
+            Self::sleep_showcase_step(&job, 0).await?;
+            let page_start = Instant::now();
+            self.emit(
+                &job,
+                Some(p.page_num),
+                1,
+                JobEventKind::PageRendered {
+                    page_num: p.page_num,
+                    width_px: p.width_px,
+                    height_px: p.height_px,
+                    preview_url: format!(
+                        "/api/jobs/{}/pages/{}/image?variant=preview",
+                        job.job_id, p.page_num
+                    ),
+                },
+            )
+            .await;
+            self.emit(
+                &job,
+                Some(p.page_num),
+                1,
+                JobEventKind::PageRouted {
+                    page_num: p.page_num,
+                    route: p.route,
+                    reason: crate::showcase::route_reason(p.route, &manifest.kind),
+                },
+            )
+            .await;
+            self.emit(
+                &job,
+                Some(p.page_num),
+                1,
+                JobEventKind::PageScanProgress {
+                    page_num: p.page_num,
+                    progress_pct: 18,
+                    stage: "rendered".into(),
+                },
+            )
+            .await;
+
+            Self::sleep_showcase_step(&job, 160).await?;
+            self.emit(
+                &job,
+                Some(p.page_num),
+                1,
+                JobEventKind::PageRegionsDetected {
+                    page_num: p.page_num,
+                    bbox_precision: unspine_core::BboxPrecision::Exact,
+                    regions: p.regions.clone(),
+                },
+            )
+            .await;
+            self.emit(
+                &job,
+                Some(p.page_num),
+                1,
+                JobEventKind::PageScanProgress {
+                    page_num: p.page_num,
+                    progress_pct: 45,
+                    stage: "planning".into(),
+                },
+            )
+            .await;
+
+            Self::sleep_showcase_step(&job, 260).await?;
+            self.emit(
+                &job,
+                Some(p.page_num),
+                1,
+                JobEventKind::PageScanProgress {
+                    page_num: p.page_num,
+                    progress_pct: 78,
+                    stage: "transcribing".into(),
+                },
+            )
+            .await;
+
+            Self::sleep_showcase_step(&job, 240).await?;
+            let html_fragment = p.html_fragment.replace("{{JOB_ID}}", &job.job_id);
+            self.emit(
+                &job,
+                Some(p.page_num),
+                1,
+                JobEventKind::PageTranscribed {
+                    page_num: p.page_num,
+                    chapter_id: p.chapter_id.clone(),
+                    chapter_title: p.chapter_title.clone(),
+                    html_fragment,
+                    block_count: p.block_count,
+                    figure_count: p.figure_count,
+                },
+            )
+            .await;
+            self.emit(
+                &job,
+                Some(p.page_num),
+                1,
+                JobEventKind::PageScanProgress {
+                    page_num: p.page_num,
+                    progress_pct: 92,
+                    stage: "verifying".into(),
+                },
+            )
+            .await;
+            self.emit(
+                &job,
+                Some(p.page_num),
+                1,
+                JobEventKind::PageVerified {
+                    page_num: p.page_num,
+                    state: PageVerifyState::Verified,
+                    proxy_score: p.proxy_score,
+                    char_check_status: p.char_check_basis.clone(),
+                    tiers_run: vec![0, 1],
+                },
+            )
+            .await;
+
+            let completed_pages = (idx + 1) as u32;
+            {
+                let mut inner = job.inner.lock().await;
+                inner.snapshot.completed_pages = completed_pages;
+                inner.snapshot.current_page = p.page_num;
+                inner.snapshot.structure_proxy_score = Some(p.proxy_score);
+                inner.snapshot.updated_at_ms = now_ms();
+                persist_snapshot_raw(&job.job_dir, &inner.snapshot);
+            }
+            self.emit(
+                &job,
+                Some(p.page_num),
+                1,
+                JobEventKind::PageCompleted {
+                    page_num: p.page_num,
+                    completed_pages,
+                    total_pages,
+                    elapsed_ms: page_start.elapsed().as_millis() as u64,
+                },
+            )
+            .await;
+        }
+
+        let epub_filename = epub_output_filename(&manifest.filename);
+        let epub_size_bytes = tokio::fs::metadata(job.job_dir.join("output").join(&epub_filename))
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let report = crate::showcase::build_verify_report(&job.job_id, &manifest);
+        let telemetry = crate::showcase::build_telemetry(
+            &manifest,
+            job.started_at.elapsed().as_millis() as u64,
+        );
+        if let Ok(mut report_val) = serde_json::to_value(&report)
+            && let Some(obj) = report_val.as_object_mut()
+            && let Ok(tel_val) = serde_json::to_value(&telemetry)
+        {
+            obj.insert("telemetry".into(), tel_val);
+            if let Ok(report_json) = serde_json::to_vec_pretty(&report_val) {
+                let _ = atomic_write_bytes(&job.job_dir.join("report.json"), &report_json);
+            }
+        }
+
+        // Release slot before marking job complete so callers can launch the next sample immediately.
+        self.guard.finish_active_job(&job.job_id).await;
+
+        let (chapter_count, asset_count) = {
+            let mut inner = job.inner.lock().await;
+            inner.report = Some(report.clone());
+            inner.telemetry = Some(telemetry);
+            inner.snapshot.epub_ready = true;
+            inner.snapshot.cost_usd = 0.0;
+            inner.snapshot.structure_proxy_score = Some(report.structure_proxy_score);
+            inner.snapshot.status = JobStatus::Completed;
+            inner.snapshot.updated_at_ms = now_ms();
+            persist_snapshot_raw(&job.job_dir, &inner.snapshot);
+            let unique_assets: HashSet<&str> = inner
+                .assets
+                .values()
+                .map(|a| a.filename.as_str())
+                .collect();
+            (manifest.chapters.len(), unique_assets.len())
+        };
+
+        self.emit(
+            &job,
+            None,
+            0,
+            JobEventKind::UsageUpdated {
+                ledger: CostLedger::default(),
+            },
+        )
+        .await;
+        self.emit(
+            &job,
+            None,
+            0,
+            JobEventKind::BookAssembled {
+                chapter_count,
+                asset_count,
+                epub_size_bytes,
+                validation_passed: true,
+            },
+        )
+        .await;
+        self.emit(
+            &job,
+            None,
+            0,
+            JobEventKind::JobCompleted {
+                epub_url: format!("/api/jobs/{}/epub", job.job_id),
+                report: Box::new(report),
+            },
+        )
+        .await;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    async fn submit_legacy_replay_for_test(
+        &self,
+        sample_id: &str,
+    ) -> Result<JobSnapshot, AppError> {
+        let samples = builtin_samples();
+        let (info, rel_path) = samples
+            .into_iter()
+            .find(|(info, _)| info.id == sample_id || info.id.replace('-', "_") == sample_id)
+            .ok_or_else(|| AppError::Other(format!("unknown sample: {sample_id}")))?;
+        let pdf_bytes = load_sample_pdf_bytes(rel_path, &info.title);
+        let job_id = format!(
+            "smp_{}",
+            ulid::Ulid::generate().to_string().to_ascii_lowercase()
+        );
+        let cfg = self.config.read().await.clone();
+        let job = self.create_job_with_config(
+            job_id,
+            None,
+            format!("{}.pdf", info.id),
+            pdf_bytes,
+            false,
+            "replay".into(),
+            cfg,
+            None,
+        )?;
+        Ok(self.register_and_spawn(job).await)
     }
 }
 
@@ -10525,7 +11077,7 @@ fn now_ms() -> i64 {
 
 static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
+pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -10608,10 +11160,10 @@ mod tests {
 
         let engine = PipelineEngine::new(cfg).expect("engine");
         let samples = engine.list_samples().await;
-        assert_eq!(samples.len(), 4);
+        assert_eq!(samples.len(), 6);
 
         let snap = engine
-            .submit_sample("ko-novel-essay", "replay")
+            .submit_legacy_replay_for_test("ko-novel-essay")
             .await
             .expect("submit sample");
 
@@ -10673,6 +11225,152 @@ mod tests {
         let serialized = serde_json::to_string(&patched).expect("json");
         assert!(!serialized.contains("SUPER_SECRET_TEST_KEY_9876"));
         assert!(serialized.contains("…9876"));
+    }
+
+    #[tokio::test]
+    async fn showcase_samples_replay_all_six_and_legacy_aliases() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = AppConfig::default();
+        cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
+        cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
+        cfg.server.public_mode = true;
+        cfg.server.max_concurrent_jobs = 16;
+        cfg.server.ip_max_concurrent_jobs = 16;
+
+        let engine = PipelineEngine::new(cfg).expect("engine");
+        let listed: Vec<String> = engine
+            .list_samples()
+            .await
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(
+            listed,
+            vec![
+                "ko-annual-report",
+                "en-math-code",
+                "ja-tategaki-ruby",
+                "ko-aged-scan",
+                "img-ko-novel-phone",
+                "img-ko-blog-shots",
+            ]
+        );
+
+        let all_ids = [
+            "ko-annual-report",
+            "en-math-code",
+            "ja-tategaki-ruby",
+            "ko-aged-scan",
+            "img-ko-novel-phone",
+            "img-ko-blog-shots",
+            "ko-novel-essay",
+            "en-arxiv-2col",
+            "ja-ruby-article",
+            "zh-hans-finance",
+        ];
+
+        let mut handles = Vec::new();
+        for sid in all_ids {
+            let eng = Arc::clone(&engine);
+            handles.push(async move {
+                let snap = eng
+                    .submit_sample(sid, "replay")
+                    .await
+                    .unwrap_or_else(|e| panic!("submit {sid} failed: {e}"));
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+                let final_snap = loop {
+                    let cur = eng.get_job(&snap.job_id).await.expect("get job");
+                    if cur.epub_ready
+                        || matches!(cur.status, JobStatus::Failed | JobStatus::Cancelled)
+                    {
+                        break cur;
+                    }
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "showcase {sid} timed out"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                };
+                assert_eq!(final_snap.status, JobStatus::Completed, "{sid}");
+                assert!(final_snap.epub_ready, "{sid}");
+                assert_eq!(final_snap.cost_usd, 0.0, "{sid}");
+
+                let (fname, epub_bytes) = eng
+                    .get_epub_bytes(&snap.job_id)
+                    .await
+                    .expect("epub bytes");
+                assert!(fname.ends_with(".epub"), "{sid}: {fname}");
+                assert!(
+                    epub_bytes.len() > 5 * 1024,
+                    "{sid}: epub too small ({})",
+                    epub_bytes.len()
+                );
+
+                let (img_bytes, img_mime) = eng
+                    .get_page_image(&snap.job_id, 1, false)
+                    .await
+                    .expect("page 1 image");
+                assert_eq!(img_mime, "image/jpeg", "{sid}");
+                assert!(img_bytes.len() > 1024, "{sid}");
+
+                let chapters = eng
+                    .list_chapters(&snap.job_id)
+                    .await
+                    .expect("list chapters");
+                assert!(!chapters.is_empty(), "{sid}");
+                let ch_html = eng
+                    .render_chapter_html(&snap.job_id, &chapters[0].id)
+                    .await
+                    .expect("chapter html");
+                assert!(!ch_html.contains("{{JOB_ID}}"), "{sid} leaked placeholder");
+
+                let report = eng
+                    .get_verify_report(&snap.job_id)
+                    .await
+                    .expect("verify report");
+                assert!(
+                    matches!(report.epubcheck_status, EpubCheckStatus::Passed),
+                    "{sid}: {:?}",
+                    report.epubcheck_status
+                );
+                assert_eq!(report.cost_by_tier_usd.total_usd, 0.0, "{sid}");
+
+                let events = eng.get_job_history(&snap.job_id, 0).await.expect("history");
+                let has_regions = events.iter().any(|ev| {
+                    matches!(
+                        &ev.kind,
+                        JobEventKind::PageRegionsDetected { regions, .. } if !regions.is_empty()
+                    )
+                });
+                assert!(has_regions, "{sid} missing PageRegionsDetected");
+                let has_transcribed = events.iter().any(|ev| {
+                    matches!(
+                        &ev.kind,
+                        JobEventKind::PageTranscribed { html_fragment, .. }
+                            if !html_fragment.is_empty() && !html_fragment.contains("{{JOB_ID}}")
+                    )
+                });
+                assert!(has_transcribed, "{sid} missing PageTranscribed");
+
+                if sid == "ko-annual-report" {
+                    assert!(
+                        ch_html.contains(&format!(
+                            "/api/jobs/{}/assets/a_fig_1_77fab990.png",
+                            snap.job_id
+                        )),
+                        "missing rewritten figure URL in ko-annual-report"
+                    );
+                    let (fig_bytes, fig_mime) = eng
+                        .get_asset(&snap.job_id, "a_fig_1_77fab990.png")
+                        .await
+                        .expect("chart figure asset");
+                    assert_eq!(fig_mime, "image/png");
+                    assert!(fig_bytes.len() > 10 * 1024);
+                }
+            });
+        }
+
+        futures::future::join_all(handles).await;
     }
 
     fn make_span(
@@ -11146,7 +11844,7 @@ mod tests {
 
         let engine = PipelineEngine::new(cfg).expect("engine");
         let snap = engine
-            .submit_sample("ko-novel-essay", "replay")
+            .submit_legacy_replay_for_test("ko-novel-essay")
             .await
             .expect("submit sample");
 
@@ -11408,7 +12106,7 @@ mod tests {
 
         let engine = PipelineEngine::new(cfg).expect("engine");
         let snap = engine
-            .submit_sample("ko-novel-essay", "replay")
+            .submit_legacy_replay_for_test("ko-novel-essay")
             .await
             .expect("submit sample");
 
@@ -11528,7 +12226,7 @@ mod tests {
 
         let engine = PipelineEngine::new(cfg).expect("engine");
         let snap = engine
-            .submit_sample("ko-novel-essay", "replay")
+            .submit_legacy_replay_for_test("ko-novel-essay")
             .await
             .expect("submit sample");
 
@@ -11629,7 +12327,7 @@ mod tests {
 
         let engine = PipelineEngine::new(cfg).expect("engine");
         let snap = engine
-            .submit_sample("ko-novel-essay", "replay")
+            .submit_legacy_replay_for_test("ko-novel-essay")
             .await
             .expect("submit sample");
 
@@ -13375,7 +14073,7 @@ mod tests {
             "render semaphore must be initialized"
         );
         let snap = engine
-            .submit_sample("ko-novel-essay", "replay")
+            .submit_legacy_replay_for_test("ko-novel-essay")
             .await
             .expect("submit replay");
 
@@ -16409,7 +17107,7 @@ mod tests {
 
         let engine = PipelineEngine::new(cfg).expect("engine");
         let snap = engine
-            .submit_sample("ko-novel-essay", "replay")
+            .submit_legacy_replay_for_test("ko-novel-essay")
             .await
             .expect("submit replay");
 

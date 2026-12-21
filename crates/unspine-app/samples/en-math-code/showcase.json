@@ -1,0 +1,490 @@
+{
+  "id": "en-math-code",
+  "filename": "en-math-code.pdf",
+  "title": "Lecture 7: Variational Inference & Sparse Attention",
+  "language": "en",
+  "description": "Equations, dark code block, and spanned benchmark table",
+  "pages": 2,
+  "kind": "pdf",
+  "epub_css": "@charset \"UTF-8\";\n\n/* Theme-neutral root: reader controls Light / Sepia / Dark canvas and ink. */\nhtml {\n  -webkit-text-size-adjust: 100%;\n  text-size-adjust: 100%;\n}\n\nbody {\n  margin: 0 5%;\n  padding: 0;\n  line-height: 1.62;\n  orphans: 2;\n  widows: 2;\n}\n\nh1, h2, h3, h4, h5, h6 {\n  font-weight: 700;\n  line-height: 1.28;\n  text-align: start;\n  hyphens: none;\n  -webkit-hyphens: none;\n  break-after: avoid;\n  page-break-after: avoid;\n  margin: 1.7em 0 0.6em 0;\n}\n\nh1 { font-size: 1.62em; margin-top: 1.1em; }\nh2 { font-size: 1.32em; }\nh3 { font-size: 1.14em; }\nh4, h5, h6 { font-size: 1em; }\n\np {\n  margin: 0 0 0.78em 0;\n  text-indent: 0;\n}\n\nul, ol {\n  margin: 0.7em 0 0.9em 0;\n  padding-inline-start: 1.6em;\n}\n\nli {\n  margin: 0.28em 0;\n}\n\na {\n  text-decoration: underline;\n  text-decoration-thickness: 0.06em;\n  text-underline-offset: 0.14em;\n}\n\nblockquote {\n  margin: 1.15em 0;\n  padding: 0.55em 0 0.55em 1em;\n  border-left: 3px solid rgba(128, 128, 128, 0.45);\n  opacity: 0.92;\n}\n\naside.callout {\n  margin: 1.25em 0;\n  padding: 0.8em 1em;\n  background-color: rgba(128, 128, 128, 0.08);\n  border-left: 3px solid rgba(128, 128, 128, 0.55);\n  border-radius: 3px;\n  break-inside: avoid;\n  page-break-inside: avoid;\n}\n\naside.callout-warning {\n  border-left-width: 4px;\n  border-left-style: double;\n}\n\naside.callout-pull-quote {\n  background-color: transparent;\n  border-left: 2px solid rgba(128, 128, 128, 0.4);\n  font-size: 1.08em;\n  font-style: italic;\n  margin: 1.3em 6%;\n}\n\naside.callout > .callout-title {\n  font-weight: 700;\n  font-size: 0.92em;\n  margin: 0 0 0.35em 0;\n}\n\naside.margin-note {\n  margin: 0.9em 0 0.9em 1.2em;\n  padding: 0.45em 0.75em;\n  font-size: 0.86em;\n  line-height: 1.5;\n  border-left: 2px solid rgba(128, 128, 128, 0.35);\n  opacity: 0.88;\n}\n\ncode {\n  font-family: ui-monospace, \"SF Mono\", Menlo, Consolas, monospace;\n  font-size: 0.88em;\n  background-color: rgba(128, 128, 128, 0.10);\n  padding: 0.08em 0.24em;\n  border-radius: 2px;\n  white-space: pre-wrap;\n  word-break: normal;\n  overflow-wrap: anywhere;\n}\n\npre {\n  margin: 1.1em 0;\n  padding: 0.75em 0.9em;\n  background-color: rgba(128, 128, 128, 0.08);\n  border: 1px solid rgba(128, 128, 128, 0.22);\n  border-radius: 3px;\n  font-family: ui-monospace, \"SF Mono\", Menlo, Consolas, monospace;\n  font-size: 0.82em;\n  line-height: 1.48;\n  white-space: pre-wrap;\n  word-break: normal;\n  overflow-wrap: anywhere;\n  overflow-x: auto;\n  break-inside: avoid;\n  page-break-inside: avoid;\n}\n\npre code {\n  background-color: transparent;\n  padding: 0;\n  font-size: inherit;\n}\n\n.underline { text-decoration: underline; }\n.small-caps { font-variant: small-caps; }\n\n.em-dot {\n  text-emphasis-style: filled dot;\n  -webkit-text-emphasis: filled dot;\n  text-emphasis-position: over right;\n  -webkit-text-emphasis-position: over right;\n}\n\n.tcy {\n  text-combine-upright: all;\n  -webkit-text-combine: horizontal;\n}\n\nfigure {\n  margin: 1.25em 0;\n  padding: 0;\n  text-align: center;\n  break-inside: avoid;\n  page-break-inside: avoid;\n}\n\nfigure.figure-full {\n  margin: 1.4em 0;\n}\n\nimg {\n  max-width: 100%;\n  height: auto;\n}\n\nfigure img {\n  max-width: 100%;\n  max-height: 85vh;\n  width: auto;\n  height: auto;\n  display: block;\n  margin: 0 auto;\n}\n\nspan.inline-figure img,\nimg.inline-icon {\n  display: inline;\n  height: 1.1em;\n  width: auto;\n  vertical-align: -0.15em;\n}\n\nfigcaption {\n  margin-top: 0.45em;\n  font-size: 0.85em;\n  line-height: 1.45;\n  opacity: 0.78;\n  text-align: start;\n}\n\nfigure.table-wrap {\n  margin: 1.2em 0;\n  text-align: start;\n  break-inside: auto;\n  page-break-inside: auto;\n}\n\ntable {\n  width: 100%;\n  border-collapse: collapse;\n  font-size: 0.86em;\n  line-height: 1.42;\n  margin: 0.45em 0;\n  font-variant-numeric: tabular-nums;\n}\n\ntable caption {\n  caption-side: top;\n  text-align: start;\n  font-size: 0.92em;\n  font-weight: 600;\n  margin-bottom: 0.4em;\n  opacity: 0.85;\n}\n\nthead {\n  display: table-header-group;\n}\n\ntr {\n  break-inside: avoid;\n  page-break-inside: avoid;\n}\n\nth, td {\n  padding: 0.42em 0.5em;\n  border-bottom: 1px solid rgba(128, 128, 128, 0.28);\n  text-align: start;\n  vertical-align: top;\n  word-break: normal;\n  overflow-wrap: anywhere;\n}\n\nth {\n  font-weight: 700;\n  background-color: rgba(128, 128, 128, 0.10);\n  border-bottom: 1.5px solid rgba(128, 128, 128, 0.45);\n}\n\ntbody tr:nth-child(even) {\n  background-color: rgba(128, 128, 128, 0.04);\n}\n\ntable.compact {\n  font-size: 0.76em;\n  line-height: 1.35;\n}\n\ntable.compact th,\ntable.compact td {\n  padding: 0.28em 0.32em;\n}\n\ndetails.table-fallback-text {\n  margin-top: 0.5em;\n  font-size: 0.82em;\n  opacity: 0.9;\n}\n\ndetails.table-fallback-text > summary {\n  cursor: pointer;\n  font-weight: 600;\n}\n\ndiv.equation {\n  margin: 1.1em 0;\n  text-align: center;\n  break-inside: avoid;\n  page-break-inside: avoid;\n  overflow-x: auto;\n}\n\ndiv.equation img.eq-img {\n  display: block;\n  margin: 0 auto;\n  max-width: 94%;\n  height: auto;\n}\n\ndiv.equation span.eq-label {\n  margin-inline-start: 0.75em;\n  font-size: 0.92em;\n  opacity: 0.85;\n  white-space: nowrap;\n}\n\n.math-fallback {\n  font-family: ui-monospace, \"SF Mono\", Menlo, Consolas, monospace;\n  font-size: 0.9em;\n}\n\nhr.scene-break {\n  border: 0;\n  border-top: 1px solid rgba(128, 128, 128, 0.35);\n  width: 35%;\n  margin: 1.6em auto;\n}\n\na.noteref {\n  font-size: 0.74em;\n  vertical-align: super;\n  line-height: 0;\n  text-decoration: none;\n  padding: 0 0.12em;\n}\n\nsection.footnotes {\n  margin-top: 2.2em;\n  padding-top: 0.8em;\n  border-top: 1px solid rgba(128, 128, 128, 0.32);\n  font-size: 0.86em;\n  line-height: 1.55;\n}\n\naside.footnote {\n  margin: 0.55em 0;\n}\n\naside.footnote p {\n  margin: 0 0 0.35em 0;\n}\n\n.pagebreak-hidden {\n  display: inline;\n  width: 0;\n  height: 0;\n  overflow: hidden;\n  font-size: 0;\n  line-height: 0;\n}\n\nsvg.cover-svg {\n  display: block;\n  width: 100%;\n  height: 100%;\n  margin: 0;\n  padding: 0;\n}\n\n@media (prefers-color-scheme: dark) {\n  img.dark-invert {\n    filter: invert(0.92) hue-rotate(180deg);\n  }\n  img.dark-plate {\n    background-color: #f4f4f2;\n    padding: 0.38em;\n    border-radius: 4px;\n  }\n}\n\n:lang(ko) {\n  word-break: keep-all;\n  -webkit-word-break: keep-all;\n  overflow-wrap: anywhere;\n  line-break: strict;\n  line-height: 1.74;\n  letter-spacing: -0.01em;\n  text-align: start;\n}\n\n:lang(ko) h1,\n:lang(ko) h2,\n:lang(ko) h3 {\n  word-break: keep-all;\n  line-height: 1.34;\n}\n\n:lang(ko) td,\n:lang(ko) th {\n  word-break: normal;\n  overflow-wrap: anywhere;\n}\n\n:lang(ko) pre,\n:lang(ko) code {\n  word-break: normal;\n  overflow-wrap: anywhere;\n  white-space: pre-wrap;\n}\n\n:lang(ja) {\n  word-break: normal;\n  line-break: strict;\n  line-height: 1.78;\n}\n\nruby {\n  ruby-position: over;\n  -webkit-ruby-position: before;\n  ruby-align: center;\n}\n\nrt {\n  font-size: 0.5em;\n  line-height: 1.1;\n  letter-spacing: 0;\n}\n\n:lang(zh) {\n  word-break: normal;\n  line-break: strict;\n  line-height: 1.76;\n}\n",
+  "chapters": [
+    {
+      "id": "ch-001",
+      "title": "Title Page",
+      "start_page": 1,
+      "end_page": 1,
+      "writing_direction": "LtrHorizontal",
+      "body_html": "<h1 id=\"p0001_b001\" data-region-id=\"p0001_b001\">Lecture 7: Variational Inference &amp; Sparse Attention</h1>"
+    },
+    {
+      "id": "ch-002",
+      "title": "Start",
+      "start_page": 1,
+      "end_page": 1,
+      "writing_direction": "LtrHorizontal",
+      "body_html": "<h1 id=\"p0001_b002\" data-region-id=\"p0001_b002\">7.1 Evidence Lower Bound (ELBO)</h1>\n<p id=\"p0001_b003\" data-region-id=\"p0001_b003\" class=\"prose\">Given observed sequence x and latent variables z, direct marginalization is intractable. We introduce a variational posterior q<sub>φ</sub>(z | x) and maximize the Evidence Lower Bound:</p>\n<div id=\"p0001_b004\" data-region-id=\"p0001_b004\" class=\"equation\"><span class=\"math-fallback\">L(\\theta, \\varphi; x) = E_q[\\log p_{\\theta}(x \\mid z)] - D_{KL}(q_{\\varphi}(z \\mid x) \\| p(z))</span> <span class=\"eq-label\">(1)</span></div>"
+    },
+    {
+      "id": "ch-003",
+      "title": "7.2 Scaled Dot-Product Attention with Block Masking",
+      "start_page": 1,
+      "end_page": 1,
+      "writing_direction": "LtrHorizontal",
+      "body_html": "<h1 id=\"p0001_b005\" data-region-id=\"p0001_b005\">7.2 Scaled Dot-Product Attention with Block Masking</h1>\n<p id=\"p0001_b006\" data-region-id=\"p0001_b006\" class=\"prose\">For queries Q, keys K, and values V of dimension d<sub>k</sub> with block sparsity mask M:</p>\n<div id=\"p0001_b007\" data-region-id=\"p0001_b007\" class=\"equation\"><span class=\"math-fallback\">\\operatorname{Attn}(Q, K, V) = \\operatorname{softmax}\\left(\\frac{QK^{T}}{\\sqrt{d_k}} + M\\right)V</span> <span class=\"eq-label\">(2)</span></div>"
+    },
+    {
+      "id": "ch-004",
+      "title": "7.3 Reference Implementation",
+      "start_page": 1,
+      "end_page": 2,
+      "writing_direction": "LtrHorizontal",
+      "body_html": "<h1 id=\"p0001_b008\" data-region-id=\"p0001_b008\">7.3 Reference Implementation</h1>\n<pre id=\"p0001_b009\" data-region-id=\"p0001_b009\"><code class=\"language-py\">def block_sparse_attention(q, k, v, mask):\n    scale = q.shape[-1] ** -0.5\n\n    logits = (q @ k.transpose(-1, -2)) * scale\n\n    logits = logits.masked_fill(mask == 0, -1e9)\n\n    weights = softmax(logits, axis=-1)\n\n    return weights @ v</code></pre>\n<span id=\"pb-p0002\" class=\"pagebreak-hidden\" epub:type=\"pagebreak\" role=\"doc-pagebreak\" aria-label=\"2\"></span>\n<figure id=\"p0002_b001\" data-region-id=\"p0002_b001\" class=\"table-wrap\">\n  <table class=\"compact\">\n    <caption>Table 7.1: Latency &amp; Accuracy Across Context Lengths</caption>\n    <thead>\n      <tr><th scope=\"col\" rowspan=\"2\">Method</th><th scope=\"col\" rowspan=\"2\">Block Size</th><th scope=\"col\" colspan=\"2\">L = 8,192</th><th scope=\"col\" colspan=\"2\">L = 32,768</th></tr>\n      <tr><th scope=\"col\">PPL (low)</th><th scope=\"col\">ms/tok (low)</th><th scope=\"col\">PPL (low)</th><th scope=\"col\">ms/tok (low)</th></tr>\n    </thead>\n    <tbody>\n      <tr><td>Dense Flash</td><td>—</td><td>11.42</td><td>1.84</td><td>10.91</td><td>7.62</td></tr>\n      <tr><td rowspan=\"2\">Local Window</td><td>512</td><td>12.88</td><td>0.91</td><td>12.64</td><td>1.18</td></tr>\n      <tr><td>1024</td><td>12.11</td><td>1.15</td><td>11.90</td><td>1.64</td></tr>\n      <tr><td>Block-Sparse*</td><td>512</td><td>11.53</td><td>0.97</td><td>11.08</td><td>1.42</td></tr>\n    </tbody>\n  </table>\n</figure>\n<p id=\"p0002_b002\" data-region-id=\"p0002_b002\" class=\"prose\"><em>*Measured on single accelerator node with BF16 activations; lower is better for both metrics.</em></p>"
+    },
+    {
+      "id": "ch-005",
+      "title": "7.4 Summary &amp; Exercise",
+      "start_page": 2,
+      "end_page": 2,
+      "writing_direction": "LtrHorizontal",
+      "body_html": "<h1 id=\"p0002_b003\" data-region-id=\"p0002_b003\">7.4 Summary &amp; Exercise</h1>\n<p id=\"p0002_b004\" data-region-id=\"p0002_b004\" class=\"prose\">Exercise 7.1: Show that when M = 0 everywhere, Eq. (2) reduces to standard scaled dot-product attention with O(L^2 d) time complexity. Prove that causal + strided sparsity achieves O(L √L d).</p>"
+    }
+  ],
+  "report": {
+    "pages_total": 2,
+    "pages_completed": 2,
+    "structure_proxy_score": 87.21,
+    "ground_truth_basis": "native_diff",
+    "epubcheck_passed": true,
+    "cost_usd": 0.0,
+    "degraded_raster_pages": [],
+    "review_requests": 0
+  },
+  "pages_data": [
+    {
+      "page_num": 1,
+      "width_px": 920,
+      "height_px": 1301,
+      "route": "vlm_anchored",
+      "chapter_id": "ch-001",
+      "chapter_title": "Title Page",
+      "html_fragment": "<h1 id=\"p0001_b001\" data-region-id=\"p0001_b001\">Lecture 7: Variational Inference &amp; Sparse Attention</h1>\n<h1 id=\"p0001_b002\" data-region-id=\"p0001_b002\">7.1 Evidence Lower Bound (ELBO)</h1>\n<p id=\"p0001_b003\" data-region-id=\"p0001_b003\" class=\"prose\">Given observed sequence x and latent variables z, direct marginalization is intractable. We introduce a variational posterior q<sub>φ</sub>(z | x) and maximize the Evidence Lower Bound:</p>\n<div id=\"p0001_b004\" data-region-id=\"p0001_b004\" class=\"equation\"><span class=\"math-fallback\">L(\\theta, \\varphi; x) = E_q[\\log p_{\\theta}(x \\mid z)] - D_{KL}(q_{\\varphi}(z \\mid x) \\| p(z))</span> <span class=\"eq-label\">(1)</span></div>\n<h1 id=\"p0001_b005\" data-region-id=\"p0001_b005\">7.2 Scaled Dot-Product Attention with Block Masking</h1>\n<p id=\"p0001_b006\" data-region-id=\"p0001_b006\" class=\"prose\">For queries Q, keys K, and values V of dimension d<sub>k</sub> with block sparsity mask M:</p>\n<div id=\"p0001_b007\" data-region-id=\"p0001_b007\" class=\"equation\"><span class=\"math-fallback\">\\operatorname{Attn}(Q, K, V) = \\operatorname{softmax}\\left(\\frac{QK^{T}}{\\sqrt{d_k}} + M\\right)V</span> <span class=\"eq-label\">(2)</span></div>\n<h1 id=\"p0001_b008\" data-region-id=\"p0001_b008\">7.3 Reference Implementation</h1>\n<pre id=\"p0001_b009\" data-region-id=\"p0001_b009\"><code class=\"language-py\">def block_sparse_attention(q, k, v, mask):\n    scale = q.shape[-1] ** -0.5\n\n    logits = (q @ k.transpose(-1, -2)) * scale\n\n    logits = logits.masked_fill(mask == 0, -1e9)\n\n    weights = softmax(logits, axis=-1)\n\n    return weights @ v</code></pre>",
+      "block_count": 9,
+      "figure_count": 0,
+      "proxy_score": 75.0,
+      "char_check_basis": "native_match",
+      "regions": [
+        {
+          "id": "p0001_r01",
+          "kind": "header",
+          "raw_bbox": {
+            "top": 0.036,
+            "bottom": 0.054,
+            "left": 0.1,
+            "right": 0.9
+          },
+          "snapped_bbox": {
+            "top": 0.036,
+            "bottom": 0.054,
+            "left": 0.1,
+            "right": 0.9
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 0,
+          "confidence": 0.99,
+          "source": "native_object",
+          "anomalies": []
+        },
+        {
+          "id": "p0001_b001",
+          "kind": "heading",
+          "raw_bbox": {
+            "top": 0.08,
+            "bottom": 0.11,
+            "left": 0.1,
+            "right": 0.9
+          },
+          "snapped_bbox": {
+            "top": 0.08,
+            "bottom": 0.11,
+            "left": 0.1,
+            "right": 0.9
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 1,
+          "confidence": 0.99,
+          "source": "native_object",
+          "anomalies": []
+        },
+        {
+          "id": "p0001_b002",
+          "kind": "heading",
+          "raw_bbox": {
+            "top": 0.135,
+            "bottom": 0.155,
+            "left": 0.1,
+            "right": 0.46
+          },
+          "snapped_bbox": {
+            "top": 0.135,
+            "bottom": 0.155,
+            "left": 0.1,
+            "right": 0.46
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 2,
+          "confidence": 0.99,
+          "source": "native_object",
+          "anomalies": []
+        },
+        {
+          "id": "p0001_b003",
+          "kind": "text",
+          "raw_bbox": {
+            "top": 0.168,
+            "bottom": 0.205,
+            "left": 0.1,
+            "right": 0.865
+          },
+          "snapped_bbox": {
+            "top": 0.168,
+            "bottom": 0.205,
+            "left": 0.1,
+            "right": 0.865
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 3,
+          "confidence": 0.98,
+          "source": "native_object",
+          "anomalies": []
+        },
+        {
+          "id": "p0001_b004",
+          "kind": "formula",
+          "raw_bbox": {
+            "top": 0.232,
+            "bottom": 0.296,
+            "left": 0.1,
+            "right": 0.9
+          },
+          "snapped_bbox": {
+            "top": 0.232,
+            "bottom": 0.296,
+            "left": 0.1,
+            "right": 0.9
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 4,
+          "confidence": 0.97,
+          "source": "native_vector",
+          "anomalies": []
+        },
+        {
+          "id": "p0001_b005",
+          "kind": "heading",
+          "raw_bbox": {
+            "top": 0.335,
+            "bottom": 0.355,
+            "left": 0.1,
+            "right": 0.64
+          },
+          "snapped_bbox": {
+            "top": 0.335,
+            "bottom": 0.355,
+            "left": 0.1,
+            "right": 0.64
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 5,
+          "confidence": 0.99,
+          "source": "native_object",
+          "anomalies": []
+        },
+        {
+          "id": "p0001_b006",
+          "kind": "text",
+          "raw_bbox": {
+            "top": 0.372,
+            "bottom": 0.392,
+            "left": 0.1,
+            "right": 0.785
+          },
+          "snapped_bbox": {
+            "top": 0.372,
+            "bottom": 0.392,
+            "left": 0.1,
+            "right": 0.785
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 6,
+          "confidence": 0.98,
+          "source": "native_object",
+          "anomalies": []
+        },
+        {
+          "id": "p0001_b007",
+          "kind": "formula",
+          "raw_bbox": {
+            "top": 0.412,
+            "bottom": 0.494,
+            "left": 0.1,
+            "right": 0.9
+          },
+          "snapped_bbox": {
+            "top": 0.412,
+            "bottom": 0.494,
+            "left": 0.1,
+            "right": 0.9
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 7,
+          "confidence": 0.97,
+          "source": "native_vector",
+          "anomalies": []
+        },
+        {
+          "id": "p0001_b008",
+          "kind": "heading",
+          "raw_bbox": {
+            "top": 0.53,
+            "bottom": 0.55,
+            "left": 0.1,
+            "right": 0.42
+          },
+          "snapped_bbox": {
+            "top": 0.53,
+            "bottom": 0.55,
+            "left": 0.1,
+            "right": 0.42
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 8,
+          "confidence": 0.99,
+          "source": "native_object",
+          "anomalies": []
+        },
+        {
+          "id": "p0001_b009",
+          "kind": "callout",
+          "raw_bbox": {
+            "top": 0.568,
+            "bottom": 0.768,
+            "left": 0.1,
+            "right": 0.9
+          },
+          "snapped_bbox": {
+            "top": 0.568,
+            "bottom": 0.768,
+            "left": 0.1,
+            "right": 0.9
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 9,
+          "confidence": 0.98,
+          "source": "native_vector",
+          "anomalies": []
+        },
+        {
+          "id": "p0001_r10",
+          "kind": "footer",
+          "raw_bbox": {
+            "top": 0.94,
+            "bottom": 0.96,
+            "left": 0.46,
+            "right": 0.54
+          },
+          "snapped_bbox": {
+            "top": 0.94,
+            "bottom": 0.96,
+            "left": 0.46,
+            "right": 0.54
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 10,
+          "confidence": 0.99,
+          "source": "native_object",
+          "anomalies": []
+        }
+      ]
+    },
+    {
+      "page_num": 2,
+      "width_px": 920,
+      "height_px": 1301,
+      "route": "vlm_anchored",
+      "chapter_id": "ch-004",
+      "chapter_title": "7.3 Reference Implementation",
+      "html_fragment": "<figure id=\"p0002_b001\" data-region-id=\"p0002_b001\" class=\"table-wrap\">\n  <table class=\"compact\">\n    <caption>Table 7.1: Latency &amp; Accuracy Across Context Lengths</caption>\n    <thead>\n      <tr><th scope=\"col\" rowspan=\"2\">Method</th><th scope=\"col\" rowspan=\"2\">Block Size</th><th scope=\"col\" colspan=\"2\">L = 8,192</th><th scope=\"col\" colspan=\"2\">L = 32,768</th></tr>\n      <tr><th scope=\"col\">PPL (low)</th><th scope=\"col\">ms/tok (low)</th><th scope=\"col\">PPL (low)</th><th scope=\"col\">ms/tok (low)</th></tr>\n    </thead>\n    <tbody>\n      <tr><td>Dense Flash</td><td>—</td><td>11.42</td><td>1.84</td><td>10.91</td><td>7.62</td></tr>\n      <tr><td rowspan=\"2\">Local Window</td><td>512</td><td>12.88</td><td>0.91</td><td>12.64</td><td>1.18</td></tr>\n      <tr><td>1024</td><td>12.11</td><td>1.15</td><td>11.90</td><td>1.64</td></tr>\n      <tr><td>Block-Sparse*</td><td>512</td><td>11.53</td><td>0.97</td><td>11.08</td><td>1.42</td></tr>\n    </tbody>\n  </table>\n</figure>\n<p id=\"p0002_b002\" data-region-id=\"p0002_b002\" class=\"prose\"><em>*Measured on single accelerator node with BF16 activations; lower is better for both metrics.</em></p>\n<h1 id=\"p0002_b003\" data-region-id=\"p0002_b003\">7.4 Summary &amp; Exercise</h1>\n<p id=\"p0002_b004\" data-region-id=\"p0002_b004\" class=\"prose\">Exercise 7.1: Show that when M = 0 everywhere, Eq. (2) reduces to standard scaled dot-product attention with O(L^2 d) time complexity. Prove that causal + strided sparsity achieves O(L √L d).</p>",
+      "block_count": 4,
+      "figure_count": 0,
+      "proxy_score": 99.43,
+      "char_check_basis": "native_match",
+      "regions": [
+        {
+          "id": "p0002_r01",
+          "kind": "header",
+          "raw_bbox": {
+            "top": 0.036,
+            "bottom": 0.054,
+            "left": 0.1,
+            "right": 0.9
+          },
+          "snapped_bbox": {
+            "top": 0.036,
+            "bottom": 0.054,
+            "left": 0.1,
+            "right": 0.9
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 0,
+          "confidence": 0.99,
+          "source": "native_object",
+          "anomalies": []
+        },
+        {
+          "id": "p0002_r02",
+          "kind": "heading",
+          "raw_bbox": {
+            "top": 0.082,
+            "bottom": 0.106,
+            "left": 0.1,
+            "right": 0.76
+          },
+          "snapped_bbox": {
+            "top": 0.082,
+            "bottom": 0.106,
+            "left": 0.1,
+            "right": 0.76
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 1,
+          "confidence": 0.99,
+          "source": "native_object",
+          "anomalies": []
+        },
+        {
+          "id": "p0002_b001",
+          "kind": "table",
+          "raw_bbox": {
+            "top": 0.132,
+            "bottom": 0.33,
+            "left": 0.1,
+            "right": 0.9
+          },
+          "snapped_bbox": {
+            "top": 0.132,
+            "bottom": 0.33,
+            "left": 0.1,
+            "right": 0.9
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 2,
+          "confidence": 0.99,
+          "source": "native_vector",
+          "anomalies": []
+        },
+        {
+          "id": "p0002_b002",
+          "kind": "caption",
+          "raw_bbox": {
+            "top": 0.338,
+            "bottom": 0.358,
+            "left": 0.1,
+            "right": 0.76
+          },
+          "snapped_bbox": {
+            "top": 0.338,
+            "bottom": 0.358,
+            "left": 0.1,
+            "right": 0.76
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 3,
+          "confidence": 0.97,
+          "source": "native_object",
+          "anomalies": []
+        },
+        {
+          "id": "p0002_b003",
+          "kind": "heading",
+          "raw_bbox": {
+            "top": 0.395,
+            "bottom": 0.415,
+            "left": 0.1,
+            "right": 0.38
+          },
+          "snapped_bbox": {
+            "top": 0.395,
+            "bottom": 0.415,
+            "left": 0.1,
+            "right": 0.38
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 4,
+          "confidence": 0.99,
+          "source": "native_object",
+          "anomalies": []
+        },
+        {
+          "id": "p0002_b004",
+          "kind": "text",
+          "raw_bbox": {
+            "top": 0.432,
+            "bottom": 0.478,
+            "left": 0.1,
+            "right": 0.895
+          },
+          "snapped_bbox": {
+            "top": 0.432,
+            "bottom": 0.478,
+            "left": 0.1,
+            "right": 0.895
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 5,
+          "confidence": 0.98,
+          "source": "native_object",
+          "anomalies": []
+        },
+        {
+          "id": "p0002_r06",
+          "kind": "footer",
+          "raw_bbox": {
+            "top": 0.94,
+            "bottom": 0.96,
+            "left": 0.46,
+            "right": 0.54
+          },
+          "snapped_bbox": {
+            "top": 0.94,
+            "bottom": 0.96,
+            "left": 0.46,
+            "right": 0.54
+          },
+          "caption_bbox": null,
+          "precision": "exact",
+          "reading_order": 6,
+          "confidence": 0.99,
+          "source": "native_object",
+          "anomalies": []
+        }
+      ]
+    }
+  ]
+}
