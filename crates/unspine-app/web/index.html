@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>unspine — PDF to EPUB 3.3 Studio</title>
   <meta name="description" content="Cut the rigid print spine off PDFs and turn them into clean, validated, reflowable EPUB 3.3 books with live optical scanning and side-by-side preview." />
-  <meta name="theme-color" content="#F8F7F4" media="(prefers-color-scheme: light)" />
-  <meta name="theme-color" content="#111110" media="(prefers-color-scheme: dark)" />
+  <meta name="theme-color" content="#FFFFFF" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#0A0A0B" media="(prefers-color-scheme: dark)" />
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />
   <link rel="icon" href="/favicon.ico" sizes="any" />
@@ -388,49 +388,56 @@
         <header class="chat-head">
           <div class="chat-head-title">
             <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M3 4.2A1.7 1.7 0 0 1 4.7 2.5h6.6A1.7 1.7 0 0 1 13 4.2v4.6a1.7 1.7 0 0 1-1.7 1.7H7l-3 2.5v-2.5A1.7 1.7 0 0 1 3 8.8V4.2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M6.2 6.5h3.6M8 4.7v3.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg>
-            <strong data-i18n="chatTitle">AI Editor</strong>
+            <strong data-i18n="chatTitle">AI Edit</strong>
             <span id="chatJobHint" class="chat-job-hint"></span>
           </div>
           <div class="chat-head-actions">
-            <button id="chatHeadUndoBtn" class="btn btn-ghost btn-xs" type="button" hidden title="Undo last edit">
-              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true"><path d="M3.5 6.5H10a3 3 0 0 1 0 6H7.5M3.5 6.5l2.7-2.7M3.5 6.5l2.7 2.7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
-              <span id="chatHeadUndoCount" class="mono">0</span>
-            </button>
             <button id="chatCloseBtn" class="btn btn-ghost btn-icon btn-xs" type="button" aria-label="Close AI chat">✕</button>
           </div>
         </header>
-
-        <div class="chat-scope-bar">
-          <div id="chatScopeSeg" class="segmented segmented-xs" role="group" aria-label="Edit scope">
-            <button type="button" class="seg-btn is-active" data-chat-scope="document" data-i18n="chatScopeAll">All</button>
-            <button type="button" class="seg-btn" data-chat-scope="page" id="chatScopePageBtn">Page</button>
-            <button type="button" class="seg-btn" data-chat-scope="block" data-i18n="chatScopeBlock">Selection</button>
-          </div>
-          <div id="chatPickHint" class="chat-pick-hint" hidden></div>
-          <div id="chatTargetChipWrap" class="chat-target-chip-wrap" hidden></div>
-          <div id="chatPageBlocksFallback" class="chat-page-blocks" hidden></div>
-        </div>
 
         <div id="chatMessages" class="chat-messages" role="log" aria-live="polite"></div>
 
         <div id="chatComposerBanner" class="chat-composer-banner" hidden></div>
 
-        <div class="chat-composer">
-          <div class="chat-composer-row">
+        <div class="chat-composer-wrap">
+          <div id="chatMentionMenu" class="chat-mention-menu" role="listbox" aria-label="Mention page or element" hidden></div>
+          <div class="chat-composer-card">
+            <div id="chatContextTags" class="chat-context-tags" hidden></div>
             <textarea
               id="chatInput"
               class="chat-input"
               rows="1"
-              placeholder="How should I edit this?"
+              placeholder="Type @ to mention a page, click an element, or describe an edit…"
               aria-label="Edit instruction"
             ></textarea>
-            <button id="chatSendBtn" class="btn btn-primary btn-icon btn-sm chat-send-btn" type="button" disabled aria-label="Send">
-              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M8 12.5V3.5m0 0-3.5 3.5M8 3.5l3.5 3.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
-            </button>
-          </div>
-          <div class="chat-composer-meta">
-            <span id="chatStatusMeta" class="muted-text"></span>
-            <span id="chatCostMeta" class="mono muted-text" hidden></span>
+            <div class="chat-composer-toolbar">
+              <div class="chat-composer-tools">
+                <button
+                  id="chatMentionBtn"
+                  class="chat-tool-btn chat-mention-trigger"
+                  type="button"
+                  aria-haspopup="listbox"
+                  aria-expanded="false"
+                  aria-controls="chatMentionMenu"
+                  title="Mention page or element (@)"
+                >@</button>
+                <button
+                  id="chatPickToggleBtn"
+                  class="chat-tool-btn"
+                  type="button"
+                  aria-pressed="false"
+                  title="Pick element in preview"
+                >
+                  <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true"><path d="M3.2 2.8 7 13l1.7-4.1L12.8 7 3.2 2.8Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/></svg>
+                  <span data-i18n="chatPickLabel">Pick</span>
+                </button>
+                <span id="chatStatusMeta" class="chat-status-meta"></span>
+              </div>
+              <button id="chatSendBtn" class="chat-send-btn" type="button" disabled aria-label="Send">
+                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M8 12.5V3.5m0 0-3.5 3.5M8 3.5l3.5 3.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </button>
+            </div>
           </div>
         </div>
       </aside>

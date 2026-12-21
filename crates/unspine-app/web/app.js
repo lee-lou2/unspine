@@ -34,18 +34,29 @@ const I18N = {
     heroRulesViewAll: "View all",
     heroRulesBypass: "Skip once",
     chatToggle: "AI Edit",
-    chatTitle: "AI Editor",
-    chatScopeAll: "All",
-    chatScopePage: (p) => (p > 0 ? `Page (p.${p})` : "Current page"),
+    chatTitle: "AI Edit",
+    chatPickLabel: "Pick",
+    chatCopyBtn: "Copy",
+    chatCopied: "Copied",
+    chatUndoBtn: "Undo",
+    chatRevertedBadge: "Reverted",
+    chatDocLabel: "Entire document",
+    chatCurPageLabel: "Current page",
+    chatPageLabel: (p) => `Page ${p}`,
     chatScopeBlock: "Selection",
-    chatPickHint: "Click a paragraph, table, or figure in the EPUB preview (or highlight text).",
-    chatPickMobileToast: "Tap the region to edit in the EPUB preview",
-    chatEmptyTitle: "Refine this EPUB with AI",
-    chatEmptySub: "Ask to keep tables as images, fix typos, adjust headings, or rewrite a selected area.",
-    chatPlaceholder: "How should I edit this?",
+    chatMentionGroups: {
+      scope: "Scope",
+      pages: "Pages",
+      blocks: (p) => (p > 0 ? `Elements on p.${p}` : "Current page elements"),
+    },
+    chatMentionEmpty: "No matching items",
+    chatPickHint: "Click any element in the EPUB preview to add it as a tag.",
+    chatPickMobileToast: "Tap an element in the EPUB preview to tag it",
+    chatEmptyTitle: "Refine this document in plain language",
+    chatEmptySub: "Type @ to mention a page or click an element in the preview",
+    chatPlaceholder: "Type @ to mention a page, click an element, or describe an edit…",
     chatApplying: "Applying edit…",
-    chatUndoLast: "Undo last edit",
-    chatRevertedToast: (msg) => msg ? `Reverted last edit. (${msg})` : "Reverted last edit.",
+    chatRevertedToast: "Reverted last edit.",
     chatEditModes: {
       showcase_ir: "Instant sample edit",
       ir: "Live EPUB edit",
@@ -184,6 +195,13 @@ const I18N = {
       diagram: "Diagram",
       table: "Table",
       formula: "Math",
+      equation: "Math",
+      list: "List",
+      code: "Code",
+      code_block: "Code",
+      blockquote: "Quote",
+      callout: "Callout",
+      footnote_def: "Footnote",
       header: "Header",
       footer: "Footer",
       watermark: "Watermark",
@@ -237,19 +255,30 @@ const I18N = {
       more > 0 ? `전역 규칙 ${n}개 적용 중 · ${first} 외 ${more}건` : `전역 규칙 ${n}개 적용 중 · ${first}`,
     heroRulesViewAll: "전체 보기",
     heroRulesBypass: "이번만 끄기",
-    chatToggle: "AI로 고치기",
-    chatTitle: "AI 편집기",
-    chatScopeAll: "전체",
-    chatScopePage: (p) => (p > 0 ? `현재 페이지 (p.${p})` : "현재 페이지"),
+    chatToggle: "AI 편집",
+    chatTitle: "AI 편집",
+    chatPickLabel: "요소 선택",
+    chatCopyBtn: "복사",
+    chatCopied: "복사됨",
+    chatUndoBtn: "되돌리기",
+    chatRevertedBadge: "되돌림됨",
+    chatDocLabel: "전체 문서",
+    chatCurPageLabel: "현재 페이지",
+    chatPageLabel: (p) => `페이지 ${p}`,
     chatScopeBlock: "선택 영역",
-    chatPickHint: "EPUB 미리보기에서 문단·표·그림을 클릭하거나 텍스트를 드래그하세요.",
-    chatPickMobileToast: "미리보기에서 바꿀 영역을 탭하세요",
-    chatEmptyTitle: "AI로 EPUB을 다듬어 보세요",
-    chatEmptySub: "표를 이미지로 바꾸거나, 오타·띄어쓰기 수정, 소제목 정리 등을 자연어로 요청할 수 있습니다.",
-    chatPlaceholder: "어떻게 고칠까요? 예: 표를 사진으로",
+    chatMentionGroups: {
+      scope: "문서 범위",
+      pages: "페이지",
+      blocks: (p) => (p > 0 ? `현재 페이지 요소 (p.${p})` : "현재 페이지 요소"),
+    },
+    chatMentionEmpty: "일치하는 항목이 없습니다",
+    chatPickHint: "EPUB 미리보기에서 요소를 클릭하면 태그로 추가됩니다.",
+    chatPickMobileToast: "미리보기에서 요소를 탭하면 태그로 추가됩니다",
+    chatEmptyTitle: "문서를 자연어로 다듬어 보세요",
+    chatEmptySub: "@로 페이지를 지정하거나 미리보기 요소를 클릭하세요",
+    chatPlaceholder: "@로 페이지 지정, 요소 클릭 또는 수정 내용 입력…",
     chatApplying: "수정 적용 중…",
-    chatUndoLast: "마지막 수정 되돌리기",
-    chatRevertedToast: (msg) => msg ? `마지막 수정을 되돌렸습니다. (${msg})` : "마지막 수정을 되돌렸습니다.",
+    chatRevertedToast: "마지막 수정을 되돌렸습니다.",
     chatEditModes: {
       showcase_ir: "샘플 즉시 편집",
       ir: "실시간 EPUB 편집",
@@ -388,6 +417,13 @@ const I18N = {
       diagram: "다이어그램",
       table: "표",
       formula: "수식",
+      equation: "수식",
+      list: "목록",
+      code: "코드",
+      code_block: "코드",
+      blockquote: "인용",
+      callout: "콜아웃",
+      footnote_def: "각주",
       header: "머리말",
       footer: "꼬리말",
       watermark: "워터마크",
@@ -413,9 +449,9 @@ const I18N = {
 };
 
 const READER_THEMES = {
-  light: { bg: "#FFFEFC", fg: "#1C1A17" },
+  light: { bg: "#FFFFFF", fg: "#09090B" },
   sepia: { bg: "#F5EFE1", fg: "#372D21" },
-  dark: { bg: "#181715", fg: "#EAE6DE" },
+  dark: { bg: "#141416", fg: "#FAFAFA" },
 };
 
 const DEFAULT_SAMPLES = [
@@ -535,16 +571,16 @@ const DEFAULT_RULE_PRESETS = [
 
 const CHAT_QUICK_SUGGESTIONS = {
   ko: [
-    "이 페이지 표를 사진으로",
-    "모든 표는 사진으로",
+    "모든 표를 사진으로 바꿔줘",
     "오타·띄어쓰기 다듬기",
-    "소제목 정리",
+    "소제목 구조 정리",
+    "본문 줄간격 1.9로 넉넉하게",
   ],
   en: [
-    "Convert this page's tables to images",
-    "Keep all tables as images",
+    "Convert all tables to images",
     "Fix typos and spacing",
-    "Clean up subheadings",
+    "Organize subheading structure",
+    "Set body line height to 1.9",
   ],
 };
 
@@ -590,8 +626,12 @@ const state = {
   docQuickChips: new Set(),
   bypassGlobalRules: false,
   chatOpen: false,
-  chatScope: "document", // "document" | "page" | "block"
-  chatTarget: null, // { blockIds: string[], pageNum: number|null, kind: string, label: string, selectedText: string } | null
+  chatContextTags: [], // Array<{ kind: "document"|"page"|"block", key, pageNum?, blockId?, blockKind?, label, selectedText? }>
+  chatPickActive: false,
+  mentionOpen: false,
+  mentionItems: [],
+  mentionIndex: 0,
+  mentionRange: null, // { start, end, query }
   chatByJob: new Map(), // jobId -> session state
   pendingSuggestedRule: null,
   pickModeOnMobile: false,
@@ -738,13 +778,13 @@ function switchView(view) {
     $("topReviewPillBtn").hidden = true;
     $("verifiedPillBtn").hidden = true;
     $("topProgressTrack").hidden = true;
-    document.body.classList.remove("chat-pick-mode", "has-chat-fab");
+    document.body.classList.remove("chat-pick-mode", "has-chat-fab", "has-chat-open");
     $("chatFab").hidden = true;
     syncIframePickState();
   } else {
     updateJobControls();
     updateChatTriggers();
-    document.body.classList.toggle("chat-pick-mode", state.chatOpen || state.pickModeOnMobile);
+    document.body.classList.toggle("chat-pick-mode", state.chatOpen || state.chatPickActive || state.pickModeOnMobile);
     syncIframePickState();
   }
 }
@@ -1195,8 +1235,10 @@ async function selectJob(jobId) {
   state.lastSeqByJob.delete(jobId);
   state.iframeDocReady = false;
   state.latestReport = null;
-  state.chatTarget = null;
+  state.chatContextTags = [];
+  state.chatPickActive = false;
   state.pickModeOnMobile = false;
+  closeMentionMenu();
   state.followLive = true;
   $("followLiveCheckbox").checked = true;
 
@@ -1608,9 +1650,10 @@ function spotlightPage(pageNum, animateTurn) {
   }
   updateTelemetry();
   renderFilmstrip();
-  updateChatScopeLabels();
-  if (state.chatOpen && state.chatScope === "block" && !state.chatTarget) {
-    loadPageBlocksForFallback(state.activeJobId, pageNum);
+  if (state.mentionOpen) {
+    ensurePageBlocksLoaded(state.activeJobId, pageNum).then(() => {
+      if (state.mentionOpen) renderMentionMenu();
+    });
   }
 }
 
@@ -1798,7 +1841,7 @@ function ensureLiveIframe() {
         padding: 1px 8px;
         margin-bottom: 10px;
       }
-      .is-hl { outline: 2px solid var(--unspine-accent, #3B5BDB); outline-offset: 4px; border-radius: 4px; }
+      .is-hl { outline: 2px solid var(--unspine-accent, #18181B); outline-offset: 4px; border-radius: 4px; }
       @keyframes matIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
       @media (prefers-reduced-motion: reduce) { .page-chunk { animation: none; } }
     </style>
@@ -1866,9 +1909,9 @@ function applyReaderTheme() {
     const isDarkReader = state.readerTheme === "dark";
     doc.documentElement.style.background = theme.bg;
     doc.documentElement.style.color = theme.fg;
-    doc.documentElement.style.setProperty("--unspine-accent", isDarkReader ? "#6B8AFF" : "#3B5BDB");
-    doc.documentElement.style.setProperty("--unspine-accent-soft", isDarkReader ? "rgba(107, 138, 255, 0.14)" : "rgba(59, 91, 219, 0.08)");
-    doc.documentElement.style.setProperty("--unspine-accent-ring", isDarkReader ? "rgba(107, 138, 255, 0.62)" : "rgba(59, 91, 219, 0.58)");
+    doc.documentElement.style.setProperty("--unspine-accent", isDarkReader ? "#FAFAFA" : "#18181B");
+    doc.documentElement.style.setProperty("--unspine-accent-soft", isDarkReader ? "rgba(250, 250, 250, 0.09)" : "rgba(24, 24, 27, 0.06)");
+    doc.documentElement.style.setProperty("--unspine-accent-ring", isDarkReader ? "rgba(250, 250, 250, 0.45)" : "rgba(24, 24, 27, 0.42)");
     doc.body.style.background = theme.bg;
     doc.body.style.color = theme.fg;
     doc.body.style.fontSize = `${state.readerFontPx}px`;
@@ -3239,7 +3282,7 @@ async function confirmPromoteRule() {
 }
 
 // =========================================================
-// POST-ANALYSIS AI CHAT PANEL
+// POST-ANALYSIS AI CHAT PANEL (UNIFIED @-MENTION COMPOSER)
 // =========================================================
 function getChatState(jobId) {
   if (!jobId) {
@@ -3257,6 +3300,7 @@ function getChatState(jobId) {
       errorText: "",
       loaded: false,
       blocksCache: new Map(),
+      revertedMsgIds: new Set(),
     };
   }
   let cs = state.chatByJob.get(jobId);
@@ -3275,10 +3319,15 @@ function getChatState(jobId) {
       errorText: "",
       loaded: false,
       blocksCache: new Map(),
+      revertedMsgIds: new Set(),
     };
     state.chatByJob.set(jobId, cs);
   }
   return cs;
+}
+
+function getChatMsgKey(msg, idx) {
+  return msg?.id ? String(msg.id) : `idx:${idx}`;
 }
 
 function isMobileChatLayout() {
@@ -3310,16 +3359,30 @@ function setChatOpen(open) {
   const snap = state.jobs.get(state.activeJobId);
   if (open && !snap?.epub_ready) return;
   state.chatOpen = !!open;
-  if (open) state.pickModeOnMobile = false;
+  if (open) {
+    state.pickModeOnMobile = false;
+  } else {
+    state.chatPickActive = false;
+    closeMentionMenu();
+  }
 
   const panel = $("chatPanel");
   const backdrop = $("chatBackdrop");
   panel.hidden = !state.chatOpen;
   backdrop.hidden = !(state.chatOpen && isMobileChatLayout());
-  document.body.classList.toggle("chat-pick-mode", state.chatOpen || state.pickModeOnMobile);
+  document.body.classList.toggle(
+    "chat-pick-mode",
+    state.chatOpen || state.chatPickActive || state.pickModeOnMobile,
+  );
+  document.body.classList.toggle(
+    "has-chat-open",
+    state.chatOpen && !isMobileChatLayout(),
+  );
 
   updateChatTriggers();
+  updateChatPickButton();
   syncIframePickState();
+  syncIframeChatHighlight();
   if (state.chatOpen) {
     renderChatPanel();
     if (state.activeJobId && !getChatState(state.activeJobId).loaded) {
@@ -3354,6 +3417,7 @@ async function loadChatSession(jobId) {
     cs.pages = Array.isArray(res?.pages) ? res.pages : [];
     cs.activeJobRules = Array.isArray(sess.active_job_rules) ? sess.active_job_rules : [];
     cs.totalCostUsd = Number(sess.total_cost_usd ?? 0);
+    if (!(cs.revertedMsgIds instanceof Set)) cs.revertedMsgIds = new Set();
     cs.loaded = true;
     cs.errorText = "";
   } catch (err) {
@@ -3367,166 +3431,478 @@ async function loadChatSession(jobId) {
   }
 }
 
-async function loadPageBlocksForFallback(jobId, pageNum) {
+async function ensurePageBlocksLoaded(jobId, pageNum) {
   if (!jobId || !pageNum) return [];
   const cs = getChatState(jobId);
   if (cs.blocksCache.has(pageNum)) {
-    const cached = cs.blocksCache.get(pageNum);
-    renderChatPageBlocksFallback(cached);
-    return cached;
+    return cs.blocksCache.get(pageNum);
   }
   try {
     const res = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}/pages/${pageNum}/blocks`);
     const blocks = Array.isArray(res?.blocks) ? res.blocks : [];
     cs.blocksCache.set(pageNum, blocks);
-    if (jobId === state.activeJobId && pageNum === state.spotlightPage) {
-      renderChatPageBlocksFallback(blocks);
-    }
     return blocks;
   } catch {
     return [];
   }
 }
 
-function renderChatPageBlocksFallback(blocks) {
-  const wrap = $("chatPageBlocksFallback");
+function updateChatPickButton() {
+  const btn = $("chatPickToggleBtn");
+  if (!btn) return;
+  const active = state.chatPickActive || state.pickModeOnMobile;
+  btn.classList.toggle("is-active", active);
+  btn.setAttribute("aria-pressed", String(active));
+}
+
+function renderChatContextTags() {
+  const wrap = $("chatContextTags");
   if (!wrap) return;
-  const shouldShow =
-    state.chatScope === "block" &&
-    !state.chatTarget?.blockIds?.length &&
-    Array.isArray(blocks) &&
-    blocks.length > 0;
-  wrap.hidden = !shouldShow;
-  if (!shouldShow) {
-    wrap.innerHTML = "";
+  const tags = state.chatContextTags;
+  wrap.hidden = tags.length === 0;
+  wrap.innerHTML = "";
+  for (const tag of tags) {
+    const pill = document.createElement("span");
+    pill.className = "chat-ctx-tag";
+    pill.title = tag.selectedText ? `${tag.label} · "${tag.selectedText}"` : tag.label;
+
+    const labelSpan = document.createElement("span");
+    labelSpan.className = "chat-ctx-tag-label";
+    const atSpan = document.createElement("span");
+    atSpan.className = "chat-ctx-tag-at";
+    atSpan.textContent = "@";
+    labelSpan.append(atSpan, document.createTextNode(tag.label));
+
+    const rm = document.createElement("button");
+    rm.type = "button";
+    rm.className = "chat-ctx-tag-remove";
+    rm.setAttribute("aria-label", `Remove ${tag.label}`);
+    rm.textContent = "×";
+    rm.addEventListener("click", () => removeChatContextTag(tag.key));
+
+    pill.append(labelSpan, rm);
+    wrap.appendChild(pill);
+  }
+}
+
+function addChatContextTag(tag, { toggleIfExists = false } = {}) {
+  if (!tag || !tag.key) return;
+  const existingIdx = state.chatContextTags.findIndex((tItem) => tItem.key === tag.key);
+  if (existingIdx >= 0) {
+    if (toggleIfExists) {
+      state.chatContextTags.splice(existingIdx, 1);
+    } else {
+      state.chatContextTags[existingIdx] = { ...state.chatContextTags[existingIdx], ...tag };
+    }
+  } else if (tag.kind === "document") {
+    state.chatContextTags = [tag];
+  } else if (tag.kind === "page") {
+    state.chatContextTags = state.chatContextTags.filter((tItem) => tItem.kind !== "document" && tItem.kind !== "page");
+    state.chatContextTags.push(tag);
+  } else {
+    state.chatContextTags = state.chatContextTags.filter((tItem) => tItem.kind !== "document");
+    state.chatContextTags.push(tag);
+  }
+  renderChatContextTags();
+  syncIframeChatHighlight();
+}
+
+function removeChatContextTag(key) {
+  state.chatContextTags = state.chatContextTags.filter((tItem) => tItem.key !== key);
+  renderChatContextTags();
+  syncIframeChatHighlight();
+}
+
+function popLastChatContextTag() {
+  if (state.chatContextTags.length === 0) return;
+  state.chatContextTags.pop();
+  renderChatContextTags();
+  syncIframeChatHighlight();
+}
+
+function toggleChatPickMode() {
+  if (!state.activeJobId) return;
+  if (isMobileChatLayout()) {
+    state.pickModeOnMobile = true;
+    state.chatOpen = false;
+    closeMentionMenu();
+    $("chatPanel").hidden = true;
+    $("chatBackdrop").hidden = true;
+    document.body.classList.add("chat-pick-mode");
+    syncIframePickState();
+    updateChatPickButton();
+    updateChatTriggers();
+    state.mobilePane = "epub";
+    document.querySelectorAll(".mobile-tab").forEach((tEl) =>
+      tEl.classList.toggle("is-active", tEl.dataset.pane === "epub"),
+    );
+    $("splitStage").classList.remove("show-original");
+    $("splitStage").classList.add("show-epub");
+    toast(t("chatPickMobileToast"));
     return;
   }
-  const regLabels = t("regions") || {};
-  wrap.innerHTML = "";
-  for (const blk of blocks.slice(0, 12)) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "chat-block-pill";
-    const kindName = regLabels[blk.kind] || blk.kind || "Block";
-    const snippet = String(blk.text_preview || "").trim().slice(0, 18);
-    btn.textContent = snippet ? `${kindName}: ${snippet}` : `${kindName} #${String(blk.id).slice(-3)}`;
-    btn.title = blk.text_preview || blk.id;
-    btn.addEventListener("click", () => {
-      state.chatTarget = {
-        blockIds: [blk.id],
-        pageNum: state.spotlightPage || null,
-        kind: blk.kind || "block",
-        label: `p.${state.spotlightPage || "?"} · ${kindName}`,
-        selectedText: "",
-      };
-      state.chatScope = "block";
-      syncIframeChatHighlight();
-      renderChatScopeUi();
-    });
-    wrap.appendChild(btn);
+  state.chatPickActive = !state.chatPickActive;
+  document.body.classList.toggle("chat-pick-mode", state.chatOpen || state.chatPickActive || state.pickModeOnMobile);
+  updateChatPickButton();
+  syncIframePickState();
+  if (state.chatPickActive) {
+    toast(t("chatPickHint"));
   }
 }
 
-function updateChatScopeLabels() {
-  const pageBtn = $("chatScopePageBtn");
-  if (pageBtn) pageBtn.textContent = t("chatScopePage")(state.spotlightPage);
-}
-
-function renderChatScopeUi() {
-  updateChatScopeLabels();
-  document.querySelectorAll("#chatScopeSeg [data-chat-scope]").forEach((btn) => {
-    btn.classList.toggle("is-active", btn.dataset.chatScope === state.chatScope);
-  });
-
-  const hint = $("chatPickHint");
-  const chipWrap = $("chatTargetChipWrap");
-  const hasTarget = !!state.chatTarget && (
-    (Array.isArray(state.chatTarget.blockIds) && state.chatTarget.blockIds.length > 0) ||
-    !!state.chatTarget.selectedText
-  );
-
-  if (hint) {
-    const showHint = state.chatScope === "block" && !hasTarget;
-    hint.hidden = !showHint;
-    if (showHint) hint.textContent = t("chatPickHint");
-  }
-
-  if (chipWrap) {
-    chipWrap.hidden = !hasTarget;
-    chipWrap.innerHTML = "";
-    if (hasTarget) {
-      const chip = document.createElement("span");
-      chip.className = "chat-target-chip";
-      const labelParts = [];
-      if (state.chatTarget.label) labelParts.push(state.chatTarget.label);
-      if (state.chatTarget.selectedText) {
-        const snip = state.chatTarget.selectedText.slice(0, 22);
-        labelParts.push(`"${snip}${state.chatTarget.selectedText.length > 22 ? "…" : ""}"`);
-      }
-      const textSpan = document.createElement("span");
-      textSpan.className = "chat-target-chip-text";
-      textSpan.textContent = labelParts.join(" · ");
-      const closeBtn = document.createElement("button");
-      closeBtn.type = "button";
-      closeBtn.setAttribute("aria-label", "Clear selection");
-      closeBtn.textContent = "×";
-      closeBtn.addEventListener("click", () => {
-        state.chatTarget = null;
-        if (state.chatScope === "block") state.chatScope = "page";
-        syncIframeChatHighlight();
-        renderChatScopeUi();
-      });
-      chip.append(textSpan, closeBtn);
-      chipWrap.appendChild(chip);
-    }
-  }
-
+// --- @ Mention Popover ---
+function getActiveMentionPageNum() {
   const cs = getChatState(state.activeJobId);
-  if (state.chatScope === "block" && !hasTarget && state.spotlightPage > 0) {
-    const cached = cs.blocksCache.get(state.spotlightPage);
-    if (cached) renderChatPageBlocksFallback(cached);
-    else $("chatPageBlocksFallback").hidden = true;
+  if (state.spotlightPage > 0) return state.spotlightPage;
+  if (cs.pages.length > 0 && cs.pages[0]?.page_num) return Number(cs.pages[0].page_num);
+  return 1;
+}
+
+function formatMentionPageMeta(pg) {
+  if (!pg) return "";
+  const parts = [];
+  if (state.lang === "ko") {
+    if (pg.table_count > 0) parts.push(`표 ${pg.table_count}`);
+    if (pg.figure_count > 0) parts.push(`그림 ${pg.figure_count}`);
+    if (pg.block_count > 0) parts.push(`블록 ${pg.block_count}`);
   } else {
-    $("chatPageBlocksFallback").hidden = true;
+    if (pg.table_count > 0) parts.push(`${pg.table_count} tbl`);
+    if (pg.figure_count > 0) parts.push(`${pg.figure_count} fig`);
+    if (pg.block_count > 0) parts.push(`${pg.block_count} blk`);
+  }
+  return parts.join(" · ");
+}
+
+function buildMentionItems(queryRaw) {
+  const cs = getChatState(state.activeJobId);
+  const snap = state.jobs.get(state.activeJobId);
+  const groups = t("chatMentionGroups") || {};
+  const regLabels = t("regions") || {};
+  const activePage = getActiveMentionPageNum();
+  const totalPages = Math.max(
+    Number(snap?.total_pages || 0),
+    cs.pages.length,
+    state.pages.size,
+  );
+  const q = String(queryRaw || "").trim().toLowerCase();
+
+  const matches = (item) => {
+    if (!q) return true;
+    const hay = `${item.tag.label} ${item.meta || ""} ${item.sub || ""} ${item.searchExtra || ""}`.toLowerCase();
+    return hay.includes(q);
+  };
+
+  const out = [];
+
+  // 1. Scope
+  const scopeItems = [
+    {
+      group: groups.scope || "Scope",
+      tag: { kind: "document", key: "doc", label: t("chatDocLabel") },
+      meta: totalPages > 0 ? (state.lang === "ko" ? `${totalPages}쪽 전체` : `${totalPages} pp`) : "",
+      searchExtra: "document all entire 전체 문서",
+    },
+  ];
+  if (activePage > 0) {
+    scopeItems.push({
+      group: groups.scope || "Scope",
+      tag: { kind: "page", key: `page:${activePage}`, pageNum: activePage, label: t("chatPageLabel")(activePage) },
+      displayLabel: t("chatCurPageLabel"),
+      meta: `p.${activePage}`,
+      searchExtra: `current page 현재 페이지 ${activePage} p.${activePage}`,
+    });
+  }
+  for (const it of scopeItems) {
+    if (matches(it)) out.push(it);
+  }
+
+  // 2. Pages
+  const pageSummaries = new Map();
+  for (const pg of cs.pages || []) {
+    if (pg?.page_num > 0) pageSummaries.set(Number(pg.page_num), pg);
+  }
+  const pageNums = new Set(pageSummaries.keys());
+  if (pageNums.size === 0 && totalPages > 0) {
+    for (let i = 1; i <= totalPages; i++) pageNums.add(i);
+  } else if (pageNums.size === 0) {
+    for (const n of state.pages.keys()) pageNums.add(Number(n));
+  }
+  const sortedPageNums = Array.from(pageNums).sort((a, b) => a - b);
+  for (const num of sortedPageNums) {
+    const pg = pageSummaries.get(num);
+    const it = {
+      group: groups.pages || "Pages",
+      tag: { kind: "page", key: `page:${num}`, pageNum: num, label: t("chatPageLabel")(num) },
+      meta: formatMentionPageMeta(pg),
+      searchExtra: `page 페이지 p.${num} ${num}`,
+    };
+    if (matches(it)) out.push(it);
+  }
+
+  // 3. Current page elements (blocks)
+  const blocks = cs.blocksCache.get(activePage) || [];
+  const kindCounts = new Map();
+  const blockGroupLabel = typeof groups.blocks === "function" ? groups.blocks(activePage) : (groups.blocks || "Elements");
+  for (const blk of blocks) {
+    const kind = String(blk.kind || "paragraph").toLowerCase();
+    const ordinal = (kindCounts.get(kind) || 0) + 1;
+    kindCounts.set(kind, ordinal);
+    const kindLabel = regLabels[kind] || kind;
+    const tagLabel = `p.${activePage} ${kindLabel} #${ordinal}`;
+    const preview = String(blk.text_preview || "").trim().slice(0, 40);
+    const it = {
+      group: blockGroupLabel,
+      tag: {
+        kind: "block",
+        key: `block:${blk.id}`,
+        pageNum: activePage,
+        blockId: blk.id,
+        blockKind: kind,
+        label: tagLabel,
+      },
+      sub: preview,
+      meta: blk.render_mode === "image" ? (state.lang === "ko" ? "이미지" : "img") : "",
+      searchExtra: `${kind} ${kindLabel} ${preview} ${blk.id}`,
+    };
+    if (matches(it)) out.push(it);
+  }
+
+  return out;
+}
+
+function renderMentionMenu() {
+  const menu = $("chatMentionMenu");
+  const triggerBtn = $("chatMentionBtn");
+  if (!menu) return;
+  if (!state.mentionOpen) {
+    menu.hidden = true;
+    menu.innerHTML = "";
+    if (triggerBtn) triggerBtn.setAttribute("aria-expanded", "false");
+    return;
+  }
+
+  const query = state.mentionRange?.query ?? "";
+  const items = buildMentionItems(query);
+  state.mentionItems = items;
+  if (state.mentionIndex >= items.length) state.mentionIndex = Math.max(0, items.length - 1);
+
+  menu.innerHTML = "";
+  if (items.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "chat-mention-empty";
+    empty.textContent = t("chatMentionEmpty");
+    menu.appendChild(empty);
+  } else {
+    let lastGroup = null;
+    items.forEach((it, idx) => {
+      if (it.group !== lastGroup) {
+        lastGroup = it.group;
+        const gLabel = document.createElement("div");
+        gLabel.className = "chat-mention-group-label";
+        gLabel.textContent = it.group;
+        menu.appendChild(gLabel);
+      }
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.role = "option";
+      const isActive = idx === state.mentionIndex;
+      btn.className = `chat-mention-item ${isActive ? "is-active" : ""}`;
+      btn.setAttribute("aria-selected", String(isActive));
+      btn.dataset.mentionIdx = String(idx);
+
+      const main = document.createElement("span");
+      main.className = "chat-mention-item-main";
+      const lbl = document.createElement("span");
+      lbl.className = "chat-mention-item-label";
+      lbl.textContent = `@${it.displayLabel || it.tag.label}`;
+      main.appendChild(lbl);
+      if (it.sub) {
+        const sub = document.createElement("span");
+        sub.className = "chat-mention-item-sub";
+        sub.textContent = it.sub;
+        main.appendChild(sub);
+      }
+      btn.appendChild(main);
+
+      if (it.meta) {
+        const meta = document.createElement("span");
+        meta.className = "chat-mention-item-meta mono";
+        meta.textContent = it.meta;
+        btn.appendChild(meta);
+      }
+
+      btn.addEventListener("mousedown", (e) => {
+        // Keep textarea focus so selection doesn't blur before inserting
+        e.preventDefault();
+      });
+      btn.addEventListener("click", () => selectMentionItem(idx));
+      menu.appendChild(btn);
+    });
+  }
+
+  menu.hidden = false;
+  if (triggerBtn) triggerBtn.setAttribute("aria-expanded", "true");
+  const activeEl = menu.querySelector(".chat-mention-item.is-active");
+  if (activeEl) activeEl.scrollIntoView({ block: "nearest" });
+}
+
+function openMentionMenu(range) {
+  state.mentionOpen = true;
+  state.mentionRange = range;
+  state.mentionIndex = 0;
+  renderMentionMenu();
+  const pageNum = getActiveMentionPageNum();
+  if (state.activeJobId && pageNum > 0) {
+    ensurePageBlocksLoaded(state.activeJobId, pageNum).then((blocks) => {
+      if (state.mentionOpen && blocks.length > 0) renderMentionMenu();
+    });
   }
 }
 
-function setChatScope(scope) {
-  state.chatScope = scope;
-  if (scope === "block") {
-    const cs = getChatState(state.activeJobId);
-    if (!state.chatTarget) {
-      if (isMobileChatLayout()) {
-        // Minimize mobile bottom sheet briefly so user can tap a block directly in EPUB preview.
-        state.pickModeOnMobile = true;
-        state.chatOpen = false;
-        $("chatPanel").hidden = true;
-        $("chatBackdrop").hidden = true;
-        document.body.classList.add("chat-pick-mode");
-        syncIframePickState();
-        updateChatTriggers();
-        // Switch mobile tab to EPUB preview
-        state.mobilePane = "epub";
-        document.querySelectorAll(".mobile-tab").forEach((tEl) =>
-          tEl.classList.toggle("is-active", tEl.dataset.pane === "epub"),
-        );
-        $("splitStage").classList.remove("show-original");
-        $("splitStage").classList.add("show-epub");
-        toast(t("chatPickMobileToast"));
-        return;
-      }
-      if (state.spotlightPage > 0 && state.activeJobId) {
-        const doc = $("readerIframe")?.contentDocument;
-        const hasDomBlocks = !!doc?.querySelector("[data-block-id], [data-region-id]");
-        if (!hasDomBlocks) {
-          loadPageBlocksForFallback(state.activeJobId, state.spotlightPage);
-        } else if (cs.blocksCache.has(state.spotlightPage)) {
-          $("chatPageBlocksFallback").hidden = true;
-        }
-      }
-    }
+function closeMentionMenu() {
+  state.mentionOpen = false;
+  state.mentionItems = [];
+  state.mentionIndex = 0;
+  state.mentionRange = null;
+  const menu = $("chatMentionMenu");
+  const triggerBtn = $("chatMentionBtn");
+  if (menu) {
+    menu.hidden = true;
+    menu.innerHTML = "";
   }
-  renderChatScopeUi();
+  if (triggerBtn) triggerBtn.setAttribute("aria-expanded", "false");
+}
+
+function detectMentionTrigger() {
+  const input = $("chatInput");
+  if (!input || input.disabled) {
+    if (state.mentionOpen) closeMentionMenu();
+    return;
+  }
+  const caret = input.selectionStart ?? input.value.length;
+  const before = input.value.slice(0, caret);
+  const match = before.match(/(^|\s)@([^\s@]*)$/);
+  if (!match) {
+    if (state.mentionOpen) closeMentionMenu();
+    return;
+  }
+  const start = match.index + match[1].length;
+  const query = match[2];
+  const prevQuery = state.mentionRange?.query;
+  const wasOpen = state.mentionOpen;
+  state.mentionRange = { start, end: caret, query };
+  if (!wasOpen) {
+    openMentionMenu(state.mentionRange);
+  } else {
+    if (prevQuery !== query) state.mentionIndex = 0;
+    renderMentionMenu();
+  }
+}
+
+function selectMentionItem(idx) {
+  const item = state.mentionItems[idx];
+  const input = $("chatInput");
+  if (!item || !input) return;
+
+  const range = state.mentionRange;
+  if (range) {
+    const before = input.value.slice(0, range.start);
+    const rawAfter = input.value.slice(range.end);
+    const after = (before === "" || /\s$/.test(before)) ? rawAfter.replace(/^\s+/, "") : rawAfter;
+    input.value = `${before}${after}`;
+    const pos = before.length;
+    input.setSelectionRange(pos, pos);
+  }
+
+  addChatContextTag(item.tag);
+  closeMentionMenu();
+  autoResizeChatInput();
+  updateChatSendEnabled();
+  input.focus();
+}
+
+function moveMentionIndex(delta) {
+  const len = state.mentionItems.length;
+  if (len === 0) return;
+  state.mentionIndex = (state.mentionIndex + delta + len) % len;
+  renderMentionMenu();
+}
+
+function triggerMentionFromButton() {
+  const input = $("chatInput");
+  if (!input || input.disabled) return;
+  if (state.mentionOpen) {
+    closeMentionMenu();
+    input.focus();
+    return;
+  }
+  const start = input.selectionStart ?? input.value.length;
+  const end = input.selectionEnd ?? start;
+  const before = input.value.slice(0, start);
+  const after = input.value.slice(end);
+  const needsSpace = before.length > 0 && !/\s$/.test(before);
+  const insert = needsSpace ? " @" : "@";
+  input.value = `${before}${insert}${after}`;
+  const caret = before.length + insert.length;
+  input.focus();
+  input.setSelectionRange(caret, caret);
+  autoResizeChatInput();
+  updateChatSendEnabled();
+  detectMentionTrigger();
+}
+
+function synthesizeTagsFromMessage(msg) {
+  if (Array.isArray(msg?.tags) && msg.tags.length > 0) {
+    return msg.tags.map((tItem) => tItem.label).filter(Boolean);
+  }
+  const sc = msg?.scope;
+  if (!sc || sc.mode === "document") return [];
+  if (sc.mode === "page" && sc.page_number) {
+    return [t("chatPageLabel")(sc.page_number)];
+  }
+  if (sc.mode === "block") {
+    const out = [];
+    if (Array.isArray(sc.block_ids) && sc.block_ids.length > 0) {
+      if (sc.page_number) {
+        out.push(
+          sc.block_ids.length > 1
+            ? `p.${sc.page_number} · ${sc.block_ids.length}`
+            : `p.${sc.page_number} · ${t("chatScopeBlock")}`,
+        );
+      } else {
+        out.push(t("chatScopeBlock"));
+      }
+    } else if (sc.selected_text) {
+      const snip = sc.selected_text.slice(0, 18);
+      out.push(sc.page_number ? `p.${sc.page_number} "${snip}"` : `"${snip}"`);
+    }
+    return out;
+  }
+  return [];
+}
+
+async function copyTextToClipboard(text) {
+  const val = String(text ?? "");
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(val);
+      return true;
+    } catch { /* fallback below */ }
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = val;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
 }
 
 function renderChatPanel() {
@@ -3536,21 +3912,14 @@ function renderChatPanel() {
   const hint = $("chatJobHint");
   if (hint) hint.textContent = snap?.filename || "";
 
-  const headUndoBtn = $("chatHeadUndoBtn");
-  const headUndoCount = $("chatHeadUndoCount");
-  if (headUndoBtn && headUndoCount) {
-    const hasUndo = cs.canUndo && cs.undoDepth > 0;
-    headUndoBtn.hidden = !hasUndo;
-    headUndoBtn.disabled = !hasUndo || cs.sending;
-    headUndoCount.textContent = String(cs.undoDepth || 0);
-  }
-
-  renderChatScopeUi();
+  renderChatContextTags();
+  updateChatPickButton();
 
   const stream = $("chatMessages");
   if (stream) {
     stream.innerHTML = "";
-    if (cs.messages.length === 0 && !cs.sending) {
+    const visibleMessages = cs.messages.filter((m) => m && m.role !== "system");
+    if (visibleMessages.length === 0 && !cs.sending) {
       const empty = document.createElement("div");
       empty.className = "chat-empty";
       empty.innerHTML = `
@@ -3577,68 +3946,127 @@ function renderChatPanel() {
       empty.appendChild(chips);
       stream.appendChild(empty);
     } else {
-      let lastAssistantIdx = -1;
-      for (let i = cs.messages.length - 1; i >= 0; i--) {
-        if (cs.messages[i]?.role === "assistant") {
-          lastAssistantIdx = i;
-          break;
+      const revertedSet = cs.revertedMsgIds instanceof Set ? cs.revertedMsgIds : new Set();
+
+      // Determine the latest non-reverted undoable assistant turn
+      let latestUndoableIdx = -1;
+      if (cs.canUndo && cs.undoDepth > 0) {
+        for (let i = cs.messages.length - 1; i >= 0; i--) {
+          const m = cs.messages[i];
+          if (!m || m.role !== "assistant") continue;
+          const mKey = getChatMsgKey(m, i);
+          if (revertedSet.has(mKey)) continue;
+          const hasChanges = Array.isArray(m.changes) && m.changes.length > 0;
+          if (m.undo_seq != null || hasChanges) {
+            latestUndoableIdx = i;
+            break;
+          }
+        }
+        if (latestUndoableIdx === -1) {
+          for (let i = cs.messages.length - 1; i >= 0; i--) {
+            const m = cs.messages[i];
+            if (!m || m.role !== "assistant") continue;
+            if (revertedSet.has(getChatMsgKey(m, i))) continue;
+            latestUndoableIdx = i;
+            break;
+          }
         }
       }
+
       cs.messages.forEach((msg, idx) => {
-        const rawRole = msg?.role;
-        if (rawRole === "system") {
-          const wrap = document.createElement("div");
-          wrap.className = "chat-msg is-system";
-          const note = document.createElement("div");
-          note.className = "chat-undo-note";
-          note.textContent = msg?.content || msg?.text || "";
-          wrap.appendChild(note);
-          stream.appendChild(wrap);
-          return;
-        }
-        const role = rawRole === "user" ? "user" : "assistant";
+        if (!msg || msg.role === "system") return;
+        const role = msg.role === "user" ? "user" : "assistant";
+        const msgKey = getChatMsgKey(msg, idx);
+        const textContent = msg.content || msg.text || "";
         const wrap = document.createElement("div");
         wrap.className = `chat-msg is-${role}`;
 
-        const bubble = document.createElement("div");
-        bubble.className = "chat-bubble";
-        bubble.textContent = msg?.content || msg?.text || "";
-        wrap.appendChild(bubble);
-
-        if (role === "user" && msg?.scope_label) {
-          const sc = document.createElement("span");
-          sc.className = "chat-msg-scope";
-          sc.textContent = msg.scope_label;
-          wrap.appendChild(sc);
-        }
-
-        const changes = Array.isArray(msg?.changes)
-          ? msg.changes
-          : Array.isArray(msg?.applied_changes)
-            ? msg.applied_changes
-            : [];
-        if (role === "assistant" && changes.length > 0) {
-          const pills = document.createElement("div");
-          pills.className = "chat-change-pills";
-          for (const ch of changes) {
-            const p = document.createElement("span");
-            p.className = "badge badge-emerald";
-            p.textContent = formatAppliedChangePill(ch);
-            pills.appendChild(p);
+        if (role === "user") {
+          const bubble = document.createElement("div");
+          bubble.className = "chat-bubble-user";
+          const tagLabels = synthesizeTagsFromMessage(msg);
+          if (tagLabels.length > 0) {
+            const tagsRow = document.createElement("div");
+            tagsRow.className = "chat-msg-tags";
+            for (const tLbl of tagLabels) {
+              const pill = document.createElement("span");
+              pill.className = "chat-msg-tag";
+              pill.textContent = `@${tLbl}`;
+              tagsRow.appendChild(pill);
+            }
+            bubble.appendChild(tagsRow);
           }
-          wrap.appendChild(pills);
-        }
+          const txtNode = document.createElement("span");
+          txtNode.textContent = textContent;
+          bubble.appendChild(txtNode);
+          wrap.appendChild(bubble);
+        } else {
+          const prose = document.createElement("div");
+          prose.className = "chat-prose";
+          prose.textContent = textContent;
+          wrap.appendChild(prose);
 
-        if (role === "assistant" && idx === lastAssistantIdx && cs.canUndo && cs.undoDepth > 0) {
+          const changes = Array.isArray(msg.changes)
+            ? msg.changes
+            : Array.isArray(msg.applied_changes)
+              ? msg.applied_changes
+              : [];
+          if (changes.length > 0) {
+            const pills = document.createElement("div");
+            pills.className = "chat-change-pills";
+            for (const ch of changes) {
+              const p = document.createElement("span");
+              p.className = "chat-change-pill";
+              p.textContent = formatAppliedChangePill(ch);
+              pills.appendChild(p);
+            }
+            wrap.appendChild(pills);
+          }
+
+          // Footer Action Bar directly under every assistant message
           const acts = document.createElement("div");
           acts.className = "chat-msg-actions";
-          const undoBtn = document.createElement("button");
-          undoBtn.type = "button";
-          undoBtn.className = "btn btn-ghost btn-xs";
-          undoBtn.disabled = cs.sending;
-          undoBtn.textContent = t("chatUndoLast");
-          undoBtn.addEventListener("click", undoChatTurn);
-          acts.appendChild(undoBtn);
+
+          const copyBtn = document.createElement("button");
+          copyBtn.type = "button";
+          copyBtn.className = "chat-action-btn";
+          copyBtn.setAttribute("aria-label", t("chatCopyBtn"));
+          copyBtn.innerHTML = `<svg viewBox="0 0 16 16" width="12.5" height="12.5" fill="none" aria-hidden="true"><rect x="5.2" y="5.2" width="7.6" height="8.2" rx="1.6" stroke="currentColor" stroke-width="1.35"/><path d="M10.8 5.2V4a1.6 1.6 0 0 0-1.6-1.6H4.8A1.6 1.6 0 0 0 3.2 4v6.2a1.6 1.6 0 0 0 1.6 1.6h.4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg><span>${escapeHtml(t("chatCopyBtn"))}</span>`;
+          copyBtn.addEventListener("click", async () => {
+            const ok = await copyTextToClipboard(textContent);
+            if (!ok) return;
+            const span = copyBtn.querySelector("span");
+            if (span) span.textContent = t("chatCopied");
+            setTimeout(() => {
+              if (copyBtn.isConnected && span) span.textContent = t("chatCopyBtn");
+            }, 1500);
+          });
+          acts.appendChild(copyBtn);
+
+          const isReverted = revertedSet.has(msgKey);
+          if (isReverted) {
+            const revLabel = document.createElement("span");
+            revLabel.className = "chat-reverted-label";
+            revLabel.textContent = `↩ ${t("chatRevertedBadge")}`;
+            acts.appendChild(revLabel);
+          } else if (idx === latestUndoableIdx && cs.canUndo && cs.undoDepth > 0) {
+            const undoBtn = document.createElement("button");
+            undoBtn.type = "button";
+            undoBtn.className = "chat-action-btn";
+            undoBtn.disabled = cs.sending;
+            undoBtn.textContent = `↩ ${t("chatUndoBtn")}`;
+            undoBtn.addEventListener("click", () => undoChatTurn(msgKey));
+            acts.appendChild(undoBtn);
+          }
+
+          const msgCost = Number(msg.cost_usd || 0);
+          if (msgCost > 0) {
+            const costEl = document.createElement("span");
+            costEl.className = "chat-msg-cost mono";
+            costEl.textContent = `$${msgCost.toFixed(4)}`;
+            acts.appendChild(costEl);
+          }
+
           wrap.appendChild(acts);
         }
 
@@ -3678,15 +4106,10 @@ function renderChatPanel() {
     input.disabled = !cs.editable || cs.sending;
   }
 
-  const costMeta = $("chatCostMeta");
-  if (costMeta) {
-    if (cs.totalCostUsd > 0) {
-      costMeta.hidden = false;
-      costMeta.textContent = `$${cs.totalCostUsd.toFixed(4)}`;
-    } else {
-      costMeta.hidden = true;
-    }
-  }
+  const mentionBtn = $("chatMentionBtn");
+  if (mentionBtn) mentionBtn.disabled = !cs.editable || cs.sending;
+  const pickBtn = $("chatPickToggleBtn");
+  if (pickBtn) pickBtn.disabled = !cs.editable || cs.sending;
 
   const statusMeta = $("chatStatusMeta");
   if (statusMeta) {
@@ -3724,7 +4147,7 @@ function autoResizeChatInput() {
   const el = $("chatInput");
   if (!el) return;
   el.style.height = "auto";
-  el.style.height = `${Math.min(110, Math.max(38, el.scrollHeight))}px`;
+  el.style.height = `${Math.min(160, Math.max(44, el.scrollHeight))}px`;
 }
 
 function formatChatError(err) {
@@ -3732,6 +4155,27 @@ function formatChatError(err) {
   if (err?.status === 429) return t("chatErrRate");
   if (err?.status === 402) return t("chatErrBudget");
   return err?.message || "Request failed";
+}
+
+function buildScopeFromTags(tags) {
+  const blockTags = tags.filter((tItem) => tItem.kind === "block");
+  if (blockTags.length > 0) {
+    const first = blockTags[0];
+    const scope = {
+      mode: "block",
+      block_ids: blockTags.map((tItem) => tItem.blockId).filter(Boolean),
+    };
+    const pageNum = first.pageNum || (state.spotlightPage > 0 ? state.spotlightPage : null);
+    if (pageNum) scope.page_number = pageNum;
+    const selText = blockTags.find((tItem) => tItem.selectedText)?.selectedText;
+    if (selText) scope.selected_text = selText;
+    return scope;
+  }
+  const pageTag = tags.find((tItem) => tItem.kind === "page" && tItem.pageNum);
+  if (pageTag) {
+    return { mode: "page", page_number: pageTag.pageNum };
+  }
+  return { mode: "document" };
 }
 
 async function sendChatMessage() {
@@ -3744,25 +4188,18 @@ async function sendChatMessage() {
   const cs = getChatState(jobId);
   if (!cs.editable || cs.sending) return;
 
-  const scope = { mode: state.chatScope };
-  let scopeLabel = t("chatScopeAll");
-  if (state.chatScope === "page" && state.spotlightPage > 0) {
-    scope.page_number = state.spotlightPage;
-    scopeLabel = `p.${state.spotlightPage}`;
-  } else if (state.chatScope === "block") {
-    if (state.chatTarget?.pageNum) scope.page_number = state.chatTarget.pageNum;
-    else if (state.spotlightPage > 0) scope.page_number = state.spotlightPage;
-    if (state.chatTarget?.blockIds?.length) scope.block_ids = state.chatTarget.blockIds;
-    if (state.chatTarget?.selectedText) scope.selected_text = state.chatTarget.selectedText;
-    scopeLabel = state.chatTarget?.label || t("chatScopeBlock");
-  }
+  closeMentionMenu();
+  const usedTags = state.chatContextTags.map((tItem) => ({ ...tItem }));
+  const scope = buildScopeFromTags(usedTags);
 
   const savedInput = input.value;
   input.value = "";
+  state.chatContextTags = [];
+  syncIframeChatHighlight();
   autoResizeChatInput();
   cs.errorText = "";
   cs.sending = true;
-  const optimisticUser = { role: "user", content: message, scope_label: scopeLabel };
+  const optimisticUser = { role: "user", content: message, scope, tags: usedTags };
   cs.messages.push(optimisticUser);
   renderChatPanel();
 
@@ -3786,6 +4223,7 @@ async function sendChatMessage() {
           role: "assistant",
           content: t("chatUpdatedToast"),
           changes: Array.isArray(res?.changes) ? res.changes : [],
+          cost_usd: Number(res?.cost_usd || 0),
         };
     cs.messages.push(assistantMsg);
     cs.undoDepth = Number(res?.undo_depth ?? cs.undoDepth + 1);
@@ -3801,12 +4239,14 @@ async function sendChatMessage() {
       openPromoteModal(res.suggested_rule);
     }
   } catch (err) {
-    // Roll back optimistic user bubble and restore typed text so nothing is lost.
+    // Roll back optimistic user bubble and restore typed text + tags so nothing is lost.
     const idx = cs.messages.lastIndexOf(optimisticUser);
     if (idx >= 0) cs.messages.splice(idx, 1);
     const msg = formatChatError(err);
     cs.errorText = msg;
     input.value = savedInput;
+    state.chatContextTags = usedTags;
+    syncIframeChatHighlight();
     autoResizeChatInput();
     toast(msg, "error");
   } finally {
@@ -3816,7 +4256,7 @@ async function sendChatMessage() {
   }
 }
 
-async function undoChatTurn() {
+async function undoChatTurn(msgKey) {
   const jobId = state.activeJobId;
   if (!jobId) return;
   const cs = getChatState(jobId);
@@ -3832,21 +4272,12 @@ async function undoChatTurn() {
     const nextDepth = Number(res?.undo_depth ?? Math.max(0, cs.undoDepth - 1));
     cs.undoDepth = Number.isFinite(nextDepth) ? Math.max(0, nextDepth) : 0;
     cs.canUndo = Boolean(res?.can_undo ?? cs.undoDepth > 0) && cs.undoDepth > 0;
-    const rawSummary = String(res?.reverted_summary || "").trim();
-    const lastAssistant = [...cs.messages].reverse().find((m) => m?.role === "assistant");
-    const prevText = String(lastAssistant?.content || lastAssistant?.text || "").trim();
-    // Avoid repeating the undone assistant reply text inside the confirmation note.
-    const repeatsReply = rawSummary && prevText && (prevText === rawSummary || prevText.startsWith(rawSummary));
-    const confirmText = t("chatRevertedToast")(repeatsReply ? "" : rawSummary);
-    cs.messages.push({
-      role: "system",
-      content: `↩ ${confirmText}`,
-      changes: [],
-    });
+    if (!(cs.revertedMsgIds instanceof Set)) cs.revertedMsgIds = new Set();
+    if (msgKey) cs.revertedMsgIds.add(msgKey);
     if (res?.preview) {
       await refreshEpubPreviewAfterEdit(res.preview);
     }
-    toast(confirmText, "ok");
+    toast(t("chatRevertedToast"), "ok");
   } catch (err) {
     const msg = formatChatError(err);
     cs.errorText = msg;
@@ -4022,15 +4453,15 @@ function injectChatPickHooks(iframe) {
     style.textContent = `
       body.unspine-pick-active [data-block-id]:hover,
       body.unspine-pick-active [data-region-id]:hover {
-        outline: 1.5px dashed var(--unspine-accent-ring, rgba(59, 91, 219, 0.58));
+        outline: 1.5px dashed var(--unspine-accent-ring, rgba(24, 24, 27, 0.42));
         outline-offset: 2px;
         border-radius: 4px;
         cursor: pointer;
       }
       .is-chat-selected {
-        outline: 2px solid var(--unspine-accent, #3B5BDB) !important;
+        outline: 2px solid var(--unspine-accent, #18181B) !important;
         outline-offset: 3px;
-        background: var(--unspine-accent-soft, rgba(59, 91, 219, 0.08)) !important;
+        background: var(--unspine-accent-soft, rgba(24, 24, 27, 0.06)) !important;
         border-radius: 4px;
       }
     `;
@@ -4041,7 +4472,14 @@ function injectChatPickHooks(iframe) {
     doc.body.dataset.unspineChatWired = "1";
 
     doc.addEventListener("click", (e) => {
-      if (!state.chatOpen && !state.pickModeOnMobile) return;
+      if (!state.chatOpen && !state.chatPickActive && !state.pickModeOnMobile) return;
+      // Avoid toggling off a block right after the user dragged to select text inside it.
+      let liveSel = "";
+      try {
+        liveSel = String(doc.getSelection?.()?.toString() || "").trim();
+      } catch { /* ignore */ }
+      if (liveSel.length >= 2) return;
+
       const target = e.target?.closest?.("[data-block-id], [data-region-id]");
       if (!target) return;
       const blockId = target.getAttribute("data-block-id") || target.getAttribute("data-region-id");
@@ -4052,37 +4490,38 @@ function injectChatPickHooks(iframe) {
       const kind = inferChatBlockKind(target);
       const kindLabel = regLabels[kind] || kind;
       const sameKindNodes = Array.from(doc.querySelectorAll(`[data-block-id], [data-region-id]`)).filter(
-        (n) => inferChatBlockKind(n) === kind,
+        (n) => inferChatBlockKind(n) === kind && (!pageNum || resolveChatBlockPage(n) === pageNum),
       );
       const ordinal = Math.max(1, sameKindNodes.indexOf(target) + 1);
-      const label = `${pageNum ? `p.${pageNum} · ` : ""}${kindLabel} #${ordinal}`;
+      const label = `${pageNum ? `p.${pageNum} ` : ""}${kindLabel} #${ordinal}`;
 
-      let selectedText = "";
-      try {
-        selectedText = String(doc.getSelection?.()?.toString() || "").trim().slice(0, 240);
-      } catch { /* ignore */ }
+      addChatContextTag(
+        {
+          kind: "block",
+          key: `block:${blockId}`,
+          pageNum,
+          blockId,
+          blockKind: kind,
+          label,
+        },
+        { toggleIfExists: true },
+      );
 
-      state.chatTarget = {
-        blockIds: [blockId],
-        pageNum,
-        kind,
-        label,
-        selectedText,
-      };
-      state.chatScope = "block";
-      syncIframeChatHighlight();
+      if (state.chatPickActive) {
+        state.chatPickActive = false;
+        updateChatPickButton();
+        document.body.classList.toggle("chat-pick-mode", state.chatOpen || state.pickModeOnMobile);
+      }
 
       if (state.pickModeOnMobile) {
         state.pickModeOnMobile = false;
         setChatOpen(true);
-      } else {
-        renderChatScopeUi();
       }
       e.stopPropagation();
     });
 
     doc.addEventListener("mouseup", () => {
-      if (!state.chatOpen && !state.pickModeOnMobile) return;
+      if (!state.chatOpen && !state.chatPickActive && !state.pickModeOnMobile) return;
       let selText = "";
       try {
         selText = String(doc.getSelection?.()?.toString() || "").trim().slice(0, 240);
@@ -4094,17 +4533,29 @@ function injectChatPickHooks(iframe) {
       const blockEl = el?.closest?.("[data-block-id], [data-region-id]");
       const blockId = blockEl?.getAttribute("data-block-id") || blockEl?.getAttribute("data-region-id") || null;
       const pageNum = resolveChatBlockPage(blockEl || el);
+      const regLabels = t("regions") || {};
+      const kind = blockEl ? inferChatBlockKind(blockEl) : "text";
+      const kindLabel = regLabels[kind] || t("chatScopeBlock");
+      const snippet = selText.slice(0, 18);
+      const label = blockEl
+        ? `${pageNum ? `p.${pageNum} ` : ""}${kindLabel} "${snippet}${selText.length > 18 ? "…" : ""}"`
+        : `${pageNum ? `p.${pageNum} ` : ""}"${snippet}${selText.length > 18 ? "…" : ""}"`;
 
-      state.chatTarget = {
-        blockIds: blockId ? [blockId] : [],
+      addChatContextTag({
+        kind: "block",
+        key: blockId ? `block:${blockId}` : `text:${pageNum || 0}:${snippet}`,
         pageNum,
-        kind: blockId ? "selection" : "text",
-        label: pageNum ? `p.${pageNum} · ${t("chatScopeBlock")}` : t("chatScopeBlock"),
+        blockId: blockId || undefined,
+        blockKind: kind,
+        label,
         selectedText: selText,
-      };
-      state.chatScope = "block";
-      syncIframeChatHighlight();
-      renderChatScopeUi();
+      });
+
+      if (state.chatPickActive) {
+        state.chatPickActive = false;
+        updateChatPickButton();
+        document.body.classList.toggle("chat-pick-mode", state.chatOpen || state.pickModeOnMobile);
+      }
     });
   }
 
@@ -4115,15 +4566,20 @@ function injectChatPickHooks(iframe) {
 function syncIframePickState() {
   const doc = $("readerIframe")?.contentDocument;
   if (!doc?.body) return;
-  doc.body.classList.toggle("unspine-pick-active", state.chatOpen || state.pickModeOnMobile);
+  doc.body.classList.toggle(
+    "unspine-pick-active",
+    state.chatOpen || state.chatPickActive || state.pickModeOnMobile,
+  );
 }
 
 function syncIframeChatHighlight() {
   const doc = $("readerIframe")?.contentDocument;
   if (!doc) return;
   doc.querySelectorAll(".is-chat-selected").forEach((n) => n.classList.remove("is-chat-selected"));
-  const ids = state.chatTarget?.blockIds || [];
-  for (const id of ids) {
+  const blockIds = state.chatContextTags
+    .filter((tItem) => tItem.kind === "block" && tItem.blockId)
+    .map((tItem) => tItem.blockId);
+  for (const id of blockIds) {
     const escaped = CSS.escape(id);
     const el = doc.querySelector(`[data-block-id="${escaped}"], [data-region-id="${escaped}"]`);
     if (el) el.classList.add("is-chat-selected");
@@ -4385,21 +4841,77 @@ function wireEvents() {
   $("chatFab").addEventListener("click", () => setChatOpen(true));
   $("chatCloseBtn").addEventListener("click", () => setChatOpen(false));
   $("chatBackdrop").addEventListener("click", () => setChatOpen(false));
-  $("chatHeadUndoBtn").addEventListener("click", undoChatTurn);
-  document.querySelectorAll("#chatScopeSeg [data-chat-scope]").forEach((btn) => {
-    btn.addEventListener("click", () => setChatScope(btn.dataset.chatScope));
-  });
+  $("chatMentionBtn").addEventListener("click", triggerMentionFromButton);
+  $("chatPickToggleBtn").addEventListener("click", toggleChatPickMode);
   $("chatInput").addEventListener("input", () => {
     autoResizeChatInput();
     updateChatSendEnabled();
+    detectMentionTrigger();
+  });
+  $("chatInput").addEventListener("click", () => detectMentionTrigger());
+  $("chatInput").addEventListener("keyup", (e) => {
+    if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) {
+      detectMentionTrigger();
+    }
   });
   $("chatInput").addEventListener("keydown", (e) => {
+    if (state.mentionOpen) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        moveMentionIndex(1);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        moveMentionIndex(-1);
+        return;
+      }
+      if ((e.key === "Enter" || e.key === "Tab") && !e.isComposing) {
+        if (state.mentionItems.length > 0) {
+          e.preventDefault();
+          selectMentionItem(state.mentionIndex);
+        } else {
+          closeMentionMenu();
+        }
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeMentionMenu();
+        return;
+      }
+    }
+    if (
+      e.key === "Backspace" &&
+      !e.isComposing &&
+      !e.currentTarget.value &&
+      e.currentTarget.selectionStart === 0 &&
+      e.currentTarget.selectionEnd === 0 &&
+      state.chatContextTags.length > 0
+    ) {
+      e.preventDefault();
+      popLastChatContextTag();
+      return;
+    }
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
       sendChatMessage();
     }
   });
   $("chatSendBtn").addEventListener("click", sendChatMessage);
+  document.addEventListener("pointerdown", (e) => {
+    if (!state.mentionOpen) return;
+    const tEl = e.target;
+    if (
+      $("chatMentionMenu")?.contains(tEl) ||
+      $("chatMentionBtn")?.contains(tEl) ||
+      $("chatInput")?.contains(tEl)
+    ) {
+      return;
+    }
+    closeMentionMenu();
+  });
 
   // Review Tray & Modal
   $("reviewTrayBtn").addEventListener("click", () => openReviewModal(0));
@@ -4473,10 +4985,11 @@ function wireEvents() {
     });
   });
 
-  // Keyboard shortcuts (Modal + Studio Page Nav + Escape drawers)
+  // Keyboard shortcuts (Modal + Studio Page Nav + Escape priority)
   window.addEventListener("keydown", (e) => {
     const tag = document.activeElement?.tagName;
     if (e.key === "Escape") {
+      if (state.mentionOpen) { closeMentionMenu(); return; }
       if (!$("promoteBackdrop").hidden) { closePromoteModal(); updateChatTriggers(); return; }
       if (!$("rulesBackdrop").hidden) { closeRulesDrawer(); updateChatTriggers(); return; }
       if (state.chatOpen && isMobileChatLayout()) { setChatOpen(false); return; }
@@ -4487,6 +5000,12 @@ function wireEvents() {
       }
       if (!$("settingsBackdrop").hidden) { $("settingsBackdrop").hidden = true; updateChatTriggers(); return; }
       if (!$("reportBackdrop").hidden) { $("reportBackdrop").hidden = true; updateChatTriggers(); return; }
+      if (state.chatPickActive) {
+        state.chatPickActive = false;
+        updateChatPickButton();
+        syncIframePickState();
+        document.body.classList.toggle("chat-pick-mode", state.chatOpen || state.pickModeOnMobile);
+      }
       return;
     }
 
