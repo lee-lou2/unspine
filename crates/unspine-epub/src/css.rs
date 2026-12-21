@@ -5,7 +5,81 @@
 //! Apple Books, Kindle, Kobo, Readium, Foliate, and the Axum studio render Light, Sepia,
 //! and Dark themes natively without fighting reader overrides.
 
-use unspine_core::{BookIr, ReaderProfile, WritingDirection};
+use unspine_core::{BookIr, ReaderProfile, StyleOverrides, StyleTextAlign, WritingDirection};
+
+/// Render safe, allowlisted typography CSS from `StyleOverrides`.
+///
+/// Emits ONLY font-size, line-height, horizontal margins, text-align, paragraph margin-bottom,
+/// heading scale, and compact table padding — zero `color`/`background`, zero `url()`,
+/// zero `@import`, and zero `writing-mode`.
+pub fn render_style_overrides(overrides: &StyleOverrides) -> String {
+    let ov = overrides.sanitized();
+    if ov.is_empty() {
+        return String::new();
+    }
+
+    let mut out = String::with_capacity(256);
+    out.push_str("\n/* User style overrides (safe allowlist) */\n");
+
+    let mut body_decls = Vec::new();
+    if let Some(fs) = ov.font_size_em {
+        body_decls.push(format!("  font-size: {fs:.2}em;"));
+    }
+    if let Some(lh) = ov.line_height {
+        body_decls.push(format!("  line-height: {lh:.2};"));
+    }
+    if let Some(mh) = ov.margin_h_pct {
+        body_decls.push(format!("  margin-left: {mh:.2}%;"));
+        body_decls.push(format!("  margin-right: {mh:.2}%;"));
+    }
+    if let Some(align) = ov.text_align {
+        let val = match align {
+            StyleTextAlign::Start => "start",
+            StyleTextAlign::Justify => "justify",
+        };
+        body_decls.push(format!("  text-align: {val};"));
+    }
+    if !body_decls.is_empty() {
+        out.push_str("html:lang(ko) body, html:lang(ja) body, html:lang(zh) body, body {\n");
+        for decl in body_decls {
+            out.push_str(&decl);
+            out.push('\n');
+        }
+        out.push_str("}\n");
+    }
+    if let Some(lh) = ov.line_height {
+        out.push_str(&format!(
+            "html:lang(ko) p, html:lang(ja) p, html:lang(zh) p, p {{\n  line-height: {lh:.2};\n}}\n"
+        ));
+    }
+
+    if let Some(ps) = ov.paragraph_spacing_em {
+        out.push_str(&format!("p {{\n  margin-bottom: {ps:.2}em;\n}}\n"));
+    }
+
+    if let Some(scale) = ov.heading_scale {
+        out.push_str(&format!(
+            "h1 {{ font-size: {:.2}em; }}\nh2 {{ font-size: {:.2}em; }}\nh3 {{ font-size: {:.2}em; }}\n",
+            1.62 * scale,
+            1.32 * scale,
+            1.14 * scale,
+        ));
+    }
+
+    if let Some(compact) = ov.table_compact {
+        if compact {
+            out.push_str(
+                "table {\n  font-size: 0.76em;\n  line-height: 1.35;\n}\nth, td {\n  padding: 0.28em 0.32em;\n}\n",
+            );
+        } else {
+            out.push_str(
+                "table {\n  font-size: 0.86em;\n  line-height: 1.42;\n}\nth, td {\n  padding: 0.42em 0.50em;\n}\n",
+            );
+        }
+    }
+
+    out
+}
 
 /// Build the exact CSS bundle embedded at `OEBPS/styles/unspine.css` and served to
 /// the Axum preview iframe (single source of truth).
@@ -35,6 +109,10 @@ pub fn build_css_bundle(ir: &BookIr, profile: ReaderProfile) -> String {
 
     if has_vertical {
         out.push_str(VERTICAL_RL_CSS);
+    }
+
+    if let Some(ov) = ir.style_overrides.as_ref().filter(|o| !o.is_empty()) {
+        out.push_str(&render_style_overrides(ov));
     }
 
     out
@@ -516,6 +594,7 @@ mod tests {
                 is_titlepage: false,
             }],
             assets: vec![],
+            style_overrides: None,
         }
     }
 
@@ -559,5 +638,43 @@ mod tests {
         assert!(css.contains("-webkit-writing-mode: vertical-rl"));
         assert!(css.contains("text-combine-upright: all"));
         assert!(css.contains("-webkit-text-combine: horizontal"));
+    }
+
+    #[test]
+    fn style_overrides_render_only_allowlisted_safe_css() {
+        assert_eq!(render_style_overrides(&StyleOverrides::default()), "");
+
+        let ov = StyleOverrides {
+            font_size_em: Some(5.0),
+            line_height: Some(1.85),
+            margin_h_pct: Some(25.0),
+            text_align: Some(StyleTextAlign::Justify),
+            paragraph_spacing_em: Some(1.1),
+            heading_scale: Some(1.2),
+            table_compact: Some(true),
+        };
+        let snippet = render_style_overrides(&ov);
+        assert!(snippet.contains("font-size: 2.00em;"));
+        assert!(snippet.contains("line-height: 1.85;"));
+        assert!(snippet.contains("margin-left: 15.00%;"));
+        assert!(snippet.contains("margin-right: 15.00%;"));
+        assert!(snippet.contains("text-align: justify;"));
+        assert!(snippet.contains("margin-bottom: 1.10em;"));
+        assert!(snippet.contains("h1 { font-size: 1.94em; }"));
+        assert!(snippet.contains("padding: 0.28em 0.32em;"));
+
+        let lower = snippet.to_ascii_lowercase();
+        for banned in ["color", "background", "url(", "@import", "writing-mode"] {
+            assert!(
+                !lower.contains(banned),
+                "unexpected token {banned} in:\n{snippet}"
+            );
+        }
+
+        let mut ir = sample_ir(LangTag::Ko, WritingDirection::LtrHorizontal);
+        ir.style_overrides = Some(ov);
+        let full = build_css_bundle(&ir, ReaderProfile::Universal);
+        assert!(full.contains("/* User style overrides (safe allowlist) */"));
+        assert!(full.contains("font-size: 2.00em;"));
     }
 }

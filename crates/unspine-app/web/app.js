@@ -6,6 +6,61 @@ const I18N = {
     addPdf: "Add File",
     downloadAll: "All (.zip)",
     settings: "Settings",
+    rulesNav: "Rules",
+    rulesDrawerTitle: "Global Rules",
+    rulesActiveHeading: "Saved Rules",
+    rulesAddNew: "+ New Rule",
+    ruleFieldTitle: "Title",
+    ruleFieldCategory: "Category",
+    ruleFieldInstruction: "Instruction",
+    ruleAddSubmit: "Add rule",
+    ruleEditBtn: "Edit",
+    ruleDeleteBtn: "Delete",
+    ruleSaveBtn: "Save",
+    rulesPresetsHeading: "Starter presets",
+    rulesPresetAdded: "Added",
+    rulesEmpty: "No global rules yet. Add one below or pick a starter preset.",
+    rulesStorageSession: "Saved to this browser session only (public demo)",
+    rulesStorageServer: "Saved persistently on server",
+    rulesAddedToast: "Added to global rules",
+    rulesUpdatedToast: "Rule updated",
+    rulesDeletedToast: "Rule deleted",
+    rulesMaxReached: (n) => `Maximum of ${n} rules reached.`,
+    settingsRulesLink: "Manage global conversion rules →",
+    heroRulesPlaceholder: "Any rules for this document? e.g. keep tables as images, move footnotes to chapter end",
+    heroRulesNone: "No global rules active",
+    heroRulesActiveSummary: (n, first, more) =>
+      more > 0 ? `${n} global rule(s) active · ${first} +${more}` : `${n} global rule(s) active · ${first}`,
+    heroRulesViewAll: "View all",
+    heroRulesBypass: "Skip once",
+    chatToggle: "AI Edit",
+    chatTitle: "AI Editor",
+    chatScopeAll: "All",
+    chatScopePage: (p) => (p > 0 ? `Page (p.${p})` : "Current page"),
+    chatScopeBlock: "Selection",
+    chatPickHint: "Click a paragraph, table, or figure in the EPUB preview (or highlight text).",
+    chatPickMobileToast: "Tap the region to edit in the EPUB preview",
+    chatEmptyTitle: "Refine this EPUB with AI",
+    chatEmptySub: "Ask to keep tables as images, fix typos, adjust headings, or rewrite a selected area.",
+    chatPlaceholder: "How should I edit this?",
+    chatApplying: "Applying edit…",
+    chatUndoLast: "Undo last edit",
+    chatRevertedToast: (msg) => msg ? `Reverted last edit. (${msg})` : "Reverted last edit.",
+    chatEditModes: {
+      showcase_ir: "Instant sample edit",
+      ir: "Live EPUB edit",
+      showcase_unsupported: "Read-only sample",
+      pending: "Preparing editor",
+    },
+    chatUpdatedToast: "EPUB preview updated",
+    chatNotEditable: "This document does not currently support AI chat edits.",
+    chatErrBusy: "Another edit is already in progress. Please wait a moment.",
+    chatErrRate: "Too many requests. Please wait a moment and try again.",
+    chatErrBudget: "Budget cap reached for chat edits.",
+    promoteTitle: "Apply this rule to all future documents?",
+    promoteDefaultRationale: "Saving this as a global rule applies it automatically to your future conversions.",
+    promoteOnce: "This document only",
+    promoteSave: "Add to global rules",
     downloadEpub: "Download EPUB",
     cancelJob: "Cancel",
     pauseJob: "Pause",
@@ -155,6 +210,61 @@ const I18N = {
     addPdf: "파일 추가",
     downloadAll: "전체 (.zip)",
     settings: "설정",
+    rulesNav: "규칙 설정",
+    rulesDrawerTitle: "전역 규칙 설정",
+    rulesActiveHeading: "저장된 규칙",
+    rulesAddNew: "+ 새 규칙 추가",
+    ruleFieldTitle: "규칙 이름",
+    ruleFieldCategory: "분류",
+    ruleFieldInstruction: "적용 지시사항",
+    ruleAddSubmit: "추가",
+    ruleEditBtn: "수정",
+    ruleDeleteBtn: "삭제",
+    ruleSaveBtn: "저장",
+    rulesPresetsHeading: "기본 프리셋에서 빠르게 추가",
+    rulesPresetAdded: "추가됨",
+    rulesEmpty: "아직 저장된 전역 규칙이 없습니다. 아래에서 추가하거나 기본 프리셋을 선택하세요.",
+    rulesStorageSession: "이 브라우저 세션에만 저장 (공개 데모)",
+    rulesStorageServer: "서버에 영구 저장됨",
+    rulesAddedToast: "전역 규칙에 추가되었습니다",
+    rulesUpdatedToast: "규칙이 수정되었습니다",
+    rulesDeletedToast: "규칙이 삭제되었습니다",
+    rulesMaxReached: (n) => `최대 ${n}개까지 저장할 수 있습니다.`,
+    settingsRulesLink: "전역 변환 규칙 관리 →",
+    heroRulesPlaceholder: "이번 문서에 적용할 규칙이 있나요? 예: 표는 사진으로, 각주는 장 끝으로",
+    heroRulesNone: "적용 중인 전역 규칙 없음",
+    heroRulesActiveSummary: (n, first, more) =>
+      more > 0 ? `전역 규칙 ${n}개 적용 중 · ${first} 외 ${more}건` : `전역 규칙 ${n}개 적용 중 · ${first}`,
+    heroRulesViewAll: "전체 보기",
+    heroRulesBypass: "이번만 끄기",
+    chatToggle: "AI로 고치기",
+    chatTitle: "AI 편집기",
+    chatScopeAll: "전체",
+    chatScopePage: (p) => (p > 0 ? `현재 페이지 (p.${p})` : "현재 페이지"),
+    chatScopeBlock: "선택 영역",
+    chatPickHint: "EPUB 미리보기에서 문단·표·그림을 클릭하거나 텍스트를 드래그하세요.",
+    chatPickMobileToast: "미리보기에서 바꿀 영역을 탭하세요",
+    chatEmptyTitle: "AI로 EPUB을 다듬어 보세요",
+    chatEmptySub: "표를 이미지로 바꾸거나, 오타·띄어쓰기 수정, 소제목 정리 등을 자연어로 요청할 수 있습니다.",
+    chatPlaceholder: "어떻게 고칠까요? 예: 표를 사진으로",
+    chatApplying: "수정 적용 중…",
+    chatUndoLast: "마지막 수정 되돌리기",
+    chatRevertedToast: (msg) => msg ? `마지막 수정을 되돌렸습니다. (${msg})` : "마지막 수정을 되돌렸습니다.",
+    chatEditModes: {
+      showcase_ir: "샘플 즉시 편집",
+      ir: "실시간 EPUB 편집",
+      showcase_unsupported: "읽기 전용 샘플",
+      pending: "편집 준비 중",
+    },
+    chatUpdatedToast: "EPUB 미리보기가 갱신되었습니다",
+    chatNotEditable: "이 문서는 현재 채팅 수정을 지원하지 않습니다.",
+    chatErrBusy: "이전 수정을 적용하는 중입니다. 잠시 후 다시 시도하세요.",
+    chatErrRate: "요청이 너무 빠릅니다. 잠시 후 다시 시도해 주세요.",
+    chatErrBudget: "채팅 수정 예산 한도에 도달했습니다.",
+    promoteTitle: "이 규칙을 앞으로 모든 문서 분석에 적용할까요?",
+    promoteDefaultRationale: "방금 요청하신 수정 기준을 전역 규칙으로 저장하면 다음 변환부터 자동 적용됩니다.",
+    promoteOnce: "이번 문서만",
+    promoteSave: "전역 규칙에 추가",
     downloadEpub: "EPUB 다운로드",
     cancelJob: "취소",
     pauseJob: "일시정지",
@@ -317,6 +427,127 @@ const DEFAULT_SAMPLES = [
   { id: "img-ko-blog-shots", title: "엔지니어링 노트 (스크린샷 2장)", language: "ko", description: "Light mobile article and dark desktop Rust code with callouts and nested TOC", pages: 2 },
 ];
 
+const GLOBAL_RULES_STORAGE_KEY = "unspine.globalRules.v1";
+
+const RULE_CATEGORY_LABELS = {
+  tables: { en: "Tables", ko: "표/그림" },
+  math: { en: "Math", ko: "수식" },
+  layout: { en: "Layout", ko: "레이아웃" },
+  terms: { en: "Terms", ko: "문체/용어" },
+  footnotes: { en: "Footnotes", ko: "각주" },
+  style: { en: "Style", ko: "스타일" },
+  custom: { en: "Custom", ko: "기타" },
+};
+
+const QUICK_RULE_CHIPS = [
+  {
+    id: "tables_as_images",
+    actionType: "tables_as_images",
+    category: "tables",
+    en: { label: "Tables as images", title: "Keep tables as images", instruction: "Preserve tables as crisp cropped images instead of HTML tables." },
+    ko: { label: "표는 이미지로", title: "표는 이미지로", instruction: "표는 HTML 표 대신 원본 이미지로 깔끔하게 유지하세요." },
+  },
+  {
+    id: "math_as_images",
+    actionType: "math_as_images",
+    category: "math",
+    en: { label: "Math as images", title: "Keep math as images", instruction: "Preserve equations and formulas as crisp images." },
+    ko: { label: "수식은 이미지로", title: "수식은 이미지로", instruction: "수식과 공식은 깨지지 않도록 원본 이미지로 유지하세요." },
+  },
+  {
+    id: "strip_headers_footers",
+    actionType: "strip_headers_footers",
+    category: "layout",
+    en: { label: "Strip headers/footers", title: "Strip headers & footers", instruction: "Remove running headers, footers, and page numbers from reflowed text." },
+    ko: { label: "머리글·바닥글 제거", title: "머리글·바닥글 제거", instruction: "반복되는 머리글, 바닥글, 쪽번호를 본문에서 제거하세요." },
+  },
+  {
+    id: "preserve_original_terms",
+    actionType: "preserve_original_terms",
+    category: "terms",
+    en: { label: "Preserve original terms", title: "Preserve original terms", instruction: "Keep English technical terms and proper nouns in their original form." },
+    ko: { label: "영문 원어 유지", title: "영문 원어 유지", instruction: "전문 용어와 고유명사의 영문 원어를 원문 그대로 유지하세요." },
+  },
+];
+
+const DEFAULT_RULE_PRESETS = [
+  {
+    id: "preset_tables_as_images",
+    title: "표는 이미지로 유지",
+    title_en: "Tables as images",
+    instruction: "모든 표(table)의 원본 레이아웃을 보존하기 위해 표를 고해상도 이미지로 변환하고 접근성 대체 텍스트를 유지하세요.",
+    instruction_en: "Keep every table rendered as a lossless high-res image while preserving accessible fallback text.",
+    category: "tables",
+    action: { type: "tables_as_images" },
+    source: "preset",
+  },
+  {
+    id: "preset_math_as_images",
+    title: "수식은 이미지로 유지",
+    title_en: "Math as images",
+    instruction: "복잡한 디스플레이 수식(equation)은 렌더링 깨짐 방지를 위해 원본 이미지로 삽입하고 LaTeX 대체 텍스트를 보존하세요.",
+    instruction_en: "Keep complex display equations rendered as lossless source images with LaTeX fallback text.",
+    category: "math",
+    action: { type: "math_as_images" },
+    source: "preset",
+  },
+  {
+    id: "preset_strip_hf",
+    title: "머리말·꼬리말 제거",
+    title_en: "Strip headers & footers",
+    instruction: "페이지마다 반복되는 머리말, 꼬리말, 러닝 타이틀을 본문에서 더 적극적으로 제거하세요.",
+    instruction_en: "Aggressively remove repeating running headers, footers, and margin titles across pages.",
+    category: "layout",
+    action: { type: "strip_headers_footers" },
+    source: "preset",
+  },
+  {
+    id: "preset_keep_terms",
+    title: "원어·전문용어 보존",
+    title_en: "Preserve original terms",
+    instruction: "고유명사, 브랜드명, 기술 용어는 임의로 번역하거나 표기를 바꾸지 말고 원문 표기 그대로 유지하세요.",
+    instruction_en: "Keep proper nouns, brand names, and technical terms verbatim without translating or altering them.",
+    category: "terms",
+    action: { type: "preserve_original_terms", terms: [] },
+    source: "preset",
+  },
+  {
+    id: "preset_footnotes_end",
+    title: "각주 위치 일관화",
+    title_en: "Footnotes at chapter end",
+    instruction: "본문 흐름을 해치지 않도록 각주는 문단 끝에 번호 참조로 남기고 정의는 장 하단 각주 구역으로 깔끔하게 모으세요.",
+    instruction_en: "Keep numbered inline footnote references and group footnote definitions cleanly at chapter end.",
+    category: "layout",
+    action: { type: "custom_prompt", prompt: "Keep numbered inline footnote references and group footnote definitions cleanly at chapter end." },
+    source: "preset",
+  },
+  {
+    id: "preset_relaxed_leading",
+    title: "여유로운 줄간격",
+    title_en: "Relaxed line spacing",
+    instruction: "장시간 독서가 편하도록 줄간격과 문단 아래 간격을 넉넉하게 조정하세요.",
+    instruction_en: "Use relaxed line height and comfortable paragraph spacing for long-form reading.",
+    category: "style",
+    action: { type: "style_override", overrides: { line_height: 1.8, paragraph_spacing_em: 1.0 } },
+    source: "preset",
+  },
+];
+
+const CHAT_QUICK_SUGGESTIONS = {
+  ko: [
+    "이 페이지 표를 사진으로",
+    "모든 표는 사진으로",
+    "오타·띄어쓰기 다듬기",
+    "소제목 정리",
+  ],
+  en: [
+    "Convert this page's tables to images",
+    "Keep all tables as images",
+    "Fix typos and spacing",
+    "Clean up subheadings",
+  ],
+};
+
 const state = {
   lang: (navigator.language || "en").toLowerCase().startsWith("ko") ? "ko" : "en",
   studioTheme: "light",
@@ -350,6 +581,20 @@ const state = {
   mobilePane: "original",
   latestReport: null,
   samples: DEFAULT_SAMPLES,
+  globalRules: [],
+  rulePresets: DEFAULT_RULE_PRESETS,
+  rulesStorageMode: "server",
+  maxRules: 50,
+  editingRuleId: null,
+  docRuleText: "",
+  docQuickChips: new Set(),
+  bypassGlobalRules: false,
+  chatOpen: false,
+  chatScope: "document", // "document" | "page" | "block"
+  chatTarget: null, // { blockIds: string[], pageNum: number|null, kind: string, label: string, selectedText: string } | null
+  chatByJob: new Map(), // jobId -> session state
+  pendingSuggestedRule: null,
+  pickModeOnMobile: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -428,6 +673,11 @@ function applyI18n() {
   updateJobControls();
   updateTelemetry();
   updateReviewTrayBadge();
+  renderRulesUi();
+  renderChatPanel();
+  if (!$("promoteBackdrop").hidden && state.pendingSuggestedRule) {
+    renderPromoteCategoryBadge(state.pendingSuggestedRule.category);
+  }
   if (!$("completionSeal").hidden && state.latestReport) {
     showCompletionSeal(state.latestReport);
   }
@@ -488,8 +738,14 @@ function switchView(view) {
     $("topReviewPillBtn").hidden = true;
     $("verifiedPillBtn").hidden = true;
     $("topProgressTrack").hidden = true;
+    document.body.classList.remove("chat-pick-mode", "has-chat-fab");
+    $("chatFab").hidden = true;
+    syncIframePickState();
   } else {
     updateJobControls();
+    updateChatTriggers();
+    document.body.classList.toggle("chat-pick-mode", state.chatOpen || state.pickModeOnMobile);
+    syncIframePickState();
   }
 }
 
@@ -642,6 +898,7 @@ async function saveConfig(ev) {
       horizontalize_vertical: $("cfgHorizontalize").checked,
     };
     $("settingsBackdrop").hidden = true;
+    updateChatTriggers();
     toast(
       state.lang === "ko"
         ? "개인 변환 옵션이 적용되었습니다"
@@ -677,6 +934,7 @@ async function saveConfig(ev) {
     updateProviderDot(saved);
     applyServerLimits(saved);
     $("settingsBackdrop").hidden = true;
+    updateChatTriggers();
     toast(state.lang === "ko" ? "설정이 저장되었습니다" : "Settings saved", "ok");
   } catch (err) {
     toast(err.message, "error");
@@ -721,6 +979,41 @@ async function uploadFiles(fileList) {
     }
   }
   const qs = params.toString();
+
+  // Attach per-document rules, bypass flag, and public-mode enabled global rules
+  const docRules = [];
+  for (const chip of QUICK_RULE_CHIPS) {
+    if (state.docQuickChips.has(chip.id)) {
+      const loc = chip[state.lang] || chip.en;
+      docRules.push({
+        title: loc.title,
+        instruction: loc.instruction,
+        category: chip.category,
+        action: { type: chip.actionType },
+      });
+    }
+  }
+  const freeRuleText = String(state.docRuleText || "").trim();
+  if (freeRuleText) {
+    docRules.push({
+      title: freeRuleText.slice(0, 48),
+      instruction: freeRuleText,
+      category: "custom",
+      action: { type: "custom_prompt", prompt: freeRuleText },
+    });
+  }
+  if (docRules.length > 0) {
+    form.append("doc_rules", JSON.stringify(docRules));
+  }
+  if (state.bypassGlobalRules) {
+    form.append("bypass_global_rules", "true");
+  }
+  if (isPublicMode() && !state.bypassGlobalRules) {
+    const enabledGlobal = state.globalRules.filter((r) => r && r.enabled !== false);
+    if (enabledGlobal.length > 0) {
+      form.append("global_rules", JSON.stringify(enabledGlobal));
+    }
+  }
 
   try {
     const batch = await apiFetch(`/api/jobs${qs ? `?${qs}` : ""}`, {
@@ -902,6 +1195,8 @@ async function selectJob(jobId) {
   state.lastSeqByJob.delete(jobId);
   state.iframeDocReady = false;
   state.latestReport = null;
+  state.chatTarget = null;
+  state.pickModeOnMobile = false;
   state.followLive = true;
   $("followLiveCheckbox").checked = true;
 
@@ -923,6 +1218,8 @@ async function selectJob(jobId) {
   if (snap?.batch_id) state.activeBatchId = snap.batch_id;
   updateDownloadButton();
   updateJobControls();
+  updateChatTriggers();
+  renderChatPanel();
   renderQueue();
 
   try {
@@ -942,10 +1239,13 @@ async function selectJob(jobId) {
     renderFilmstrip();
     updateDownloadButton();
     updateJobControls();
+    updateChatTriggers();
+    loadChatSession(jobId);
     if (fresh.status === "completed") {
       loadReport(jobId).then((r) => {
         if (fresh.epub_ready) showCompletionSeal(r);
         updateJobControls();
+        updateChatTriggers();
       }).catch(() => {});
     }
   } catch (err) {
@@ -1216,9 +1516,11 @@ function handleJobEvent(ev) {
         // Clear any transient backoff/info banners when finished cleanly
         if (!$("dryRunCheckbox").checked) $("statusBanner").hidden = true;
         showCompletionSeal(pl.report);
+        if (state.activeJobId) loadChatSession(state.activeJobId);
       }
       updateDownloadButton();
       updateJobControls();
+      updateChatTriggers();
       updateTelemetry();
       renderQueue();
       refreshChapters();
@@ -1306,6 +1608,10 @@ function spotlightPage(pageNum, animateTurn) {
   }
   updateTelemetry();
   renderFilmstrip();
+  updateChatScopeLabels();
+  if (state.chatOpen && state.chatScope === "block" && !state.chatTarget) {
+    loadPageBlocksForFallback(state.activeJobId, pageNum);
+  }
 }
 
 // --- Left Pane Optical Scanner ---
@@ -1492,7 +1798,7 @@ function ensureLiveIframe() {
         padding: 1px 8px;
         margin-bottom: 10px;
       }
-      .is-hl { outline: 2px solid #3B5BDB; outline-offset: 4px; border-radius: 4px; }
+      .is-hl { outline: 2px solid var(--unspine-accent, #3B5BDB); outline-offset: 4px; border-radius: 4px; }
       @keyframes matIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
       @media (prefers-reduced-motion: reduce) { .page-chunk { animation: none; } }
     </style>
@@ -1500,6 +1806,7 @@ function ensureLiveIframe() {
   `;
   iframe.srcdoc = `<!DOCTYPE html><html><head>${baseCss}</head><body id="liveRoot"></body></html>`;
   state.iframeDocReady = true;
+  iframe.addEventListener("load", () => injectChatPickHooks(iframe), { once: true });
 }
 
 function appendLiveFragment(p, shouldScroll = false) {
@@ -1556,12 +1863,59 @@ function applyReaderTheme() {
   const doc = $("readerIframe").contentDocument;
   if (doc?.documentElement && doc?.body) {
     const theme = READER_THEMES[state.readerTheme] || READER_THEMES.light;
+    const isDarkReader = state.readerTheme === "dark";
     doc.documentElement.style.background = theme.bg;
     doc.documentElement.style.color = theme.fg;
+    doc.documentElement.style.setProperty("--unspine-accent", isDarkReader ? "#6B8AFF" : "#3B5BDB");
+    doc.documentElement.style.setProperty("--unspine-accent-soft", isDarkReader ? "rgba(107, 138, 255, 0.14)" : "rgba(59, 91, 219, 0.08)");
+    doc.documentElement.style.setProperty("--unspine-accent-ring", isDarkReader ? "rgba(107, 138, 255, 0.62)" : "rgba(59, 91, 219, 0.58)");
     doc.body.style.background = theme.bg;
     doc.body.style.color = theme.fg;
     doc.body.style.fontSize = `${state.readerFontPx}px`;
   }
+}
+
+function injectEpubCssIntoIframe(iframe, cssText) {
+  const doc = iframe?.contentDocument;
+  if (!doc?.head) return;
+  let styleEl = doc.getElementById("unspine-epub-css");
+  if (!styleEl) {
+    styleEl = doc.createElement("style");
+    styleEl.id = "unspine-epub-css";
+    doc.head.appendChild(styleEl);
+  } else if (doc.head.lastElementChild !== styleEl) {
+    // Keep epub CSS after chapter/host styles so style overrides always apply immediately.
+    const pickStyle = doc.getElementById("unspine-chat-pick-style");
+    if (pickStyle) doc.head.insertBefore(styleEl, pickStyle);
+    else doc.head.appendChild(styleEl);
+  }
+  styleEl.textContent = String(cssText || "").replaceAll("</style", "<\\/style");
+}
+
+async function refreshEpubCss(jobId) {
+  if (!jobId) return;
+  try {
+    const css = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}/epub/css?t=${Date.now()}`);
+    if (jobId !== state.activeJobId) return;
+    state.epubCss = css || "";
+    injectEpubCssIntoIframe($("readerIframe"), state.epubCss);
+  } catch { /* ignore */ }
+}
+
+function syncRootAttributes(doc, parsedDoc) {
+  if (!doc || !parsedDoc) return;
+  for (const attr of ["dir", "lang", "class"]) {
+    const val = parsedDoc.documentElement?.getAttribute(attr);
+    if (val != null) doc.documentElement.setAttribute(attr, val);
+    else doc.documentElement.removeAttribute(attr);
+  }
+  const bodyDir = parsedDoc.body?.getAttribute("dir");
+  if (bodyDir != null) doc.body.setAttribute("dir", bodyDir);
+  else doc.body.removeAttribute("dir");
+  const keepPick = doc.body.classList.contains("unspine-pick-active");
+  const incomingBodyClass = parsedDoc.body?.getAttribute("class") || "";
+  doc.body.className = incomingBodyClass;
+  if (keepPick) doc.body.classList.add("unspine-pick-active");
 }
 
 async function refreshChapters() {
@@ -1603,6 +1957,8 @@ async function loadSelectedChapter() {
     const iframe = $("readerIframe");
     const renderAll = () => {
       for (const p of sorted) appendLiveFragment(p, false);
+      applyReaderTheme();
+      refreshEpubCss(state.activeJobId);
     };
     if (iframe.contentDocument?.readyState === "complete" && iframe.contentDocument?.getElementById("liveRoot")) {
       renderAll();
@@ -1612,15 +1968,21 @@ async function loadSelectedChapter() {
     return;
   }
   try {
+    const jobId = state.activeJobId;
     const html = await apiFetch(
-      `/api/jobs/${encodeURIComponent(state.activeJobId)}/chapters/${encodeURIComponent(state.selectedChapter)}/html`,
+      `/api/jobs/${encodeURIComponent(jobId)}/chapters/${encodeURIComponent(state.selectedChapter)}/html`,
     );
     $("readerEmptyState").hidden = true;
     const iframe = $("readerIframe");
     iframe.hidden = false;
     state.iframeDocReady = false;
     iframe.srcdoc = html;
-    iframe.addEventListener("load", applyReaderTheme, { once: true });
+    iframe.addEventListener("load", () => {
+      applyReaderTheme();
+      injectChatPickHooks(iframe);
+      syncIframeChatHighlight();
+      refreshEpubCss(jobId);
+    }, { once: true });
   } catch (err) {
     toast(err.message, "error");
   }
@@ -1791,6 +2153,7 @@ function updateJobControls() {
   progressTrack.hidden = !isWorking && !isCompleted;
   progressBar.style.width = `${isCompleted ? 100 : Math.max(6, pct)}%`;
   progressBar.classList.toggle("is-done", isCompleted);
+  updateChatTriggers();
 }
 
 function renderFilmstrip() {
@@ -1856,6 +2219,7 @@ function updateDownloadButton() {
   const snap = state.jobs.get(state.activeJobId);
   const ready = !!snap?.epub_ready;
   $("downloadEpubBtn").disabled = !ready;
+  updateChatTriggers();
   renderQueue();
 }
 
@@ -1923,6 +2287,7 @@ function showCompletionSeal(report) {
   }
   $("sealMeta").textContent = parts.join(" · ");
   seal.hidden = false;
+  updateChatTriggers();
 }
 
 // --- HITL Review Modal ---
@@ -1934,11 +2299,13 @@ function openReviewModal(index = 0) {
   state.modalEditMode = null;
   renderReviewModal();
   $("reviewBackdrop").hidden = false;
+  updateChatTriggers();
 }
 
 function closeReviewModal() {
   state.modalEditMode = null;
   $("reviewBackdrop").hidden = true;
+  updateChatTriggers();
 }
 
 function currentReview() {
@@ -2279,6 +2646,7 @@ async function loadReport(jobId) {
 async function openReportDrawer() {
   if (!state.activeJobId) return;
   $("reportBackdrop").hidden = false;
+  updateChatTriggers();
   $("reportBody").textContent = state.lang === "ko" ? "리포트를 불러오는 중…" : "Loading report…";
   try {
     const r = await loadReport(state.activeJobId);
@@ -2373,6 +2741,1393 @@ function wireSplitGutter() {
   gutter.addEventListener("dblclick", () => {
     stage.style.setProperty("--split-left", "50%");
   });
+}
+
+// =========================================================
+// GLOBAL RULES, PRE-ANALYSIS BAR & RULE PROMOTION
+// =========================================================
+function normalizeRuleCategory(cat) {
+  const raw = String(cat || "custom").toLowerCase().trim();
+  if (["table", "tables", "figure", "figures", "image", "images", "tables_as_images"].includes(raw)) return "tables";
+  if (["math", "formula", "formulas", "equation", "equations", "math_as_images"].includes(raw)) return "math";
+  if (["layout", "header", "headers", "footer", "footers", "column", "columns", "strip_headers_footers"].includes(raw)) return "layout";
+  if (["term", "terms", "terminology", "language", "english", "preserve_original_terms"].includes(raw)) return "terms";
+  if (["footnote", "footnotes", "note", "notes", "citation"].includes(raw)) return "footnotes";
+  if (["style", "typography", "tone", "formatting", "callout", "style_override"].includes(raw)) return "style";
+  return "custom";
+}
+
+function getRuleCategoryLabel(cat) {
+  const key = normalizeRuleCategory(cat);
+  const entry = RULE_CATEGORY_LABELS[key] || RULE_CATEGORY_LABELS.custom;
+  return entry[state.lang] || entry.en;
+}
+
+function populateRuleCategorySelect(selectEl, selected = "custom") {
+  if (!selectEl) return;
+  const norm = normalizeRuleCategory(selected);
+  selectEl.innerHTML = "";
+  for (const [key, labels] of Object.entries(RULE_CATEGORY_LABELS)) {
+    const opt = document.createElement("option");
+    opt.value = key;
+    opt.textContent = labels[state.lang] || labels.en;
+    selectEl.appendChild(opt);
+  }
+  selectEl.value = RULE_CATEGORY_LABELS[norm] ? norm : "custom";
+}
+
+function readLocalGlobalRules() {
+  try {
+    const raw = window.localStorage.getItem(GLOBAL_RULES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalGlobalRules(rules) {
+  try {
+    window.localStorage.setItem(GLOBAL_RULES_STORAGE_KEY, JSON.stringify(Array.isArray(rules) ? rules : []));
+  } catch {
+    /* ignore quota/privacy errors */
+  }
+}
+
+function isSessionRulesMode() {
+  return state.rulesStorageMode === "session" || isPublicMode();
+}
+
+const SINGLETON_RULE_ACTIONS = new Set([
+  "tables_as_images",
+  "math_as_images",
+  "strip_headers_footers",
+]);
+
+function normalizeRuleInstruction(text) {
+  return String(text || "").trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+function isPresetAlreadyAdded(preset, existingRules) {
+  const presetId = String(preset?.id || "").trim();
+  const presetInstrs = new Set(
+    [preset?.instruction, preset?.instruction_en]
+      .map(normalizeRuleInstruction)
+      .filter(Boolean),
+  );
+  const presetActionType = preset?.action?.type || "";
+  const isSingleton = SINGLETON_RULE_ACTIONS.has(presetActionType);
+
+  return existingRules.some((r) => {
+    if (!r) return false;
+    if (presetId && r.id === presetId) return true;
+    if (isSingleton && r.action?.type === presetActionType) return true;
+    const ri = normalizeRuleInstruction(r.instruction);
+    if (ri && presetInstrs.has(ri)) return true;
+    return false;
+  });
+}
+
+async function loadGlobalRules() {
+  try {
+    const res = await apiFetch("/api/rules");
+    state.rulesStorageMode = res?.storage_mode || (isPublicMode() ? "session" : "server");
+    state.maxRules = Number(res?.max_rules) || 50;
+    const serverPresets = Array.isArray(res?.presets) && res.presets.length > 0 ? res.presets : null;
+    state.rulePresets = serverPresets || DEFAULT_RULE_PRESETS;
+
+    let serverRules = Array.isArray(res?.rules) ? res.rules : [];
+
+    // Public/session mode reload fallback: if server session memory is empty while localStorage has saved rules, re-sync them cleanly.
+    if (isSessionRulesMode() && serverRules.length === 0) {
+      const cached = readLocalGlobalRules();
+      if (cached.length > 0) {
+        const synced = [];
+        for (const r of cached.slice(0, state.maxRules)) {
+          try {
+            const created = await apiFetch("/api/rules", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                title: r.title,
+                instruction: r.instruction,
+                category: r.category || "custom",
+                action: r.action || { type: "custom_prompt", prompt: r.instruction },
+                enabled: r.enabled !== false,
+                source: r.source || "user",
+              }),
+            });
+            if (Array.isArray(created?.rules)) {
+              serverRules = created.rules;
+            } else if (created?.rule) {
+              synced.push(created.rule);
+            }
+          } catch {
+            /* keep only server-confirmed rules */
+          }
+        }
+        if (serverRules.length === 0 && synced.length > 0) serverRules = synced;
+      }
+    }
+
+    state.globalRules = serverRules;
+    if (isSessionRulesMode()) writeLocalGlobalRules(state.globalRules);
+  } catch {
+    // Graceful fallback if endpoint is briefly unreachable
+    if (state.globalRules.length === 0) {
+      state.globalRules = readLocalGlobalRules();
+    }
+    if (!state.rulePresets.length) state.rulePresets = DEFAULT_RULE_PRESETS;
+  }
+  renderRulesUi();
+}
+
+async function createGlobalRule(payload) {
+  const body = {
+    title: String(payload.title || "").trim(),
+    instruction: String(payload.instruction || "").trim(),
+    category: payload.category || "custom",
+    action: payload.action || { type: "custom_prompt", prompt: String(payload.instruction || "").trim() },
+    enabled: payload.enabled !== undefined ? !!payload.enabled : true,
+    source: payload.source || "user",
+  };
+  if (!body.title || !body.instruction) return null;
+
+  if (state.globalRules.length >= state.maxRules) {
+    toast(t("rulesMaxReached")(state.maxRules), "error");
+    return null;
+  }
+
+  try {
+    const res = await apiFetch("/api/rules", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (Array.isArray(res?.rules)) state.globalRules = res.rules;
+    else if (res?.rule) state.globalRules = [...state.globalRules, res.rule];
+    if (isSessionRulesMode()) writeLocalGlobalRules(state.globalRules);
+    renderRulesUi();
+    return res?.rule || true;
+  } catch (err) {
+    toast(err.message, "error");
+    return null;
+  }
+}
+
+async function updateGlobalRule(id, patch) {
+  try {
+    const res = await apiFetch(`/api/rules/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    });
+    if (Array.isArray(res?.rules)) state.globalRules = res.rules;
+    else if (res?.rule) {
+      state.globalRules = state.globalRules.map((r) => (r.id === id ? res.rule : r));
+    }
+    if (isSessionRulesMode()) writeLocalGlobalRules(state.globalRules);
+    renderRulesUi();
+    return res?.rule || true;
+  } catch (err) {
+    toast(err.message, "error");
+    return null;
+  }
+}
+
+async function deleteGlobalRule(id) {
+  try {
+    const res = await apiFetch(`/api/rules/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+    if (Array.isArray(res?.rules)) state.globalRules = res.rules;
+    else state.globalRules = state.globalRules.filter((r) => r.id !== id);
+    if (isSessionRulesMode()) writeLocalGlobalRules(state.globalRules);
+    if (state.editingRuleId === id) state.editingRuleId = null;
+    renderRulesUi();
+    toast(t("rulesDeletedToast"));
+    return true;
+  } catch (err) {
+    toast(err.message, "error");
+    return false;
+  }
+}
+
+function renderRulesUi() {
+  renderHeroRulesBar();
+  renderRulesBadgeAndHeader();
+  renderRulesList();
+  renderRulePresets();
+  populateRuleCategorySelect($("ruleNewCategory"), $("ruleNewCategory")?.value || "custom");
+}
+
+function renderRulesBadgeAndHeader() {
+  const enabledCount = state.globalRules.filter((r) => r && r.enabled !== false).length;
+  const badge = $("rulesCountBadge");
+  if (badge) {
+    badge.textContent = String(enabledCount);
+    badge.hidden = enabledCount === 0;
+  }
+  const notice = $("rulesStorageNotice");
+  const dot = $("rulesStorageDot");
+  const txt = $("rulesStorageText");
+  if (notice && dot && txt) {
+    const session = isSessionRulesMode();
+    notice.className = `rules-storage-notice ${session ? "is-session" : "is-server"}`;
+    dot.className = `status-dot ${session ? "dot-warn" : "dot-ok"}`;
+    txt.textContent = session ? t("rulesStorageSession") : t("rulesStorageServer");
+  }
+  const capEl = $("rulesCapacityText");
+  if (capEl) capEl.textContent = `${state.globalRules.length} / ${state.maxRules}`;
+  const addBtn = $("ruleAddToggleBtn");
+  if (addBtn) addBtn.disabled = state.globalRules.length >= state.maxRules;
+}
+
+function renderHeroRulesBar() {
+  const input = $("docRuleInput");
+  if (input) input.placeholder = t("heroRulesPlaceholder");
+
+  const chipRow = $("heroRuleChipRow");
+  if (chipRow) {
+    chipRow.innerHTML = "";
+    for (const chip of QUICK_RULE_CHIPS) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const active = state.docQuickChips.has(chip.id);
+      btn.className = `rule-chip ${active ? "is-active" : ""}`;
+      btn.setAttribute("aria-pressed", String(active));
+      const loc = chip[state.lang] || chip.en;
+      btn.textContent = loc.label;
+      btn.addEventListener("click", () => {
+        if (state.docQuickChips.has(chip.id)) state.docQuickChips.delete(chip.id);
+        else state.docQuickChips.add(chip.id);
+        renderHeroRulesBar();
+      });
+      chipRow.appendChild(btn);
+    }
+  }
+
+  const enabled = state.globalRules.filter((r) => r && r.enabled !== false);
+  const summaryEl = $("heroRulesSummary");
+  const dotEl = $("heroRulesDot");
+  const wrapEl = summaryEl?.parentElement;
+  if (summaryEl && dotEl && wrapEl) {
+    wrapEl.classList.toggle("is-bypassed", state.bypassGlobalRules && enabled.length > 0);
+    if (enabled.length === 0) {
+      summaryEl.textContent = t("heroRulesNone");
+      dotEl.className = "status-dot dot-muted";
+    } else {
+      summaryEl.textContent = t("heroRulesActiveSummary")(
+        enabled.length,
+        enabled[0].title || enabled[0].instruction || "Rule",
+        Math.max(0, enabled.length - 1),
+      );
+      dotEl.className = `status-dot ${state.bypassGlobalRules ? "dot-muted" : "dot-ok"}`;
+    }
+  }
+}
+
+function renderRulesList() {
+  const root = $("rulesList");
+  if (!root) return;
+  root.innerHTML = "";
+
+  if (state.globalRules.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "rules-empty";
+    empty.textContent = t("rulesEmpty");
+    root.appendChild(empty);
+    return;
+  }
+
+  for (const rule of state.globalRules) {
+    const item = document.createElement("div");
+    item.className = `rule-item ${rule.enabled === false ? "is-disabled" : ""}`;
+
+    if (state.editingRuleId === rule.id) {
+      const form = document.createElement("form");
+      form.className = "rule-editor-form";
+      form.style.border = "0";
+      form.style.padding = "0";
+      form.style.background = "transparent";
+      form.innerHTML = `
+        <label class="field">
+          <span>${escapeHtml(t("ruleFieldTitle"))}</span>
+          <input class="input" name="title" type="text" required maxlength="80" value="${escapeHtml(rule.title)}" />
+        </label>
+        <label class="field">
+          <span>${escapeHtml(t("ruleFieldCategory"))}</span>
+          <select class="input" name="category"></select>
+        </label>
+        <label class="field">
+          <span>${escapeHtml(t("ruleFieldInstruction"))}</span>
+          <textarea class="input rule-textarea" name="instruction" rows="3" required maxlength="600">${escapeHtml(rule.instruction)}</textarea>
+        </label>
+        <div class="rule-editor-actions">
+          <button type="button" class="btn btn-ghost btn-xs" data-act="cancel">${escapeHtml(t("cancelChange"))}</button>
+          <button type="submit" class="btn btn-primary btn-xs">${escapeHtml(t("ruleSaveBtn"))}</button>
+        </div>
+      `;
+      populateRuleCategorySelect(form.querySelector('select[name="category"]'), rule.category);
+      form.querySelector('[data-act="cancel"]').addEventListener("click", () => {
+        state.editingRuleId = null;
+        renderRulesList();
+      });
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const fd = new FormData(form);
+        const title = String(fd.get("title") || "").trim();
+        const instruction = String(fd.get("instruction") || "").trim();
+        const category = String(fd.get("category") || "custom");
+        if (!title || !instruction) return;
+        const ok = await updateGlobalRule(rule.id, {
+          title,
+          instruction,
+          category,
+          action: rule.action?.type === "custom_prompt"
+            ? { type: "custom_prompt", prompt: instruction }
+            : rule.action,
+        });
+        if (ok) {
+          state.editingRuleId = null;
+          renderRulesList();
+          toast(t("rulesUpdatedToast"), "ok");
+        }
+      });
+      item.appendChild(form);
+      root.appendChild(item);
+      continue;
+    }
+
+    const head = document.createElement("div");
+    head.className = "rule-item-head";
+    head.innerHTML = `
+      <div class="rule-item-title-wrap">
+        <span class="badge badge-neutral">${escapeHtml(getRuleCategoryLabel(rule.category))}</span>
+        <span class="rule-item-title" title="${escapeHtml(rule.title)}">${escapeHtml(rule.title)}</span>
+      </div>
+      <label class="rule-switch" title="${escapeHtml(rule.title)}">
+        <input type="checkbox" ${rule.enabled !== false ? "checked" : ""} aria-label="${escapeHtml(rule.title)}" />
+        <span class="rule-switch-track"></span>
+      </label>
+    `;
+    head.querySelector("input").addEventListener("change", (e) => {
+      updateGlobalRule(rule.id, { enabled: e.target.checked });
+    });
+
+    const desc = document.createElement("p");
+    desc.className = "rule-item-instruction";
+    desc.textContent = rule.instruction || "";
+
+    const actions = document.createElement("div");
+    actions.className = "rule-item-actions";
+    const src = rule.source === "chat_promoted"
+      ? `<span class="muted-text" style="font-size:10.5px">AI</span>`
+      : `<span></span>`;
+    actions.innerHTML = `
+      ${src}
+      <div class="rule-item-btns">
+        <button type="button" class="btn btn-ghost btn-xs" data-act="edit">${escapeHtml(t("ruleEditBtn"))}</button>
+        <button type="button" class="btn btn-ghost btn-xs btn-danger-ghost" data-act="del">${escapeHtml(t("ruleDeleteBtn"))}</button>
+      </div>
+    `;
+    actions.querySelector('[data-act="edit"]').addEventListener("click", () => {
+      state.editingRuleId = rule.id;
+      renderRulesList();
+    });
+    actions.querySelector('[data-act="del"]').addEventListener("click", () => {
+      deleteGlobalRule(rule.id);
+    });
+
+    item.append(head, desc, actions);
+    root.appendChild(item);
+  }
+}
+
+function renderRulePresets() {
+  const grid = $("rulePresetsGrid");
+  if (!grid) return;
+  grid.innerHTML = "";
+
+  const list = state.rulePresets?.length ? state.rulePresets : DEFAULT_RULE_PRESETS;
+  for (const preset of list) {
+    const title = (state.lang === "en" && preset.title_en) ? preset.title_en : (preset.title || "");
+    const instruction = (state.lang === "en" && preset.instruction_en) ? preset.instruction_en : (preset.instruction || "");
+    const added = isPresetAlreadyAdded(preset, state.globalRules);
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "preset-rule-chip";
+    btn.disabled = added || state.globalRules.length >= state.maxRules;
+    btn.textContent = added ? `${title} · ${t("rulesPresetAdded")}` : `+ ${title}`;
+    btn.title = instruction;
+    btn.addEventListener("click", async () => {
+      const ok = await createGlobalRule({
+        title,
+        instruction,
+        category: preset.category || "custom",
+        action: preset.action || { type: "custom_prompt", prompt: instruction },
+        enabled: true,
+        source: "preset",
+      });
+      if (ok) toast(t("rulesAddedToast"), "ok");
+    });
+    grid.appendChild(btn);
+  }
+}
+
+function openRulesDrawer() {
+  renderRulesUi();
+  loadGlobalRules();
+  $("rulesBackdrop").hidden = false;
+  updateChatTriggers();
+}
+
+function closeRulesDrawer() {
+  state.editingRuleId = null;
+  $("ruleAddForm").hidden = true;
+  $("rulesBackdrop").hidden = true;
+}
+
+function openPromoteModal(suggestedRule) {
+  if (!suggestedRule) return;
+  state.pendingSuggestedRule = suggestedRule;
+  renderPromoteCategoryBadge(suggestedRule.category);
+  $("promoteRationale").textContent =
+    suggestedRule.rationale || suggestedRule.reason || t("promoteDefaultRationale");
+  $("promoteTitleInput").value = suggestedRule.title || "";
+  $("promoteInstructionInput").value = suggestedRule.instruction || "";
+  $("promoteBackdrop").hidden = false;
+  updateChatTriggers();
+}
+
+function renderPromoteCategoryBadge(cat) {
+  const badge = $("promoteCategoryBadge");
+  if (badge) badge.textContent = getRuleCategoryLabel(cat || "custom");
+}
+
+function closePromoteModal() {
+  state.pendingSuggestedRule = null;
+  $("promoteBackdrop").hidden = true;
+}
+
+async function confirmPromoteRule() {
+  const pending = state.pendingSuggestedRule;
+  if (!pending) return;
+  const title = $("promoteTitleInput").value.trim();
+  const instruction = $("promoteInstructionInput").value.trim();
+  if (!title || !instruction) return;
+  const btn = $("promoteSaveBtn");
+  btn.disabled = true;
+  try {
+    const ok = await createGlobalRule({
+      title,
+      instruction,
+      category: pending.category || "custom",
+      action: pending.action || { type: "custom_prompt", prompt: instruction },
+      enabled: true,
+      source: "chat_promoted",
+    });
+    if (ok) {
+      closePromoteModal();
+      toast(t("rulesAddedToast"), "ok");
+    }
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+// =========================================================
+// POST-ANALYSIS AI CHAT PANEL
+// =========================================================
+function getChatState(jobId) {
+  if (!jobId) {
+    return {
+      messages: [],
+      undoDepth: 0,
+      canUndo: false,
+      editable: false,
+      editMode: "",
+      pages: [],
+      activeJobRules: [],
+      totalCostUsd: 0,
+      loading: false,
+      sending: false,
+      errorText: "",
+      loaded: false,
+      blocksCache: new Map(),
+    };
+  }
+  let cs = state.chatByJob.get(jobId);
+  if (!cs) {
+    cs = {
+      messages: [],
+      undoDepth: 0,
+      canUndo: false,
+      editable: true,
+      editMode: "",
+      pages: [],
+      activeJobRules: [],
+      totalCostUsd: 0,
+      loading: false,
+      sending: false,
+      errorText: "",
+      loaded: false,
+      blocksCache: new Map(),
+    };
+    state.chatByJob.set(jobId, cs);
+  }
+  return cs;
+}
+
+function isMobileChatLayout() {
+  return window.innerWidth <= 900;
+}
+
+function updateChatTriggers() {
+  const snap = state.jobs.get(state.activeJobId);
+  const ready = state.activeView === "studio" && !!snap?.epub_ready;
+  const toggleBtn = $("chatToggleBtn");
+  const fab = $("chatFab");
+  if (toggleBtn) {
+    toggleBtn.hidden = !ready;
+    toggleBtn.classList.toggle("is-active", ready && state.chatOpen);
+    toggleBtn.setAttribute("aria-expanded", String(ready && state.chatOpen));
+  }
+  const anyOverlayOpen =
+    !$("reviewBackdrop").hidden ||
+    !$("settingsBackdrop").hidden ||
+    !$("reportBackdrop").hidden ||
+    !$("rulesBackdrop").hidden ||
+    !$("promoteBackdrop").hidden;
+  const showFab = ready && !state.chatOpen && !anyOverlayOpen;
+  if (fab) fab.hidden = !showFab;
+  document.body.classList.toggle("has-chat-fab", showFab);
+}
+
+function setChatOpen(open) {
+  const snap = state.jobs.get(state.activeJobId);
+  if (open && !snap?.epub_ready) return;
+  state.chatOpen = !!open;
+  if (open) state.pickModeOnMobile = false;
+
+  const panel = $("chatPanel");
+  const backdrop = $("chatBackdrop");
+  panel.hidden = !state.chatOpen;
+  backdrop.hidden = !(state.chatOpen && isMobileChatLayout());
+  document.body.classList.toggle("chat-pick-mode", state.chatOpen || state.pickModeOnMobile);
+
+  updateChatTriggers();
+  syncIframePickState();
+  if (state.chatOpen) {
+    renderChatPanel();
+    if (state.activeJobId && !getChatState(state.activeJobId).loaded) {
+      loadChatSession(state.activeJobId);
+    }
+    if (!isMobileChatLayout()) {
+      setTimeout(() => $("chatInput")?.focus(), 40);
+    }
+  }
+  const realign = () => {
+    if (state.spotlightPage > 0) {
+      const p = state.pages.get(state.spotlightPage);
+      if (p) updateScanBeam(p.progressPct, p.stage, !!p.repairLabel);
+    }
+  };
+  setTimeout(realign, 230);
+}
+
+async function loadChatSession(jobId) {
+  if (!jobId) return;
+  const cs = getChatState(jobId);
+  if (cs.loading) return;
+  cs.loading = true;
+  try {
+    const res = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}/chat`);
+    const sess = res?.session || {};
+    cs.messages = Array.isArray(sess.messages) ? sess.messages : [];
+    cs.undoDepth = Number(sess.undo_depth ?? res?.undo_depth ?? 0);
+    cs.canUndo = Boolean(res?.can_undo ?? cs.undoDepth > 0);
+    cs.editable = res?.editable !== false;
+    cs.editMode = res?.edit_mode || "";
+    cs.pages = Array.isArray(res?.pages) ? res.pages : [];
+    cs.activeJobRules = Array.isArray(sess.active_job_rules) ? sess.active_job_rules : [];
+    cs.totalCostUsd = Number(sess.total_cost_usd ?? 0);
+    cs.loaded = true;
+    cs.errorText = "";
+  } catch (err) {
+    cs.loaded = true;
+    if (err.status === 404 || err.status === 400) {
+      cs.editable = false;
+    }
+  } finally {
+    cs.loading = false;
+    if (jobId === state.activeJobId) renderChatPanel();
+  }
+}
+
+async function loadPageBlocksForFallback(jobId, pageNum) {
+  if (!jobId || !pageNum) return [];
+  const cs = getChatState(jobId);
+  if (cs.blocksCache.has(pageNum)) {
+    const cached = cs.blocksCache.get(pageNum);
+    renderChatPageBlocksFallback(cached);
+    return cached;
+  }
+  try {
+    const res = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}/pages/${pageNum}/blocks`);
+    const blocks = Array.isArray(res?.blocks) ? res.blocks : [];
+    cs.blocksCache.set(pageNum, blocks);
+    if (jobId === state.activeJobId && pageNum === state.spotlightPage) {
+      renderChatPageBlocksFallback(blocks);
+    }
+    return blocks;
+  } catch {
+    return [];
+  }
+}
+
+function renderChatPageBlocksFallback(blocks) {
+  const wrap = $("chatPageBlocksFallback");
+  if (!wrap) return;
+  const shouldShow =
+    state.chatScope === "block" &&
+    !state.chatTarget?.blockIds?.length &&
+    Array.isArray(blocks) &&
+    blocks.length > 0;
+  wrap.hidden = !shouldShow;
+  if (!shouldShow) {
+    wrap.innerHTML = "";
+    return;
+  }
+  const regLabels = t("regions") || {};
+  wrap.innerHTML = "";
+  for (const blk of blocks.slice(0, 12)) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "chat-block-pill";
+    const kindName = regLabels[blk.kind] || blk.kind || "Block";
+    const snippet = String(blk.text_preview || "").trim().slice(0, 18);
+    btn.textContent = snippet ? `${kindName}: ${snippet}` : `${kindName} #${String(blk.id).slice(-3)}`;
+    btn.title = blk.text_preview || blk.id;
+    btn.addEventListener("click", () => {
+      state.chatTarget = {
+        blockIds: [blk.id],
+        pageNum: state.spotlightPage || null,
+        kind: blk.kind || "block",
+        label: `p.${state.spotlightPage || "?"} · ${kindName}`,
+        selectedText: "",
+      };
+      state.chatScope = "block";
+      syncIframeChatHighlight();
+      renderChatScopeUi();
+    });
+    wrap.appendChild(btn);
+  }
+}
+
+function updateChatScopeLabels() {
+  const pageBtn = $("chatScopePageBtn");
+  if (pageBtn) pageBtn.textContent = t("chatScopePage")(state.spotlightPage);
+}
+
+function renderChatScopeUi() {
+  updateChatScopeLabels();
+  document.querySelectorAll("#chatScopeSeg [data-chat-scope]").forEach((btn) => {
+    btn.classList.toggle("is-active", btn.dataset.chatScope === state.chatScope);
+  });
+
+  const hint = $("chatPickHint");
+  const chipWrap = $("chatTargetChipWrap");
+  const hasTarget = !!state.chatTarget && (
+    (Array.isArray(state.chatTarget.blockIds) && state.chatTarget.blockIds.length > 0) ||
+    !!state.chatTarget.selectedText
+  );
+
+  if (hint) {
+    const showHint = state.chatScope === "block" && !hasTarget;
+    hint.hidden = !showHint;
+    if (showHint) hint.textContent = t("chatPickHint");
+  }
+
+  if (chipWrap) {
+    chipWrap.hidden = !hasTarget;
+    chipWrap.innerHTML = "";
+    if (hasTarget) {
+      const chip = document.createElement("span");
+      chip.className = "chat-target-chip";
+      const labelParts = [];
+      if (state.chatTarget.label) labelParts.push(state.chatTarget.label);
+      if (state.chatTarget.selectedText) {
+        const snip = state.chatTarget.selectedText.slice(0, 22);
+        labelParts.push(`"${snip}${state.chatTarget.selectedText.length > 22 ? "…" : ""}"`);
+      }
+      const textSpan = document.createElement("span");
+      textSpan.className = "chat-target-chip-text";
+      textSpan.textContent = labelParts.join(" · ");
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.setAttribute("aria-label", "Clear selection");
+      closeBtn.textContent = "×";
+      closeBtn.addEventListener("click", () => {
+        state.chatTarget = null;
+        if (state.chatScope === "block") state.chatScope = "page";
+        syncIframeChatHighlight();
+        renderChatScopeUi();
+      });
+      chip.append(textSpan, closeBtn);
+      chipWrap.appendChild(chip);
+    }
+  }
+
+  const cs = getChatState(state.activeJobId);
+  if (state.chatScope === "block" && !hasTarget && state.spotlightPage > 0) {
+    const cached = cs.blocksCache.get(state.spotlightPage);
+    if (cached) renderChatPageBlocksFallback(cached);
+    else $("chatPageBlocksFallback").hidden = true;
+  } else {
+    $("chatPageBlocksFallback").hidden = true;
+  }
+}
+
+function setChatScope(scope) {
+  state.chatScope = scope;
+  if (scope === "block") {
+    const cs = getChatState(state.activeJobId);
+    if (!state.chatTarget) {
+      if (isMobileChatLayout()) {
+        // Minimize mobile bottom sheet briefly so user can tap a block directly in EPUB preview.
+        state.pickModeOnMobile = true;
+        state.chatOpen = false;
+        $("chatPanel").hidden = true;
+        $("chatBackdrop").hidden = true;
+        document.body.classList.add("chat-pick-mode");
+        syncIframePickState();
+        updateChatTriggers();
+        // Switch mobile tab to EPUB preview
+        state.mobilePane = "epub";
+        document.querySelectorAll(".mobile-tab").forEach((tEl) =>
+          tEl.classList.toggle("is-active", tEl.dataset.pane === "epub"),
+        );
+        $("splitStage").classList.remove("show-original");
+        $("splitStage").classList.add("show-epub");
+        toast(t("chatPickMobileToast"));
+        return;
+      }
+      if (state.spotlightPage > 0 && state.activeJobId) {
+        const doc = $("readerIframe")?.contentDocument;
+        const hasDomBlocks = !!doc?.querySelector("[data-block-id], [data-region-id]");
+        if (!hasDomBlocks) {
+          loadPageBlocksForFallback(state.activeJobId, state.spotlightPage);
+        } else if (cs.blocksCache.has(state.spotlightPage)) {
+          $("chatPageBlocksFallback").hidden = true;
+        }
+      }
+    }
+  }
+  renderChatScopeUi();
+}
+
+function renderChatPanel() {
+  const snap = state.jobs.get(state.activeJobId);
+  const cs = getChatState(state.activeJobId);
+
+  const hint = $("chatJobHint");
+  if (hint) hint.textContent = snap?.filename || "";
+
+  const headUndoBtn = $("chatHeadUndoBtn");
+  const headUndoCount = $("chatHeadUndoCount");
+  if (headUndoBtn && headUndoCount) {
+    const hasUndo = cs.canUndo && cs.undoDepth > 0;
+    headUndoBtn.hidden = !hasUndo;
+    headUndoBtn.disabled = !hasUndo || cs.sending;
+    headUndoCount.textContent = String(cs.undoDepth || 0);
+  }
+
+  renderChatScopeUi();
+
+  const stream = $("chatMessages");
+  if (stream) {
+    stream.innerHTML = "";
+    if (cs.messages.length === 0 && !cs.sending) {
+      const empty = document.createElement("div");
+      empty.className = "chat-empty";
+      empty.innerHTML = `
+        <p class="chat-empty-title">${escapeHtml(t("chatEmptyTitle"))}</p>
+        <p class="chat-empty-sub">${escapeHtml(t("chatEmptySub"))}</p>
+      `;
+      const chips = document.createElement("div");
+      chips.className = "chat-suggest-chips";
+      const suggestions = CHAT_QUICK_SUGGESTIONS[state.lang] || CHAT_QUICK_SUGGESTIONS.en;
+      for (const sText of suggestions) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "chat-suggest-chip";
+        btn.textContent = sText;
+        btn.disabled = !cs.editable;
+        btn.addEventListener("click", () => {
+          $("chatInput").value = sText;
+          autoResizeChatInput();
+          updateChatSendEnabled();
+          sendChatMessage();
+        });
+        chips.appendChild(btn);
+      }
+      empty.appendChild(chips);
+      stream.appendChild(empty);
+    } else {
+      let lastAssistantIdx = -1;
+      for (let i = cs.messages.length - 1; i >= 0; i--) {
+        if (cs.messages[i]?.role === "assistant") {
+          lastAssistantIdx = i;
+          break;
+        }
+      }
+      cs.messages.forEach((msg, idx) => {
+        const rawRole = msg?.role;
+        if (rawRole === "system") {
+          const wrap = document.createElement("div");
+          wrap.className = "chat-msg is-system";
+          const note = document.createElement("div");
+          note.className = "chat-undo-note";
+          note.textContent = msg?.content || msg?.text || "";
+          wrap.appendChild(note);
+          stream.appendChild(wrap);
+          return;
+        }
+        const role = rawRole === "user" ? "user" : "assistant";
+        const wrap = document.createElement("div");
+        wrap.className = `chat-msg is-${role}`;
+
+        const bubble = document.createElement("div");
+        bubble.className = "chat-bubble";
+        bubble.textContent = msg?.content || msg?.text || "";
+        wrap.appendChild(bubble);
+
+        if (role === "user" && msg?.scope_label) {
+          const sc = document.createElement("span");
+          sc.className = "chat-msg-scope";
+          sc.textContent = msg.scope_label;
+          wrap.appendChild(sc);
+        }
+
+        const changes = Array.isArray(msg?.changes)
+          ? msg.changes
+          : Array.isArray(msg?.applied_changes)
+            ? msg.applied_changes
+            : [];
+        if (role === "assistant" && changes.length > 0) {
+          const pills = document.createElement("div");
+          pills.className = "chat-change-pills";
+          for (const ch of changes) {
+            const p = document.createElement("span");
+            p.className = "badge badge-emerald";
+            p.textContent = formatAppliedChangePill(ch);
+            pills.appendChild(p);
+          }
+          wrap.appendChild(pills);
+        }
+
+        if (role === "assistant" && idx === lastAssistantIdx && cs.canUndo && cs.undoDepth > 0) {
+          const acts = document.createElement("div");
+          acts.className = "chat-msg-actions";
+          const undoBtn = document.createElement("button");
+          undoBtn.type = "button";
+          undoBtn.className = "btn btn-ghost btn-xs";
+          undoBtn.disabled = cs.sending;
+          undoBtn.textContent = t("chatUndoLast");
+          undoBtn.addEventListener("click", undoChatTurn);
+          acts.appendChild(undoBtn);
+          wrap.appendChild(acts);
+        }
+
+        stream.appendChild(wrap);
+      });
+    }
+
+    if (cs.sending) {
+      const typing = document.createElement("div");
+      typing.className = "chat-typing";
+      typing.innerHTML = `<span class="chat-dots" aria-hidden="true"><i></i><i></i><i></i></span><span>${escapeHtml(t("chatApplying"))}</span>`;
+      stream.appendChild(typing);
+    }
+
+    stream.scrollTop = stream.scrollHeight;
+  }
+
+  const banner = $("chatComposerBanner");
+  if (banner) {
+    if (!cs.editable) {
+      banner.hidden = false;
+      banner.className = "chat-composer-banner";
+      banner.textContent = t("chatNotEditable");
+    } else if (cs.errorText) {
+      banner.hidden = false;
+      banner.className = "chat-composer-banner is-error";
+      banner.textContent = cs.errorText;
+    } else {
+      banner.hidden = true;
+      banner.textContent = "";
+    }
+  }
+
+  const input = $("chatInput");
+  if (input) {
+    input.placeholder = t("chatPlaceholder");
+    input.disabled = !cs.editable || cs.sending;
+  }
+
+  const costMeta = $("chatCostMeta");
+  if (costMeta) {
+    if (cs.totalCostUsd > 0) {
+      costMeta.hidden = false;
+      costMeta.textContent = `$${cs.totalCostUsd.toFixed(4)}`;
+    } else {
+      costMeta.hidden = true;
+    }
+  }
+
+  const statusMeta = $("chatStatusMeta");
+  if (statusMeta) {
+    statusMeta.textContent = formatEditModeLabel(cs.editMode);
+  }
+
+  updateChatSendEnabled();
+}
+
+function formatEditModeLabel(mode) {
+  const key = String(mode || "").trim();
+  if (!key) return "";
+  const map = t("chatEditModes") || {};
+  return map[key] || "";
+}
+
+function formatAppliedChangePill(ch) {
+  if (typeof ch === "string") return ch;
+  if (ch?.summary) return ch.summary;
+  if (ch?.description) return ch.description;
+  if (ch?.kind && ch?.count != null) return `${ch.kind} ×${ch.count}`;
+  if (ch?.kind) return String(ch.kind);
+  return state.lang === "ko" ? "EPUB 갱신됨" : "EPUB updated";
+}
+
+function updateChatSendEnabled() {
+  const input = $("chatInput");
+  const btn = $("chatSendBtn");
+  const cs = getChatState(state.activeJobId);
+  if (!input || !btn) return;
+  btn.disabled = !cs.editable || cs.sending || !input.value.trim();
+}
+
+function autoResizeChatInput() {
+  const el = $("chatInput");
+  if (!el) return;
+  el.style.height = "auto";
+  el.style.height = `${Math.min(110, Math.max(38, el.scrollHeight))}px`;
+}
+
+function formatChatError(err) {
+  if (err?.status === 409) return t("chatErrBusy");
+  if (err?.status === 429) return t("chatErrRate");
+  if (err?.status === 402) return t("chatErrBudget");
+  return err?.message || "Request failed";
+}
+
+async function sendChatMessage() {
+  const jobId = state.activeJobId;
+  if (!jobId) return;
+  const input = $("chatInput");
+  const message = input.value.trim();
+  if (!message) return;
+
+  const cs = getChatState(jobId);
+  if (!cs.editable || cs.sending) return;
+
+  const scope = { mode: state.chatScope };
+  let scopeLabel = t("chatScopeAll");
+  if (state.chatScope === "page" && state.spotlightPage > 0) {
+    scope.page_number = state.spotlightPage;
+    scopeLabel = `p.${state.spotlightPage}`;
+  } else if (state.chatScope === "block") {
+    if (state.chatTarget?.pageNum) scope.page_number = state.chatTarget.pageNum;
+    else if (state.spotlightPage > 0) scope.page_number = state.spotlightPage;
+    if (state.chatTarget?.blockIds?.length) scope.block_ids = state.chatTarget.blockIds;
+    if (state.chatTarget?.selectedText) scope.selected_text = state.chatTarget.selectedText;
+    scopeLabel = state.chatTarget?.label || t("chatScopeBlock");
+  }
+
+  const savedInput = input.value;
+  input.value = "";
+  autoResizeChatInput();
+  cs.errorText = "";
+  cs.sending = true;
+  const optimisticUser = { role: "user", content: message, scope_label: scopeLabel };
+  cs.messages.push(optimisticUser);
+  renderChatPanel();
+
+  try {
+    const res = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        message,
+        scope,
+        active_global_rules: state.globalRules.filter((r) => r && r.enabled !== false),
+      }),
+    });
+
+    const assistantMsg = res?.assistant_message
+      ? {
+          ...res.assistant_message,
+          changes: Array.isArray(res.changes) ? res.changes : res.assistant_message.changes || [],
+        }
+      : {
+          role: "assistant",
+          content: t("chatUpdatedToast"),
+          changes: Array.isArray(res?.changes) ? res.changes : [],
+        };
+    cs.messages.push(assistantMsg);
+    cs.undoDepth = Number(res?.undo_depth ?? cs.undoDepth + 1);
+    cs.canUndo = Boolean(res?.can_undo ?? cs.undoDepth > 0);
+    if (res?.total_cost_usd != null) cs.totalCostUsd = Number(res.total_cost_usd);
+
+    if (res?.preview) {
+      await refreshEpubPreviewAfterEdit(res.preview);
+    }
+    toast(t("chatUpdatedToast"), "ok");
+
+    if (res?.suggested_rule) {
+      openPromoteModal(res.suggested_rule);
+    }
+  } catch (err) {
+    // Roll back optimistic user bubble and restore typed text so nothing is lost.
+    const idx = cs.messages.lastIndexOf(optimisticUser);
+    if (idx >= 0) cs.messages.splice(idx, 1);
+    const msg = formatChatError(err);
+    cs.errorText = msg;
+    input.value = savedInput;
+    autoResizeChatInput();
+    toast(msg, "error");
+  } finally {
+    cs.sending = false;
+    renderChatPanel();
+    if (!input.disabled && !isMobileChatLayout()) input.focus();
+  }
+}
+
+async function undoChatTurn() {
+  const jobId = state.activeJobId;
+  if (!jobId) return;
+  const cs = getChatState(jobId);
+  if (!cs.canUndo || cs.sending) return;
+
+  cs.sending = true;
+  cs.errorText = "";
+  renderChatPanel();
+  try {
+    const res = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}/chat/undo`, {
+      method: "POST",
+    });
+    const nextDepth = Number(res?.undo_depth ?? Math.max(0, cs.undoDepth - 1));
+    cs.undoDepth = Number.isFinite(nextDepth) ? Math.max(0, nextDepth) : 0;
+    cs.canUndo = Boolean(res?.can_undo ?? cs.undoDepth > 0) && cs.undoDepth > 0;
+    const rawSummary = String(res?.reverted_summary || "").trim();
+    const lastAssistant = [...cs.messages].reverse().find((m) => m?.role === "assistant");
+    const prevText = String(lastAssistant?.content || lastAssistant?.text || "").trim();
+    // Avoid repeating the undone assistant reply text inside the confirmation note.
+    const repeatsReply = rawSummary && prevText && (prevText === rawSummary || prevText.startsWith(rawSummary));
+    const confirmText = t("chatRevertedToast")(repeatsReply ? "" : rawSummary);
+    cs.messages.push({
+      role: "system",
+      content: `↩ ${confirmText}`,
+      changes: [],
+    });
+    if (res?.preview) {
+      await refreshEpubPreviewAfterEdit(res.preview);
+    }
+    toast(confirmText, "ok");
+  } catch (err) {
+    const msg = formatChatError(err);
+    cs.errorText = msg;
+    toast(msg, "error");
+  } finally {
+    cs.sending = false;
+    renderChatPanel();
+  }
+}
+
+async function refreshEpubPreviewAfterEdit(preview) {
+  const jobId = state.activeJobId;
+  if (!jobId) return;
+
+  if (Array.isArray(preview?.chapters) && preview.chapters.length > 0) {
+    state.chapters = preview.chapters;
+    renderChapterSelect();
+  } else {
+    await refreshChapters();
+  }
+
+  // Update job snapshot & download size info cleanly
+  try {
+    const fresh = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}`);
+    if (fresh?.job_id) {
+      state.jobs.set(jobId, fresh);
+      updateDownloadButton();
+      updateJobControls();
+    }
+  } catch { /* ignore */ }
+
+  if (preview?.epub_size_bytes != null) {
+    const kb = (Number(preview.epub_size_bytes) / 1024).toFixed(1);
+    const dlBtn = $("downloadEpubBtn");
+    if (dlBtn) dlBtn.title = `${kb} KB`;
+  }
+
+  // Preserve scroll position in #readerIframe while refreshing content in-place.
+  const iframe = $("readerIframe");
+  const doc = iframe?.contentDocument;
+  const prevScroll = doc?.documentElement?.scrollTop || doc?.body?.scrollTop || 0;
+  const updatedIds = Array.isArray(preview?.updated_chapter_ids) ? preview.updated_chapter_ids : [];
+
+  // Patch live stream chunks directly if backend sent updated_pages.
+  if (state.selectedChapter === "__live__" && Array.isArray(preview?.updated_pages) && preview.updated_pages.length > 0) {
+    for (const up of preview.updated_pages) {
+      if (!up?.page_num) continue;
+      const p = getOrCreatePage(up.page_num);
+      if (typeof up.html_fragment === "string") {
+        p.htmlFragment = up.html_fragment;
+        appendLiveFragment(p, false);
+      }
+    }
+    await refreshEpubCss(jobId);
+    if (doc?.documentElement) doc.documentElement.scrollTop = prevScroll;
+    syncIframePickState();
+    syncIframeChatHighlight();
+    return;
+  }
+
+  // When viewing a specific chapter, refetch HTML and swap body in-place without srcdoc blink.
+  const targetChapterId = state.selectedChapter !== "__live__"
+    ? state.selectedChapter
+    : (updatedIds[0] || state.chapters[0]?.id || null);
+
+  if (state.selectedChapter !== "__live__" && targetChapterId) {
+    try {
+      const html = await apiFetch(
+        `/api/jobs/${encodeURIComponent(jobId)}/chapters/${encodeURIComponent(targetChapterId)}/html`,
+      );
+      if (doc?.body && !iframe.hidden) {
+        const parsed = new DOMParser().parseFromString(html, "text/html");
+        syncRootAttributes(doc, parsed);
+        doc.body.innerHTML = parsed.body.innerHTML;
+        const incomingStyle = parsed.head?.querySelector("style");
+        if (incomingStyle) {
+          injectEpubCssIntoIframe(iframe, incomingStyle.textContent);
+        }
+        applyReaderTheme();
+        injectChatPickHooks(iframe);
+        syncIframeChatHighlight();
+        await refreshEpubCss(jobId);
+        requestAnimationFrame(() => {
+          if (doc.documentElement) doc.documentElement.scrollTop = prevScroll;
+          if (doc.body) doc.body.scrollTop = prevScroll;
+        });
+      } else {
+        iframe.srcdoc = html;
+        iframe.addEventListener("load", () => {
+          applyReaderTheme();
+          injectChatPickHooks(iframe);
+          syncIframeChatHighlight();
+          refreshEpubCss(jobId);
+          const d = iframe.contentDocument;
+          if (d?.documentElement) d.documentElement.scrollTop = prevScroll;
+          if (d?.body) d.body.scrollTop = prevScroll;
+        }, { once: true });
+      }
+    } catch { /* ignore */ }
+  } else if (state.selectedChapter === "__live__" && state.chapters.length > 0 && updatedIds.length > 0) {
+    // Switch cleanly into the updated chapter so user immediately sees exact post-edit EPUB HTML.
+    state.selectedChapter = updatedIds[0];
+    renderChapterSelect();
+    try {
+      const html = await apiFetch(
+        `/api/jobs/${encodeURIComponent(jobId)}/chapters/${encodeURIComponent(state.selectedChapter)}/html`,
+      );
+      $("readerEmptyState").hidden = true;
+      iframe.hidden = false;
+      state.iframeDocReady = false;
+      iframe.srcdoc = html;
+      iframe.addEventListener("load", () => {
+        applyReaderTheme();
+        injectChatPickHooks(iframe);
+        syncIframeChatHighlight();
+        refreshEpubCss(jobId);
+        const d = iframe.contentDocument;
+        if (d?.documentElement) d.documentElement.scrollTop = prevScroll;
+        if (d?.body) d.body.scrollTop = prevScroll;
+      }, { once: true });
+    } catch { /* ignore */ }
+  } else {
+    // Style-only edits may have no updated_chapter_ids/updated_pages; still refresh live EPUB CSS.
+    await refreshEpubCss(jobId);
+  }
+
+  // Clear stale block cache so subsequent block listings reflect new structure.
+  const cs = getChatState(jobId);
+  cs.blocksCache.clear();
+}
+
+function inferChatBlockKind(el) {
+  if (!el) return "paragraph";
+  const explicit = el.getAttribute?.("data-kind");
+  if (explicit) return explicit;
+  const tagName = (el.tagName || "").toLowerCase();
+  if (
+    el.matches?.("table, .table-wrap") ||
+    el.classList?.contains("table-fallback-text") ||
+    !!el.querySelector?.("table")
+  ) {
+    return "table";
+  }
+  if (tagName === "figure" || tagName === "img" || el.classList?.contains("figure")) {
+    return "figure";
+  }
+  if (/^h[1-6]$/.test(tagName)) return "heading";
+  return "paragraph";
+}
+
+function resolveChatBlockPage(el) {
+  if (el) {
+    const direct = el.getAttribute?.("data-page");
+    if (direct && Number(direct) > 0) return Number(direct);
+    const pagedAncestor = el.closest?.("[data-page]");
+    const ancPage = pagedAncestor?.getAttribute?.("data-page");
+    if (ancPage && Number(ancPage) > 0) return Number(ancPage);
+    const chunk = el.closest?.("[data-chunk-page]");
+    const chunkPage = chunk?.getAttribute?.("data-chunk-page");
+    if (chunkPage && Number(chunkPage) > 0) return Number(chunkPage);
+  }
+  return state.spotlightPage || null;
+}
+
+// --- Click-to-Select & Text Selection inside #readerIframe ---
+function injectChatPickHooks(iframe) {
+  const doc = iframe?.contentDocument;
+  if (!doc || !doc.head || !doc.body) return;
+
+  if (!doc.getElementById("unspine-chat-pick-style")) {
+    const style = doc.createElement("style");
+    style.id = "unspine-chat-pick-style";
+    style.textContent = `
+      body.unspine-pick-active [data-block-id]:hover,
+      body.unspine-pick-active [data-region-id]:hover {
+        outline: 1.5px dashed var(--unspine-accent-ring, rgba(59, 91, 219, 0.58));
+        outline-offset: 2px;
+        border-radius: 4px;
+        cursor: pointer;
+      }
+      .is-chat-selected {
+        outline: 2px solid var(--unspine-accent, #3B5BDB) !important;
+        outline-offset: 3px;
+        background: var(--unspine-accent-soft, rgba(59, 91, 219, 0.08)) !important;
+        border-radius: 4px;
+      }
+    `;
+    doc.head.appendChild(style);
+  }
+
+  if (!doc.body.dataset.unspineChatWired) {
+    doc.body.dataset.unspineChatWired = "1";
+
+    doc.addEventListener("click", (e) => {
+      if (!state.chatOpen && !state.pickModeOnMobile) return;
+      const target = e.target?.closest?.("[data-block-id], [data-region-id]");
+      if (!target) return;
+      const blockId = target.getAttribute("data-block-id") || target.getAttribute("data-region-id");
+      if (!blockId) return;
+
+      const pageNum = resolveChatBlockPage(target);
+      const regLabels = t("regions") || {};
+      const kind = inferChatBlockKind(target);
+      const kindLabel = regLabels[kind] || kind;
+      const sameKindNodes = Array.from(doc.querySelectorAll(`[data-block-id], [data-region-id]`)).filter(
+        (n) => inferChatBlockKind(n) === kind,
+      );
+      const ordinal = Math.max(1, sameKindNodes.indexOf(target) + 1);
+      const label = `${pageNum ? `p.${pageNum} · ` : ""}${kindLabel} #${ordinal}`;
+
+      let selectedText = "";
+      try {
+        selectedText = String(doc.getSelection?.()?.toString() || "").trim().slice(0, 240);
+      } catch { /* ignore */ }
+
+      state.chatTarget = {
+        blockIds: [blockId],
+        pageNum,
+        kind,
+        label,
+        selectedText,
+      };
+      state.chatScope = "block";
+      syncIframeChatHighlight();
+
+      if (state.pickModeOnMobile) {
+        state.pickModeOnMobile = false;
+        setChatOpen(true);
+      } else {
+        renderChatScopeUi();
+      }
+      e.stopPropagation();
+    });
+
+    doc.addEventListener("mouseup", () => {
+      if (!state.chatOpen && !state.pickModeOnMobile) return;
+      let selText = "";
+      try {
+        selText = String(doc.getSelection?.()?.toString() || "").trim().slice(0, 240);
+      } catch { /* ignore */ }
+      if (!selText || selText.length < 2) return;
+
+      const anchor = doc.getSelection?.()?.anchorNode;
+      const el = anchor?.nodeType === 1 ? anchor : anchor?.parentElement;
+      const blockEl = el?.closest?.("[data-block-id], [data-region-id]");
+      const blockId = blockEl?.getAttribute("data-block-id") || blockEl?.getAttribute("data-region-id") || null;
+      const pageNum = resolveChatBlockPage(blockEl || el);
+
+      state.chatTarget = {
+        blockIds: blockId ? [blockId] : [],
+        pageNum,
+        kind: blockId ? "selection" : "text",
+        label: pageNum ? `p.${pageNum} · ${t("chatScopeBlock")}` : t("chatScopeBlock"),
+        selectedText: selText,
+      };
+      state.chatScope = "block";
+      syncIframeChatHighlight();
+      renderChatScopeUi();
+    });
+  }
+
+  syncIframePickState();
+  syncIframeChatHighlight();
+}
+
+function syncIframePickState() {
+  const doc = $("readerIframe")?.contentDocument;
+  if (!doc?.body) return;
+  doc.body.classList.toggle("unspine-pick-active", state.chatOpen || state.pickModeOnMobile);
+}
+
+function syncIframeChatHighlight() {
+  const doc = $("readerIframe")?.contentDocument;
+  if (!doc) return;
+  doc.querySelectorAll(".is-chat-selected").forEach((n) => n.classList.remove("is-chat-selected"));
+  const ids = state.chatTarget?.blockIds || [];
+  for (const id of ids) {
+    const escaped = CSS.escape(id);
+    const el = doc.querySelector(`[data-block-id="${escaped}"], [data-region-id="${escaped}"]`);
+    if (el) el.classList.add("is-chat-selected");
+  }
 }
 
 // --- Event Wiring ---
@@ -2538,10 +4293,11 @@ function wireEvents() {
   $("settingsBtn").addEventListener("click", () => {
     loadConfig();
     $("settingsBackdrop").hidden = false;
+    updateChatTriggers();
   });
-  $("settingsCloseBtn").addEventListener("click", () => { $("settingsBackdrop").hidden = true; });
+  $("settingsCloseBtn").addEventListener("click", () => { $("settingsBackdrop").hidden = true; updateChatTriggers(); });
   $("settingsBackdrop").addEventListener("click", (e) => {
-    if (e.target === $("settingsBackdrop")) $("settingsBackdrop").hidden = true;
+    if (e.target === $("settingsBackdrop")) { $("settingsBackdrop").hidden = true; updateChatTriggers(); }
   });
   $("settingsForm").addEventListener("submit", saveConfig);
   $("testConnBtn").addEventListener("click", testConnection);
@@ -2555,10 +4311,95 @@ function wireEvents() {
   $("openReportBtn").addEventListener("click", openReportDrawer);
   $("sealReportBtn").addEventListener("click", openReportDrawer);
   $("verifiedPillBtn").addEventListener("click", openReportDrawer);
-  $("reportCloseBtn").addEventListener("click", () => { $("reportBackdrop").hidden = true; });
+  $("reportCloseBtn").addEventListener("click", () => { $("reportBackdrop").hidden = true; updateChatTriggers(); });
   $("reportBackdrop").addEventListener("click", (e) => {
-    if (e.target === $("reportBackdrop")) $("reportBackdrop").hidden = true;
+    if (e.target === $("reportBackdrop")) { $("reportBackdrop").hidden = true; updateChatTriggers(); }
   });
+
+  // Pre-Analysis Rules Bar
+  $("docRuleInput").addEventListener("input", (e) => {
+    state.docRuleText = e.target.value;
+  });
+  $("heroRulesViewBtn").addEventListener("click", openRulesDrawer);
+  $("bypassGlobalRulesChk").addEventListener("change", (e) => {
+    state.bypassGlobalRules = e.target.checked;
+    renderHeroRulesBar();
+  });
+
+  // Global Rules Drawer
+  $("rulesBtn").addEventListener("click", openRulesDrawer);
+  $("settingsOpenRulesBtn").addEventListener("click", () => {
+    $("settingsBackdrop").hidden = true;
+    openRulesDrawer();
+  });
+  $("rulesCloseBtn").addEventListener("click", () => { closeRulesDrawer(); updateChatTriggers(); });
+  $("rulesBackdrop").addEventListener("click", (e) => {
+    if (e.target === $("rulesBackdrop")) { closeRulesDrawer(); updateChatTriggers(); }
+  });
+  $("ruleAddToggleBtn").addEventListener("click", () => {
+    const form = $("ruleAddForm");
+    form.hidden = !form.hidden;
+    if (!form.hidden) {
+      populateRuleCategorySelect($("ruleNewCategory"), "custom");
+      $("ruleNewTitle").focus();
+    }
+  });
+  $("ruleNewCancelBtn").addEventListener("click", () => {
+    $("ruleAddForm").reset();
+    $("ruleAddForm").hidden = true;
+  });
+  $("ruleAddForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const title = $("ruleNewTitle").value.trim();
+    const instruction = $("ruleNewInstruction").value.trim();
+    const category = $("ruleNewCategory").value || "custom";
+    if (!title || !instruction) return;
+    const ok = await createGlobalRule({
+      title,
+      instruction,
+      category,
+      action: { type: "custom_prompt", prompt: instruction },
+      enabled: true,
+      source: "user",
+    });
+    if (ok) {
+      $("ruleAddForm").reset();
+      $("ruleAddForm").hidden = true;
+      toast(t("rulesAddedToast"), "ok");
+    }
+  });
+
+  // Global Rule Promotion Modal
+  $("promoteCloseBtn").addEventListener("click", () => { closePromoteModal(); updateChatTriggers(); });
+  $("promoteOnceBtn").addEventListener("click", () => { closePromoteModal(); updateChatTriggers(); });
+  $("promoteBackdrop").addEventListener("click", (e) => {
+    if (e.target === $("promoteBackdrop")) { closePromoteModal(); updateChatTriggers(); }
+  });
+  $("promoteSaveBtn").addEventListener("click", async () => {
+    await confirmPromoteRule();
+    updateChatTriggers();
+  });
+
+  // AI Edit Chat Panel
+  $("chatToggleBtn").addEventListener("click", () => setChatOpen(!state.chatOpen));
+  $("chatFab").addEventListener("click", () => setChatOpen(true));
+  $("chatCloseBtn").addEventListener("click", () => setChatOpen(false));
+  $("chatBackdrop").addEventListener("click", () => setChatOpen(false));
+  $("chatHeadUndoBtn").addEventListener("click", undoChatTurn);
+  document.querySelectorAll("#chatScopeSeg [data-chat-scope]").forEach((btn) => {
+    btn.addEventListener("click", () => setChatScope(btn.dataset.chatScope));
+  });
+  $("chatInput").addEventListener("input", () => {
+    autoResizeChatInput();
+    updateChatSendEnabled();
+  });
+  $("chatInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      sendChatMessage();
+    }
+  });
+  $("chatSendBtn").addEventListener("click", sendChatMessage);
 
   // Review Tray & Modal
   $("reviewTrayBtn").addEventListener("click", () => openReviewModal(0));
@@ -2636,13 +4477,16 @@ function wireEvents() {
   window.addEventListener("keydown", (e) => {
     const tag = document.activeElement?.tagName;
     if (e.key === "Escape") {
+      if (!$("promoteBackdrop").hidden) { closePromoteModal(); updateChatTriggers(); return; }
+      if (!$("rulesBackdrop").hidden) { closeRulesDrawer(); updateChatTriggers(); return; }
+      if (state.chatOpen && isMobileChatLayout()) { setChatOpen(false); return; }
       if (!$("reviewBackdrop").hidden) {
         if (state.modalEditMode) { state.modalEditMode = null; renderReviewModal(); }
         else closeReviewModal();
         return;
       }
-      if (!$("settingsBackdrop").hidden) { $("settingsBackdrop").hidden = true; return; }
-      if (!$("reportBackdrop").hidden) { $("reportBackdrop").hidden = true; return; }
+      if (!$("settingsBackdrop").hidden) { $("settingsBackdrop").hidden = true; updateChatTriggers(); return; }
+      if (!$("reportBackdrop").hidden) { $("reportBackdrop").hidden = true; updateChatTriggers(); return; }
       return;
     }
 
@@ -2674,6 +4518,9 @@ function wireEvents() {
       const p = state.pages.get(state.spotlightPage);
       if (p) updateScanBeam(p.progressPct, p.stage, !!p.repairLabel);
     }
+    if (state.chatOpen) {
+      $("chatBackdrop").hidden = !isMobileChatLayout();
+    }
   });
 }
 
@@ -2681,6 +4528,6 @@ function wireEvents() {
 applyI18n();
 wireEvents();
 loadSamples();
-loadConfig();
+loadConfig().finally(() => loadGlobalRules());
 loadInitialJobs();
 connectGlobalSse();

@@ -5,7 +5,7 @@ pub mod pack;
 pub mod render;
 pub mod validate;
 
-pub use css::build_css_bundle;
+pub use css::{build_css_bundle, render_style_overrides};
 pub use pack::{PackOptions, pack_epub_bytes};
 pub use render::{
     RenderTarget, escape_xml_attr, escape_xml_text, normalize_text_for_epub,
@@ -182,6 +182,7 @@ mod tests {
                             }],
                             render_mode: TableRenderMode::NativeHtml,
                             fallback_asset_id: None,
+                            original_bbox: None,
                             source_page: 2,
                         },
                         Block::Callout {
@@ -293,6 +294,7 @@ mod tests {
                     DarkModeHint::AddLightPlate,
                 ),
             ],
+            style_overrides: None,
         }
     }
 
@@ -832,6 +834,7 @@ mod tests {
                 latex: r"\frac{1}{N}\sum_{i=1}^{N} x_i".into(),
                 label: Some("(1)".into()),
                 fallback_asset_id: None,
+                original_bbox: None,
                 source_page: 1,
             },
             Block::Equation {
@@ -839,6 +842,7 @@ mod tests {
                 latex: r"E = mc^2".into(),
                 label: Some("(2)".into()),
                 fallback_asset_id: Some("a-eq".into()),
+                original_bbox: None,
                 source_page: 1,
             },
         ];
@@ -1133,10 +1137,19 @@ mod tests {
         assert!(report.valid, "Tier-A errors: {:?}", report.issues);
 
         let nav = read_zip_entry_str(&epub, "OEBPS/nav.xhtml");
-        assert!(nav.contains(">초 록<"), "2-char spaced KO heading dropped:\n{nav}");
-        assert!(nav.contains(">서 론<"), "2-char spaced KO heading dropped:\n{nav}");
+        assert!(
+            nav.contains(">초 록<"),
+            "2-char spaced KO heading dropped:\n{nav}"
+        );
+        assert!(
+            nav.contains(">서 론<"),
+            "2-char spaced KO heading dropped:\n{nav}"
+        );
         assert!(nav.contains(">引言<"), "2-char CJK heading dropped:\n{nav}");
-        assert!(nav.contains(">결 론<"), "2-char spaced KO heading dropped:\n{nav}");
+        assert!(
+            nav.contains(">결 론<"),
+            "2-char spaced KO heading dropped:\n{nav}"
+        );
         assert!(!nav.contains(">Note:<"), "colon H3 run-in leaked:\n{nav}");
 
         // Verify true 3-level nested <ol>: H1 -> ol -> H2 (引言) -> ol -> H3 (가./나.).
@@ -1258,13 +1271,25 @@ mod tests {
         let toc_start = nav_tp.find("<nav id=\"toc\"").unwrap();
         let toc_end = nav_tp[toc_start..].find("</nav>").unwrap() + toc_start;
         let toc_sec = &nav_tp[toc_start..toc_end];
-        assert!(!toc_sec.contains("My Book Title"), "titlepage must be omitted from toc:\n{toc_sec}");
-        assert!(toc_sec.contains("Chapter 1: Dawn"), "body chapter must be in toc:\n{toc_sec}");
+        assert!(
+            !toc_sec.contains("My Book Title"),
+            "titlepage must be omitted from toc:\n{toc_sec}"
+        );
+        assert!(
+            toc_sec.contains("Chapter 1: Dawn"),
+            "body chapter must be in toc:\n{toc_sec}"
+        );
         let lm_start = nav_tp.find("epub:type=\"landmarks\"").unwrap();
         let lm_end = nav_tp[lm_start..].find("</nav>").unwrap() + lm_start;
         let lm_sec = &nav_tp[lm_start..lm_end];
-        assert!(lm_sec.contains("epub:type=\"titlepage\" href=\"text/ch-001.xhtml\""), "landmarks:\n{lm_sec}");
-        assert!(lm_sec.contains("epub:type=\"bodymatter\" href=\"text/ch-002.xhtml\""), "landmarks:\n{lm_sec}");
+        assert!(
+            lm_sec.contains("epub:type=\"titlepage\" href=\"text/ch-001.xhtml\""),
+            "landmarks:\n{lm_sec}"
+        );
+        assert!(
+            lm_sec.contains("epub:type=\"bodymatter\" href=\"text/ch-002.xhtml\""),
+            "landmarks:\n{lm_sec}"
+        );
 
         // 2. With is_titlepage = false: ch-001 remains in toc identically to baseline.
         ir.chapters[0].is_titlepage = false;
@@ -1327,5 +1352,84 @@ mod tests {
             ),
             "epubcheck failed: {status:?}"
         );
+    }
+
+    #[test]
+    fn style_overrides_are_embedded_in_epub_stylesheet() {
+        let mut ir = rich_book_ir(LangTag::Ko, WritingDirection::LtrHorizontal, None);
+        ir.assets = vec![make_asset(
+            "a-fig",
+            "fig1.png",
+            "image/png",
+            40,
+            40,
+            DarkModeHint::NaturalPhoto,
+        )];
+        ir.style_overrides = Some(unspine_core::StyleOverrides {
+            font_size_em: Some(1.15),
+            line_height: Some(1.9),
+            margin_h_pct: Some(7.0),
+            text_align: Some(unspine_core::StyleTextAlign::Start),
+            paragraph_spacing_em: Some(0.95),
+            heading_scale: Some(1.1),
+            table_compact: Some(true),
+        });
+        let mut assets = HashMap::new();
+        assets.insert("a-fig".to_string(), make_png(40, 40));
+
+        let epub = pack_epub_bytes(&ir, &assets, &PackOptions::default()).unwrap();
+        let css = read_zip_entry_str(&epub, "OEBPS/styles/unspine.css");
+        assert!(css.contains("font-size: 1.15em;"));
+        assert!(css.contains("line-height: 1.90;"));
+        assert!(css.contains("margin-left: 7.00%;"));
+        let report = validate_epub_bytes(&epub, ReaderProfile::Universal);
+        assert!(report.valid, "issues: {:#?}", report.issues);
+    }
+
+    #[test]
+    fn validator_catches_xss_script_event_handler_dangerous_uri_and_unsafe_css() {
+        let ir = rich_book_ir(LangTag::En, WritingDirection::LtrHorizontal, None);
+        let mut assets = HashMap::new();
+        assets.insert("a-fig".to_string(), make_png(40, 40));
+        let clean = pack_epub_bytes(&ir, &assets, &PackOptions::default()).unwrap();
+
+        let bad_script = rewrite_zip_entry(&clean, "OEBPS/text/ch-001.xhtml", |s| {
+            s.replace("</body>", "<script>alert(1)</script></body>")
+        });
+        let r_script = validate_epub_bytes(&bad_script, ReaderProfile::Universal);
+        assert!(!r_script.valid);
+        assert!(r_script.issues.iter().any(|i| i.code == "SEC-XSS-001"));
+
+        let bad_event = rewrite_zip_entry(&clean, "OEBPS/text/ch-001.xhtml", |s| {
+            s.replace("</body>", "<p onclick=\"alert(1)\">x</p></body>")
+        });
+        let r_event = validate_epub_bytes(&bad_event, ReaderProfile::Universal);
+        assert!(!r_event.valid);
+        assert!(r_event.issues.iter().any(|i| i.code == "SEC-XSS-002"));
+
+        let bad_uri = rewrite_zip_entry(&clean, "OEBPS/text/ch-001.xhtml", |s| {
+            s.replace(
+                "</body>",
+                "<p><a href=\"vbscript:msgbox(1)\">x</a><a href=\"data:text/html,&lt;b&gt;x\">y</a><a href=\"java&#x09;script:alert(1)\">z</a></p></body>",
+            )
+        });
+        let r_uri = validate_epub_bytes(&bad_uri, ReaderProfile::Universal);
+        assert!(!r_uri.valid);
+        assert!(r_uri.issues.iter().any(|i| i.code == "SEC-XSS-003"));
+
+        let bad_css = rewrite_zip_entry(&clean, "OEBPS/styles/unspine.css", |s| {
+            format!(
+                "{s}\n@import url(https://evil.example/x.css);\n.x {{ width: expression(alert(1)); background-image: url(data:text/html,hi); content: \"javascript:alert(1)\"; }}\n"
+            )
+        });
+        let r_css = validate_epub_bytes(&bad_css, ReaderProfile::Universal);
+        assert!(!r_css.valid);
+        for code in ["SEC-CSS-001", "SEC-CSS-002", "SEC-CSS-003", "SEC-CSS-004"] {
+            assert!(
+                r_css.issues.iter().any(|i| i.code == code),
+                "expected {code} in {:?}",
+                r_css.issues
+            );
+        }
     }
 }

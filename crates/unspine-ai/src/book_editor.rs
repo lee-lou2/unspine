@@ -11,14 +11,14 @@ use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 use unspine_core::{
     AppError, Block, CostEntry, DroppedElement, Inline, LangTag, NormBox, PageDraft, PageSignals,
-    PdfOutlineItem, TableRow, VisionConfig,
+    PdfOutlineItem, RuleSet, TableRow, VisionConfig,
 };
 
 use crate::cache::DiskCache;
 use crate::vlm::client::{OpenAiVlmClient, TextJsonOutcome, TextJsonRequest};
 use crate::vlm::schema::{
-    extract_first_to_last_brace, extract_outermost_json_object, repair_bracket_balance,
-    repair_missing_commas, strip_markdown_fence, strip_trailing_commas,
+    extract_first_to_last_brace, extract_outermost_json_object, format_rules_prompt_section,
+    repair_bracket_balance, repair_missing_commas, strip_markdown_fence, strip_trailing_commas,
 };
 
 pub const BOOK_EDITOR_MAX_TOKENS: u32 = 8192;
@@ -1588,9 +1588,18 @@ async fn execute_single_editor_window(
     cache_namespace: &[u8],
     model: &str,
     built_json: &str,
+    rules_prompt: Option<&str>,
+    rules_digest: Option<&str>,
 ) -> Result<WindowExecOk, Box<(String, Option<CostEntry>)>> {
-    let cache_key =
-        DiskCache::compute_key(&[cache_namespace, model.as_bytes(), built_json.as_bytes()]);
+    let cache_key = match rules_digest {
+        Some(digest) => DiskCache::compute_key(&[
+            cache_namespace,
+            model.as_bytes(),
+            built_json.as_bytes(),
+            digest.as_bytes(),
+        ]),
+        None => DiskCache::compute_key(&[cache_namespace, model.as_bytes(), built_json.as_bytes()]),
+    };
     if let Some(c) = cache
         && let Ok(Some(hit)) = c.get::<CachedBookEditorEntry>(&cache_key)
     {
@@ -1617,8 +1626,15 @@ async fn execute_single_editor_window(
         });
     }
 
+    let system_prompt = match rules_prompt {
+        Some(section) => format!(
+            "{}\n\n{section}\nApply rules strictly via the typed DSL ops above; never invent prose or break invariance.",
+            book_editor_system_prompt()
+        ),
+        None => book_editor_system_prompt().to_string(),
+    };
     let req = TextJsonRequest {
-        system_prompt: book_editor_system_prompt().to_string(),
+        system_prompt,
         user_prompt: format!("Book structural skeleton JSON:\n{built_json}"),
         max_tokens: BOOK_EDITOR_MAX_TOKENS,
         reasoning_effort: Some(BOOK_EDITOR_REASONING_EFFORT.to_string()),
@@ -1662,10 +1678,12 @@ async fn execute_single_editor_window(
     })
 }
 
-/// Execute the full Book Editor pass: skeleton -> SHA-256 disk cache -> single LLM call (or
-/// overlapping `< 26K`-token page windows when full skeleton exceeds `26,000` tokens) ->
-/// stack-aware JSON parse -> `O(N)` invariance-verified transactional apply with atomic rollback.
-pub async fn run_book_editor(
+/// Execute the full Book Editor pass with optional conversion rules.
+///
+/// When `rules` is `None` or has no enabled rules, prompts and cache keys are byte-for-byte
+/// identical to the baseline `book_editor_v1` / `book_editor_v1_win` namespaces.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_book_editor_with_rules(
     llm: &dyn BookEditorLlm,
     cache: Option<&DiskCache>,
     title: &str,
@@ -1673,13 +1691,35 @@ pub async fn run_book_editor(
     pdf_outline: &[PdfOutlineItem],
     drafts: &mut [PageDraft],
     signals: &[PageSignals],
+    rules: Option<&RuleSet>,
 ) -> BookEditorResult {
+    let rules_digest = rules.and_then(RuleSet::cache_digest);
+    let rules_prompt = rules.and_then(format_rules_prompt_section);
+    let single_ns: &[u8] = if rules_digest.is_some() {
+        b"book_editor_v1_rules"
+    } else {
+        b"book_editor_v1"
+    };
+    let win_ns: &[u8] = if rules_digest.is_some() {
+        b"book_editor_v1_win_rules"
+    } else {
+        b"book_editor_v1_win"
+    };
     let model = llm.model_id().to_string();
     let built = build_book_skeleton(title, lang, pdf_outline, drafts, signals);
 
     // Single-shot path for books `<= 26,000` estimated tokens (100% cache-key compatible!).
     if built.estimated_tokens <= CHUNKED_SKELETON_TOKEN_THRESHOLD {
-        match execute_single_editor_window(llm, cache, b"book_editor_v1", &model, &built.json).await
+        match execute_single_editor_window(
+            llm,
+            cache,
+            single_ns,
+            &model,
+            &built.json,
+            rules_prompt.as_deref(),
+            rules_digest.as_deref(),
+        )
+        .await
         {
             Ok(w) => {
                 let applied = apply_book_edit_plan(
@@ -1787,9 +1827,11 @@ pub async fn run_book_editor(
         match execute_single_editor_window(
             llm,
             cache,
-            b"book_editor_v1_win",
+            win_ns,
             &model,
             &win.built.json,
+            rules_prompt.as_deref(),
+            rules_digest.as_deref(),
         )
         .await
         {
@@ -1878,6 +1920,21 @@ pub async fn run_book_editor(
         },
         cost_to_record: Some(agg_cost),
     }
+}
+
+/// Execute the full Book Editor pass: skeleton -> SHA-256 disk cache -> single LLM call (or
+/// overlapping `< 26K`-token page windows when full skeleton exceeds `26,000` tokens) ->
+/// stack-aware JSON parse -> `O(N)` invariance-verified transactional apply with atomic rollback.
+pub async fn run_book_editor(
+    llm: &dyn BookEditorLlm,
+    cache: Option<&DiskCache>,
+    title: &str,
+    lang: LangTag,
+    pdf_outline: &[PdfOutlineItem],
+    drafts: &mut [PageDraft],
+    signals: &[PageSignals],
+) -> BookEditorResult {
+    run_book_editor_with_rules(llm, cache, title, lang, pdf_outline, drafts, signals, None).await
 }
 
 /// Linear `O(N)` body-text invariance score (strict lower bound on normalized edit similarity).
@@ -2603,6 +2660,7 @@ mod tests {
                 .collect(),
             render_mode: TableRenderMode::NativeHtml,
             fallback_asset_id: None,
+            original_bbox: None,
             source_page: page,
         }
     }
@@ -3350,6 +3408,7 @@ mod tests {
                     rows: vec![],
                     render_mode: unspine_core::TableRenderMode::NativeHtml,
                     fallback_asset_id: None,
+                    original_bbox: None,
                     source_page: 2,
                 },
                 para("p2_note", 2, "최대 인력 수임."),

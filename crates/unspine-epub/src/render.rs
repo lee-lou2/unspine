@@ -454,6 +454,7 @@ fn render_block(ctx: &mut RenderCtx<'_>, block: &Block, out: &mut String, inside
             render_mode,
             fallback_asset_id,
             source_page,
+            ..
         } => {
             render_table(
                 ctx,
@@ -493,6 +494,7 @@ fn render_block(ctx: &mut RenderCtx<'_>, block: &Block, out: &mut String, inside
             label,
             fallback_asset_id,
             source_page,
+            ..
         } => {
             render_equation(
                 ctx,
@@ -609,9 +611,17 @@ fn render_table(
         }
         out.push_str("</figure>\n");
         if !headers.is_empty() || !rows.is_empty() {
-            out.push_str(
-                "<details class=\"table-fallback-text\">\n  <summary>Table text</summary>\n",
-            );
+            let lang = ctx.ir.metadata.language.as_bcp47().to_ascii_lowercase();
+            let summary_label = if lang.starts_with("ko") {
+                "표 원본 텍스트"
+            } else if lang.starts_with("ja") {
+                "表のテキスト"
+            } else {
+                "Table text"
+            };
+            out.push_str(&format!(
+                "<details class=\"table-fallback-text\"{pattrs}>\n  <summary>{summary_label}</summary>\n"
+            ));
             render_html_table_inner(ctx, None, headers, rows, true, out);
             out.push_str("</details>\n");
         }
@@ -694,11 +704,7 @@ fn sanitize_table_section<'a>(rows: &'a [TableRow]) -> Vec<Vec<SanitizedTableCel
 
     for (r, row) in rows.iter().enumerate() {
         let occupied_in_row = occ[r].iter().filter(|&&used| used).count();
-        let raw_colspan_sum: usize = row
-            .cells
-            .iter()
-            .map(|c| c.colspan.max(1) as usize)
-            .sum();
+        let raw_colspan_sum: usize = row.cells.iter().map(|c| c.colspan.max(1) as usize).sum();
         if occupied_in_row == 0 {
             section_width = section_width.max(raw_colspan_sum);
         }
@@ -1270,9 +1276,7 @@ fn render_inlines(ctx: &mut RenderCtx<'_>, inlines: &[Inline], out: &mut String)
                         escape_xml_attr(clean_latex.trim()),
                     ));
                 } else if let Some(math_html) = render_simple_latex_to_html(&clean_latex) {
-                    out.push_str(&format!(
-                        "<span class=\"math-inline\">{math_html}</span>",
-                    ));
+                    out.push_str(&format!("<span class=\"math-inline\">{math_html}</span>",));
                 } else {
                     out.push_str(&format!(
                         "<span class=\"math-fallback\">{}</span>",
@@ -1497,8 +1501,9 @@ fn percent_encode_path(path: &str) -> String {
 }
 
 fn is_safe_href(href: &str) -> bool {
-    let t = href.trim();
-    if t.is_empty() {
+    let cleaned: String = href.chars().filter(|c| !c.is_ascii_control()).collect();
+    let t = cleaned.trim();
+    if t.is_empty() || t.starts_with("//") {
         return false;
     }
     if t.starts_with('#') || !t.contains(':') {
@@ -1690,12 +1695,7 @@ fn parse_latex_script_arg(
     }
 }
 
-fn parse_latex_command(
-    chars: &[char],
-    pos: &mut usize,
-    depth: u8,
-    in_sup: bool,
-) -> Option<String> {
+fn parse_latex_command(chars: &[char], pos: &mut usize, depth: u8, in_sup: bool) -> Option<String> {
     debug_assert_eq!(chars[*pos], '\\');
     *pos += 1;
     if *pos >= chars.len() {
@@ -1863,6 +1863,7 @@ mod tests {
                 is_titlepage: false,
             }],
             assets: Vec::new(),
+            style_overrides: None,
         }
     }
 
@@ -1904,6 +1905,7 @@ mod tests {
             }],
             render_mode: TableRenderMode::NativeHtml,
             fallback_asset_id: None,
+            original_bbox: None,
             source_page: 1,
         };
         let ir = make_ir(vec![ko_tbl]);
@@ -1956,7 +1958,12 @@ mod tests {
         // (d) tbody spanning collision clamped cleanly.
         let collide_body = vec![
             TableRow {
-                cells: vec![tc("a0", 1, 1), tc("a1", 1, 1), tc("a2", 1, 2), tc("a3", 1, 1)],
+                cells: vec![
+                    tc("a0", 1, 1),
+                    tc("a1", 1, 1),
+                    tc("a2", 1, 2),
+                    tc("a3", 1, 1),
+                ],
             },
             TableRow {
                 cells: vec![tc("b0", 1, 1), tc("wide", 3, 1)],
@@ -1992,13 +1999,14 @@ mod tests {
             Some("D ∈ R, id")
         );
         assert_eq!(
-            render_simple_latex_to_html(
-                r"\log \ln \exp \sin \cos \tan \max \min \arg \Pr"
-            )
-            .as_deref(),
+            render_simple_latex_to_html(r"\log \ln \exp \sin \cos \tan \max \min \arg \Pr")
+                .as_deref(),
             Some("log ln exp sin cos tan max min arg Pr")
         );
-        assert_eq!(render_simple_latex_to_html(r"\sum x_i").as_deref(), Some("∑ x<sub>i</sub>"));
+        assert_eq!(
+            render_simple_latex_to_html(r"\sum x_i").as_deref(),
+            Some("∑ x<sub>i</sub>")
+        );
         assert!(render_simple_latex_to_html(r"\frac{1}{N}\sum_{i=1}^{N} x_i").is_none());
         assert!(render_simple_latex_to_html(r"\begin{matrix}1&2\\3&4\end{matrix}").is_none());
         assert!(render_simple_latex_to_html(r"\sqrt{x + 1}").is_none());
@@ -2008,7 +2016,9 @@ mod tests {
             Block::Paragraph {
                 id: "p-math".into(),
                 content: vec![
-                    Inline::Text { text: "Result: ".into() },
+                    Inline::Text {
+                        text: "Result: ".into(),
+                    },
                     Inline::InlineMath {
                         latex: r"\hat{M}_i \le 10^{-3}".into(),
                         fallback_asset_id: None,
@@ -2023,6 +2033,7 @@ mod tests {
                 latex: r"\frac{1}{N}\sum_{i=1}^{N} x_i".into(),
                 label: Some("(1)".into()),
                 fallback_asset_id: None,
+                original_bbox: None,
                 source_page: 1,
             },
         ]);
@@ -2045,7 +2056,10 @@ mod tests {
         assert!(normalized.contains('\u{FA2D}'));
         assert!(normalized.contains('\u{FA6B}'));
         assert!(normalized.contains("葛\u{E0100}"));
-        assert!(normalized.contains('가'), "modern Hangul must compose to NFC");
+        assert!(
+            normalized.contains('가'),
+            "modern Hangul must compose to NFC"
+        );
         assert!(
             normalized.contains("\u{1113}\u{119E}\u{11AB}"),
             "Old Hangul archaic jamo cluster must be preserved verbatim"
@@ -2068,5 +2082,78 @@ mod tests {
             "zero CJK-003 Kangxi errors allowed: {:?}",
             report.issues
         );
+    }
+
+    #[test]
+    fn table_fallback_text_emits_preview_hooks_only_in_preview() {
+        let mut ir = make_ir(vec![Block::Table {
+            id: "tbl-fb".into(),
+            caption: None,
+            headers: vec![TableRow {
+                cells: vec![tc("Col", 1, 1)],
+            }],
+            rows: vec![TableRow {
+                cells: vec![tc("Val", 1, 1)],
+            }],
+            render_mode: TableRenderMode::ImageWithAccessibleFallback,
+            fallback_asset_id: Some("a-tbl".into()),
+            original_bbox: None,
+            source_page: 4,
+        }]);
+        ir.assets.push(AssetEntry {
+            id: "a-tbl".into(),
+            filename: "tbl.png".into(),
+            media_type: "image/png".into(),
+            width_px: 100,
+            height_px: 50,
+            sha256: "0".repeat(64),
+            dark_mode_hint: DarkModeHint::AddLightPlate,
+            source_page: 4,
+            original_bbox: None,
+            storage_path: String::new(),
+        });
+
+        let preview = render_chapter_xhtml(
+            &ir,
+            &ir.chapters[0],
+            RenderTarget::Preview,
+            ReaderProfile::Universal,
+            "/api/assets",
+        );
+        assert!(
+            preview.contains(
+                "<details class=\"table-fallback-text\" data-page=\"4\" data-block-id=\"tbl-fb\">"
+            ),
+            "missing preview attrs on fallback details:\n{preview}"
+        );
+
+        let epub = render_chapter_xhtml(
+            &ir,
+            &ir.chapters[0],
+            RenderTarget::Epub,
+            ReaderProfile::Universal,
+            "../images",
+        );
+        assert!(epub.contains("<details class=\"table-fallback-text\">"));
+        assert!(!epub.contains("data-block-id="));
+    }
+
+    #[test]
+    fn is_safe_href_blocks_protocol_relative_and_control_char_schemes() {
+        assert!(is_safe_href("#sec-1"));
+        assert!(is_safe_href("ch-002.xhtml#p1"));
+        assert!(is_safe_href("https://example.org/docs"));
+        assert!(is_safe_href("http://example.org"));
+        assert!(is_safe_href("mailto:user@example.org"));
+
+        assert!(!is_safe_href(""));
+        assert!(!is_safe_href("   "));
+        assert!(!is_safe_href("//evil.example/x"));
+        assert!(!is_safe_href("\t//evil.example/x"));
+        assert!(!is_safe_href("javascript:alert(1)"));
+        assert!(!is_safe_href("java\tscript:alert(1)"));
+        assert!(!is_safe_href("\x01JaVa\nScRiPt:alert(1)"));
+        assert!(!is_safe_href("vbscript:msgbox(1)"));
+        assert!(!is_safe_href("data:text/html,<script>alert(1)</script>"));
     }
 }

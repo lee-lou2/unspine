@@ -72,6 +72,33 @@ static CSS_COLOR_PROP_RE: LazyLock<Regex> = LazyLock::new(|| {
 static CSS_VERTICAL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)writing-mode\s*:\s*vertical-rl").expect("valid vertical regex")
 });
+static CSS_IMPORT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)@import\b").expect("valid css import regex"));
+static CSS_EXPRESSION_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)expression\s*\(").expect("valid css expression regex"));
+static CSS_JS_SCHEME_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)javascript\s*:").expect("valid css js scheme regex"));
+static CSS_UNSAFE_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)url\(\s*['"]?\s*(?:https?:|//|vbscript:|data:\s*text/html)"#)
+        .expect("valid css unsafe url regex")
+});
+static XHTML_SCRIPT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)<script[\s>/]").expect("valid xhtml script regex"));
+
+fn is_event_handler_attr(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.len() > 2
+        && lower.starts_with("on")
+        && lower[2..].bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+fn is_dangerous_uri(raw: &str) -> bool {
+    let cleaned: String = raw.chars().filter(|c| !c.is_ascii_control()).collect();
+    let lower = cleaned.trim().to_ascii_lowercase();
+    lower.starts_with("javascript:")
+        || lower.starts_with("vbscript:")
+        || lower.starts_with("data:text/html")
+}
 
 fn xml_opts<'a>(allow_dtd: bool) -> ParsingOptions<'a> {
     ParsingOptions {
@@ -1324,6 +1351,46 @@ fn validate_layer7_a11y_theme_cjk(
             continue;
         };
         let stripped = strip_css_comments(css);
+        if CSS_IMPORT_RE.is_match(&stripped) {
+            push_issue(
+                issues,
+                "SEC-CSS-001",
+                7,
+                IssueSeverity::Error,
+                &item.zip_path,
+                "CSS @import is forbidden for security and offline EPUB integrity",
+            );
+        }
+        if CSS_EXPRESSION_RE.is_match(&stripped) {
+            push_issue(
+                issues,
+                "SEC-CSS-002",
+                7,
+                IssueSeverity::Error,
+                &item.zip_path,
+                "CSS expression() is forbidden",
+            );
+        }
+        if CSS_JS_SCHEME_RE.is_match(&stripped) {
+            push_issue(
+                issues,
+                "SEC-CSS-003",
+                7,
+                IssueSeverity::Error,
+                &item.zip_path,
+                "CSS javascript: URI is forbidden",
+            );
+        }
+        if CSS_UNSAFE_URL_RE.is_match(&stripped) {
+            push_issue(
+                issues,
+                "SEC-CSS-004",
+                7,
+                IssueSeverity::Error,
+                &item.zip_path,
+                "CSS external or data:text/html url() is forbidden",
+            );
+        }
         for cap in CSS_ROOT_BLOCK_RE.captures_iter(&stripped) {
             let selectors = cap[1].trim();
             let decls = &cap[2];
@@ -1365,6 +1432,16 @@ fn validate_layer7_a11y_theme_cjk(
         let Some(xml) = xml_sources.get(&item.zip_path) else {
             continue;
         };
+        if XHTML_SCRIPT_RE.is_match(xml) {
+            push_issue(
+                issues,
+                "SEC-XSS-001",
+                7,
+                IssueSeverity::Error,
+                &item.zip_path,
+                "forbidden <script> element detected in XHTML",
+            );
+        }
         let Ok(doc) = Document::parse_with_options(xml, xml_opts(true)) else {
             continue;
         };
@@ -1372,6 +1449,41 @@ fn validate_layer7_a11y_theme_cjk(
 
         for node in doc.descendants().filter(|n| n.is_element()) {
             let tag = node.tag_name().name();
+            if tag.eq_ignore_ascii_case("script") {
+                push_issue(
+                    issues,
+                    "SEC-XSS-001",
+                    7,
+                    IssueSeverity::Error,
+                    &item.zip_path,
+                    "forbidden <script> element detected in XHTML DOM",
+                );
+            }
+            for attr in node.attributes() {
+                if is_event_handler_attr(attr.name()) {
+                    push_issue(
+                        issues,
+                        "SEC-XSS-002",
+                        7,
+                        IssueSeverity::Error,
+                        &item.zip_path,
+                        format!("forbidden inline event handler attribute '{}'", attr.name()),
+                    );
+                }
+                if matches!(attr.name(), "href" | "src") && is_dangerous_uri(attr.value()) {
+                    push_issue(
+                        issues,
+                        "SEC-XSS-003",
+                        7,
+                        IssueSeverity::Error,
+                        &item.zip_path,
+                        format!(
+                            "forbidden dangerous URI scheme in '{}' attribute",
+                            attr.name()
+                        ),
+                    );
+                }
+            }
             if tag == "img" {
                 match node.attribute("alt") {
                     None => push_issue(

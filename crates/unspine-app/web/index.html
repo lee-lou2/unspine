@@ -80,6 +80,12 @@
           <span data-i18n="downloadAll">All (.zip)</span>
         </button>
 
+        <!-- Primary AI Chat Toggle (hidden until Studio + epub_ready) -->
+        <button id="chatToggleBtn" class="btn btn-subtle btn-xs studio-only" type="button" hidden aria-expanded="false" aria-controls="chatPanel" title="AI Edit">
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true"><path d="M3 4.2A1.7 1.7 0 0 1 4.7 2.5h6.6A1.7 1.7 0 0 1 13 4.2v4.6a1.7 1.7 0 0 1-1.7 1.7H7l-3 2.5v-2.5A1.7 1.7 0 0 1 3 8.8V4.2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M6.2 6.5h3.6M8 4.7v3.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg>
+          <span data-i18n="chatToggle">AI Edit</span>
+        </button>
+
         <!-- Primary EPUB Download (hidden on Hero view!) -->
         <button id="downloadEpubBtn" class="btn btn-primary btn-sm studio-only" type="button" disabled hidden>
           <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M8 2.5v7.5m0 0-3-3m3 3 3-3M3 13h10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -96,6 +102,11 @@
               <circle cx="10" cy="10" r="3.2" stroke="currentColor" stroke-width="1.6"/>
               <path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M15.3 4.7l-1.4 1.4M6.1 13.9l-1.4 1.4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
             </svg>
+          </button>
+          <button id="rulesBtn" class="btn btn-subtle btn-xs" type="button" aria-haspopup="dialog" aria-controls="rulesDrawer" title="Rules">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true"><path d="M2.5 4h11M2.5 8h11M2.5 12h11" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="5.5" cy="4" r="1.4" fill="var(--surface)" stroke="currentColor" stroke-width="1.4"/><circle cx="10.5" cy="8" r="1.4" fill="var(--surface)" stroke="currentColor" stroke-width="1.4"/><circle cx="6.5" cy="12" r="1.4" fill="var(--surface)" stroke="currentColor" stroke-width="1.4"/></svg>
+            <span class="rules-btn-label" data-i18n="rulesNav">Rules</span>
+            <span id="rulesCountBadge" class="badge badge-accent mono" hidden>0</span>
           </button>
           <button id="settingsBtn" class="btn btn-subtle btn-xs" type="button">
             <span id="providerStatusDot" class="status-dot dot-muted" aria-hidden="true"></span>
@@ -174,6 +185,34 @@
           </div>
         </section>
 
+        <!-- Pre-Analysis Rules Bar -->
+        <section id="heroRulesBar" class="hero-rules" aria-label="Conversion rules for this document">
+          <div class="hero-rules-input-row">
+            <svg class="hero-rules-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M2.5 4h11M2.5 8h7M2.5 12h9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+            <input
+              id="docRuleInput"
+              class="hero-rule-input"
+              type="text"
+              autocomplete="off"
+              placeholder="Any rules for this document? e.g., keep tables as images, move footnotes to chapter end"
+            />
+          </div>
+          <div id="heroRuleChipRow" class="rule-chip-row" role="group" aria-label="Quick rules"></div>
+          <div class="hero-rules-footer">
+            <div class="hero-rules-summary-wrap">
+              <span id="heroRulesDot" class="status-dot dot-muted" aria-hidden="true"></span>
+              <span id="heroRulesSummary" class="hero-rules-summary">No global rules active</span>
+            </div>
+            <div class="hero-rules-footer-actions">
+              <button id="heroRulesViewBtn" class="btn btn-ghost btn-xs" type="button" data-i18n="heroRulesViewAll">View all</button>
+              <label class="inline-check hero-rules-bypass">
+                <input id="bypassGlobalRulesChk" type="checkbox" />
+                <span data-i18n="heroRulesBypass">Skip once</span>
+              </label>
+            </div>
+          </div>
+        </section>
+
         <!-- Clean Mode Switcher (replaces dev checkbox inside dropzone) -->
         <div class="hero-mode-row">
           <div class="segmented segmented-sm" role="radiogroup" aria-label="Conversion mode" id="modeSegmented">
@@ -234,6 +273,8 @@
       <!-- Contextual Notice Banner (errors / rate limits / dry-run preflight only) -->
       <div id="statusBanner" class="status-banner" hidden role="status" aria-live="polite"></div>
 
+      <!-- Studio Body: Split Stage + Docked AI Chat Panel -->
+      <div class="studio-body">
       <!-- Split Stage -->
       <div id="splitStage" class="split-stage show-original">
         <!-- Left Pane: Original PDF Scanner -->
@@ -338,6 +379,68 @@
           </div>
         </section>
       </div>
+
+      <!-- Mobile Chat Backdrop -->
+      <div id="chatBackdrop" class="chat-backdrop" hidden></div>
+
+      <!-- Docked AI Edit Chat Panel (Right on desktop, Bottom Sheet on mobile) -->
+      <aside id="chatPanel" class="chat-panel" hidden aria-label="AI edit chat">
+        <header class="chat-head">
+          <div class="chat-head-title">
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M3 4.2A1.7 1.7 0 0 1 4.7 2.5h6.6A1.7 1.7 0 0 1 13 4.2v4.6a1.7 1.7 0 0 1-1.7 1.7H7l-3 2.5v-2.5A1.7 1.7 0 0 1 3 8.8V4.2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M6.2 6.5h3.6M8 4.7v3.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg>
+            <strong data-i18n="chatTitle">AI Editor</strong>
+            <span id="chatJobHint" class="chat-job-hint"></span>
+          </div>
+          <div class="chat-head-actions">
+            <button id="chatHeadUndoBtn" class="btn btn-ghost btn-xs" type="button" hidden title="Undo last edit">
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true"><path d="M3.5 6.5H10a3 3 0 0 1 0 6H7.5M3.5 6.5l2.7-2.7M3.5 6.5l2.7 2.7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span id="chatHeadUndoCount" class="mono">0</span>
+            </button>
+            <button id="chatCloseBtn" class="btn btn-ghost btn-icon btn-xs" type="button" aria-label="Close AI chat">✕</button>
+          </div>
+        </header>
+
+        <div class="chat-scope-bar">
+          <div id="chatScopeSeg" class="segmented segmented-xs" role="group" aria-label="Edit scope">
+            <button type="button" class="seg-btn is-active" data-chat-scope="document" data-i18n="chatScopeAll">All</button>
+            <button type="button" class="seg-btn" data-chat-scope="page" id="chatScopePageBtn">Page</button>
+            <button type="button" class="seg-btn" data-chat-scope="block" data-i18n="chatScopeBlock">Selection</button>
+          </div>
+          <div id="chatPickHint" class="chat-pick-hint" hidden></div>
+          <div id="chatTargetChipWrap" class="chat-target-chip-wrap" hidden></div>
+          <div id="chatPageBlocksFallback" class="chat-page-blocks" hidden></div>
+        </div>
+
+        <div id="chatMessages" class="chat-messages" role="log" aria-live="polite"></div>
+
+        <div id="chatComposerBanner" class="chat-composer-banner" hidden></div>
+
+        <div class="chat-composer">
+          <div class="chat-composer-row">
+            <textarea
+              id="chatInput"
+              class="chat-input"
+              rows="1"
+              placeholder="How should I edit this?"
+              aria-label="Edit instruction"
+            ></textarea>
+            <button id="chatSendBtn" class="btn btn-primary btn-icon btn-sm chat-send-btn" type="button" disabled aria-label="Send">
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M8 12.5V3.5m0 0-3.5 3.5M8 3.5l3.5 3.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+          </div>
+          <div class="chat-composer-meta">
+            <span id="chatStatusMeta" class="muted-text"></span>
+            <span id="chatCostMeta" class="mono muted-text" hidden></span>
+          </div>
+        </div>
+      </aside>
+      </div>
+
+      <!-- Subtle Floating AI Edit Trigger (when EPUB ready & chat closed) -->
+      <button id="chatFab" class="chat-fab" type="button" hidden aria-label="Open AI editor">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M3 4.2A1.7 1.7 0 0 1 4.7 2.5h6.6A1.7 1.7 0 0 1 13 4.2v4.6a1.7 1.7 0 0 1-1.7 1.7H7l-3 2.5v-2.5A1.7 1.7 0 0 1 3 8.8V4.2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M6.2 6.5h3.6M8 4.7v3.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg>
+        <span data-i18n="chatToggle">AI Edit</span>
+      </button>
 
       <!-- Unified Slim Bottom Dock (Navigation + Quality + Review) -->
       <footer class="studio-dock">
@@ -560,12 +663,69 @@
             <div id="testResultBox" class="test-result" hidden></div>
             <p class="security-note" data-i18n="securityNote">Keys are write-only and never returned by the API or stored in browser storage.</p>
           </div>
+
+          <div class="settings-rules-link-box">
+            <button id="settingsOpenRulesBtn" class="btn btn-subtle btn-sm settings-rules-link-btn" type="button">
+              <span data-i18n="settingsRulesLink">Manage global conversion rules →</span>
+            </button>
+          </div>
         </form>
 
         <footer class="drawer-foot">
           <button id="testConnBtn" class="btn btn-subtle btn-sm" type="button" data-i18n="testConnection">Test Connection</button>
           <button id="saveSettingsBtn" class="btn btn-primary btn-sm" type="submit" form="settingsForm" data-i18n="saveSettings">Save</button>
         </footer>
+      </aside>
+    </div>
+
+    <!-- Global Rules Slide-Over Drawer -->
+    <div id="rulesBackdrop" class="drawer-backdrop" hidden>
+      <aside id="rulesDrawer" class="drawer rules-drawer" role="dialog" aria-modal="true" aria-labelledby="rulesDrawerTitle">
+        <header class="drawer-head">
+          <h2 id="rulesDrawerTitle" data-i18n="rulesDrawerTitle">Global Rules</h2>
+          <button id="rulesCloseBtn" class="btn btn-ghost btn-icon btn-xs" type="button" aria-label="Close rules">✕</button>
+        </header>
+
+        <div class="drawer-body">
+          <div id="rulesStorageNotice" class="rules-storage-notice">
+            <span id="rulesStorageDot" class="status-dot dot-ok" aria-hidden="true"></span>
+            <span id="rulesStorageText"></span>
+          </div>
+
+          <div class="rules-list-head">
+            <span class="rules-section-label" data-i18n="rulesActiveHeading">Saved Rules</span>
+            <span id="rulesCapacityText" class="mono muted-text"></span>
+          </div>
+
+          <div id="rulesList" class="rules-list"></div>
+
+          <div class="rules-add-wrap">
+            <button id="ruleAddToggleBtn" class="btn btn-subtle btn-sm rules-add-toggle" type="button" data-i18n="rulesAddNew">+ New Rule</button>
+            <form id="ruleAddForm" class="rule-editor-form" hidden>
+              <label class="field">
+                <span data-i18n="ruleFieldTitle">Title</span>
+                <input id="ruleNewTitle" class="input" type="text" required maxlength="80" placeholder="e.g. Keep tables as images" />
+              </label>
+              <label class="field">
+                <span data-i18n="ruleFieldCategory">Category</span>
+                <select id="ruleNewCategory" class="input"></select>
+              </label>
+              <label class="field">
+                <span data-i18n="ruleFieldInstruction">Instruction</span>
+                <textarea id="ruleNewInstruction" class="input rule-textarea" rows="3" required maxlength="600" placeholder="Describe how unspine should convert matching content…"></textarea>
+              </label>
+              <div class="rule-editor-actions">
+                <button id="ruleNewCancelBtn" class="btn btn-ghost btn-xs" type="button" data-i18n="cancelChange">Cancel</button>
+                <button id="ruleNewSaveBtn" class="btn btn-primary btn-xs" type="submit" data-i18n="ruleAddSubmit">Add rule</button>
+              </div>
+            </form>
+          </div>
+
+          <details id="rulePresetsDetails" class="rule-presets-details" open>
+            <summary class="rule-presets-summary" data-i18n="rulesPresetsHeading">Starter presets</summary>
+            <div id="rulePresetsGrid" class="rule-presets-grid"></div>
+          </details>
+        </div>
       </aside>
     </div>
 
@@ -578,6 +738,36 @@
         </header>
         <div id="reportBody" class="drawer-body"></div>
       </aside>
+    </div>
+
+    <!-- Global Rule Promotion Modal / Bottom Sheet -->
+    <div id="promoteBackdrop" class="modal-backdrop promote-backdrop" hidden>
+      <div id="promoteModal" class="promote-modal" role="dialog" aria-modal="true" aria-labelledby="promoteTitle">
+        <header class="promote-head">
+          <div class="promote-head-copy">
+            <span id="promoteCategoryBadge" class="badge badge-accent"></span>
+            <h2 id="promoteTitle" data-i18n="promoteTitle">Apply this rule to all future documents?</h2>
+            <p id="promoteRationale" class="promote-rationale"></p>
+          </div>
+          <button id="promoteCloseBtn" class="btn btn-ghost btn-icon btn-xs" type="button" aria-label="Close">✕</button>
+        </header>
+
+        <div class="promote-body">
+          <label class="field">
+            <span data-i18n="ruleFieldTitle">Title</span>
+            <input id="promoteTitleInput" class="input" type="text" maxlength="80" />
+          </label>
+          <label class="field">
+            <span data-i18n="ruleFieldInstruction">Instruction</span>
+            <textarea id="promoteInstructionInput" class="input rule-textarea" rows="3" maxlength="600"></textarea>
+          </label>
+        </div>
+
+        <footer class="promote-foot">
+          <button id="promoteOnceBtn" class="btn btn-subtle btn-sm" type="button" data-i18n="promoteOnce">This document only</button>
+          <button id="promoteSaveBtn" class="btn btn-primary btn-sm" type="button" data-i18n="promoteSave">Add to global rules</button>
+        </footer>
+      </div>
     </div>
 
     <!-- Subtle Toast Container -->

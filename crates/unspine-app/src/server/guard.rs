@@ -147,6 +147,8 @@ struct DailyBudgetFile {
     ip_jobs: HashMap<String, u32>,
     #[serde(default)]
     ip_free_jobs: HashMap<String, u32>,
+    #[serde(default)]
+    ip_chat_turns: HashMap<String, u32>,
 }
 
 #[derive(Debug)]
@@ -157,9 +159,21 @@ struct GuardState {
     daily_reserved_usd: f64,
     ip_daily_jobs: HashMap<String, u32>,
     ip_daily_free_jobs: HashMap<String, u32>,
+    ip_chat_turns: HashMap<String, u32>,
+    /// Strictly in-memory session-keyed chat turn counts (never persisted to disk).
+    session_chat_turns: HashMap<String, u32>,
     /// `job_id` -> `(client_ip, is_free_tier)` so rollback decrements the matching daily counter.
     active_by_job: HashMap<String, (String, bool)>,
     active_by_ip: HashMap<String, HashSet<String>>,
+}
+
+/// Token returned by `try_admit_chat_turn` and finalized via `reconcile_chat_turn`.
+#[derive(Debug, Clone)]
+pub struct ChatTurnReservation {
+    pub ip_key: String,
+    pub session_key: Option<String>,
+    pub reserved_usd: f64,
+    pub count_turn: bool,
 }
 
 fn fresh_day_salt() -> [u8; 32] {
@@ -198,6 +212,7 @@ impl AdmissionGuard {
         let mut daily_spent_usd = 0.0;
         let mut ip_daily_jobs = HashMap::new();
         let mut ip_daily_free_jobs = HashMap::new();
+        let mut ip_chat_turns = HashMap::new();
         if let Ok(raw) = std::fs::read_to_string(&budget_file)
             && let Ok(parsed) = serde_json::from_str::<DailyBudgetFile>(&raw)
             && parsed.utc_day == today
@@ -214,6 +229,11 @@ impl AdmissionGuard {
                 .into_iter()
                 .filter(|(k, _)| k.starts_with("h_"))
                 .collect();
+            ip_chat_turns = parsed
+                .ip_chat_turns
+                .into_iter()
+                .filter(|(k, _)| k.starts_with("h_"))
+                .collect();
         }
         Self {
             state: Mutex::new(GuardState {
@@ -223,6 +243,8 @@ impl AdmissionGuard {
                 daily_reserved_usd: 0.0,
                 ip_daily_jobs,
                 ip_daily_free_jobs,
+                ip_chat_turns,
+                session_chat_turns: HashMap::new(),
                 active_by_job: HashMap::new(),
                 active_by_ip: HashMap::new(),
             }),
@@ -240,6 +262,8 @@ impl AdmissionGuard {
             st.daily_reserved_usd = 0.0;
             st.ip_daily_jobs.clear();
             st.ip_daily_free_jobs.clear();
+            st.ip_chat_turns.clear();
+            st.session_chat_turns.clear();
             self.persist_locked(st);
         }
     }
@@ -253,6 +277,7 @@ impl AdmissionGuard {
             spent_usd: st.daily_spent_usd,
             ip_jobs: st.ip_daily_jobs.clone(),
             ip_free_jobs: st.ip_daily_free_jobs.clone(),
+            ip_chat_turns: st.ip_chat_turns.clone(),
         };
         if let Ok(bytes) = serde_json::to_vec_pretty(&payload) {
             let tmp = self.budget_file.with_extension("json.tmp");
@@ -551,6 +576,137 @@ impl AdmissionGuard {
         let mut st = self.state.lock().await;
         self.rollover_if_needed(&mut st);
         (st.daily_spent_usd, st.active_by_job.len() as u32)
+    }
+
+    /// Atomically enforce per-job turns, daily IP + session turns, per-job chat budget,
+    /// and UTC daily spend budget before executing a conversational edit turn.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn try_admit_chat_turn(
+        &self,
+        cfg: &ServerConfig,
+        client_ip: &str,
+        session_key: Option<&str>,
+        job_turns: u32,
+        job_chat_spent_usd: f64,
+        est_cost_usd: f64,
+    ) -> Result<ChatTurnReservation, AppError> {
+        let est = if est_cost_usd.is_finite() {
+            est_cost_usd.max(0.0)
+        } else {
+            0.0
+        };
+        let mut st = self.state.lock().await;
+        self.rollover_if_needed(&mut st);
+
+        if cfg.chat_max_turns_per_job > 0 && job_turns >= cfg.chat_max_turns_per_job {
+            return Err(AppError::RateLimited {
+                status: 429,
+                retry_after_secs: Some(60),
+                message: format!(
+                    "chat_rate_limited: maximum {} chat turns per job reached",
+                    cfg.chat_max_turns_per_job
+                ),
+            });
+        }
+        if cfg.chat_max_cost_usd_per_job > 0.0
+            && job_chat_spent_usd + est > cfg.chat_max_cost_usd_per_job
+        {
+            return Err(AppError::BudgetCapHit {
+                spent_usd: job_chat_spent_usd,
+                cap_usd: cfg.chat_max_cost_usd_per_job,
+            });
+        }
+
+        let ip_key = hash_client_ip(&st.day_salt, client_ip);
+        let sess_key_owned = session_key.map(str::to_string);
+
+        if cfg.public_mode && cfg.chat_max_turns_per_day > 0 {
+            let ip_used = st.ip_chat_turns.get(&ip_key).copied().unwrap_or(0);
+            if ip_used >= cfg.chat_max_turns_per_day {
+                return Err(AppError::RateLimited {
+                    status: 429,
+                    retry_after_secs: Some(300),
+                    message: "chat_rate_limited: daily chat turn limit reached".into(),
+                });
+            }
+            if let Some(sk) = sess_key_owned.as_deref() {
+                let s_used = st.session_chat_turns.get(sk).copied().unwrap_or(0);
+                if s_used >= cfg.chat_max_turns_per_day {
+                    return Err(AppError::RateLimited {
+                        status: 429,
+                        retry_after_secs: Some(300),
+                        message: "chat_rate_limited: daily chat turn limit reached".into(),
+                    });
+                }
+            }
+        }
+
+        if est > 0.0 && cfg.daily_budget_usd > 0.0 {
+            let committed = st.daily_spent_usd + st.daily_reserved_usd;
+            if committed >= cfg.daily_budget_usd || committed + est > cfg.daily_budget_usd {
+                return Err(AppError::BudgetCapHit {
+                    spent_usd: st.daily_spent_usd,
+                    cap_usd: cfg.daily_budget_usd,
+                });
+            }
+        }
+
+        let count_turn = cfg.public_mode && cfg.chat_max_turns_per_day > 0;
+        if count_turn {
+            *st.ip_chat_turns.entry(ip_key.clone()).or_insert(0) += 1;
+            if let Some(ref sk) = sess_key_owned {
+                *st.session_chat_turns.entry(sk.clone()).or_insert(0) += 1;
+            }
+            self.persist_locked(&st);
+        }
+        st.daily_reserved_usd += est;
+
+        Ok(ChatTurnReservation {
+            ip_key,
+            session_key: sess_key_owned,
+            reserved_usd: est,
+            count_turn,
+        })
+    }
+
+    /// Release a chat turn reservation, record actual spend, and roll back daily turn counters
+    /// if the turn failed before calling the provider (`committed == false`).
+    pub async fn reconcile_chat_turn(
+        &self,
+        reservation: ChatTurnReservation,
+        actual_usd: f64,
+        committed: bool,
+    ) {
+        let mut st = self.state.lock().await;
+        self.rollover_if_needed(&mut st);
+        if reservation.reserved_usd.is_finite() && reservation.reserved_usd > 0.0 {
+            st.daily_reserved_usd = (st.daily_reserved_usd - reservation.reserved_usd).max(0.0);
+        }
+        let mut dirty = false;
+        if !committed && reservation.count_turn {
+            if let Some(c) = st.ip_chat_turns.get_mut(&reservation.ip_key) {
+                *c = c.saturating_sub(1);
+                if *c == 0 {
+                    st.ip_chat_turns.remove(&reservation.ip_key);
+                }
+                dirty = true;
+            }
+            if let Some(sk) = reservation.session_key.as_deref()
+                && let Some(c) = st.session_chat_turns.get_mut(sk)
+            {
+                *c = c.saturating_sub(1);
+                if *c == 0 {
+                    st.session_chat_turns.remove(sk);
+                }
+            }
+        }
+        if actual_usd.is_finite() && actual_usd > 0.0 {
+            st.daily_spent_usd += actual_usd;
+            dirty = true;
+        }
+        if dirty {
+            self.persist_locked(&st);
+        }
     }
 }
 

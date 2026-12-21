@@ -101,6 +101,12 @@ pub enum Commands {
         /// Disable EPUB 3.3 `titlepage` landmark separation (keep page-1 titlepage in TOC).
         #[arg(long, conflicts_with = "titlepage_landmark")]
         no_titlepage_landmark: bool,
+        /// Optional JSON or TOML file containing a `RuleSet` of conversion rules.
+        #[arg(long)]
+        rules: Option<PathBuf>,
+        /// Optional inline natural-language conversion rule (repeatable).
+        #[arg(long = "rule")]
+        inline_rules: Vec<String>,
     },
 
     /// Start the local Axum visual Web Studio server.
@@ -286,6 +292,8 @@ pub async fn run() -> anyhow::Result<()> {
             review_later,
             titlepage_landmark,
             no_titlepage_landmark,
+            rules,
+            inline_rules,
         } => {
             if let Some(p) = preset {
                 config.preset = p.into();
@@ -328,6 +336,45 @@ pub async fn run() -> anyhow::Result<()> {
                 review_later,
                 effective_titlepage_landmark,
             );
+            if let Some(rules_path) = rules {
+                let raw = std::fs::read(&rules_path)?;
+                let loaded = if rules_path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+                {
+                    let txt = std::str::from_utf8(&raw)
+                        .map_err(|_| unspine_core::AppError::Config("--rules TOML must be UTF-8".into()))?;
+                    let parsed = toml::from_str::<unspine_core::RuleSet>(txt)
+                        .map_err(|e| unspine_core::AppError::Config(format!("invalid --rules TOML: {e}")))?;
+                    unspine_core::validate_rules(
+                        &parsed.rules,
+                        config.server.max_active_rules.max(1),
+                        config.server.max_rule_chars.max(1),
+                    )
+                    .map_err(|e| unspine_core::AppError::Config(format!("invalid --rules TOML: {e}")))?;
+                    parsed
+                } else {
+                    crate::rules_store::parse_rules_json_strict(
+                        &raw,
+                        config.server.max_active_rules.max(1),
+                        config.server.max_rule_chars.max(1),
+                    )?
+                };
+                config.pipeline.rules =
+                    unspine_core::RuleSet::merge_precedence(&config.pipeline.rules, &loaded);
+            }
+            for rule_text in inline_rules {
+                let r = crate::rules_store::build_rule_from_cli_text(
+                    &rule_text,
+                    config.server.max_rule_chars.max(1),
+                )?;
+                config.pipeline.rules.rules.push(r);
+            }
+            let mut options = options;
+            if !config.pipeline.rules.is_empty() {
+                options.rules = config.pipeline.rules.clone();
+            }
             config.validate()?;
             let (verify_report, telemetry) =
                 convert_inputs_to_epub_with_options(&input, &output, &config, replay, &options)

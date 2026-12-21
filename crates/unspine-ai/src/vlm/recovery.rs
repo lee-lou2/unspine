@@ -141,6 +141,8 @@ pub struct RecoveryInput<'a> {
     /// Optional explicit long-edge override (e.g. `Some(3200)` for 300 DPI aged-scan retry or
     /// `Some(2400)` for 200 DPI archival escalation). `None` uses `DEFAULT_VLM_MAX_LONG_EDGE` (1600).
     pub max_long_edge_override: Option<u32>,
+    pub rules_prompt: Option<String>,
+    pub rules_digest: Option<String>,
 }
 
 pub struct RecoveryOutput {
@@ -330,6 +332,8 @@ pub async fn transcribe_with_recovery(
         temperature: 0.0,
         tile_label: None,
         is_supervisor: false,
+        rules_prompt: input.rules_prompt.clone(),
+        rules_digest: input.rules_digest.clone(),
     };
 
     let mut upstream_down = false;
@@ -461,6 +465,8 @@ pub async fn transcribe_with_recovery(
             temperature: 0.0,
             tile_label: None,
             is_supervisor: false,
+            rules_prompt: input.rules_prompt.clone(),
+            rules_digest: input.rules_digest.clone(),
         };
 
         match ctx.primary.transcribe_page(req1).await {
@@ -662,6 +668,8 @@ pub async fn transcribe_with_recovery(
             temperature: 0.0,
             tile_label: Some(label_a.into()),
             is_supervisor: false,
+            rules_prompt: input.rules_prompt.clone(),
+            rules_digest: input.rules_digest.clone(),
         };
         let req_b = VlmPageRequest {
             page_num: input.page_num,
@@ -679,6 +687,8 @@ pub async fn transcribe_with_recovery(
             temperature: 0.0,
             tile_label: Some(label_b.into()),
             is_supervisor: false,
+            rules_prompt: input.rules_prompt.clone(),
+            rules_digest: input.rules_digest.clone(),
         };
 
         let req_a_retry = req_a.clone();
@@ -925,6 +935,8 @@ pub async fn transcribe_with_recovery(
             temperature: 0.0,
             tile_label: None,
             is_supervisor: true,
+            rules_prompt: input.rules_prompt,
+            rules_digest: input.rules_digest,
         };
         match sup.transcribe_page(req_sup).await {
             Ok(outcome) => {

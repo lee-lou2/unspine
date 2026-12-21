@@ -1257,6 +1257,7 @@ fn positive_surgical_fusion_on_korean_proper_nouns_and_hanja_table_cells() {
                 }],
                 render_mode: TableRenderMode::NativeHtml,
                 fallback_asset_id: None,
+                original_bbox: None,
                 source_page: 1,
             },
         ],

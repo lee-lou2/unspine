@@ -7,3 +7,6 @@ pub mod layout;
 pub mod ratelimit;
 pub mod replay;
 pub mod vlm;
+
+pub use book_editor::run_book_editor_with_rules;
+pub use vlm::format_rules_prompt_section;

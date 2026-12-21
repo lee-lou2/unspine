@@ -18,15 +18,22 @@ use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use unspine_core::{
-    AppError, HitlMode, JobEvent, JobEventKind, NormBox, Preset, ReaderProfile, ReviewAction,
-    SafeConfigView,
+    AppError, ChatScope, HitlMode, JobEvent, JobEventKind, NormBox, Preset, ReaderProfile,
+    ReviewAction, RuleSet, SafeConfigView,
 };
 use unspine_pdf::image_pack::{
     SUPPORTED_IMAGE_EXTENSIONS, is_supported_image_magic, natural_cmp,
     pack_images_to_pdf_with_max_pages,
 };
 
-use crate::engine_api::{ConfigPatch, EngineHandle, JobUploadOptions, UploadedPdf};
+use crate::chat_edit::GlobalRuleRef;
+use crate::engine_api::{
+    ChapterSummary, ConfigPatch, EngineHandle, JobUploadOptions, UploadedPdf,
+};
+use crate::rules_store::{
+    CreateRuleRequest, MAX_RULES_MULTIPART_BYTES, UpdateRuleRequest, hash_owner_session_key,
+    infer_rule_action_and_category, parse_rule_category_alias, parse_rules_json_strict,
+};
 use crate::server::guard::{
     REQUEST_CLIENT_IP, UPLOAD_DECODE_PERMIT_TIMEOUT, UPLOAD_DECODE_SEMAPHORE, extract_client_ip,
     format_usd, run_blocking_with_decode_permit,
@@ -111,11 +118,32 @@ fn map_app_error(err: &AppError) -> (StatusCode, &'static str) {
         AppError::Io(_) => (StatusCode::INTERNAL_SERVER_ERROR, "io_error"),
         AppError::Other(msg) => {
             let lower = msg.to_ascii_lowercase();
-            if lower.contains("invalid asset id")
+            if lower.starts_with("invalid_rules:")
+                || lower.starts_with("invalid_edit_ops:")
+                || lower.starts_with("invalid_chat_plan:")
+                || lower.starts_with("not_available_for_sample:")
+                || lower.contains("invalid asset id")
                 || lower.contains("invalid chapter id")
                 || lower.contains("invalid batch id")
             {
-                (StatusCode::BAD_REQUEST, "invalid_parameter")
+                let code = if lower.starts_with("invalid_rules:") {
+                    "invalid_rules"
+                } else if lower.starts_with("not_available_for_sample:") {
+                    "not_available_for_sample"
+                } else {
+                    "invalid_parameter"
+                };
+                (StatusCode::BAD_REQUEST, code)
+            } else if lower.starts_with("edit_validation_failed:") {
+                (StatusCode::UNPROCESSABLE_ENTITY, "edit_validation_failed")
+            } else if lower.starts_with("chat_busy:") {
+                (StatusCode::CONFLICT, "chat_busy")
+            } else if lower.starts_with("nothing_to_undo:") {
+                (StatusCode::CONFLICT, "nothing_to_undo")
+            } else if lower.starts_with("job_not_ready:") {
+                (StatusCode::CONFLICT, "job_not_ready")
+            } else if lower.starts_with("chat_provider_unavailable:") {
+                (StatusCode::SERVICE_UNAVAILABLE, "chat_provider_unavailable")
             } else if lower.contains("epub not ready") {
                 (StatusCode::CONFLICT, "epub_not_ready")
             } else if lower.contains("not found")
@@ -404,9 +432,12 @@ pub(crate) async fn submit_jobs(
 
     let mut pdf_files: Vec<UploadedPdf> = Vec::new();
     let mut image_files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut doc_rules_raw: Option<Vec<u8>> = None;
+    let mut global_rules_raw: Option<Vec<u8>> = None;
+    let mut bypass_global_rules = false;
 
     loop {
-        let field = match multipart.next_field().await {
+        let mut field = match multipart.next_field().await {
             Ok(Some(f)) => f,
             Ok(None) => break,
             Err(err) => {
@@ -430,7 +461,50 @@ pub(crate) async fn submit_jobs(
         let field_name = field.name().unwrap_or_default().to_string();
         let raw_name = field.file_name().map(str::to_string);
 
-        // Skip non-file metadata fields silently unless they carry file bytes.
+        // Handle bounded rules/metadata multipart fields explicitly.
+        if raw_name.is_none() && matches!(field_name.as_str(), "doc_rules" | "global_rules" | "bypass_global_rules") {
+            let cap = if field_name == "bypass_global_rules" {
+                64
+            } else {
+                MAX_RULES_MULTIPART_BYTES
+            };
+            let mut buf = Vec::new();
+            loop {
+                match field.chunk().await {
+                    Ok(Some(chunk)) => {
+                        if buf.len().saturating_add(chunk.len()) > cap {
+                            return bad_request(
+                                "invalid_rules",
+                                format!("'{field_name}' field exceeded {cap} byte limit"),
+                            );
+                        }
+                        buf.extend_from_slice(&chunk);
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        return bad_request(
+                            "invalid_rules",
+                            format!("failed to read '{field_name}': {err}"),
+                        );
+                    }
+                }
+            }
+            match field_name.as_str() {
+                "doc_rules" => doc_rules_raw = Some(buf),
+                "global_rules" => global_rules_raw = Some(buf),
+                "bypass_global_rules" => {
+                    let s = String::from_utf8_lossy(&buf);
+                    bypass_global_rules = matches!(
+                        s.trim().to_ascii_lowercase().as_str(),
+                        "true" | "1" | "yes"
+                    );
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        // Skip other non-file metadata fields silently unless they carry file bytes.
         if raw_name.is_none()
             && field_name != "files[]"
             && field_name != "files"
@@ -573,13 +647,40 @@ pub(crate) async fn submit_jobs(
         );
     }
 
+    let max_active_rules = raw_cfg.server.max_active_rules.max(1);
+    let max_rule_chars = raw_cfg.server.max_rule_chars.max(1);
+    let parsed_doc_rules: Option<RuleSet> = match doc_rules_raw {
+        Some(raw) => match parse_rules_json_strict(&raw, max_active_rules, max_rule_chars) {
+            Ok(rs) => Some(rs),
+            Err(err) => return bad_request("invalid_rules", err.to_string()),
+        },
+        None => None,
+    };
+    let parsed_global_rules: Option<RuleSet> = match global_rules_raw {
+        Some(raw) => match parse_rules_json_strict(&raw, max_active_rules, max_rule_chars) {
+            Ok(rs) => Some(rs),
+            Err(err) => return bad_request("invalid_rules", err.to_string()),
+        },
+        None => None,
+    };
+
     let (owner_token, set_cookie) = resolve_or_mint_owner(raw_cfg.server.public_mode, &headers);
+    let session_key = owner_token.as_deref().map(hash_owner_session_key);
+    let effective_rules = engine
+        .effective_upload_rules(
+            session_key.as_deref(),
+            parsed_global_rules.as_ref(),
+            parsed_doc_rules.as_ref(),
+            bypass_global_rules,
+        )
+        .await;
     let job_opts = JobUploadOptions {
         preset: query.preset,
         hitl_mode: query.hitl_mode,
         reader_profile: query.reader_profile,
         horizontalize_vertical: query.horizontalize_vertical,
         owner_token,
+        rules: (!effective_rules.is_empty()).then_some(effective_rules),
     };
 
     match engine
@@ -1242,6 +1343,271 @@ pub(crate) async fn download_epub(
     }
 }
 
+pub(crate) async fn list_rules(State(engine): State<AppState>, headers: HeaderMap) -> Response {
+    let raw_cfg = engine.get_raw_config().await;
+    let session_key = if raw_cfg.server.public_mode {
+        extract_owner_cookie(&headers).map(|tok| hash_owner_session_key(&tok))
+    } else {
+        None
+    };
+    Json(engine.list_rules(session_key.as_deref()).await).into_response()
+}
+
+pub(crate) async fn create_rule(
+    State(engine): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateRuleRequest>,
+) -> Response {
+    let raw_cfg = engine.get_raw_config().await;
+    let (owner_token, set_cookie) = resolve_or_mint_owner(raw_cfg.server.public_mode, &headers);
+    let session_key = owner_token.as_deref().map(hash_owner_session_key);
+    match engine.create_rule(session_key.as_deref(), req).await {
+        Ok((rule, rules)) => {
+            let mut resp = (
+                StatusCode::CREATED,
+                Json(serde_json::json!({ "rule": rule, "rules": rules })),
+            )
+                .into_response();
+            if let Some(cookie) = set_cookie {
+                resp.headers_mut().append(SET_COOKIE, cookie);
+            }
+            resp
+        }
+        Err(err) => ApiError(err).into_response(),
+    }
+}
+
+pub(crate) async fn update_rule(
+    State(engine): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(patch): Json<UpdateRuleRequest>,
+) -> Response {
+    if !is_safe_segment(&id) {
+        return bad_request("invalid_parameter", "invalid rule id");
+    }
+    let raw_cfg = engine.get_raw_config().await;
+    let (owner_token, set_cookie) = resolve_or_mint_owner(raw_cfg.server.public_mode, &headers);
+    let session_key = owner_token.as_deref().map(hash_owner_session_key);
+    match engine.update_rule(session_key.as_deref(), &id, patch).await {
+        Ok((rule, rules)) => {
+            let mut resp = Json(serde_json::json!({ "rule": rule, "rules": rules })).into_response();
+            if let Some(cookie) = set_cookie {
+                resp.headers_mut().append(SET_COOKIE, cookie);
+            }
+            resp
+        }
+        Err(err) => ApiError(err).into_response(),
+    }
+}
+
+pub(crate) async fn delete_rule(
+    State(engine): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !is_safe_segment(&id) {
+        return bad_request("invalid_parameter", "invalid rule id");
+    }
+    let raw_cfg = engine.get_raw_config().await;
+    let (owner_token, set_cookie) = resolve_or_mint_owner(raw_cfg.server.public_mode, &headers);
+    let session_key = owner_token.as_deref().map(hash_owner_session_key);
+    match engine.delete_rule(session_key.as_deref(), &id).await {
+        Ok(rules) => {
+            let mut resp = Json(serde_json::json!({ "rules": rules })).into_response();
+            if let Some(cookie) = set_cookie {
+                resp.headers_mut().append(SET_COOKIE, cookie);
+            }
+            resp
+        }
+        Err(err) => ApiError(err).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct ApiChatTurnRequest {
+    pub message: String,
+    #[serde(default)]
+    pub scope: ChatScope,
+    #[serde(default)]
+    pub active_global_rules: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Serialize)]
+struct ApiChatPreviewSummary {
+    updated_chapter_ids: Vec<String>,
+    chapters: Vec<ChapterSummary>,
+    epub_size_bytes: usize,
+    validation_passed: bool,
+}
+
+fn parse_global_rule_refs(items: &[serde_json::Value]) -> Vec<GlobalRuleRef> {
+    let mut out = Vec::new();
+    for item in items.iter().take(50) {
+        if let Some(s) = item.as_str() {
+            let t = s.trim();
+            if !t.is_empty() {
+                out.push(GlobalRuleRef::from_instruction(t));
+            }
+        } else if let Some(obj) = item.as_object() {
+            let inst = obj
+                .get("instruction")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if inst.is_empty() {
+                continue;
+            }
+            let explicit_cat = obj
+                .get("category")
+                .and_then(|v| v.as_str())
+                .and_then(parse_rule_category_alias);
+            let explicit_act = obj
+                .get("action")
+                .and_then(|v| serde_json::from_value::<crate::rules_store::ApiRuleAction>(v.clone()).ok())
+                .and_then(|a| a.into_core(300).ok());
+            let (cat, act) = infer_rule_action_and_category(inst, explicit_cat, explicit_act);
+            out.push(GlobalRuleRef {
+                instruction: inst.chars().take(300).collect(),
+                action: Some(act),
+                category: Some(cat),
+            });
+        }
+    }
+    out
+}
+
+pub(crate) async fn get_chat_state(
+    State(engine): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(resp) = require_job_access(&engine, &headers, &id).await {
+        return resp;
+    }
+    if !is_safe_segment(&id) {
+        return bad_request("invalid_parameter", "invalid job id");
+    }
+    match engine.get_chat_state(&id).await {
+        Ok(st) => Json(st).into_response(),
+        Err(err) => ApiError(err).into_response(),
+    }
+}
+
+pub(crate) async fn get_page_blocks(
+    State(engine): State<AppState>,
+    headers: HeaderMap,
+    Path((id, page)): Path<(String, u32)>,
+) -> Response {
+    if let Err(resp) = require_job_access(&engine, &headers, &id).await {
+        return resp;
+    }
+    if !is_safe_segment(&id) || page == 0 {
+        return bad_request("invalid_parameter", "invalid job id or page number");
+    }
+    match engine.get_page_blocks(&id, page).await {
+        Ok(res) => Json(res).into_response(),
+        Err(err) => ApiError(err).into_response(),
+    }
+}
+
+pub(crate) async fn post_chat_turn(
+    State(engine): State<AppState>,
+    headers: HeaderMap,
+    extensions: Extensions,
+    Path(id): Path<String>,
+    Json(req): Json<ApiChatTurnRequest>,
+) -> Response {
+    if let Err(resp) = require_job_access(&engine, &headers, &id).await {
+        return resp;
+    }
+    if !is_safe_segment(&id) {
+        return bad_request("invalid_parameter", "invalid job id");
+    }
+    let raw_cfg = engine.get_raw_config().await;
+    let max_msg_chars = raw_cfg.server.chat_max_message_chars.max(1);
+    let trimmed = req.message.trim();
+    if trimmed.is_empty() {
+        return bad_request("invalid_message", "chat message must not be empty");
+    }
+    if trimmed.chars().count() > max_msg_chars {
+        return bad_request(
+            "invalid_message",
+            format!("chat message exceeds {max_msg_chars} character limit"),
+        );
+    }
+    let peer = extensions.get::<ConnectInfo<SocketAddr>>().map(|ci| ci.0);
+    let client_ip = extract_client_ip(&headers, peer, raw_cfg.server.trust_proxy_headers);
+    let session_key = extract_owner_cookie(&headers).map(|tok| hash_owner_session_key(&tok));
+    let global_refs = parse_global_rule_refs(&req.active_global_rules);
+
+    match engine
+        .post_chat_turn(
+            &id,
+            trimmed.to_string(),
+            req.scope,
+            global_refs,
+            &client_ip,
+            session_key.as_deref(),
+        )
+        .await
+    {
+        Ok(res) => {
+            let chapters = engine.list_chapters(&id).await.unwrap_or_default();
+            let preview = ApiChatPreviewSummary {
+                updated_chapter_ids: res.preview.updated_chapter_ids,
+                chapters,
+                epub_size_bytes: res.preview.epub_size_bytes,
+                validation_passed: res.preview.validation_passed,
+            };
+            Json(serde_json::json!({
+                "assistant_message": res.assistant_message,
+                "changes": res.changes,
+                "preview": preview,
+                "can_undo": res.can_undo,
+                "undo_depth": res.undo_depth,
+                "suggested_rule": res.suggested_rule,
+                "cost_usd": res.cost_usd,
+                "total_cost_usd": res.total_cost_usd,
+            }))
+            .into_response()
+        }
+        Err(err) => ApiError(err).into_response(),
+    }
+}
+
+pub(crate) async fn undo_chat_turn(
+    State(engine): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(resp) = require_job_access(&engine, &headers, &id).await {
+        return resp;
+    }
+    if !is_safe_segment(&id) {
+        return bad_request("invalid_parameter", "invalid job id");
+    }
+    match engine.undo_chat_turn(&id).await {
+        Ok(res) => {
+            let chapters = engine.list_chapters(&id).await.unwrap_or_default();
+            let preview = ApiChatPreviewSummary {
+                updated_chapter_ids: res.preview.updated_chapter_ids,
+                chapters,
+                epub_size_bytes: res.preview.epub_size_bytes,
+                validation_passed: res.preview.validation_passed,
+            };
+            Json(serde_json::json!({
+                "reverted_summary": res.reverted_summary,
+                "undo_depth": res.undo_depth,
+                "can_undo": res.can_undo,
+                "preview": preview,
+            }))
+            .into_response()
+        }
+        Err(err) => ApiError(err).into_response(),
+    }
+}
+
 pub(crate) async fn download_batch_zip(
     State(engine): State<AppState>,
     headers: HeaderMap,
@@ -1387,5 +1753,262 @@ mod tests {
         h_fwd.insert("host", HeaderValue::from_static("localhost"));
         h_fwd.insert("forwarded", HeaderValue::from_static("for=1.2.3.4;proto=https"));
         assert!(should_set_secure_cookie(&h_fwd));
+    }
+
+    #[tokio::test]
+    async fn public_mode_rules_isolation_chat_authz_and_showcase_table_to_image() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+        use unspine_core::{AppConfig, JobStatus};
+
+        use crate::pipeline::PipelineEngine;
+        use crate::server::build_router;
+
+        async fn http_call(
+            addr: SocketAddr,
+            method: &str,
+            path: &str,
+            cookie: Option<&str>,
+            body: &str,
+        ) -> (u16, String, String) {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            let cookie_hdr = cookie
+                .map(|c| format!("Cookie: {c}\r\n"))
+                .unwrap_or_default();
+            let ct_hdr = if body.is_empty() {
+                ""
+            } else {
+                "Content-Type: application/json\r\n"
+            };
+            let req = format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{cookie_hdr}{ct_hdr}Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).await.unwrap();
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+            let status = head
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(0);
+            (status, head.to_string(), resp_body.to_string())
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.server.data_dir = dir.path().to_string_lossy().into_owned();
+        cfg.server.public_mode = true;
+        cfg.server.chat_max_turns_per_job = 20;
+        cfg.server.chat_max_turns_per_day = 40;
+        let engine = PipelineEngine::new(cfg).unwrap();
+        let app = build_router(engine.clone() as Arc<dyn EngineHandle>);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. Visitor A creates a rule without cookie -> mints cookie, never writes global_rules.json.
+        let (st_a, head_a, _) = http_call(
+            addr,
+            "POST",
+            "/api/rules",
+            None,
+            r#"{"title":"Tables","instruction":"모든 표는 사진으로 처리해줘"}"#,
+        )
+        .await;
+        assert_eq!(st_a, 201);
+        let set_cookie = head_a
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim().eq_ignore_ascii_case("set-cookie").then(|| v.trim())
+            })
+            .expect("Set-Cookie minted on POST /api/rules");
+        let cookie_a = set_cookie.split(';').next().unwrap().to_string();
+        assert!(!dir.path().join("global_rules.json").exists());
+
+        // Visitor B (no cookie) and Visitor C (different cookie) see empty list.
+        let (st_b, _, body_b) = http_call(addr, "GET", "/api/rules", None, "").await;
+        assert_eq!(st_b, 200);
+        let json_b: serde_json::Value = serde_json::from_str(&body_b).unwrap();
+        assert_eq!(json_b["rules"].as_array().unwrap().len(), 0);
+        assert_eq!(json_b["storage_mode"], "session");
+
+        let cookie_c = format!("{OWNER_COOKIE_NAME}={}", "c".repeat(64));
+        let (st_c, _, body_c) = http_call(addr, "GET", "/api/rules", Some(&cookie_c), "").await;
+        assert_eq!(st_c, 200);
+        let json_c: serde_json::Value = serde_json::from_str(&body_c).unwrap();
+        assert_eq!(json_c["rules"].as_array().unwrap().len(), 0);
+
+        // 2. Submit showcase sample `ko-annual-report` as Visitor A and wait for replay completion.
+        let (st_s, _, body_s) = http_call(
+            addr,
+            "POST",
+            "/api/jobs/sample",
+            Some(&cookie_a),
+            r#"{"sample_id":"ko-annual-report","mode":"replay"}"#,
+        )
+        .await;
+        assert_eq!(st_s, 201);
+        let job_json: serde_json::Value = serde_json::from_str(&body_s).unwrap();
+        let job_id = job_json["job_id"].as_str().unwrap().to_string();
+
+        for _ in 0..80 {
+            let snap = engine.get_job(&job_id).await.unwrap();
+            if snap.status == JobStatus::Completed || snap.status == JobStatus::WaitingReview {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // 3. Authz matrix: Visitor C gets 404 on every chat/blocks endpoint.
+        for (method, path, body) in [
+            ("GET", format!("/api/jobs/{job_id}/chat"), ""),
+            (
+                "POST",
+                format!("/api/jobs/{job_id}/chat"),
+                r#"{"message":"모든 표를 이미지로 바꿔줘"}"#,
+            ),
+            ("POST", format!("/api/jobs/{job_id}/chat/undo"), ""),
+            ("GET", format!("/api/jobs/{job_id}/pages/1/blocks"), ""),
+        ] {
+            let (st, _, _) = http_call(addr, method, &path, Some(&cookie_c), body).await;
+            assert_eq!(st, 404, "{method} {path}");
+        }
+
+        // 4. Visitor A gets chapter HTML containing injected data-page & data-block-id hooks.
+        let (st_ch, _, ch_html) = http_call(
+            addr,
+            "GET",
+            &format!("/api/jobs/{job_id}/chapters/ch-001/html"),
+            Some(&cookie_a),
+            "",
+        )
+        .await;
+        assert_eq!(st_ch, 200);
+        assert!(ch_html.contains("data-block-id=\"p0001_b003\""));
+        assert!(ch_html.contains("data-page=\"1\""));
+
+        // 5. Visitor A converts all tables to images via fast path, gets suggested_rule=None (deduped!),
+        //    rebuilds valid EPUB, then undoes cleanly.
+        let (st_chat, _, chat_body) = http_call(
+            addr,
+            "POST",
+            &format!("/api/jobs/{job_id}/chat"),
+            Some(&cookie_a),
+            r#"{"message":"모든 표는 이미지로 바꿔줘","scope":{"mode":"document"},"active_global_rules":[{"instruction":"표는 사진으로 처리해","action":{"type":"tables_as_images"}}]}"#,
+        )
+        .await;
+        assert_eq!(st_chat, 200, "chat failed: {chat_body}");
+        let chat_json: serde_json::Value = serde_json::from_str(&chat_body).unwrap();
+        assert_eq!(chat_json["preview"]["validation_passed"], true);
+        assert!(
+            chat_json["suggested_rule"].is_null(),
+            "dedup should suppress duplicate TablesAsImages rule"
+        );
+        assert_eq!(chat_json["can_undo"], true);
+        assert!(
+            chat_json["preview"]["chapters"][0]["id"].is_string(),
+            "chapters should return ChapterSummary objects"
+        );
+        let changes = chat_json["changes"].as_array().unwrap();
+        assert!(changes.iter().any(|c| c["op"] == "convert_table_to_image"));
+
+        // Verify rebuilt HTML switched onto live BookIR with accessible <details> fallback.
+        let (st_ch2, _, ch_html2) = http_call(
+            addr,
+            "GET",
+            &format!("/api/jobs/{job_id}/chapters/ch-001/html"),
+            Some(&cookie_a),
+            "",
+        )
+        .await;
+        assert_eq!(st_ch2, 200);
+        assert!(ch_html2.contains("table-fallback-text"));
+
+        // Undo restores original HTML tables.
+        let (st_undo, _, undo_body) = http_call(
+            addr,
+            "POST",
+            &format!("/api/jobs/{job_id}/chat/undo"),
+            Some(&cookie_a),
+            "",
+        )
+        .await;
+        assert_eq!(st_undo, 200, "undo failed: {undo_body}");
+        let undo_json: serde_json::Value = serde_json::from_str(&undo_body).unwrap();
+        assert_eq!(undo_json["can_undo"], false);
+        assert_eq!(undo_json["preview"]["validation_passed"], true);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn admission_guard_enforces_chat_turn_and_budget_caps() {
+        use crate::server::guard::AdmissionGuard;
+        use unspine_core::ServerConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let guard = AdmissionGuard::new(dir.path());
+        let cfg = ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 8787,
+            data_dir: dir.path().to_string_lossy().into_owned(),
+            max_cost_usd_cap: 1.0,
+            daily_budget_usd: 1.0,
+            ip_max_jobs_per_day: 10,
+            ip_max_free_jobs_per_day: 10,
+            ip_max_concurrent_jobs: 2,
+            max_concurrent_jobs: 4,
+            max_upload_mb: 10,
+            max_pages_per_pdf: 50,
+            max_files_per_upload: 3,
+            job_ttl_secs: 3600,
+            max_pause_secs: 300,
+            trust_proxy_headers: false,
+            public_mode: true,
+            chat_max_turns_per_job: 20,
+            chat_max_turns_per_day: 2,
+            chat_max_message_chars: 2000,
+            chat_max_cost_usd_per_job: 0.25,
+            max_active_rules: 20,
+            max_rule_chars: 300,
+        };
+
+        // 21st job turn -> 429
+        let err_job = guard
+            .try_admit_chat_turn(&cfg, "203.0.113.10", Some("s_1"), 20, 0.0, 0.01)
+            .await
+            .unwrap_err();
+        assert!(matches!(err_job, AppError::RateLimited { .. }));
+
+        // Exceeded job chat budget -> 402
+        let err_budget = guard
+            .try_admit_chat_turn(&cfg, "203.0.113.10", Some("s_1"), 0, 0.24, 0.02)
+            .await
+            .unwrap_err();
+        assert!(matches!(err_budget, AppError::BudgetCapHit { .. }));
+
+        // Daily IP turn limit enforced even after swapping cookie session!
+        let r1 = guard
+            .try_admit_chat_turn(&cfg, "203.0.113.10", Some("s_1"), 0, 0.0, 0.01)
+            .await
+            .unwrap();
+        guard.reconcile_chat_turn(r1, 0.01, true).await;
+        let r2 = guard
+            .try_admit_chat_turn(&cfg, "203.0.113.10", Some("s_2"), 1, 0.01, 0.01)
+            .await
+            .unwrap();
+        guard.reconcile_chat_turn(r2, 0.01, true).await;
+        let err_ip = guard
+            .try_admit_chat_turn(&cfg, "203.0.113.10", Some("s_3"), 2, 0.02, 0.01)
+            .await
+            .unwrap_err();
+        assert!(matches!(err_ip, AppError::RateLimited { .. }));
     }
 }

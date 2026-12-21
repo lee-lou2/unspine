@@ -1886,6 +1886,7 @@ mod tests {
                 latex: "|\\psi\\rangle = \\alpha|S\\rangle".into(),
                 label: None,
                 fallback_asset_id: None,
+                original_bbox: None,
                 source_page: 5,
             },
             mk_p("p5_b3", "式中，表示选民的偏好量子态。"),

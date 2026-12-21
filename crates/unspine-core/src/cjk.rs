@@ -415,9 +415,7 @@ pub fn normalize_span(raw: &str, ctx: &NormCtx) -> (String, CjkNormStats) {
                 .is_some_and(|&n| is_variation_selector(n as u32));
 
         // Step 3a: All 214 Kangxi Radicals (U+2F00..=U+2FD5) -> Unified CJK Ideograph.
-        if !followed_by_vs
-            && let Some(mapped) = normalize_kangxi_radical(ch)
-        {
+        if !followed_by_vs && let Some(mapped) = normalize_kangxi_radical(ch) {
             stage.push(mapped);
             protected.push(false);
             stats.kangxi_mapped += 1;
@@ -2131,8 +2129,8 @@ const KO_STANDALONE_SINGLE_SYLLABLES: &[char] = &[
     '론', '학', '사', '지', '표', '률', '율', '량', '치', '폭', '비', '합', '곱', '몫', '장', '절',
     '항', '호', '목', '건', '회', '번', '년', '월', '주', '초', '살', '만', '억', '권', '대', '척',
     '채', '켤', '쌍', '송', '마', '포', '잔', '나', '너', '왜', '좀', '막', '참', '꽤', '퍽', '썩',
-    '영', '덜', '갓', '딱', '쭉', '확', '푹', '싹', '뚝', '탁', '톡', '툭', '열', '백', '천',
-    '본', '후', '데', '간', '할', '될', '된', '몇', '첫', '볼', '뿐', '바', '갈', '긴',
+    '영', '덜', '갓', '딱', '쭉', '확', '푹', '싹', '뚝', '탁', '톡', '툭', '열', '백', '천', '본',
+    '후', '데', '간', '할', '될', '된', '몇', '첫', '볼', '뿐', '바', '갈', '긴',
 ];
 
 /// Richer context-aware Korean cross-page seam attachment check:
@@ -2155,9 +2153,8 @@ pub fn is_ko_attached_continuation_pair(prev_trim: &str, next_trim: &str) -> boo
         return false;
     }
     let last_tok = prev_trim.split_whitespace().last().unwrap_or("");
-    let stripped_open = last_tok.trim_start_matches([
-        '\'', '"', '‘', '“', '(', '[', '「', '『', '〈', '《', '【',
-    ]);
+    let stripped_open =
+        last_tok.trim_start_matches(['\'', '"', '‘', '“', '(', '[', '「', '『', '〈', '《', '【']);
     let mut chars = stripped_open.chars();
     let Some(only_ch) = chars.next() else {
         return false;
@@ -2208,7 +2205,17 @@ pub fn normalize_cjk_numeral_zeros(s: &str) -> String {
         is_cjk_num_strict(c)
             || matches!(
                 c,
-                '年' | '月' | '日' | '代' | '世' | '至' | '到' | '號' | '号' | '條' | '条' | '—'
+                '年' | '月'
+                    | '日'
+                    | '代'
+                    | '世'
+                    | '至'
+                    | '到'
+                    | '號'
+                    | '号'
+                    | '條'
+                    | '条'
+                    | '—'
                     | '–'
                     | '-'
                     | '~'
@@ -2238,9 +2245,7 @@ pub fn normalize_cjk_numeral_zeros(s: &str) -> String {
     out
 }
 
-const TERMINAL_PUNCT_CHARS: [char; 8] = [
-    '.', '!', '?', '。', '！', '？', '\u{FF0E}', '\u{FF61}',
-];
+const TERMINAL_PUNCT_CHARS: [char; 8] = ['.', '!', '?', '。', '！', '？', '\u{FF0E}', '\u{FF61}'];
 
 fn ends_with_terminal_punct_core(s: &str) -> bool {
     if s.ends_with(TERMINAL_PUNCT_CHARS) {
@@ -2396,9 +2401,7 @@ fn parse_caption_label_prefix(t: &str) -> Option<(bool, &str)> {
             || (num_end == 0 && ch.is_ascii_uppercase())
             || (saw_digit_or_roman && ch.is_ascii_alphabetic());
         if is_num_part {
-            if ch.is_ascii_digit()
-                || ('０'..='９').contains(&ch)
-                || matches!(ch, 'I' | 'V' | 'X')
+            if ch.is_ascii_digit() || ('０'..='９').contains(&ch) || matches!(ch, 'I' | 'V' | 'X')
             {
                 saw_digit_or_roman = true;
             }
@@ -2453,11 +2456,66 @@ fn looks_like_prose_reference_continuation(rest: &str) -> bool {
     // following a figure/table label with no caption delimiter (e.g. `图 2-1 的现场...`,
     // `그림 1 [4]은 ...`, `図 1 に示すように...`).
     const CJK_PROSE_REF_LEADS: &[&str] = &[
-        "的", "中", "显示", "表明", "说明", "列出", "总结", "给出", "反映", "展示", "对比",
-        "统计", "所示", "可见", "进一步", "还", "也", "是", "为", "与", "和", "及", "均", "已",
-        "将", "对", "可", "由", "在", "按", "では", "には", "から", "より", "は", "が", "の",
-        "を", "に", "で", "と", "も", "에서", "으로", "처럼", "보다", "까지", "부터", "은", "는",
-        "이", "가", "을", "를", "의", "에", "과", "와", "도", "로",
+        "的",
+        "中",
+        "显示",
+        "表明",
+        "说明",
+        "列出",
+        "总结",
+        "给出",
+        "反映",
+        "展示",
+        "对比",
+        "统计",
+        "所示",
+        "可见",
+        "进一步",
+        "还",
+        "也",
+        "是",
+        "为",
+        "与",
+        "和",
+        "及",
+        "均",
+        "已",
+        "将",
+        "对",
+        "可",
+        "由",
+        "在",
+        "按",
+        "では",
+        "には",
+        "から",
+        "より",
+        "は",
+        "が",
+        "の",
+        "を",
+        "に",
+        "で",
+        "と",
+        "も",
+        "에서",
+        "으로",
+        "처럼",
+        "보다",
+        "까지",
+        "부터",
+        "은",
+        "는",
+        "이",
+        "가",
+        "을",
+        "를",
+        "의",
+        "에",
+        "과",
+        "와",
+        "도",
+        "로",
     ];
     if CJK_PROSE_REF_LEADS.iter().any(|&p| s.starts_with(p)) {
         return true;
@@ -2466,10 +2524,7 @@ fn looks_like_prose_reference_continuation(rest: &str) -> bool {
     // English lowercase prose-reference verbs/function words (e.g. `Figure 2 shows ...`,
     // `Table 1 summarizes ...`, `Fig. 3 is ...`).
     if s.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
-        let first_word: String = s
-            .chars()
-            .take_while(|c| c.is_ascii_alphabetic())
-            .collect();
+        let first_word: String = s.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
         const EN_PROSE_REF_WORDS: &[&str] = &[
             "shows",
             "show",
@@ -2561,7 +2616,9 @@ fn has_multi_sentence_prose(t: &str) -> bool {
                 let before = t[..idx].trim_end();
                 let last_tok = before.split_whitespace().last().unwrap_or("");
                 let is_abbrev = last_tok.len() <= 4
-                    || last_tok.chars().all(|c| c.is_ascii_digit() || c == '-' || c == '.');
+                    || last_tok
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || c == '-' || c == '.');
                 if !is_abbrev && after_sp.trim().chars().count() >= 12 {
                     return true;
                 }
@@ -2768,9 +2825,7 @@ fn find_first_year_end(window: &str) -> Option<usize> {
             // Also include ISO `-MM-DD` / `.MM.DD` / `/MM/DD` if the year comes first (`2025-08-25`).
             let mut end = i + 4;
             let rest = &b[end..];
-            if rest.len() >= 4
-                && matches!(rest[0], b'-' | b'.' | b'/')
-                && rest[1].is_ascii_digit()
+            if rest.len() >= 4 && matches!(rest[0], b'-' | b'.' | b'/') && rest[1].is_ascii_digit()
             {
                 let mut p = 1;
                 while p < rest.len()
@@ -2801,7 +2856,10 @@ fn find_cjk_date_end(window: &str) -> Option<usize> {
             continue;
         } else if seen_digit
             && (ch.is_whitespace()
-                || matches!(ch, '.' | '-' | '/' | '년' | '월' | '일' | '年' | '月' | '日'))
+                || matches!(
+                    ch,
+                    '.' | '-' | '/' | '년' | '월' | '일' | '年' | '月' | '日'
+                ))
         {
             if matches!(ch, '일' | '日') {
                 return Some(idx + ch.len_utf8());
@@ -2854,7 +2912,8 @@ pub fn is_explicit_float_note_text(text: &str) -> bool {
     let lower = t.to_ascii_lowercase();
     if lower.starts_with("this is an open access")
         || (lower.contains("open access")
-            && (lower.contains("creative commons") || lower.contains("distributed under the terms")))
+            && (lower.contains("creative commons")
+                || lower.contains("distributed under the terms")))
         || (t.chars().count() <= 240
             && (t.contains("현재 소속:")
                 || t.contains("현재소속:")
@@ -3014,7 +3073,10 @@ pub fn classify_floating_seam_blocks(blocks: &[Block]) -> Vec<bool> {
     for i in 0..n {
         if is_float_anchor[i] {
             after_float_anchor = true;
-        } else if matches!(blocks[i], Block::PageBreak { .. } | Block::FootnoteDef { .. }) {
+        } else if matches!(
+            blocks[i],
+            Block::PageBreak { .. } | Block::FootnoteDef { .. }
+        ) {
             // Transparent structural marker; keep anchor state.
         } else if after_float_anchor && let Block::Paragraph { .. } = &blocks[i] {
             if is_float[i] || is_attached_table_note_text(&blocks[i].plain_text()) {
@@ -3032,7 +3094,10 @@ pub fn classify_floating_seam_blocks(blocks: &[Block]) -> Vec<bool> {
     for i in (0..n).rev() {
         if is_float_anchor[i] {
             before_float_anchor = true;
-        } else if matches!(blocks[i], Block::PageBreak { .. } | Block::FootnoteDef { .. }) {
+        } else if matches!(
+            blocks[i],
+            Block::PageBreak { .. } | Block::FootnoteDef { .. }
+        ) {
             // Transparent structural marker; keep anchor state.
         } else if before_float_anchor && let Block::Paragraph { .. } = &blocks[i] {
             if is_float[i] || is_caption_label_text(&blocks[i].plain_text()) {
@@ -3377,7 +3442,12 @@ mod tests {
         // Absent-geometry scan mid-sentence seam (fill_ratio = 0.0) without indent joins cleanly.
         assert_eq!(
             score_cross_page(
-                &mk("근대 국가론의 형성 과정에서 가장 중요한 전환점은", 0.0, false, false),
+                &mk(
+                    "근대 국가론의 형성 과정에서 가장 중요한 전환점은",
+                    0.0,
+                    false,
+                    false
+                ),
                 &mk("종교 개혁 이후 세속 권력의 확립이었다.", 0.0, false, false)
             ),
             StitchScore::Join
@@ -3385,8 +3455,18 @@ mod tests {
         // Digital paragraph ending mid-sentence at fill_ratio = 0.65 yields Uncertain(0.65) >= 0.55.
         assert_eq!(
             score_cross_page(
-                &mk("The committee reviewed every regional submission across", 0.65, false, false),
-                &mk("Metropolitan districts during the fiscal quarter.", 0.80, false, false)
+                &mk(
+                    "The committee reviewed every regional submission across",
+                    0.65,
+                    false,
+                    false
+                ),
+                &mk(
+                    "Metropolitan districts during the fiscal quarter.",
+                    0.80,
+                    false,
+                    false
+                )
             ),
             StitchScore::Uncertain(0.65)
         );
@@ -3724,7 +3804,9 @@ mod tests {
         assert!(ends_with_terminal_punct("控制环境温度在摄氏四十度以下。"));
         assert!(ends_with_terminal_punct("控制环境温度在摄氏四十度以下。1"));
         assert!(ends_with_terminal_punct("检出率提升至百分之九十六点二。3"));
-        assert!(ends_with_terminal_punct("This sentence ends with a footnote.1"));
+        assert!(ends_with_terminal_punct(
+            "This sentence ends with a footnote.1"
+        ));
         assert!(ends_with_terminal_punct("문장이 각주와 함께 끝난다.[12]"));
         assert!(ends_with_terminal_punct("끝났다.\"2"));
         assert!(ends_with_terminal_punct("終わる。」1"));
@@ -3836,6 +3918,7 @@ mod tests {
                 rows: vec![],
                 render_mode: TableRenderMode::NativeHtml,
                 fallback_asset_id: None,
+                original_bbox: None,
                 source_page: 1,
             },
             mk_p("n1", "▲=증가, ▽=감소."),
@@ -3863,7 +3946,9 @@ mod tests {
         assert!(is_caption_label_text(
             "表 1-1 典型四舱式干线综合管廊断面净尺寸与收纳管线配置标准"
         ));
-        assert!(is_caption_label_text("Table 1. Summary of baseline metrics, 2020–2025"));
+        assert!(is_caption_label_text(
+            "Table 1. Summary of baseline metrics, 2020–2025"
+        ));
         assert!(is_caption_label_text("그림 1. 세계보건기구의 모형"));
         assert!(is_caption_label_text("<표 1> 연도별 현황"));
 
@@ -3880,7 +3965,9 @@ mod tests {
         assert!(!is_caption_label_text(
             "Table 1 summarizes the baseline results across languages."
         ));
-        assert!(!is_caption_label_text("図 1 に示すように、誤差は大幅に減少した。"));
+        assert!(!is_caption_label_text(
+            "図 1 に示すように、誤差は大幅に減少した。"
+        ));
     }
 
     #[test]

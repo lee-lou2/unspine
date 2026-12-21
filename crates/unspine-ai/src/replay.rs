@@ -285,6 +285,8 @@ mod tests {
             temperature: 0.0,
             tile_label: None,
             is_supervisor: false,
+            rules_prompt: None,
+            rules_digest: None,
         };
         let out = provider
             .transcribe_page(req)

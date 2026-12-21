@@ -3,6 +3,8 @@
 pub mod guard;
 mod handlers;
 pub mod telemetry;
+#[cfg(test)]
+mod rules_chat_tests;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -18,7 +20,7 @@ use axum::http::header::{
 use axum::http::{HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use rust_embed::RustEmbed;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
@@ -59,7 +61,14 @@ pub fn build_router_with_body_limit(
         .allow_origin(AllowOrigin::predicate(|origin, _req| {
             is_loopback_origin(origin)
         }))
-        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::OPTIONS])
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
         .allow_headers([CONTENT_TYPE, HeaderName::from_static("last-event-id")]);
 
     Router::new()
@@ -103,6 +112,27 @@ pub fn build_router_with_body_limit(
         .route("/api/jobs/{id}/epub/css", get(handlers::get_epub_css))
         .route("/api/jobs/{id}/epub", get(handlers::download_epub))
         .route("/api/jobs/{id}/report", get(handlers::get_report))
+        .route(
+            "/api/rules",
+            get(handlers::list_rules).post(handlers::create_rule),
+        )
+        .route(
+            "/api/rules/{id}",
+            put(handlers::update_rule)
+                .patch(handlers::update_rule)
+                .delete(handlers::delete_rule),
+        )
+        .route("/api/jobs/{id}/chat", get(handlers::get_chat_state))
+        .merge(
+            Router::new()
+                .route("/api/jobs/{id}/chat", post(handlers::post_chat_turn))
+                .layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route("/api/jobs/{id}/chat/undo", post(handlers::undo_chat_turn))
+        .route(
+            "/api/jobs/{id}/pages/{page}/blocks",
+            get(handlers::get_page_blocks),
+        )
         .route(
             "/api/batches/{batch_id}/download",
             get(handlers::download_batch_zip),

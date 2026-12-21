@@ -37,6 +37,29 @@
 
 ---
 
+## Custom Conversion Rules & Post-Analysis AI Chat Editing
+
+Guide conversions before analysis with reusable rules, then refine any converted EPUB 3.0.1 book through a persistent, block-targeted AI chat studio—with deterministic validation and multi-step Undo at every turn.
+
+- **Pre-Analysis Rules & Global Rules Settings**: Attach optional per-document instructions or toggle quick chips (`Tables as images`, `Math as images`, `Strip headers & footers`, `Preserve original terms`) right under the upload box. View active rules in a compact summary bar + **"View all"** drawer, and manage full CRUD in **Settings** (server-persisted locally in `<data_dir>/global_rules.json` up to `50` stored / `20` active; strictly in-memory per `HttpOnly; SameSite=Lax` cookie session bucket in `UNSPINE_PUBLIC_MODE=true`). The same `RuleSet` schema works from the CLI via `--rules <path>` and repeatable `--rule "<instruction>"`.
+- **Post-Analysis AI Chat Studio (1 Session per Document)**: Click any block in the EPUB preview, target a single page, or edit the whole book in a persistent multi-turn conversation (typed `EditOp` DSL + safe `StyleOverrides` CSS allowlist with no arbitrary CSS, `color`/`background`, `url()`, `@import`, or `writing-mode`). Every turn rebuilds a valid EPUB 3.0.1 package in-place with scroll-preserving preview refresh and a `30`-step Undo stack that prunes reverted image assets.
+- **Global Rule Promotion**: When a chat instruction expresses a reusable preference (e.g., `"Keep all tables as images"`), `unspine` offers a non-intrusive modal / bottom-sheet to promote it into Global Rules—deduplicated against active rules and suppressed for one-off typo, deletion, metadata, or single-page fixes.
+
+| Global Rules Settings & Presets Drawer | AI Chat Studio & Global Rule Promotion Modal | Mobile AI Editor Bottom Sheet |
+| :---: | :---: | :---: |
+| ![Global Rules Drawer](docs/screenshots/05-rules-bar-and-drawer.png) | ![AI Chat and Promote Modal](docs/screenshots/06-ai-chat-and-promote.png) | ![Mobile Chat Sheet](docs/screenshots/07-mobile-chat-sheet.png) |
+
+### Verified E2E & Security Summary ([`docs/validation/rules_chat_e2e_report.md`](docs/validation/rules_chat_e2e_report.md))
+
+| Check | Result | Notes |
+|---|---|---|
+| Global rule `Tables as images` (`rw_ko_annual_report_pdf`, Before vs After) | **PASS (`0E/0W`)** | 2 lossless cropped PNG tables (`1199×220`, `1184×405`) + accessible `<details>` fallback, **`7/7`** critical tokens retained, `EPUBCheck 5.4.0` `0E/0W` *(post-analysis fallback crops on jobs converted without initial table bboxes can capture neighboring blocks — non-blocking polish item)* |
+| Multi-turn chat + Promotion + Undo (live 2p PDF & showcase) | **PASS (`0E/0W`)** | Page-scoped p2 PNG conversion, document-wide promotion (`201`), Undo reverts p1 & prunes reverted PNG (`0` orphans), showcase & EXIF-6 Undo preserve titles/UUIDs (`0E/0W`) |
+| Global Rule Promotion precision benchmark (10 prompts) | **`TP 5/5` · `FP 0/5` · `dup 0`** | `100%` precision/recall across 5 positive/duplicate and 5 negative (typo, delete, merge, metadata, single-page) prompts |
+| Offline integration & adversarial security suite (`rules_chat_tests.rs`) | **`12/12` PASS** | Public-mode visitor isolation (no disk write + TTL eviction), rate/budget/body-limit guards, XSS/CSS/prompt-injection defense, byte-equal Undo, `EPUBCheck 5.4.0` |
+
+---
+
 ## Benchmarks (`eval-ruler-v2.1`)
 
 All scores use the frozen deterministic **`eval-ruler-v2.1`** evaluator (`rust_ruler_sha256: a806ee9cc09cc1b9e00de21f0c71cc87072c782aaa7ec5053db0a7ebdaaf951f`) at **`UNSPINE_VISION_CONCURRENCY=2`** with **10,000-resample paired bootstrap 95% CIs**. Failed, crashed, or timed-out books are excluded from completed means and reported separately (`timeouts == 0` gate); EPUB 3.3 `titlepage` landmark separation is always reported in a separate row from raw accuracy.
@@ -135,13 +158,13 @@ Validated .epub  +  [unspine-app] Axum 0.8 Live Scanning Web Studio & CLI
 
 | Crate | Purpose |
 |---|---|
-| `unspine-core` | Canonical `BookIr`, `NormBox`, `PageDraft`, `ReviewItem`, `JobEvent`, `AppConfig`, `PipelineOptions`, and pure 8-step `cjk` normalizer |
+| `unspine-core` | Canonical `BookIr`, `NormBox`, `PageDraft`, `ReviewItem`, `JobEvent`, `AppConfig`, `PipelineOptions`, pure 8-step `cjk` normalizer, `rules` (`RuleSet` + safe `StyleOverrides` allowlist), and `chat` (`EditOp` + session/DTO types) |
 | `unspine-pdf` | Pre-Poppler `lopdf` DAG `preflight`, bounded font-key interning & streaming decode `inspect`, Poppler `RLIMIT_AS`/semaphore `render`, 2-up spread split, whitespace-snap `crop`, EXIF-aware image-to-PDF packer |
 | `unspine-ai` | OpenAI-schema `VlmClient`, chunk-parallel `context`, `image_encode`, 4-rung `recovery` (incl. `VerticalRl` tiling & silent under-extraction guard), `R4b` `cascade`, `book_editor` DSL, `DiskCache`, `AimdLimiter`, offline `ReplayProvider` |
 | `unspine-verify` | 4-check Trust-Gate & Myers `fusion`, `tier0` deterministic invariants, `hitl` CAS queue (`ReviewLater` default), `book_audit` |
 | `unspine-epub` | Pure-Rust EPUB 3.3 `pack`, single-renderer Preview/EPUB XHTML5 parity (with table occupancy-grid sanitizer, Kangxi normalization & inline LaTeX→HTML), theme-neutral CJK/`vertical-rl` `css`, 7-layer `validate` + EPUBCheck bridge |
 | `unspine-eval` | Frozen `eval-ruler-v2.1` single-page & full-book (`eval-book`) evaluator, pure-Rust table `TEDS`, CJK canonicalization, SHA-256 gates, paired bootstrap 95% CI, Markdown/SVG reporter |
-| `unspine-app` | `unspine` binary: bounded-parallel pipeline engine, CLI (`convert`, `serve`, `inspect`, `validate`, `doctor`, `eval`, `eval-book`), Axum 0.8 REST/SSE server, security guards, `rust-embed` Web Studio & 6 pre-analyzed `$0` showcase samples |
+| `unspine-app` | `unspine` binary: bounded-parallel pipeline engine, CLI (`convert`, `serve`, `inspect`, `validate`, `doctor`, `eval`, `eval-book`), Axum 0.8 REST/SSE server, dual-mode `rules_store`, persistent `chat_edit` engine, security guards, `rust-embed` Web Studio & 6 pre-analyzed `$0` showcase samples |
 
 ---
 
@@ -186,6 +209,10 @@ cargo build --release
 ./target/release/unspine convert page_1.jpg page_2.png page_3.webp -o book.epub
 ./target/release/unspine convert ./scanned_pages/ -o book.epub
 
+# Apply conversion rules from a JSON/TOML RuleSet file and/or inline rules (repeatable)
+./target/release/unspine convert input.pdf -o output.epub --rules rules.json
+./target/release/unspine convert input.pdf -o output.epub --rule "Keep all tables as images" --rule "Preserve original technical terms"
+
 # Key opt-out / opt-in overrides
 ./target/release/unspine convert input.pdf -o output.epub --no-titlepage-landmark   # Row A raw-accuracy layout
 ./target/release/unspine convert input.pdf -o output.epub --book-editor off         # disable Book-Level Editor DSL
@@ -211,8 +238,23 @@ cargo build --release
 | `--escalation-budget-pct <0..=100>` | `15` | `UNSPINE_ESCALATION_BUDGET_PCT` | Cap percentage of book pages eligible for Tier-2 model escalation |
 | `--hitl <MODE>` | `review-later` | `UNSPINE_HITL_MODE` | `review-later` (non-blocking), `auto`, `ask-on-uncertain`, `always-review-complex` |
 | `--cache-dir <PATH>` | OS cache dir | `UNSPINE_CACHE_DIR` | Override local VLM disk cache directory |
+| `--rules <PATH>` | none | — | Load a JSON or TOML `RuleSet` file of conversion rules |
+| `--rule <TEXT>` | none | — | Inline natural-language conversion rule (repeatable) |
 | `--replay` | `false` | — | Run offline replay mode (zero external API calls) |
 | `--report <PATH>` | none | — | Write JSON verification report |
+
+### Rules & AI Chat HTTP API Overview
+
+| Method & Path | Purpose |
+|---|---|
+| `GET` / `POST /api/rules` | List active/stored rules + built-in presets, or create a rule (disk JSON locally; per-session memory in public mode) |
+| `PUT` / `PATCH` / `DELETE /api/rules/{id}` | Update, toggle, or delete a stored conversion rule |
+| `GET /api/jobs/{id}/chat` | Fetch the job's persistent chat session, Undo availability, and editable page summaries |
+| `POST /api/jobs/{id}/chat` | Submit a scoped (`document` / `page` / `block`) edit instruction (`64 KiB` body cap); returns applied ops, optional `suggested_rule`, and preview summary |
+| `POST /api/jobs/{id}/chat/undo` | Revert the latest chat turn (`30`-deep snapshot stack) and prune orphaned assets |
+| `GET /api/jobs/{id}/pages/{page}/blocks` | List selectable blocks (`id`, `kind`, `render_mode`, `bbox`, `asset_id`) for block-level chat targeting |
+
+*Default server limits (`ServerConfig` in `unspine.toml`): `20` active rules (`50` stored locally), `300` chars/rule, `20` chat turns/job (`40`/day), `2,000` chars/message, `$0.25` chat spend/job.*
 
 ### Docker & Public Deployment
 

@@ -40,6 +40,8 @@ pub struct VlmPageRequest {
     pub temperature: f32,
     pub tile_label: Option<String>,
     pub is_supervisor: bool,
+    pub rules_prompt: Option<String>,
+    pub rules_digest: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -244,10 +246,15 @@ impl OpenAiVlmClient {
             }
         }));
 
+        let system_content: std::borrow::Cow<'_, str> = match req.rules_prompt.as_deref() {
+            Some(section) => std::borrow::Cow::Owned(format!("{system_prompt}\n\n{section}")),
+            None => std::borrow::Cow::Borrowed(system_prompt),
+        };
+
         let mut body = json!({
             "model": self.cfg.model,
             "messages": [
-                { "role": "system", "content": system_prompt },
+                { "role": "system", "content": system_content.as_ref() },
                 { "role": "user", "content": user_parts }
             ],
             "max_tokens": req.max_tokens,

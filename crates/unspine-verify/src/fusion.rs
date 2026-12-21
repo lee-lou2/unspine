@@ -2268,6 +2268,7 @@ mod tests {
                 }],
                 render_mode: TableRenderMode::NativeHtml,
                 fallback_asset_id: None,
+                original_bbox: None,
                 source_page: 1,
             },
         ]);

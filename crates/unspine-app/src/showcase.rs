@@ -265,12 +265,53 @@ pub(crate) fn build_telemetry(manifest: &ShowcaseManifest, elapsed_ms: u64) -> C
     }
 }
 
+pub(crate) fn inject_preview_block_attrs(html: &str, fallback_page: u32) -> String {
+    let marker = "data-region-id=\"";
+    let mut out = String::with_capacity(html.len() + 256);
+    let mut cursor = 0usize;
+    while let Some(rel) = html[cursor..].find(marker) {
+        let start = cursor + rel;
+        let val_start = start + marker.len();
+        let Some(val_end_rel) = html[val_start..].find('"') else {
+            break;
+        };
+        let val_end = val_start + val_end_rel;
+        let region_id = &html[val_start..val_end];
+        let after = val_end + 1;
+        out.push_str(&html[cursor..after]);
+        let page_num = region_id
+            .strip_prefix('p')
+            .and_then(|rest| {
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if !digits.is_empty() && rest.as_bytes().get(digits.len()) == Some(&b'_') {
+                    digits.parse::<u32>().ok().filter(|&p| p > 0)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(fallback_page);
+        let tag_tail = html[after..].split('>').next().unwrap_or("");
+        let mut extra = String::new();
+        if !tag_tail.contains("data-page=") {
+            extra.push_str(&format!(" data-page=\"{page_num}\""));
+        }
+        if !tag_tail.contains("data-block-id=") {
+            extra.push_str(&format!(" data-block-id=\"{}\"", escape_html(region_id)));
+        }
+        out.push_str(&extra);
+        cursor = after;
+    }
+    out.push_str(&html[cursor..]);
+    out
+}
+
 pub(crate) fn render_chapter_html(
     job_id: &str,
     manifest: &ShowcaseManifest,
     chapter: &ShowcaseChapter,
 ) -> String {
-    let body = chapter.body_html.replace("{{JOB_ID}}", job_id);
+    let body_raw = chapter.body_html.replace("{{JOB_ID}}", job_id);
+    let body = inject_preview_block_attrs(&body_raw, chapter.start_page);
     let safe_css = manifest.epub_css.replace("</style", "<\\/style");
     let title = escape_html(&chapter.title);
     let lang = escape_html(&manifest.language);

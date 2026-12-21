@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 use crate::error::AppError;
+use crate::rules::RuleSet;
 
 pub const USER_AGENT: &str = concat!(
     "unspine/",
@@ -200,6 +201,24 @@ fn default_job_ttl_secs() -> u64 {
 fn default_max_pause_secs() -> u64 {
     300
 }
+fn default_chat_max_turns_per_job() -> u32 {
+    20
+}
+fn default_chat_max_turns_per_day() -> u32 {
+    40
+}
+fn default_chat_max_message_chars() -> usize {
+    2000
+}
+fn default_chat_max_cost_usd_per_job() -> f64 {
+    0.25
+}
+fn default_max_active_rules() -> usize {
+    20
+}
+fn default_max_rule_chars() -> usize {
+    300
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerConfig {
@@ -246,6 +265,24 @@ pub struct ServerConfig {
     /// When true, blocks clients from modifying server provider URLs/keys via `PUT /api/config`.
     #[serde(default)]
     pub public_mode: bool,
+    /// Maximum conversational edit turns allowed per job (`0` = unlimited in local mode).
+    #[serde(default = "default_chat_max_turns_per_job")]
+    pub chat_max_turns_per_job: u32,
+    /// Maximum conversational edit turns allowed per visitor per UTC day.
+    #[serde(default = "default_chat_max_turns_per_day")]
+    pub chat_max_turns_per_day: u32,
+    /// Maximum characters accepted in a single chat message.
+    #[serde(default = "default_chat_max_message_chars")]
+    pub chat_max_message_chars: usize,
+    /// Maximum cumulative chat edit spend (USD) allowed per job.
+    #[serde(default = "default_chat_max_cost_usd_per_job")]
+    pub chat_max_cost_usd_per_job: f64,
+    /// Maximum active conversion rules accepted per user/session.
+    #[serde(default = "default_max_active_rules")]
+    pub max_active_rules: usize,
+    /// Maximum Unicode scalar characters allowed in a rule title or instruction.
+    #[serde(default = "default_max_rule_chars")]
+    pub max_rule_chars: usize,
 }
 
 pub fn default_cache_dir() -> String {
@@ -339,6 +376,12 @@ impl Default for ServerConfig {
             max_pause_secs: default_max_pause_secs(),
             trust_proxy_headers: false,
             public_mode: false,
+            chat_max_turns_per_job: default_chat_max_turns_per_job(),
+            chat_max_turns_per_day: default_chat_max_turns_per_day(),
+            chat_max_message_chars: default_chat_max_message_chars(),
+            chat_max_cost_usd_per_job: default_chat_max_cost_usd_per_job(),
+            max_active_rules: default_max_active_rules(),
+            max_rule_chars: default_max_rule_chars(),
         }
     }
 }
@@ -421,6 +464,9 @@ pub struct PipelineOptions {
     /// `<nav epub:type="toc">` (default `true`; `--no-titlepage-landmark` / `--titlepage-landmark=false` disables).
     #[serde(default = "default_true")]
     pub titlepage_landmark: bool,
+    /// Optional user conversion rules applied to prompts, cache keys, and post-page hooks.
+    #[serde(default, skip_serializing_if = "RuleSet::is_empty")]
+    pub rules: RuleSet,
 }
 
 impl Default for PipelineOptions {
@@ -432,6 +478,7 @@ impl Default for PipelineOptions {
             cascade_mode: default_cascade_mode(),
             escalation_budget_pct: DEFAULT_ESCALATION_BUDGET_PCT,
             titlepage_landmark: true,
+            rules: RuleSet::default(),
         }
     }
 }
@@ -445,6 +492,7 @@ impl From<&AppConfig> for PipelineOptions {
             cascade_mode: cfg.pipeline.cascade_mode.clone(),
             escalation_budget_pct: cfg.pipeline.escalation_budget_pct.min(100),
             titlepage_landmark: cfg.pipeline.titlepage_landmark,
+            rules: cfg.pipeline.rules.clone(),
         }
     }
 }
@@ -486,6 +534,11 @@ impl PipelineOptions {
                 self.titlepage_landmark
             } else {
                 cfg.pipeline.titlepage_landmark
+            },
+            rules: if !self.rules.is_empty() {
+                self.rules.clone()
+            } else {
+                cfg.pipeline.rules.clone()
             },
         }
     }
@@ -1128,6 +1181,7 @@ mod tests {
             cascade_mode: None,
             escalation_budget_pct: 15,
             titlepage_landmark: false,
+            rules: RuleSet::default(),
         };
         let merged = opt_out.merged_with_config(&AppConfig::default());
         assert!(merged.book_editor.is_none());

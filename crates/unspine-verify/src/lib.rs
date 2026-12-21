@@ -704,6 +704,7 @@ mod tests {
                     storage_path: "assets/orphan.png".into(),
                 },
             ],
+            style_overrides: None,
         };
 
         let summaries = vec![PageVerifySummary {
@@ -925,12 +926,14 @@ mod tests {
                     rows: vec![],
                     render_mode,
                     fallback_asset_id: Some("a_tbl_1".into()),
+                    original_bbox: None,
                     source_page: 1,
                 }],
                 footnotes: vec![],
                 is_titlepage: false,
             }],
             assets: vec![mk_asset("a_tbl_1")],
+            style_overrides: None,
         };
 
         let rep_html = run_tier3_book_audit(

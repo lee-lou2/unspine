@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::rules::StyleOverrides;
 use crate::types::{
     AnchorTrust, DegradedReason, LangTag, NormBox, PageRoute, PageVerifyState, SlotLedgerEntry,
     WritingDirection,
@@ -231,6 +232,8 @@ pub enum Block {
         rows: Vec<TableRow>,
         render_mode: TableRenderMode,
         fallback_asset_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        original_bbox: Option<NormBox>,
         source_page: u32,
     },
     Figure {
@@ -249,6 +252,8 @@ pub enum Block {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
         fallback_asset_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        original_bbox: Option<NormBox>,
         source_page: u32,
     },
     Callout {
@@ -452,6 +457,8 @@ pub struct BookIr {
     pub metadata: BookMetadata,
     pub chapters: Vec<Chapter>,
     pub assets: Vec<AssetEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style_overrides: Option<StyleOverrides>,
 }
 
 impl BookIr {

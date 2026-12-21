@@ -4,9 +4,14 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use unspine_core::{
-    AppConfig, AppError, BatchSnapshot, HitlMode, JobEvent, JobSnapshot, NormBox, Preset,
-    ReaderProfile, ReviewAction, ReviewItem, SafeConfigView, VerifyReport,
+    AppConfig, AppError, BatchSnapshot, ChatScope, ChatStateResponse, ChatTurnResponse,
+    ChatUndoResponse, ConversionRule, HitlMode, JobEvent, JobSnapshot, NormBox,
+    PageBlocksResponse, Preset, ReaderProfile, ReviewAction, ReviewItem, RuleSet, SafeConfigView,
+    VerifyReport,
 };
+
+use crate::chat_edit::GlobalRuleRef;
+use crate::rules_store::{CreateRuleRequest, RulesListResponse, UpdateRuleRequest};
 
 #[derive(Debug, Clone, Default)]
 pub struct JobUploadOptions {
@@ -15,6 +20,7 @@ pub struct JobUploadOptions {
     pub reader_profile: Option<ReaderProfile>,
     pub horizontalize_vertical: Option<bool>,
     pub owner_token: Option<String>,
+    pub rules: Option<RuleSet>,
 }
 
 #[derive(Debug, Clone)]
@@ -196,4 +202,83 @@ pub trait EngineHandle: Send + Sync {
     async fn get_batch_zip(&self, batch_id: &str) -> Result<Vec<u8>, AppError>;
 
     async fn get_verify_report(&self, job_id: &str) -> Result<VerifyReport, AppError>;
+
+    async fn list_rules(&self, _session_key: Option<&str>) -> RulesListResponse {
+        RulesListResponse {
+            storage_mode: "server",
+            max_rules: 50,
+            max_active_rules: 20,
+            presets: crate::rules_store::preset_rule_views(),
+            rules: Vec::new(),
+        }
+    }
+
+    async fn create_rule(
+        &self,
+        _session_key: Option<&str>,
+        _req: CreateRuleRequest,
+    ) -> Result<(ConversionRule, Vec<ConversionRule>), AppError> {
+        Err(AppError::Other("rules store unavailable".into()))
+    }
+
+    async fn update_rule(
+        &self,
+        _session_key: Option<&str>,
+        _id: &str,
+        _patch: UpdateRuleRequest,
+    ) -> Result<(ConversionRule, Vec<ConversionRule>), AppError> {
+        Err(AppError::Other("rules store unavailable".into()))
+    }
+
+    async fn delete_rule(
+        &self,
+        _session_key: Option<&str>,
+        _id: &str,
+    ) -> Result<Vec<ConversionRule>, AppError> {
+        Err(AppError::Other("rules store unavailable".into()))
+    }
+
+    async fn effective_upload_rules(
+        &self,
+        _session_key: Option<&str>,
+        global_override: Option<&RuleSet>,
+        doc_rules: Option<&RuleSet>,
+        bypass_global: bool,
+    ) -> RuleSet {
+        let base = if bypass_global {
+            RuleSet::default()
+        } else {
+            global_override.cloned().unwrap_or_default()
+        };
+        let doc = doc_rules.cloned().unwrap_or_default();
+        RuleSet::merge_precedence(&base, &doc)
+    }
+
+    async fn get_chat_state(&self, _job_id: &str) -> Result<ChatStateResponse, AppError> {
+        Err(AppError::Other("chat not available".into()))
+    }
+
+    async fn get_page_blocks(
+        &self,
+        _job_id: &str,
+        _page_num: u32,
+    ) -> Result<PageBlocksResponse, AppError> {
+        Err(AppError::Other("page blocks not available".into()))
+    }
+
+    async fn post_chat_turn(
+        &self,
+        _job_id: &str,
+        _message: String,
+        _scope: ChatScope,
+        _active_global_rules: Vec<GlobalRuleRef>,
+        _client_ip: &str,
+        _session_key: Option<&str>,
+    ) -> Result<ChatTurnResponse, AppError> {
+        Err(AppError::Other("chat not available".into()))
+    }
+
+    async fn undo_chat_turn(&self, _job_id: &str) -> Result<ChatUndoResponse, AppError> {
+        Err(AppError::Other("chat undo not available".into()))
+    }
 }
