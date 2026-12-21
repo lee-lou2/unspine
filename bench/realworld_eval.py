@@ -512,6 +512,7 @@ def run_via_server(
     t0 = time.monotonic()
     jar = http.cookiejar.CookieJar()
     opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+    opener.addheaders = [("User-Agent", "unspine-eval/1.0")]
     base = server_url.rstrip("/")
     params: list[str] = [f"reader_profile={profile}"]
     if preset:

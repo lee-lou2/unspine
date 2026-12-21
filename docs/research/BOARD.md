@@ -1,16 +1,21 @@
 # Mission 2 Research & Architecture Redesign Board
 
-> **Last Updated:** 2026-12-20 22:47 KST  
-> **Current Phase:** `GATE-2: APPROVED & RC 0f73f03 LIVE IN PROD (21:57 KST) -> Tonight's Prep DONE (322p Chunked Editor PASS + 5/5 Competitors Ready) -> Tomorrow 09:00 KST: Phase 3 Supervisor Sealed v2.2 Eval`  
-> **운영 SHA:** `0f73f03` *(M2 RC deployed & verified 21:57 KST; rollback: k3s-ops `f3927b5` revert → `b129f01`; prod config `UNSPINE_VISION_CONCURRENCY=2`, RC default `review_later`, zero `UNSPINE_DECISIONS_*`, full smoke PASS, zero PII logs, global cache 0)*  
-> **Frozen Release Candidate (RC) SHA:** **`0f73f03`** *(frozen — zero `crates/` edits until Phase 3 sealed v2.2 eval completes; `run_sealed_v2_2.py`/`api_client.py`/`eval_sealed_v2.py` frozen at `3954222`)*
+> **Last Updated:** 2026-12-21 12:55 KST  
+> **Current Phase:** `Loop-2 & Loop-2b Root-Cause Fixes + Judge-Curated Real-World PDF/Image Suite (unspine-realworld-v1) DEPLOYED TO PROD (6f2eda5) & Live E2E Verified`  
+> **운영 SHA:** `6f2eda5` *(Loop-2/2b deployed & live E2E verified 2026-12-21 12:54 KST; rollback: k3s-ops `4241ab6` revert → `0f73f03`; prod `unspine-7b98f8c688-r7vn8` 54 MiB RAM, 0 restarts, 3/3 live E2E EPUBCheck/Rust L1–L7 PASS, 0 escalations, 0 reviews, global cache 0)*  
+> **Frozen Phase 3 RC SHA (preserved in git history):** **`0f73f03`** *(still byte-identical in git; `crates/unspine-eval/` & `run_sealed_v2_2.py`/`api_client.py`/`eval_sealed_v2.py` 100% untouched)*
 
 ## Gate Status
 
 GATE-0: APPROVED_CONDITIONAL
 GATE-1: APPROVED_CONDITIONAL
 GATE-2: APPROVED
-운영 SHA: 0f73f03
+운영 SHA: 6f2eda5
+- **Loop-2 & Loop-2b 근본 수정 완료·배포 (`9e6b90b` / `6f2eda5`, 롤백 `0f73f03`)**:
+  - **13건 근본 수정 + 단위 테스트 (`308/308` PASS, `clippy` 0 warnings)**: ① Rung-2 부분 타일 재시도 + JSON 오류 문맥(`genzh_scan` p2 통이미지 제거 `+4.68`), ② HTML 표 `rowspan`/`colspan` 점유 그리드 정규화 + 프롬프트 수정(표 넘침 `5→0건`), ③ `detect_two_column` 광폭 본문 가드 + `[{"t":[...]}]` 셀 언랩 + 세로 거터 검사 + 단순 LaTeX→HTML 수식(`pubchoice` 표 `4→2`·목차 복원·`M̂ₙ`/`10⁻⁴`/`F₁`), ④ CJK 가중 무음 누락 가드(`phwr_walk_scan` **`+20.19`**, `70.90→91.09`) + `VerticalRl` Rung-2 우→좌 세로 분할 + 인라인 루비 `]` 복구(세로쓰기 2~2.5배 가속·비용 `-73%`), ⑤ `normalize_text_for_epub` Kangxi 부수 정규화(322쪽 `CJK-003` `0`건), ⑥ `compute_vlm_first_chunk_size` concurrency 분리, ⑦ 한국어 단음절 14자 추가, ⑧ `app.js`/`index.html` 기본 `review_later`, ⑨ EXIF 3/6/8 회전 테스트 + `titlepage` 장/본문 보호(`제4장`·블로그 목차 복원) + `R4b` 내부 크롭/다크모드/그레인 보정(스크린샷 오발동 `0`건) + 루프백 HTTP 쿠키 `Secure` 조건부 처리.
+  - **2계열 Judge 선별 실사용 벤치마크 체계 (`unspine-realworld-v1`)**: `corpus/realworld/` (24종 후보 → 2계열 블라인드 Judge 심사로 함정 3/3 포함 8종 기각, **16종 만장일치 채택**: PDF 11 + EXIF 폰 사진/스크린샷 이미지 세트 5) + 재사용 러너 `bench/realworld_eval.py` (CLI + `--server-url` HTTP API + `--with-judge`) + `docs/benchmarks/realworld_{corpus,v1_results}.md`.
+  - **6개 오픈소스 + 하이브리드 검증 (`docs/research/v2_dev_*judge*.md`, `v2_dev_hybrid_granite_experiments.md`)**: `unspine M2` `92.47` ≫ `pdf-craft 74.15` > `MinerU 73.34` > `Granite V2 2B 72.08` > `Docling 67.28` > `Marker 63.80` > `Calibre 38.57`; 2계열 블라인드 Visual Judge 140회 대조 전 상대 압승(`8–10W`); `Granite 2B` 하이브리드(`H-A0 85.1/$0`, `H-A1 89.0/-93%`, `H-B2 90.8/-62%`) 실측 완료.
+  - **실운영 `https://pdf2epub.lou2.kr` E2E 검증 (`6f2eda5`)**: `rw_ko_annual_report_pdf` (`20.0s`, `$0.0033`), `rw_ja_tategaki_ruby_pdf` (`25.5s`, `$0.0039`), `rw_img_ko_blog_shots` (`23.5s`, `$0.0035`) — **3/3 EPUBCheck 5.4.0·Rust L1–L7 PASS, 표 넘침 0, 에스컬레이션 0, 검수 0, 파드 54 MiB / 재시작 0, 전역 캐시 0**.
 - **RC `0f73f03` 운영 배포 완료 (21:57 KST, 롤백 `b129f01`, `advice-36`)**: 감독 독립 검증(292/292, 1,453 스윕 회귀 0, 공격 3종 400 `<0.2s`, 6권 플래그 없음 cold 90.04 동등, 운영 스모크 전원 통과).
 - **Loop 2 백로그 (`advice-36`, Phase 3 봉인 평가 완료 후 처리 — 현재 `crates/` 동결)**:
   1. `compute_vlm_first_chunk_size`를 `concurrency`에서 분리해 쪽수만으로 결정 + 청크 크기 4/6/8 `dev` 절제 실험
