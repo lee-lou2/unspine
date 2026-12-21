@@ -270,4 +270,4 @@ python3 bench/run_baselines.py --corpus corpus/v1 --splits test-book --timeout 6
 
 ## License
 
-MIT © 2026 Seungguk Jang
+MIT © 2026 JAKE

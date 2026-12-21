@@ -14,7 +14,7 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-authors = ["Seungguk Jang <lee@lou2.kr>"]
+authors = ["JAKE <lee@lou2.kr>"]
 repository = "https://github.com/lee-lou2/unspine"
 rust-version = "1.89"
 
