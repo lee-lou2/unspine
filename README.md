@@ -77,6 +77,8 @@ Position-swapped blind comparison of Wave C (`017d24d`) vs `BASE-v2.1`:
 - **`21/21` books / `2,453` pages**: W3C EPUBCheck `0/0/0/0` errors/warnings across every book.
 - **Peak RSS**: `101–229 MiB` self (`< 250 MiB` 2-up spread tree).
 
+> **Judge-Curated Real-World PDF & Image Suite (`unspine-realworld-v1`)**: For ongoing regression and release gating across real-world PDFs and smartphone/screenshot images (EXIF-rotated multi-photo books, Korean reports, arXiv 2-col papers, vertical Japanese with ruby, aged scans, 2-up spreads, tech blog/slide PNGs), see [`docs/benchmarks/realworld_corpus.md`](docs/benchmarks/realworld_corpus.md) and [`docs/benchmarks/realworld_v1_results.md`](docs/benchmarks/realworld_v1_results.md) (`16/16` EPUBCheck 5.4.0 & Rust L1–L7 PASS, `0` table grid overflows, `0` degraded pages; runner: `python3 bench/realworld_eval.py`).
+>
 > **Archival Baseline Reports**: Earlier v1 single-page/book/adversarial runs and the pre-M2 4-layer robustness campaign remain preserved untouched for reproducibility in [`docs/benchmarks/`](docs/benchmarks/), [`docs/validation/REPORT.md`](docs/validation/REPORT.md), and [`bench/VERSIONS.md`](bench/VERSIONS.md) (corpus manifests in [`corpus/v1/`](corpus/v1/)).
 
 ### Honest Limitations & Trade-Offs

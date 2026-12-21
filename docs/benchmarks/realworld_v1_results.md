@@ -2,7 +2,7 @@
 
 End-to-end live evaluation of the `unspine` release binary across all **16 curated items** (`11 PDFs` + `5 image/multi-image sets`, `51` physical pages / images total) via **CLI**, **live Web Studio HTTP multipart API**, and **direct visual inspection** against source previews and extracted figures.
 
-> **Evaluation Scope:** Release binary (`balanced` default profile, `universal` EPUB 3.3 output, `meta2/muse-ember-1.1` VLM with `reasoning_effort=low`). Raw artifacts live under gitignored `bench/research/raw/realworld_v1_loop2/`. Zero sealed corpora were touched. Total API spend across CLI, probe, and HTTP server runs: **`$0.1476` USD** (`23` entries logged under `exp_id="REALWORLD-V1-LIVE-EVAL"` in `bench/spend.jsonl`, hard cap `$0.40`).
+> **Evaluation Scope:** Release binary (`balanced` default profile, `universal` EPUB 3.3 output, `muse-ember-1.1` VLM with `reasoning_effort=low`). Raw artifacts live under gitignored `bench/research/raw/realworld_v1_loop2/`. Zero sealed corpora were touched. Total API spend across CLI, probe, and HTTP server runs: **`$0.1476` USD** (`23` entries logged under `exp_id="REALWORLD-V1-LIVE-EVAL"` in `bench/spend.jsonl`, hard cap `$0.40`).
 
 ---
 
