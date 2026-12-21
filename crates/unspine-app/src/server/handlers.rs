@@ -1370,7 +1370,7 @@ mod tests {
 
         // Production domain ALWAYS emits Secure.
         let mut h_prod = HeaderMap::new();
-        h_prod.insert("host", HeaderValue::from_static("pdf2epub.lou2.kr"));
+        h_prod.insert("host", HeaderValue::from_static("demo.example.com"));
         let c_prod = build_owner_set_cookie(&tok, should_set_secure_cookie(&h_prod))
             .to_str()
             .unwrap()

@@ -71,17 +71,17 @@ Staged via symlinks into a temporary handoff layout (`/tmp/p3_comp_rehearsal/pdf
 
 ```bash
 python3 bench/research/run_competitors_v2_2.py \
-  --pdf-dir ~/dev/rust/unspine-sealed/handoff/pdfs \
-  --out-root ~/dev/rust/unspine-sealed/handoff/competitors \
+  --pdf-dir <sealed-handoff>/pdfs \
+  --out-root <sealed-handoff>/competitors \
   --tools calibre,docling,mineru,marker \
   --timeout-s 900 \
   --skip-existing
 ```
 
 Outputs per tool:
-- `~/dev/rust/unspine-sealed/handoff/competitors/<tool>/<book_id>.epub`
-- `~/dev/rust/unspine-sealed/handoff/competitors/<tool>/RUN.md`
-- `~/dev/rust/unspine-sealed/handoff/competitors/<tool>/manifest.json`
+- `<sealed-handoff>/competitors/<tool>/<book_id>.epub`
+- `<sealed-handoff>/competitors/<tool>/RUN.md`
+- `<sealed-handoff>/competitors/<tool>/manifest.json`
 
 ### 3.3 Google Colab NVIDIA L4 Run (`pdf_craft 2.7.1`, 519 Pages)
 
@@ -91,7 +91,7 @@ Emit the standalone, syntax-checked CUDA worker script:
 ```bash
 python3 bench/research/run_competitors_v2_2.py \
   --emit-colab-script /tmp/colab_pdfcraft_worker.py
-tar -C ~/dev/rust/unspine-sealed/handoff/pdfs -cf /tmp/sealed_pdfs.tar .
+tar -C <sealed-handoff>/pdfs -cf /tmp/sealed_pdfs.tar .
 ```
 
 Run on **1 L4 (~6.5h sequential)** or **4 parallel L4 shards (~1.7h wall clock, if account concurrency permits 4 L4s)**:
@@ -111,5 +111,5 @@ colab sessions  # confirm 0 lingering VMs!
 Notes for Colab `pdf_craft`:
 - Always pass `--timeout 0` to `colab exec` (default 30s idle timeout will drop the kernel during model download / OCR).
 - Delete `/tmp/sealed_pdfs.tar` after run completion.
-- Unpack `/tmp/pdf_craft_out.tar.gz` into `~/dev/rust/unspine-sealed/handoff/competitors/pdf_craft/` (merge shard `manifest.json` `books` lists if sharded), then run EPUBCheck `v5.4.0` locally and record results in `RUN.md`.
+- Unpack `/tmp/pdf_craft_out.tar.gz` into `<sealed-handoff>/competitors/pdf_craft/` (merge shard `manifest.json` `books` lists if sharded), then run EPUBCheck `v5.4.0` locally and record results in `RUN.md`.
 - `pdf_craft` compute budget estimate: ~6.5 L4-hours across 519p is negligible relative to the `4,435.85 CU` balance.

@@ -130,8 +130,8 @@ Every claim below was verified directly against the **source PDF page PNGs**, **
 
 ## 5. Architectural Recommendation for `unspine`
 
-1. **Cloud API Mode (Default — incl. ARM `RK3588` / CPU-Only Servers):**
-   - **Keep `unspine M2` cloud VLM-first (`muse-ember-1.1`).** Do **NOT** deploy Granite V2 `2B` or `500M` on ARM `RK3588`-class CPU/SBC servers: MLX is Apple-Silicon-only, there is no mature RKNN/NPU runtime for Granite Docling V2's Vision+MTP decoder, and CPU-only inference at `~680 tok/page` with `2.4–5.4 GB` RSS would collapse throughput (`>> 45–120 s/p`) under concurrent jobs.
+1. **Cloud API Mode (Default — incl. ARM64 SBC / CPU-Only Servers):**
+   - **Keep `unspine M2` cloud VLM-first (`muse-ember-1.1`).** Do **NOT** deploy Granite V2 `2B` or `500M` on ARM64 CPU/SBC servers: MLX is Apple-Silicon-only, there is no mature NPU runtime for Granite Docling V2's Vision+MTP decoder, and CPU-only inference at `~680 tok/page` with `2.4–5.4 GB` RSS would collapse throughput (`>> 45–120 s/p`) under concurrent jobs.
    - **Fix `unspine M2`'s 4 Judge-caught bugs natively in Rust (highest ROI, zero extra model weight):**
      1. `unspine-epub`: reject duplicate empty `<th></th>` placeholders when `rowspan` occupies the column (fixes `ko_tables_report` Table 4 9-col overflow).
      2. `unspine-app` / `vlm`: tighten 2-column page classification guard on wide-table pages (fixes `zhs_pubchoice` p12 vertical slicing + 3-way Table 2 split + truncated H2) and check raster fallback trigger on readable 0-char English/mixed scans (fixes `en_genzh_scan` p2).

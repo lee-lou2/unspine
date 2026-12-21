@@ -1020,7 +1020,7 @@ mod tests {
 
         // Client B (behind HTTPS proxy) submits its own job -> receives a DIFFERENT owner cookie with Secure.
         let https_req = format!(
-            "POST /api/jobs/sample HTTP/1.1\r\nHost: pdf2epub.lou2.kr\r\nX-Forwarded-Proto: https\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sample_body}",
+            "POST /api/jobs/sample HTTP/1.1\r\nHost: demo.example.com\r\nX-Forwarded-Proto: https\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sample_body}",
             sample_body.len()
         );
         let resp_b = raw_request(addr, &https_req).await;

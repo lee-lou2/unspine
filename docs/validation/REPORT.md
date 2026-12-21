@@ -121,8 +121,8 @@
 | **XSS / PI** | High | `<script>`/`<svg onload>` XSS + 텍스트/이미지 프롬프트 인젝션 | PASS (`6/6` 라이브, `$0.0073`) | PASS (`0` raw XSS, EPUBCheck `0`) | **유지 (`13` 이스케이프, CSP `default-src 'none'`)** |
 | **SEC-06/07/08** | **Low (미해결)** | `SEC-06` 멀티파트 용량 초과 `400`(예상 `413`, `MultipartError::status()` 미검사) · `SEC-07` 소유자 암호 복사금지 PDF 무경고 추출 · `SEC-08` `truncated_midstream` `inspect=0` vs `convert=1` | 미해결 | 미해결 | **미해결 (3건 Low)** |
 
-- **ARM 공개 서버(`pdf2epub.lou2.kr`, RK3588 2코어) 렌더 타임아웃 재현 파일 ([감독 14])**:
-  - `corpus/campaign/data/d3_scans/dev/d3_ko_cmp_hybrid_tr3_poison.pdf` (p1, AppleGothic `3 Tr` 레이어 — C1 `25s` 컷에서 실패, C2 `UNSPINE_RENDER_TIMEOUT_SECS=60`에서 M4 Pro `26.0s` / RK3588 서버 실측 `40.1s`, 서버 env `120s` 적용 완료)
+- **ARM64 공개 서버(2코어) 렌더 타임아웃 재현 파일 ([감독 14])**:
+  - `corpus/campaign/data/d3_scans/dev/d3_ko_cmp_hybrid_tr3_poison.pdf` (p1, AppleGothic `3 Tr` 레이어 — C1 `25s` 컷에서 실패, C2 `UNSPINE_RENDER_TIMEOUT_SECS=60`에서 M4 Pro `26.0s` / ARM64 2코어 서버 실측 `40.1s`, 서버 env `120s` 적용 완료)
   - `corpus/campaign/data/layer_a/gov_zh_hant_hk_rvd_0002_02_Overview_TC.pdf` (8p — C1 `25s` 실패 → C2 `39.1s` 정상 완료)
 
 ### 5.2 로컬 서버 시스템 부작용·장애 주입 (8개 시나리오, `v0 → C1 → C2`)
