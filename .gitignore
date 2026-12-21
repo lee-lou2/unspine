@@ -23,6 +23,8 @@ bench/research/cache/
 corpus/v2/dev/*.pdf
 corpus/v2/test/
 corpus/v2/raw/
+corpus/realworld/assets/
+corpus/realworld/work/
 *.epub
 !corpus/**/expected/*.epub
 .DS_Store

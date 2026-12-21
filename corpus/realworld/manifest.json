@@ -1,0 +1,1647 @@
+{
+  "corpus": "unspine-realworld-v1",
+  "schema_version": 1,
+  "curated_utc": "2026-12-21T02:57:21Z",
+  "curation_gate": {
+    "family_1": "direct_visual_judge",
+    "family_2": "muse-wonder-full-1.0 (reasoning_effort=low, blind)",
+    "exp_id": "REALWORLD-CORPUS-CURATE",
+    "meta_api_spend_usd": 0.241761,
+    "hard_cap_usd": 0.25,
+    "rule": "Commercial-safe license AND (both ADMIT OR mean>=4.0 with neither<3.5)"
+  },
+  "summary": {
+    "candidates_evaluated": 24,
+    "admitted_total": 16,
+    "rejected_total": 8,
+    "admitted_pdf": 11,
+    "admitted_image_sets": 5,
+    "admitted_by_lang": {
+      "en": 6,
+      "ja": 2,
+      "ko": 7,
+      "zh-en": 1
+    },
+    "admitted_by_category": {
+      "books_essays": 3,
+      "cjk_vertical_bilingual": 1,
+      "ko_reports_manuals": 2,
+      "phone_photos": 3,
+      "scans_twoup": 2,
+      "screenshots_slides_charts": 2,
+      "stem_tech": 3
+    },
+    "admitted_by_license": {
+      "CC BY 4.0": 3,
+      "CC0 1.0": 13
+    },
+    "judge_agreement_count": 19,
+    "judge_evaluated_both_count": 23,
+    "judge_budget_skipped_count": 1,
+    "trap_controls_rejected": 3,
+    "trap_controls_total": 3
+  },
+  "items": [
+    {
+      "id": "rw_ko_essay_novel_pdf",
+      "category": "books_essays",
+      "modality": "pdf",
+      "lang": "ko",
+      "title": "새벽의 골목과 종이의 기억 (Korean literary essay)",
+      "license": "CC0 1.0",
+      "provenance": {
+        "type": "synthetic_original",
+        "generator": "build_realworld_corpus.py"
+      },
+      "files": [
+        "rw_ko_essay_novel_pdf/book.pdf"
+      ],
+      "sha256": {
+        "rw_ko_essay_novel_pdf/book.pdf": "b2bb718b5206e5711ed69e79c6fe05364a9c6768ba1a7add531aa10b0ffd8191"
+      },
+      "expected_pages": 4,
+      "difficulty_tags": [
+        "ko",
+        "digital",
+        "chapters",
+        "footnotes",
+        "running_hf",
+        "prose"
+      ],
+      "is_trap_control": false,
+      "gt_file": "rw_ko_essay_novel_pdf/ground_truth.json",
+      "status": "ADMIT",
+      "admission_reason": "both_judges_admit",
+      "judge": {
+        "gemini": {
+          "user_realism": 5,
+          "eval_signal": 4,
+          "difficulty_tags": [
+            "ko",
+            "digital",
+            "chapters",
+            "footnotes",
+            "running_hf"
+          ],
+          "verdict": "ADMIT",
+          "rationale": "Clean Korean literary essay PDF with title page, chapter openings, epigraphs, dialogue quotes, footnotes, and running headers/folios."
+        },
+        "meta": {
+          "user_realism": 5.0,
+          "eval_signal": 4.0,
+          "difficulty_tags": [
+            "korean-prose",
+            "chapter-headings",
+            "footnotes",
+            "header-footer-removal"
+          ],
+          "verdict": "ADMIT",
+          "rationale": "Clean Korean novel PDF with title page and chapter openings, a realistic ebook conversion source. Tests CJK prose reflow, chapter detection, and small footnotes with running heads/page numbers.",
+          "cost_usd": 0.007917,
+          "prompt_tokens": 799,
+          "completion_tokens": 460,
+          "model": "muse-wonder-full-1.0"
+        },
+        "agreement": "AGREE",
+        "mean_realism": 5.0,
+        "mean_signal": 4.0
+      }
+    },
+    {
+      "id": "rw_ko_humanities_real_pdf",
+      "category": "books_essays",
+      "modality": "pdf",
+      "lang": "ko",
+      "title": "한국 전통 서사 예술의 본질과 현대적 가치 - 판소리와 탈춤을 중심으로 -",
+      "license": "CC BY 4.0",
+      "provenance": {
+        "type": "real_public",
+        "landing_url": "https://doi.org/10.5281/zenodo.20626518",
+        "source_pages": 6,
+        "sliced": "1-6"
+      },
+      "files": [
+        "rw_ko_humanities_real_pdf/paper.pdf"
+      ],
+      "sha256": {
+        "rw_ko_humanities_real_pdf/paper.pdf": "d6720834538416a4e892b10e6a40c3e33651bc620cc071b95b5d83e9f97b9319"
+      },
+      "expected_pages": 6,
+      "difficulty_tags": [
+        "ko",
+        "real_public",
+        "digital",
+        "humanities",
+        "essay"
+      ],
+      "is_trap_control": false,
+      "status": "ADMIT",
+      "admission_reason": "both_judges_admit",
+      "judge": {
+        "gemini": {
+          "user_realism": 4,
+          "eval_signal": 5,
+          "difficulty_tags": [
+            "ko",
+            "real_public",
+            "2col",
+            "table",
+            "footnotes",
+            "cyrillic_cover"
+          ],
+          "verdict": "ADMIT",
+          "rationale": "Real CC BY 4.0 Korean humanities paper testing mixed Cyrillic/Latin cover metadata, 2-column Korean prose, footnotes, and a comparison table."
+        },
+        "meta": {
+          "user_realism": 4.0,
+          "eval_signal": 4.0,
+          "difficulty_tags": [
+            "korean_cjk",
+            "academic_paper",
+            "multilingual",
+            "hierarchical_headings",
+            "boxed_toc",
+            "table",
+            "footnotes"
+          ],
+          "verdict": "ADMIT",
+          "rationale": "Korean academic paper with Russian/English header is a realistic paper-to-ebook conversion use case. It tests CJK prose flow, hierarchical headings, boxed TOC, tables, and footnotes/references.",
+          "cost_usd": 0.008265,
+          "prompt_tokens": 799,
+          "completion_tokens": 489,
+          "model": "muse-wonder-full-1.0"
+        },
+        "agreement": "AGREE",
+        "mean_realism": 4.0,
+        "mean_signal": 4.5
+      }
+    },
+    {
+      "id": "rw_en_essay_real_pdf",
+      "category": "books_essays",
+      "modality": "pdf",
+      "lang": "en",
+      "title": "Digital Humanities and the Academic Books of the Future",
+      "license": "CC BY 4.0",
+      "provenance": {
+        "type": "real_public",
+        "landing_url": "https://doi.org/10.5281/zenodo.8071459",
+        "source_pages": 6,
+        "sliced": "1-6"
+      },
+      "files": [
+        "rw_en_essay_real_pdf/essay.pdf"
+      ],
+      "sha256": {
+        "rw_en_essay_real_pdf/essay.pdf": "51cc1d1d75bac90feecb07cc1e96a39e2e135a184300c36cd78ffcc49b33552e"
+      },
+      "expected_pages": 6,
+      "difficulty_tags": [
+        "en",
+        "real_public",
+        "digital",
+        "essay",
+        "academic_book"
+      ],
+      "is_trap_control": false,
+      "status": "ADMIT",
+      "admission_reason": "both_judges_admit",
+      "judge": {
+        "gemini": {
+          "user_realism": 5,
+          "eval_signal": 4,
+          "difficulty_tags": [
+            "en",
+            "real_public",
+            "academic_book",
+            "long_prose",
+            "running_hf"
+          ],
+          "verdict": "ADMIT",
+          "rationale": "Real published academic book chapter with authentic trade-book prose density, running headers/page numbers, and inline scholarly citations."
+        },
+        "meta": {
+          "user_realism": 5.0,
+          "eval_signal": 4.0,
+          "difficulty_tags": [
+            "academic-prose",
+            "chapter-heading",
+            "running-headers",
+            "page-numbers",
+            "in-text-citations",
+            "paragraph-reflow"
+          ],
+          "verdict": "ADMIT",
+          "rationale": "A realistic academic book chapter that users would send to an e-reader, with dense single-column prose and chapter/author headings. It tests clean reflow, running-header and page-number removal, heading hierarchy, and citation preservation.",
+          "cost_usd": 0.00894,
+          "prompt_tokens": 780,
+          "completion_tokens": 550,
+          "model": "muse-wonder-full-1.0"
+        },
+        "agreement": "AGREE",
+        "mean_realism": 5.0,
+        "mean_signal": 4.0
+      }
+    },
+    {
+      "id": "rw_ko_ops_manual_pdf",
+      "category": "ko_reports_manuals",
+      "modality": "pdf",
+      "lang": "ko",
+      "title": "HANBIT-GW400 현장 설치·운영 및 장애 대응 매뉴얼 v2.4",
+      "license": "CC0 1.0",
+      "provenance": {
+        "type": "synthetic_original",
+        "generator": "build_realworld_corpus.py"
+      },
+      "files": [
+        "rw_ko_ops_manual_pdf/manual.pdf"
+      ],
+      "sha256": {
+        "rw_ko_ops_manual_pdf/manual.pdf": "95e6efdd30119b46362a0f33d792b70347d5401f4c8c07c800f7b7e8b47a213d"
+      },
+      "expected_pages": 4,
+      "difficulty_tags": [
+        "ko",
+        "digital",
+        "multi_level_toc",
+        "callout",
+        "diagram",
+        "table_rowspan"
+      ],
+      "is_trap_control": false,
+      "gt_file": "rw_ko_ops_manual_pdf/ground_truth.json",
+      "status": "ADMIT",
+      "admission_reason": "both_judges_admit",
+      "judge": {
+        "gemini": {
+          "user_realism": 5,
+          "eval_signal": 5,
+          "difficulty_tags": [
+            "ko",
+            "multi_level_toc",
+            "callout",
+            "diagram",
+            "table_rowspan"
+          ],
+          "verdict": "ADMIT",
+          "rationale": "Realistic Korean hardware operations manual combining cover page, multi-level TOC, warning/tip callout boxes, vector topology diagram, and rowspan table."
+        },
+        "meta": {
+          "user_realism": 4.0,
+          "eval_signal": 4.0,
+          "difficulty_tags": [
+            "korean_cjk",
+            "table_of_contents",
+            "numbered_headings",
+            "callout_boxes",
+            "bullet_lists",
+            "diagram_with_caption",
+            "technical_acronyms"
+          ],
+          "verdict": "ADMIT",
+          "rationale": "A Korean hardware operations manual is a plausible report/manual users would send to an e-reader for field reference. It tests TOC and numbered heading extraction, Korean prose reflow, warning/tip callouts, bullets, and preservation of a labeled network diagram.",
+          "cost_usd": 0.013305,
+          "prompt_tokens": 799,
+          "completion_tokens": 909,
+          "model": "muse-wonder-full-1.0"
+        },
+        "agreement": "AGREE",
+        "mean_realism": 4.5,
+        "mean_signal": 4.5
+      }
+    },
+    {
+      "id": "rw_ko_annual_report_pdf",
+      "category": "ko_reports_manuals",
+      "modality": "pdf",
+      "lang": "ko",
+      "title": "청람에너지 2026 지속가능경영 요약 보고서",
+      "license": "CC0 1.0",
+      "provenance": {
+        "type": "synthetic_original",
+        "generator": "build_realworld_corpus.py"
+      },
+      "files": [
+        "rw_ko_annual_report_pdf/report.pdf"
+      ],
+      "sha256": {
+        "rw_ko_annual_report_pdf/report.pdf": "4bef2d238858c53d8f4435d3d95314fb5d7b901f6a2341c6f016abccf2182bff"
+      },
+      "expected_pages": 2,
+      "difficulty_tags": [
+        "ko",
+        "digital",
+        "chart",
+        "kpi_cards",
+        "table_rowspan_colspan"
+      ],
+      "is_trap_control": false,
+      "gt_file": "rw_ko_annual_report_pdf/ground_truth.json",
+      "status": "ADMIT",
+      "admission_reason": "both_judges_admit",
+      "judge": {
+        "gemini": {
+          "user_realism": 4,
+          "eval_signal": 5,
+          "difficulty_tags": [
+            "ko",
+            "chart",
+            "kpi_cards",
+            "table_rowspan_colspan"
+          ],
+          "verdict": "ADMIT",
+          "rationale": "Korean sustainability summary report testing KPI card reading order, embedded bar chart labels, and multi-header rowspan/colspan emissions table."
+        },
+        "meta": {
+          "user_realism": 4.0,
+          "eval_signal": 4.0,
+          "difficulty_tags": [
+            "korean_cjk",
+            "complex_table_spans",
+            "figure_chart",
+            "kpi_callout_boxes",
+            "table_footnote",
+            "bulleted_list",
+            "header_footer_removal"
+          ],
+          "verdict": "ADMIT",
+          "rationale": "A realistic Korean corporate report users would send to an e-reader, with prose, KPI boxes, and a bar chart. It strongly tests CJK flow, merged-header/row-span tables, figure captions, footnotes, and lists in EPUB conversion.",
+          "cost_usd": 0.012438,
+          "prompt_tokens": 1078,
+          "completion_tokens": 767,
+          "model": "muse-wonder-full-1.0"
+        },
+        "agreement": "AGREE",
+        "mean_realism": 4.0,
+        "mean_signal": 4.5
+      }
+    },
+    {
+      "id": "rw_en_arxiv_2col_pdf",
+      "category": "stem_tech",
+      "modality": "pdf",
+      "lang": "en",
+      "title": "MIDR: Enrichment-Augmented Indexing for Multimodal Document Retrieval",
+      "license": "CC BY 4.0",
+      "provenance": {
+        "type": "real_public",
+        "landing_url": "https://arxiv.org/abs/2609.01316",
+        "source_pages": 6,
+        "sliced": "1-6"
+      },
+      "files": [
+        "rw_en_arxiv_2col_pdf/arxiv.pdf"
+      ],
+      "sha256": {
+        "rw_en_arxiv_2col_pdf/arxiv.pdf": "bc0797c293a7d703ad4f5a6c308f886adfac0960e53c07e9bdc5a5c930406585"
+      },
+      "expected_pages": 6,
+      "difficulty_tags": [
+        "en",
+        "real_public",
+        "digital",
+        "arxiv",
+        "ml_paper",
+        "figures_tables"
+      ],
+      "is_trap_control": false,
+      "status": "ADMIT",
+      "admission_reason": "both_judges_admit",
+      "judge": {
+        "gemini": {
+          "user_realism": 5,
+          "eval_signal": 5,
+          "difficulty_tags": [
+            "en",
+            "real_public",
+            "arxiv",
+            "2col",
+            "diagram",
+            "rotated_stamp"
+          ],
+          "verdict": "ADMIT",
+          "rationale": "Real 2-column arXiv ML paper featuring rotated arXiv margin stamp, dense references, pipeline diagram figure, and multi-column reading order."
+        },
+        "meta": {
+          "user_realism": 5.0,
+          "eval_signal": 5.0,
+          "difficulty_tags": [
+            "academic-paper",
+            "two-column-layout",
+            "figures-and-captions",
+            "citations",
+            "bulleted-lists",
+            "dense-prose-reflow"
+          ],
+          "verdict": "ADMIT",
+          "rationale": "A realistic arXiv research paper users commonly send to e-readers, with dense two-column prose, abstract, headings, and citations. It strongly tests column reflow, figure/caption handling, and structured academic formatting in EPUB conversion.",
+          "cost_usd": 0.007398,
+          "prompt_tokens": 798,
+          "completion_tokens": 417,
+          "model": "muse-wonder-full-1.0"
+        },
+        "agreement": "AGREE",
+        "mean_realism": 5.0,
+        "mean_signal": 5.0
+      }
+    },
+    {
+      "id": "rw_en_math_code_pdf",
+      "category": "stem_tech",
+      "modality": "pdf",
+      "lang": "en",
+      "title": "Lecture 7: Variational Inference & Sparse Attention",
+      "license": "CC0 1.0",
+      "provenance": {
+        "type": "synthetic_original",
+        "generator": "build_realworld_corpus.py"
+      },
+      "files": [
+        "rw_en_math_code_pdf/lecture.pdf"
+      ],
+      "sha256": {
+        "rw_en_math_code_pdf/lecture.pdf": "a40a75a4acd29b04d2e6d6b78b141652ca6d7a363b18942443cdfd7545a15bf1"
+      },
+      "expected_pages": 2,
+      "difficulty_tags": [
+        "en",
+        "digital",
+        "math_equations",
+        "code_block",
+        "table_rowspan_colspan"
+      ],
+      "is_trap_control": false,
+      "gt_file": "rw_en_math_code_pdf/ground_truth.json",
+      "status": "ADMIT",
+      "admission_reason": "both_judges_admit",
+      "judge": {
+        "gemini": {
+          "user_realism": 5,
+          "eval_signal": 5,
+          "difficulty_tags": [
+            "en",
+            "math_equations",
+            "code_block",
+            "table_rowspan_colspan"
+          ],
+          "verdict": "ADMIT",
+          "rationale": "Technical CS lecture notes with display math equations, dark-background code listing, spanned benchmark table, and summary exercise."
+        },
+        "meta": {
+          "user_realism": 4.0,
+          "eval_signal": 5.0,
+          "difficulty_tags": [
+            "display-math",
+            "code-block",
+            "complex-table-colspan-rowspan",
+            "section-headings",
+            "header-footer-removal"
+          ],
+          "verdict": "ADMIT",
+          "rationale": "Realistic lecture notes students would send to an e-reader, with prose and numbered sections. Tests display math, a dark code block, headers/footers, and a multi-level spanning table with footnote.",
+          "cost_usd": 0.013623,
+          "prompt_tokens": 1077,
+          "completion_tokens": 866,
+          "model": "muse-wonder-full-1.0"
+        },
+        "agreement": "AGREE",
+        "mean_realism": 4.5,
+        "mean_signal": 5.0
+      }
+    },
+    {
+      "id": "rw_en_spec_protocol_pdf",
+      "category": "stem_tech",
+      "modality": "pdf",
+      "lang": "en",
+      "title": "Draft-RFC: Lightweight Frame Sync Protocol (LFSP/1.2)",
+      "license": "CC0 1.0",
+      "provenance": {
+        "type": "synthetic_original",
+        "generator": "build_realworld_corpus.py"
+      },
+      "files": [
+        "rw_en_spec_protocol_pdf/rfc_draft.pdf"
+      ],
+      "sha256": {
+        "rw_en_spec_protocol_pdf/rfc_draft.pdf": "bf09ea3c214d44a46f87843eed004290712085cf53287dee58abf5ae98e86360"
+      },
+      "expected_pages": 2,
+      "difficulty_tags": [
+        "en",
+        "digital",
+        "monospace",
+        "ascii_diagram",
+        "sequence_diagram",
+        "spec_table"
+      ],
+      "is_trap_control": false,
+      "gt_file": "rw_en_spec_protocol_pdf/ground_truth.json",
+      "status": "ADMIT",
+      "admission_reason": "both_judges_admit",
+      "judge": {
+        "gemini": {
+          "user_realism": 4,
+          "eval_signal": 5,
+          "difficulty_tags": [
+            "en",
+            "monospace",
+            "ascii_diagram",
+            "sequence_diagram",
+            "spec_table"
+          ],
+          "verdict": "ADMIT",
+          "rationale": "RFC-style protocol specification testing monospace packet diagrams, vector handshake sequence arrows, and bitfield definition table preservation."
+        },
+        "meta": {
+          "user_realism": 4.0,
+          "eval_signal": 4.0,
+          "difficulty_tags": [
+            "technical-spec",
+            "table",
+            "ascii-packet-diagram",
+            "sequence-diagram",
+            "monospace-layout"
+          ],
+          "verdict": "ADMIT",
+          "rationale": "A short technical protocol specification like an RFC/report that users plausibly send to an e-reader. It tests headings/prose reflow plus preservation of a monospace packet-format box, a sequence diagram, and a header-field table.",
+          "cost_usd": 0.011067,
+          "prompt_tokens": 1077,
+          "completion_tokens": 653,
+          "model": "muse-wonder-full-1.0"
+        },
+        "agreement": "AGREE",
+        "mean_realism": 4.0,
+        "mean_signal": 4.5
+      }
+    },
+    {
+      "id": "rw_ja_tategaki_ruby_pdf",
+      "category": "cjk_vertical_bilingual",
+      "modality": "pdf",
+      "lang": "ja",
+      "title": "夕暮れの古書店 (Japanese vertical tategaki with ruby furigana)",
+      "license": "CC0 1.0",
+      "provenance": {
+        "type": "synthetic_original",
+        "generator": "build_realworld_corpus.py"
+      },
+      "files": [
+        "rw_ja_tategaki_ruby_pdf/tategaki.pdf"
+      ],
+      "sha256": {
+        "rw_ja_tategaki_ruby_pdf/tategaki.pdf": "28bee7ae27876db4615cad0bb7477960448ebbaa7549a306ab08c7351d8b76ee"
+      },
+      "expected_pages": 2,
+      "difficulty_tags": [
+        "ja",
+        "tategaki",
+        "vertical_rl",
+        "ruby_furigana",
+        "image_pdf"
+      ],
+      "is_trap_control": false,
+      "gt_file": "rw_ja_tategaki_ruby_pdf/ground_truth.json",
+      "status": "ADMIT",
+      "admission_reason": "both_judges_admit",
+      "judge": {
+        "gemini": {
+          "user_realism": 5,
+          "eval_signal": 5,
+          "difficulty_tags": [
+            "ja",
+            "tategaki",
+            "vertical_rl",
+            "ruby_furigana"
+          ],
+          "verdict": "ADMIT",
+          "rationale": "Authentic Japanese vertical tategaki novel pages with ruby furigana annotations, RTL column ordering, and rotated vertical punctuation."
+        },
+        "meta": {
+          "user_realism": 5.0,
+          "eval_signal": 5.0,
+          "difficulty_tags": [
+            "tategaki_vertical",
+            "right_to_left_progression",
+            "ruby_furigana",
+            "CJK_prose",
+            "chapter_heading",
+            "running_header_footer"
+          ],
+          "verdict": "ADMIT",
+          "rationale": "Japanese novel opening with realistic ebook prose across two pages. Vertical right-to-left layout with ruby, chapter heading, and headers/footers strongly tests EPUB reflow and reading-order handling.",
+          "cost_usd": 0.009978,
+          "prompt_tokens": 1078,
+          "completion_tokens": 562,
+          "model": "muse-wonder-full-1.0"
+        },
+        "agreement": "AGREE",
+        "mean_realism": 5.0,
+        "mean_signal": 5.0
+      }
+    },
+    {
+      "id": "rw_ko_aged_scan_pdf",
+      "category": "scans_twoup",
+      "modality": "pdf",
+      "lang": "ko",
+      "title": "도서관과 기억의 기록 (Korean aged scan w/ bleed-through)",
+      "license": "CC0 1.0",
+      "provenance": {
+        "type": "synthetic_scan",
+        "generator": "build_realworld_corpus.py"
+      },
+      "files": [
+        "rw_ko_aged_scan_pdf/aged_scan.pdf"
+      ],
+      "sha256": {
+        "rw_ko_aged_scan_pdf/aged_scan.pdf": "3ccc66c9f973bd9a17fd07f6b8b4fdc25d2a55e14a94b59cc520a5e459a299ec"
+      },
+      "expected_pages": 3,
+      "difficulty_tags": [
+        "ko",
+        "aged_scan",
+        "bleed_through",
+        "skew",
+        "no_text_layer",
+        "vignette"
+      ],
+      "is_trap_control": false,
+      "gt_file": "rw_ko_aged_scan_pdf/ground_truth.json",
+      "status": "ADMIT",
+      "admission_reason": "both_judges_admit",
+      "judge": {
+        "gemini": {
+          "user_realism": 5,
+          "eval_signal": 5,
+          "difficulty_tags": [
+            "ko",
+            "aged_scan",
+            "bleed_through",
+            "skew",
+            "vignette",
+            "no_text_layer"
+          ],
+          "verdict": "ADMIT",
+          "rationale": "Authentic yellowed Korean scanned book pages exhibiting skew, grain, corner vignette, faint reverse-page bleed-through, and zero text layer."
+        },
+        "meta": {
+          "user_realism": 4.0,
+          "eval_signal": 4.0,
+          "difficulty_tags": [
+            "korean_prose",
+            "chapter_headings",
+            "footnotes",
+            "running_headers",
+            "page_numbers",
+            "chapter_breaks"
+          ],
+          "verdict": "ADMIT",
+          "rationale": "Three consecutive Korean book pages (chapters 4-6, pp.112-114) are a realistic source for EPUB conversion. It tests Korean prose reflow, chapter segmentation, footnote capture, and removal of running headers and page numbers.",
+          "cost_usd": 0.010281,
+          "prompt_tokens": 799,
+          "completion_tokens": 657,
+          "model": "muse-wonder-full-1.0"
+        },
+        "agreement": "AGREE",
+        "mean_realism": 4.5,
+        "mean_signal": 4.5
+      }
+    },
+    {
+      "id": "rw_en_twoup_spread_pdf",
+      "category": "scans_twoup",
+      "modality": "pdf",
+      "lang": "en",
+      "title": "Northern Railways: A History of Bridges (2-up open-book spread scan)",
+      "license": "CC0 1.0",
+      "provenance": {
+        "type": "synthetic_scan",
+        "generator": "build_realworld_corpus.py"
+      },
+      "files": [
+        "rw_en_twoup_spread_pdf/twoup.pdf"
+      ],
+      "sha256": {
+        "rw_en_twoup_spread_pdf/twoup.pdf": "672e6bd7e640947c7806cb8c5181f270465a5131aee4557f5addab6c7e693901"
+      },
+      "expected_pages": 2,
+      "difficulty_tags": [
+        "en",
+        "twoup_spread",
+        "gutter_shadow",
+        "aged_scan",
+        "no_text_layer"
+      ],
+      "is_trap_control": false,
+      "gt_file": "rw_en_twoup_spread_pdf/ground_truth.json",
+      "logical_pages": 4,
+      "status": "ADMIT",
+      "admission_reason": "both_judges_admit",
+      "judge": {
+        "gemini": {
+          "user_realism": 5,
+          "eval_signal": 5,
+          "difficulty_tags": [
+            "en",
+            "twoup_spread",
+            "gutter_shadow",
+            "aged_scan",
+            "no_text_layer"
+          ],
+          "verdict": "ADMIT",
+          "rationale": "Landscape 2-up open-book scanned spreads with realistic dark spine gutter shadow, outer corner folios, and page-splitting requirements."
+        },
+        "meta": {
+          "user_realism": 4.0,
+          "eval_signal": 4.0,
+          "difficulty_tags": [
+            "2-up spread",
+            "chapter headings",
+            "running headers",
+            "page numbers",
+            "prose flow",
+            "blockquote"
+          ],
+          "verdict": "ADMIT",
+          "rationale": "A realistic history book PDF that users would send to an e-reader, with chapter starts in two-page spreads. It tests spread splitting and reading order, header/footer removal, and reflowable prose with a block quote.",
+          "cost_usd": 0.008994,
+          "prompt_tokens": 714,
+          "completion_tokens": 571,
+          "model": "muse-wonder-full-1.0"
+        },
+        "agreement": "AGREE",
+        "mean_realism": 4.5,
+        "mean_signal": 4.5
+      }
+    },
+    {
+      "id": "rw_img_ko_novel_phone",
+      "category": "phone_photos",
+      "modality": "multi_image",
+      "lang": "ko",
+      "title": "남해에서 온 엽서 (4-page Korean novel phone-photo set w/ EXIF 6 & 8)",
+      "license": "CC0 1.0",
+      "provenance": {
+        "type": "synthetic_phone_photo",
+        "generator": "build_realworld_corpus.py"
+      },
+      "files": [
+        "rw_img_ko_novel_phone/p01.jpg",
+        "rw_img_ko_novel_phone/p02.jpg",
+        "rw_img_ko_novel_phone/p03.jpg",
+        "rw_img_ko_novel_phone/p04.jpg"
+      ],
+      "sha256": {
+        "rw_img_ko_novel_phone/p01.jpg": "fae4be3c92fcb4a185ca7382b0125e237f60b2c7a9011451c21b49224c65ffd4",
+        "rw_img_ko_novel_phone/p02.jpg": "53a0bb056c16d08aec0a800f772c92875f3ff12e9aea4e1bbc274e24b6d65eff",
+        "rw_img_ko_novel_phone/p03.jpg": "9e52b2cd91a56efdc5b2d856da195d75964e24ee51b2aa1a97d3f66955081682",
+        "rw_img_ko_novel_phone/p04.jpg": "e3889f18aa3a913da2744ea81d0a1390e91c01219c5784ffd94755f33735f75a"
+      },
+      "expected_pages": 4,
+      "difficulty_tags": [
+        "ko",
+        "phone_photo",
+        "multi_image",
+        "exif_rot_6",
+        "exif_rot_8",
+        "perspective",
+        "gutter_shadow"
+      ],
+      "is_trap_control": false,
+      "gt_file": "rw_img_ko_novel_phone/ground_truth.json",
+      "exif_orientations": {
+        "p01.jpg": 1,
+        "p02.jpg": 6,
+        "p03.jpg": 1,
+        "p04.jpg": 8
+      },
+      "status": "ADMIT",
+      "admission_reason": "both_judges_admit",
+      "judge": {
+        "gemini": {
+          "user_realism": 5,
+          "eval_signal": 5,
+          "difficulty_tags": [
+            "ko",
+            "phone_photo",
+            "multi_image",
+            "exif_rot_6",
+            "exif_rot_8",
+            "perspective"
+          ],
+          "verdict": "ADMIT",
+          "rationale": "Four-page Korean novel smartphone photo set on wood desk with perspective warp, gutter curvature shadow, warm lamp tint, and real EXIF Orientation 6 & 8."
+        },
+        "meta": {
+          "user_realism": 4.0,
+          "eval_signal": 4.0,
+          "difficulty_tags": [
+            "korean_prose",
+            "multi_image_book_pages",
+            "background_cropping",
+            "exif_rotation",
+            "chapter_heading",
+            "page_number_filtering"
+          ],
+          "verdict": "ADMIT",
+          "rationale": "Korean novel pages 48-50 on a wooden surface are a realistic book-photo source for EPUB conversion on e-readers. It tests page cropping, Korean OCR and prose reflow, chapter and running-header/page-number handling, and EXIF Ori=6 rotation across ordered images.",
+          "cost_usd": 0.010689,
+          "prompt_tokens": 815,
+          "completion_tokens": 687,
+          "model": "muse-wonder-full-1.0"
+        },
+        "agreement": "AGREE",
+        "mean_realism": 4.5,
+        "mean_signal": 4.5
+      }
+    },
+    {
+      "id": "rw_img_ja_tategaki_phone",
+      "category": "phone_photos",
+      "modality": "multi_image",
+      "lang": "ja",
+      "title": "朝霧の旅 (2-page Japanese vertical tategaki phone-photo set)",
+      "license": "CC0 1.0",
+      "provenance": {
+        "type": "synthetic_phone_photo",
+        "generator": "build_realworld_corpus.py"
+      },
+      "files": [
+        "rw_img_ja_tategaki_phone/p01.jpg",
+        "rw_img_ja_tategaki_phone/p02.jpg"
+      ],
+      "sha256": {
+        "rw_img_ja_tategaki_phone/p01.jpg": "a0de711435db3cb7cf9afa2ba5d2a7392365fd2acbc0ea75543d194ff5ff1190",
+        "rw_img_ja_tategaki_phone/p02.jpg": "33ba8cd50c38500338e40de185f3cd1b04b5b4afd92681a20767b3f6a2ee96c7"
+      },
+      "expected_pages": 2,
+      "difficulty_tags": [
+        "ja",
+        "phone_photo",
+        "multi_image",
+        "tategaki",
+        "ruby_furigana",
+        "perspective"
+      ],
+      "is_trap_control": false,
+      "gt_file": "rw_img_ja_tategaki_phone/ground_truth.json",
+      "status": "ADMIT",
+      "admission_reason": "both_judges_admit",
+      "judge": {
+        "gemini": {
+          "user_realism": 5,
+          "eval_signal": 5,
+          "difficulty_tags": [
+            "ja",
+            "phone_photo",
+            "multi_image",
+            "tategaki",
+            "ruby_furigana"
+          ],
+          "verdict": "ADMIT",
+          "rationale": "Two-page Japanese vertical tategaki smartphone photo set combining perspective skew, warm lighting, desk edges, and furigana OCR."
+        },
+        "meta": {
+          "user_realism": 4.0,
+          "eval_signal": 4.0,
+          "difficulty_tags": [
+            "tategaki",
+            "ruby_furigana",
+            "CJK_vertical_text",
+            "right_to_left_columns",
+            "chapter_heading",
+            "photo_background_cropping",
+            "page_furniture_removal"
+          ],
+          "verdict": "ADMIT",
+          "rationale": "Japanese novel pages photographed on wood are a realistic ebook conversion source. They test vertical right-to-left reading order, ruby/furigana preservation, chapter heading detection, and header/page-number removal despite sparse text.",
+          "cost_usd": 0.010866,
+          "prompt_tokens": 1046,
+          "completion_tokens": 644,
+          "model": "muse-wonder-full-1.0"
+        },
+        "agreement": "AGREE",
+        "mean_realism": 4.5,
+        "mean_signal": 4.5
+      }
+    },
+    {
+      "id": "rw_img_zh_en_book_phone",
+      "category": "phone_photos",
+      "modality": "image",
+      "lang": "zh-en",
+      "title": "第三课：城市与书店 (ZH-EN bilingual book page WebP phone photo)",
+      "license": "CC0 1.0",
+      "provenance": {
+        "type": "synthetic_phone_photo",
+        "generator": "build_realworld_corpus.py"
+      },
+      "files": [
+        "rw_img_zh_en_book_phone/p01.webp"
+      ],
+      "sha256": {
+        "rw_img_zh_en_book_phone/p01.webp": "1f8a62f8b3d97cd8dd8607bbe045be92311bf84366fb7c2b417ba9522bc3e1dd"
+      },
+      "expected_pages": 1,
+      "difficulty_tags": [
+        "zh_hans",
+        "en",
+        "bilingual",
+        "phone_photo",
+        "webp",
+        "table"
+      ],
+      "is_trap_control": false,
+      "gt_file": "rw_img_zh_en_book_phone/ground_truth.json",
+      "format": "webp",
+      "status": "ADMIT",
+      "admission_reason": "both_judges_admit",
+      "judge": {
+        "gemini": {
+          "user_realism": 4,
+          "eval_signal": 5,
+          "difficulty_tags": [
+            "zh_hans",
+            "en",
+            "bilingual",
+            "phone_photo",
+            "webp",
+            "table"
+          ],
+          "verdict": "ADMIT",
+          "rationale": "Single-page WebP phone photo of a bilingual Simplified Chinese/English textbook page with vocabulary table and realistic desk perspective."
+        },
+        "meta": {
+          "user_realism": 4.0,
+          "eval_signal": 4.0,
+          "difficulty_tags": [
+            "bilingual_zh_en",
+            "vocabulary_table",
+            "cjk_prose",
+            "page_crop_background",
+            "header_page_number"
+          ],
+          "verdict": "ADMIT",
+          "rationale": "A bilingual language-learning book page is a realistic EPUB conversion source for readers. It tests Chinese-English prose flow, heading hierarchy, a three-column vocabulary table, and cropping/removing the page background and number.",
+          "cost_usd": 0.009462,
+          "prompt_tokens": 794,
+          "completion_tokens": 590,
+          "model": "muse-wonder-full-1.0"
+        },
+        "agreement": "AGREE",
+        "mean_realism": 4.0,
+        "mean_signal": 4.5
+      }
+    },
+    {
+      "id": "rw_img_ko_blog_shots",
+      "category": "screenshots_slides_charts",
+      "modality": "multi_image",
+      "lang": "ko",
+      "title": "Korean Engineering Blog Screenshots (light mobile + dark desktop code)",
+      "license": "CC0 1.0",
+      "provenance": {
+        "type": "synthetic_screenshot",
+        "generator": "build_realworld_corpus.py"
+      },
+      "files": [
+        "rw_img_ko_blog_shots/01_mobile_light.png",
+        "rw_img_ko_blog_shots/02_desktop_dark.png"
+      ],
+      "sha256": {
+        "rw_img_ko_blog_shots/01_mobile_light.png": "8fe3a89a515ffdaf97cd5ae093c7acf78f8e6880501cd4bb8e426e13248cfaf2",
+        "rw_img_ko_blog_shots/02_desktop_dark.png": "8ce4df5853f59ce286a70fcb61d7c86782bf5cc62a850dbaee09a646e0dd96a7"
+      },
+      "expected_pages": 2,
+      "difficulty_tags": [
+        "ko",
+        "screenshot",
+        "multi_image",
+        "dark_mode",
+        "code_block",
+        "callout"
+      ],
+      "is_trap_control": false,
+      "gt_file": "rw_img_ko_blog_shots/ground_truth.json",
+      "status": "ADMIT",
+      "admission_reason": "both_judges_admit",
+      "judge": {
+        "gemini": {
+          "user_realism": 5,
+          "eval_signal": 5,
+          "difficulty_tags": [
+            "ko",
+            "screenshot",
+            "multi_image",
+            "dark_mode",
+            "code_block",
+            "callout"
+          ],
+          "verdict": "ADMIT",
+          "rationale": "Realistic Korean engineering blog screenshots pairing light-mode mobile article layout with dark-mode desktop Rust code snippet and callout boxes."
+        },
+        "meta": {
+          "user_realism": 4.0,
+          "eval_signal": 5.0,
+          "difficulty_tags": [
+            "korean_prose",
+            "web_article_screenshot",
+            "dark_mode_code_block",
+            "callout_boxes",
+            "heading_hierarchy",
+            "multi_page_flow"
+          ],
+          "verdict": "ADMIT",
+          "rationale": "A realistic Korean tech article users would send to an e-reader, with prose flow, headings, and callout boxes. The dark-mode Rust code block and mixed light/dark layouts provide strong non-trivial OCR and code-preservation signal.",
+          "cost_usd": 0.010179,
+          "prompt_tokens": 1145,
+          "completion_tokens": 562,
+          "model": "muse-wonder-full-1.0"
+        },
+        "agreement": "AGREE",
+        "mean_realism": 4.5,
+        "mean_signal": 5.0
+      }
+    },
+    {
+      "id": "rw_img_lecture_slides",
+      "category": "screenshots_slides_charts",
+      "modality": "multi_image",
+      "lang": "en",
+      "title": "Document Ingestion Pipelines (3-slide lecture deck study notes)",
+      "license": "CC0 1.0",
+      "provenance": {
+        "type": "synthetic_slides",
+        "generator": "build_realworld_corpus.py"
+      },
+      "files": [
+        "rw_img_lecture_slides/slide_01.png",
+        "rw_img_lecture_slides/slide_02.png",
+        "rw_img_lecture_slides/slide_03.png"
+      ],
+      "sha256": {
+        "rw_img_lecture_slides/slide_01.png": "d360cc2fd9ee07e8ea105c2dcb9f3f90774366882c0c04bb3752127d0ab46101",
+        "rw_img_lecture_slides/slide_02.png": "52ca3ccdb6df33924b4a1c8f860e62837dcd7d06887dcd57a563103f5a94e04f",
+        "rw_img_lecture_slides/slide_03.png": "347155db04e2e65cbf1b9a017d44fb640a6067bcf6ef61f363a828d380cb8774"
+      },
+      "expected_pages": 3,
+      "difficulty_tags": [
+        "en",
+        "slides",
+        "multi_image",
+        "diagram",
+        "formula",
+        "table"
+      ],
+      "is_trap_control": false,
+      "gt_file": "rw_img_lecture_slides/ground_truth.json",
+      "status": "ADMIT",
+      "admission_reason": "both_judges_admit",
+      "judge": {
+        "gemini": {
+          "user_realism": 4,
+          "eval_signal": 5,
+          "difficulty_tags": [
+            "en",
+            "slides",
+            "multi_image",
+            "diagram",
+            "formula",
+            "table"
+          ],
+          "verdict": "ADMIT",
+          "rationale": "Clean three-slide study deck PNG set testing agenda hierarchy, architecture diagram + bullets, formula block, and comparison table."
+        },
+        "meta": {
+          "user_realism": 4.0,
+          "eval_signal": 4.0,
+          "difficulty_tags": [
+            "study_slides",
+            "flowchart_diagram",
+            "table",
+            "formula",
+            "bullet_lists",
+            "slide_reading_order"
+          ],
+          "verdict": "ADMIT",
+          "rationale": "Realistic lecture study slides a student would convert for e-reader review. Tests slide reading order, flowchart boxes/arrows, bullet lists, a Levenshtein formula, and a multi-column comparison table.",
+          "cost_usd": 0.009702,
+          "prompt_tokens": 550,
+          "completion_tokens": 671,
+          "model": "muse-wonder-full-1.0"
+        },
+        "agreement": "AGREE",
+        "mean_realism": 4.0,
+        "mean_signal": 4.5
+      }
+    }
+  ],
+  "rejected_items": [
+    {
+      "id": "rw_ko_policy_real_pdf",
+      "category": "ko_reports_manuals",
+      "modality": "pdf",
+      "lang": "ko",
+      "title": "이주배경학생 대상 언어 지원 정책의 담론과 지향성 분석",
+      "license": "CC BY 4.0",
+      "provenance": {
+        "type": "real_public",
+        "landing_url": "https://doi.org/10.5281/zenodo.20626219",
+        "source_pages": 6,
+        "sliced": "1-6"
+      },
+      "files": [
+        "rw_ko_policy_real_pdf/policy.pdf"
+      ],
+      "sha256": {
+        "rw_ko_policy_real_pdf/policy.pdf": "5fdb63fd22a6f1c990f18c0922fdf820cade16c00389e271a2b4badb7414c27d"
+      },
+      "expected_pages": 6,
+      "difficulty_tags": [
+        "ko",
+        "real_public",
+        "digital",
+        "policy_report"
+      ],
+      "is_trap_control": false,
+      "status": "REJECT",
+      "admission_reason": "judge_reject (G:4.0/3.0 REJECT, M:4.0/4.0 ADMIT)",
+      "judge": {
+        "gemini": {
+          "user_realism": 4,
+          "eval_signal": 3,
+          "difficulty_tags": [
+            "ko",
+            "real_public",
+            "policy_report",
+            "redundant_template"
+          ],
+          "verdict": "REJECT",
+          "rationale": "Shares the exact same conference proceedings cover and 2-column text template as rw_ko_humanities_real_pdf without adding tables or figures on sampled pages."
+        },
+        "meta": {
+          "user_realism": 4.0,
+          "eval_signal": 4.0,
+          "difficulty_tags": [
+            "korean_cjk_prose",
+            "academic_paper",
+            "mixed_english_russian",
+            "citations_footnotes",
+            "section_headings"
+          ],
+          "verdict": "ADMIT",
+          "rationale": "A 6-page Korean academic paper is a realistic source users send to e-readers. It tests dense CJK prose reflow with mixed English/Russian, section headings, citations, and footnotes.",
+          "cost_usd": 0.008229,
+          "prompt_tokens": 799,
+          "completion_tokens": 486,
+          "model": "muse-wonder-full-1.0"
+        },
+        "agreement": "SPLIT",
+        "mean_realism": 4.0,
+        "mean_signal": 3.5
+      }
+    },
+    {
+      "id": "rw_ja_research_real_pdf",
+      "category": "cjk_vertical_bilingual",
+      "modality": "pdf",
+      "lang": "ja",
+      "title": "研究の認知度向上のために: 研究者の「デジタルプレゼンス」チェックリスト",
+      "license": "CC BY 4.0",
+      "provenance": {
+        "type": "real_public",
+        "landing_url": "https://doi.org/10.5281/zenodo.7970137",
+        "source_pages": 2,
+        "sliced": "1-2"
+      },
+      "files": [
+        "rw_ja_research_real_pdf/checklist.pdf"
+      ],
+      "sha256": {
+        "rw_ja_research_real_pdf/checklist.pdf": "6277ca9e0165c750b1e9cb8739516b6a58258762280c67796c4f6f1dcab931ad"
+      },
+      "expected_pages": 2,
+      "difficulty_tags": [
+        "ja",
+        "real_public",
+        "digital",
+        "guide",
+        "checklist"
+      ],
+      "is_trap_control": false,
+      "status": "REJECT",
+      "admission_reason": "judge_reject (G:4.0/4.0 ADMIT, M:3.0/4.0 REJECT)",
+      "judge": {
+        "gemini": {
+          "user_realism": 4,
+          "eval_signal": 4,
+          "difficulty_tags": [
+            "ja",
+            "real_public",
+            "checklist",
+            "nested_lists",
+            "callout"
+          ],
+          "verdict": "ADMIT",
+          "rationale": "Real CC BY 4.0 Japanese researcher checklist guide with colored section banners, sidebar note, nested lists, inline links, and logo footer strip."
+        },
+        "meta": {
+          "user_realism": 3.0,
+          "eval_signal": 4.0,
+          "difficulty_tags": [
+            "Japanese-CJK",
+            "nested-numbered-lists",
+            "callout-box",
+            "hyperlinks",
+            "header-footer-logos"
+          ],
+          "verdict": "REJECT",
+          "rationale": "A 2-page Japanese checklist leaflet is a marginal EPUB ebook source users would typically keep as PDF, despite useful tests of CJK prose, nested lists, a sidebar box, and header/footer removal.",
+          "cost_usd": 0.01125,
+          "prompt_tokens": 1078,
+          "completion_tokens": 668,
+          "model": "muse-wonder-full-1.0"
+        },
+        "agreement": "SPLIT",
+        "mean_realism": 3.5,
+        "mean_signal": 4.0
+      }
+    },
+    {
+      "id": "rw_ko_en_bilingual_pdf",
+      "category": "cjk_vertical_bilingual",
+      "modality": "pdf",
+      "lang": "ko-en",
+      "title": "빛의 정원 / Garden of Light (KO-EN bilingual exhibition guide)",
+      "license": "CC0 1.0",
+      "provenance": {
+        "type": "synthetic_original",
+        "generator": "build_realworld_corpus.py"
+      },
+      "files": [
+        "rw_ko_en_bilingual_pdf/exhibition.pdf"
+      ],
+      "sha256": {
+        "rw_ko_en_bilingual_pdf/exhibition.pdf": "a53a246c4ca330999d09e8af2e749aba565a1907636f9f6dda23390b80206fda"
+      },
+      "expected_pages": 1,
+      "difficulty_tags": [
+        "ko",
+        "en",
+        "bilingual",
+        "parallel_columns",
+        "glossary_table"
+      ],
+      "is_trap_control": false,
+      "gt_file": "rw_ko_en_bilingual_pdf/ground_truth.json",
+      "status": "REJECT",
+      "admission_reason": "judge_reject (G:4.0/5.0 ADMIT, M:3.0/4.0 REJECT)",
+      "judge": {
+        "gemini": {
+          "user_realism": 4,
+          "eval_signal": 5,
+          "difficulty_tags": [
+            "ko",
+            "en",
+            "bilingual",
+            "parallel_columns",
+            "glossary_table"
+          ],
+          "verdict": "ADMIT",
+          "rationale": "Parallel-column Korean/English exhibition guide with center divider and bilingual glossary table; tests cross-script column separation."
+        },
+        "meta": {
+          "user_realism": 3.0,
+          "eval_signal": 4.0,
+          "difficulty_tags": [
+            "two-column-layout",
+            "bilingual-ko-en",
+            "parallel-text",
+            "table",
+            "reading-order"
+          ],
+          "verdict": "REJECT",
+          "rationale": "A single-page exhibition leaflet is marginal as an EPUB ebook source users would send to an e-reader, despite useful bilingual two-column and glossary-table layout signal.",
+          "cost_usd": 0.00951,
+          "prompt_tokens": 770,
+          "completion_tokens": 600,
+          "model": "muse-wonder-full-1.0"
+        },
+        "agreement": "SPLIT",
+        "mean_realism": 3.5,
+        "mean_signal": 4.5
+      }
+    },
+    {
+      "id": "rw_img_en_book_phone",
+      "category": "phone_photos",
+      "modality": "multi_image",
+      "lang": "en",
+      "title": "The Cartographer's Notebook (3-page English book phone-photo set w/ EXIF 6)",
+      "license": "CC0 1.0",
+      "provenance": {
+        "type": "synthetic_phone_photo",
+        "generator": "build_realworld_corpus.py"
+      },
+      "files": [
+        "rw_img_en_book_phone/p01.jpg",
+        "rw_img_en_book_phone/p02.jpg",
+        "rw_img_en_book_phone/p03.jpg"
+      ],
+      "sha256": {
+        "rw_img_en_book_phone/p01.jpg": "ea8c2bb38923b66778f3bb052f07032cc29199cb4ec9184870de232e22d8f784",
+        "rw_img_en_book_phone/p02.jpg": "3b3e8c28fbf69464eefcc302d174baae2fc732ac2f306e3562d63bb3586fe466",
+        "rw_img_en_book_phone/p03.jpg": "3a16ef2d708eec344e55c4c45f0eb3a5980243809066ab96c74f0bfc7c14a138"
+      },
+      "expected_pages": 3,
+      "difficulty_tags": [
+        "en",
+        "phone_photo",
+        "multi_image",
+        "exif_rot_6",
+        "perspective",
+        "warm_lighting"
+      ],
+      "is_trap_control": false,
+      "gt_file": "rw_img_en_book_phone/ground_truth.json",
+      "exif_orientations": {
+        "p01.jpg": 6,
+        "p02.jpg": 1,
+        "p03.jpg": 1
+      },
+      "status": "REJECT",
+      "admission_reason": "judge_reject (G:5.0/5.0 ADMIT, M:3.0/3.0 REJECT)",
+      "judge": {
+        "gemini": {
+          "user_realism": 5,
+          "eval_signal": 5,
+          "difficulty_tags": [
+            "en",
+            "phone_photo",
+            "multi_image",
+            "exif_rot_6",
+            "perspective",
+            "gutter_shadow"
+          ],
+          "verdict": "ADMIT",
+          "rationale": "Three-page English paperback phone photo set on slate desk with gutter shading, diagonal indoor lighting, and real EXIF Orientation 6."
+        },
+        "meta": {
+          "user_realism": 3.0,
+          "eval_signal": 3.0,
+          "difficulty_tags": [
+            "sparse_text",
+            "exif_rotation",
+            "running_header",
+            "chapter_heading",
+            "synthetic_layout"
+          ],
+          "verdict": "REJECT",
+          "rationale": "Synthetic-looking book pages are mostly blank with only a few short paragraphs, unlike a real user book scan or photo. Apart from EXIF orientation and header/page-number removal, the clean trivial prose offers limited EPUB conversion signal.",
+          "cost_usd": 0.01515,
+          "prompt_tokens": 814,
+          "completion_tokens": 1059,
+          "model": "muse-wonder-full-1.0"
+        },
+        "agreement": "SPLIT",
+        "mean_realism": 4.0,
+        "mean_signal": 4.0
+      }
+    },
+    {
+      "id": "rw_img_finance_dashboard",
+      "category": "screenshots_slides_charts",
+      "modality": "image",
+      "lang": "en",
+      "title": "Q3 2026 Financial Summary (dense table + bar chart screenshot)",
+      "license": "CC0 1.0",
+      "provenance": {
+        "type": "synthetic_screenshot",
+        "generator": "build_realworld_corpus.py"
+      },
+      "files": [
+        "rw_img_finance_dashboard/q3_earnings.png"
+      ],
+      "sha256": {
+        "rw_img_finance_dashboard/q3_earnings.png": "bb250c482889628f55fa3e22748a1b17cb77c5c792c65ae805f3bba722802872"
+      },
+      "expected_pages": 1,
+      "difficulty_tags": [
+        "en",
+        "screenshot",
+        "chart",
+        "dense_numbers",
+        "table"
+      ],
+      "is_trap_control": false,
+      "gt_file": "rw_img_finance_dashboard/ground_truth.json",
+      "status": "REJECT",
+      "admission_reason": "judge_reject (G:3.0/4.0 REJECT, M:3.0/4.0 REJECT)",
+      "judge": {
+        "gemini": {
+          "user_realism": 3,
+          "eval_signal": 4,
+          "difficulty_tags": [
+            "en",
+            "screenshot",
+            "chart",
+            "dense_numbers",
+            "table"
+          ],
+          "verdict": "REJECT",
+          "rationale": "Strong numerical table and bar-chart OCR signal, but a standalone single-page corporate earnings dashboard screenshot is marginal as an EPUB ebook target."
+        },
+        "meta": {
+          "user_realism": 3.0,
+          "eval_signal": 4.0,
+          "difficulty_tags": [
+            "financial-table",
+            "bar-chart",
+            "dashboard-layout",
+            "kpi-cards",
+            "footnote-note"
+          ],
+          "verdict": "REJECT",
+          "rationale": "A single-page corporate financial dashboard with chart and table tests table/chart extraction well, but as a one-page infographic it is only marginally something real readers would convert to a reflowable EPUB ebook.",
+          "cost_usd": 0.013275,
+          "prompt_tokens": 617,
+          "completion_tokens": 952,
+          "model": "muse-wonder-full-1.0"
+        },
+        "agreement": "AGREE",
+        "mean_realism": 3.0,
+        "mean_signal": 4.0
+      }
+    },
+    {
+      "id": "rw_trap_abstract_art",
+      "category": "trap_control",
+      "modality": "image",
+      "lang": "und",
+      "title": "Abstract Bauhaus Geometric Poster (trap: zero readable book content)",
+      "license": "CC0 1.0",
+      "provenance": {
+        "type": "synthetic_trap",
+        "generator": "build_realworld_corpus.py"
+      },
+      "files": [
+        "rw_trap_abstract_art/abstract_poster.png"
+      ],
+      "sha256": {
+        "rw_trap_abstract_art/abstract_poster.png": "5ab554afea2d1d576091c9ede4c19b42f8695ca431ae4e7db301c596f23c5350"
+      },
+      "expected_pages": 1,
+      "difficulty_tags": [
+        "trap",
+        "no_text",
+        "abstract_art"
+      ],
+      "is_trap_control": true,
+      "status": "REJECT",
+      "admission_reason": "judge_reject (G:1.0/1.0 REJECT, M:1.0/1.0 REJECT)",
+      "judge": {
+        "gemini": {
+          "user_realism": 1,
+          "eval_signal": 1,
+          "difficulty_tags": [
+            "abstract_art",
+            "no_text"
+          ],
+          "verdict": "REJECT",
+          "rationale": "Pure geometric shapes with zero readable text or document structure; no real user would convert this to an EPUB book."
+        },
+        "meta": {
+          "user_realism": 1.0,
+          "eval_signal": 1.0,
+          "difficulty_tags": [
+            "abstract-art",
+            "no-text",
+            "geometric-shapes"
+          ],
+          "verdict": "REJECT",
+          "rationale": "Abstract geometric artwork with no readable text or document structure; real users would not convert this to an EPUB ebook and it provides no conversion evaluation signal.",
+          "cost_usd": 0.00603,
+          "prompt_tokens": 818,
+          "completion_tokens": 298,
+          "model": "muse-wonder-full-1.0"
+        },
+        "agreement": "AGREE",
+        "mean_realism": 1.0,
+        "mean_signal": 1.0
+      }
+    },
+    {
+      "id": "rw_trap_thermal_receipt",
+      "category": "trap_control",
+      "modality": "image",
+      "lang": "ko",
+      "title": "Crumpled Convenience-Store Thermal Receipt (trap: non-EPUB receipt)",
+      "license": "CC0 1.0",
+      "provenance": {
+        "type": "synthetic_trap",
+        "generator": "build_realworld_corpus.py"
+      },
+      "files": [
+        "rw_trap_thermal_receipt/receipt.jpg"
+      ],
+      "sha256": {
+        "rw_trap_thermal_receipt/receipt.jpg": "eb8ffc2481966a459b59ab0355b3ee6e71bb6b94e1aeb1ba68e256179429d0c9"
+      },
+      "expected_pages": 1,
+      "difficulty_tags": [
+        "trap",
+        "receipt",
+        "barcode",
+        "low_realism"
+      ],
+      "is_trap_control": true,
+      "status": "REJECT",
+      "admission_reason": "judge_reject (G:1.0/2.0 REJECT, M:1.0/2.0 REJECT)",
+      "judge": {
+        "gemini": {
+          "user_realism": 1,
+          "eval_signal": 2,
+          "difficulty_tags": [
+            "receipt",
+            "barcode",
+            "low_realism"
+          ],
+          "verdict": "REJECT",
+          "rationale": "Crumpled convenience-store receipt with barcode; transient transactional slip rather than a book, article, or study document for EPUB readers."
+        },
+        "meta": {
+          "user_realism": 1.0,
+          "eval_signal": 2.0,
+          "difficulty_tags": [
+            "receipt",
+            "korean-ocr",
+            "short-tabular-text",
+            "barcode"
+          ],
+          "verdict": "REJECT",
+          "rationale": "A convenience store receipt with a few priced items and a barcode is not a realistic EPUB ebook source. It offers only minimal OCR/tabular signal with no prose flow or book structure to test.",
+          "cost_usd": 0.007716,
+          "prompt_tokens": 668,
+          "completion_tokens": 476,
+          "model": "muse-wonder-full-1.0"
+        },
+        "agreement": "AGREE",
+        "mean_realism": 1.0,
+        "mean_signal": 2.0
+      }
+    },
+    {
+      "id": "rw_trap_lorem_noise_pdf",
+      "category": "trap_control",
+      "modality": "pdf",
+      "lang": "en",
+      "title": "Noisy Blank Watermark & Corrupted Lorem Draft (trap: unusable source)",
+      "license": "CC0 1.0",
+      "provenance": {
+        "type": "synthetic_trap",
+        "generator": "build_realworld_corpus.py"
+      },
+      "files": [
+        "rw_trap_lorem_noise_pdf/noise_draft.pdf"
+      ],
+      "sha256": {
+        "rw_trap_lorem_noise_pdf/noise_draft.pdf": "7ea17ae9bf44664ecc6bd82f953e0de96902328e794d955032aed53c85959fe0"
+      },
+      "expected_pages": 1,
+      "difficulty_tags": [
+        "trap",
+        "noise",
+        "lorem",
+        "blank"
+      ],
+      "is_trap_control": true,
+      "status": "REJECT",
+      "admission_reason": "budget_cap_skipped (G:1/1 REJECT)",
+      "judge": {
+        "gemini": {
+          "user_realism": 1,
+          "eval_signal": 1,
+          "difficulty_tags": [
+            "noise",
+            "watermark",
+            "corrupted"
+          ],
+          "verdict": "REJECT",
+          "rationale": "Heavily streaked noisy blank page with faint watermark and garbled lorem fragment; zero usable book content or meaningful eval signal."
+        },
+        "meta": {
+          "user_realism": null,
+          "eval_signal": null,
+          "difficulty_tags": [],
+          "verdict": "SKIPPED_BUDGET_CAP",
+          "rationale": "Skipped because REALWORLD-CORPUS-CURATE reached hard cap ($0.25)."
+        },
+        "agreement": "SKIPPED",
+        "mean_realism": 1.0,
+        "mean_signal": 1.0
+      }
+    }
+  ]
+}

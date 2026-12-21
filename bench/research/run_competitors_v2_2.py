@@ -477,6 +477,38 @@ def collect_resource_paths(md_path: pathlib.Path, work_dir: pathlib.Path) -> lis
     return seen
 
 
+ATX_HEADING_RE = re.compile(r"^(#{1,6})[ \t]+\S")
+FENCE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
+
+
+def detect_min_heading_level(md_text: str) -> int | None:
+    """Return minimum ATX heading level (1..6) outside fenced code blocks."""
+    in_fence = False
+    fence_char = ""
+    min_level: int | None = None
+    for line in md_text.splitlines():
+        m_fence = FENCE_RE.match(line)
+        if m_fence:
+            ch = m_fence.group(1)[0]
+            if not in_fence:
+                in_fence = True
+                fence_char = ch
+            elif ch == fence_char:
+                in_fence = False
+                fence_char = ""
+            continue
+        if in_fence:
+            continue
+        m_h = ATX_HEADING_RE.match(line)
+        if m_h:
+            lvl = len(m_h.group(1))
+            if min_level is None or lvl < min_level:
+                min_level = lvl
+                if min_level == 1:
+                    return 1
+    return min_level
+
+
 def wrap_markdown_to_epub(
     md_path: pathlib.Path,
     work_dir: pathlib.Path,
@@ -489,6 +521,8 @@ def wrap_markdown_to_epub(
     raw_md = md_path.read_text(encoding="utf-8", errors="replace")
     cleaned_md = CONTROL_CHAR_RE.sub("", raw_md)
     lang = detect_script_lang(cleaned_md, default_lang=default_lang)
+    min_h = detect_min_heading_level(cleaned_md)
+    shift_by = -(min_h - 1) if (min_h is not None and min_h > 1) else 0
     sanitized_md = work_dir / f"{book_id}.sanitized.md"
     sanitized_md.write_text(cleaned_md, encoding="utf-8")
 
@@ -510,6 +544,8 @@ def wrap_markdown_to_epub(
         f"lang={lang}",
         "--toc",
     ]
+    if shift_by != 0:
+        base_args.extend(["--shift-heading-level-by", str(shift_by)])
     p_timeout = 180 if timeout_s <= 0 else min(timeout_s, 180)
     fmt_used = "markdown-yaml_metadata_block"
     cmd = ["pandoc", "-f", fmt_used, "-t", "epub3", *base_args]
@@ -535,6 +571,8 @@ def wrap_markdown_to_epub(
         f"lang={lang}",
         "--toc",
     ]
+    if shift_by != 0:
+        cli_template.extend(["--shift-heading-level-by", str(shift_by)])
     return rc, to, ms, rss, lang, err, cli_template
 
 
@@ -902,7 +940,7 @@ def colab_worker_source() -> str:
 
         Upload this script + a tarball of PDFs (NO truth files!) to /content/, then run:
           colab new -s pdfcraft-l4 --gpu L4
-          colab ssh -s pdfcraft-l4 -- 'apt-get update -qq && apt-get install -y -qq libpoppler-glib8' </dev/null
+          colab ssh -s pdfcraft-l4 -- 'apt-get update -qq && apt-get install -y -qq poppler-utils libpoppler-glib8' </dev/null
           colab install -s pdfcraft-l4 'pdf-craft[local]==2.7.1'
           colab upload -s pdfcraft-l4 ./pdfs.tar /content/pdfs.tar
           colab upload -s pdfcraft-l4 ./colab_pdfcraft_worker.py /content/colab_pdfcraft_worker.py
@@ -913,6 +951,7 @@ def colab_worker_source() -> str:
 
         from __future__ import annotations
 
+        import asyncio
         import datetime as dt
         import hashlib
         import importlib.metadata as meta
@@ -928,7 +967,7 @@ def colab_worker_source() -> str:
         import traceback
 
         import torch
-        from pdf_craft import BookMeta, PDFCraft, predownload_models
+        from pdf_craft import BookMeta, PDFCraft, PDFOptions, predownload_models
 
         PDF_TAR = pathlib.Path(os.environ.get("PDF_TAR", "/content/pdfs.tar"))
         PDF_DIR = pathlib.Path(os.environ.get("PDF_DIR", "/content/pdfs"))
@@ -993,11 +1032,15 @@ def colab_worker_source() -> str:
             WORK_DIR.mkdir(parents=True, exist_ok=True)
 
             t_dl = time.perf_counter()
-            predownload_models()
+            import concurrent.futures, inspect
+            dl_res = predownload_models()
+            if inspect.isawaitable(dl_res):
+                with concurrent.futures.ThreadPoolExecutor(1) as ex:
+                    ex.submit(asyncio.run, dl_res).result()
             dl_ms = int((time.perf_counter() - t_dl) * 1000)
             print(f"[models] predownload_models done in {dl_ms}ms", flush=True)
 
-            pdfs = sorted(p for p in PDF_DIR.rglob("*.pdf") if p.is_file())
+            pdfs = sorted(p for p in PDF_DIR.rglob("*.pdf") if p.is_file() and not p.name.startswith("._"))
             pdfs = select_shard(pdfs, SHARD)
             print(f"[run] {len(pdfs)} PDFs (shard={SHARD or 'all'})", flush=True)
 
@@ -1008,7 +1051,7 @@ def colab_worker_source() -> str:
                 except Exception:
                     pass
 
-            craft = PDFCraft()
+            craft = PDFCraft(pdf=PDFOptions())
             books = []
             for idx, pdf in enumerate(pdfs, start=1):
                 bid = pdf.stem
@@ -1026,13 +1069,15 @@ def colab_worker_source() -> str:
                 t0 = time.perf_counter()
                 status, rc, err = "ok", 0, None
                 try:
-                    craft.convert_pdf_to_epub(
-                        source=pdf,
-                        output=out_epub,
-                        analysing_path=adir,
-                        extraction_path=pcex,
-                        book_meta=BookMeta(title=bid),
-                    )
+                    with concurrent.futures.ThreadPoolExecutor(1) as _ex:
+                        _ex.submit(
+                            craft.convert_pdf_to_epub,
+                            source=pdf,
+                            output=out_epub,
+                            analysing_path=adir,
+                            extraction_path=pcex,
+                            book_meta=BookMeta(title=bid),
+                        ).result()
                     if not out_epub.is_file() or out_epub.stat().st_size == 0:
                         status, rc, err = "empty", 3, "epub missing or empty"
                 except Exception as exc:
