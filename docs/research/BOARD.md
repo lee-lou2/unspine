@@ -1,8 +1,8 @@
 # Mission 2 Research & Architecture Redesign Board
 
-> **Last Updated:** 2026-12-21 12:55 KST  
-> **Current Phase:** `Loop-2 & Loop-2b Root-Cause Fixes + Judge-Curated Real-World PDF/Image Suite (unspine-realworld-v1) DEPLOYED TO PROD (6f2eda5) & Live E2E Verified`  
-> **운영 SHA:** `6f2eda5` *(Loop-2/2b deployed & live E2E verified 2026-12-21 12:54 KST; rollback: k3s-ops `4241ab6` revert → `0f73f03`; prod `unspine-7b98f8c688-r7vn8` 54 MiB RAM, 0 restarts, 3/3 live E2E EPUBCheck/Rust L1–L7 PASS, 0 escalations, 0 reviews, global cache 0)*  
+> **Last Updated:** 2026-12-21 14:05 KST  
+> **Current Phase:** `Loop-2/2b Root-Cause Fixes + Judge-Curated Real-World Suite (unspine-realworld-v1) + 6 Pre-Analyzed Web Showcases LIVE IN PROD (920943b)`  
+> **운영 SHA:** `920943b` *(deployed & live verified 2026-12-21 13:21 KST; rollback: k3s-ops `2a92040` revert → `6f2eda5` / `0f73f03`; prod `unspine-7c46cf76fb-xg9qg` 3 MiB idle / 54 MiB active, 0 restarts, 6/6 pre-analyzed `$0` showcase samples + 3/3 live E2E EPUBCheck/Rust L1–L7 PASS, global cache 0)*  
 > **Frozen Phase 3 RC SHA (preserved in git history):** **`0f73f03`** *(still byte-identical in git; `crates/unspine-eval/` & `run_sealed_v2_2.py`/`api_client.py`/`eval_sealed_v2.py` 100% untouched)*
 
 ## Gate Status
@@ -10,7 +10,8 @@
 GATE-0: APPROVED_CONDITIONAL
 GATE-1: APPROVED_CONDITIONAL
 GATE-2: APPROVED
-운영 SHA: 6f2eda5
+운영 SHA: 920943b
+- **사전 분석 웹 쇼케이스 6종 임베드·배포 완료 (`920943b`, 롤백 `6f2eda5`)**: `crates/unspine-app/samples/`(`1.43 MB`, CC0 1.0) 6종(`ko-annual-report`, `en-math-code`, `ja-tategaki-ruby`, `ko-aged-scan`, `img-ko-novel-phone`, `img-ko-blog-shots`) `rust-embed` 내장, API/Poppler 호출 없는 `$0` 광학 스캔 연출 리플레이, `309/309` 테스트 통과, `ego-browser` 데스크톱·모바일 및 실서버 `https://pdf2epub.lou2.kr` 3종 라이브 검증 통과.
 - **Loop-2 & Loop-2b 근본 수정 완료·배포 (`9e6b90b` / `6f2eda5`, 롤백 `0f73f03`)**:
   - **13건 근본 수정 + 단위 테스트 (`308/308` PASS, `clippy` 0 warnings)**: ① Rung-2 부분 타일 재시도 + JSON 오류 문맥(`genzh_scan` p2 통이미지 제거 `+4.68`), ② HTML 표 `rowspan`/`colspan` 점유 그리드 정규화 + 프롬프트 수정(표 넘침 `5→0건`), ③ `detect_two_column` 광폭 본문 가드 + `[{"t":[...]}]` 셀 언랩 + 세로 거터 검사 + 단순 LaTeX→HTML 수식(`pubchoice` 표 `4→2`·목차 복원·`M̂ₙ`/`10⁻⁴`/`F₁`), ④ CJK 가중 무음 누락 가드(`phwr_walk_scan` **`+20.19`**, `70.90→91.09`) + `VerticalRl` Rung-2 우→좌 세로 분할 + 인라인 루비 `]` 복구(세로쓰기 2~2.5배 가속·비용 `-73%`), ⑤ `normalize_text_for_epub` Kangxi 부수 정규화(322쪽 `CJK-003` `0`건), ⑥ `compute_vlm_first_chunk_size` concurrency 분리, ⑦ 한국어 단음절 14자 추가, ⑧ `app.js`/`index.html` 기본 `review_later`, ⑨ EXIF 3/6/8 회전 테스트 + `titlepage` 장/본문 보호(`제4장`·블로그 목차 복원) + `R4b` 내부 크롭/다크모드/그레인 보정(스크린샷 오발동 `0`건) + 루프백 HTTP 쿠키 `Secure` 조건부 처리.
   - **2계열 Judge 선별 실사용 벤치마크 체계 (`unspine-realworld-v1`)**: `corpus/realworld/` (24종 후보 → 2계열 블라인드 Judge 심사로 함정 3/3 포함 8종 기각, **16종 만장일치 채택**: PDF 11 + EXIF 폰 사진/스크린샷 이미지 세트 5) + 재사용 러너 `bench/realworld_eval.py` (CLI + `--server-url` HTTP API + `--with-judge`) + `docs/benchmarks/realworld_{corpus,v1_results}.md`.

@@ -1,8 +1,8 @@
 # unspine
 
-**Cut the rigid print spine off PDFs and turn them into clean, validated, reflowable EPUB 3.3 books.**
+**Cut the rigid print spine off PDFs and book photos—turn them into clean, validated, reflowable EPUB 3.3 books.**
 
-`unspine` is an open-source **PDF → EPUB 3.3** converter written in **Rust** (`axum` visual Web Studio + CLI + library crates). Instead of relying on brittle heuristic extractors that scramble multi-column layouts, Korean spacing, Japanese vertical text, and broken CJK CMaps—or chaining slow, redundant planner/verifier APIs—`unspine` runs a pruned **VLM-first, chunk-parallel rolling-state pipeline** (defaulting to any OpenAI-compatible Vision LLM such as `muse-ember-1.1`), fused with **Trust-Gated digital PDF text layers**, a **Book-Level Editor DSL**, **1-pass 300-DPI aged-scan recovery**, and a **pure-Rust EPUB 3.3 validator**.
+`unspine` is an open-source **PDF & Image → EPUB 3.3** converter written in **Rust** (`axum` visual Web Studio + CLI + library crates). Instead of relying on brittle OCR heuristics that scramble multi-column layouts, Korean spacing, Japanese vertical text, and broken CJK CMaps—or chaining slow, redundant planner/verifier APIs—`unspine` runs a pruned **VLM-first, chunk-parallel rolling-state pipeline** (defaulting to any OpenAI-compatible Vision LLM such as `muse-ember-1.1`), fused with **Trust-Gated digital PDF text layers**, a **Book-Level Editor DSL**, **1-pass 300-DPI aged-scan recovery**, **EXIF-aware multi-image packing**, and a **pure-Rust EPUB 3.3 validator**.
 
 ![unspine Live Optical Analysis & EPUB 3.3 Conversion Demo](docs/screenshots/demo-analysis.gif)
 
@@ -10,33 +10,30 @@
 
 ---
 
-## Architecture Highlights (M2 Release Candidate)
+## Architecture Highlights (M2 + Loop-2)
 
-- **VLM-First + Chunk-Parallel Rolling State**: Zero external planner or OCR engine dependency. A single `BookContextSeed` + sliding `RollingState` coordinates parallel page chunks while post-VLM figure snapping anchors crops directly beside their captions—cutting ~7,000 net LOC (`-7,015` in `cb7141b`) versus the legacy multi-pass architecture while raising quality and lowering cost.
+- **VLM-First + Chunk-Parallel Rolling State**: Zero external planner or OCR engine dependency. A single `BookContextSeed` + sliding `RollingState` coordinates deterministic page chunks (`total_pages.clamp(1, 8)`, decoupled from concurrency) while post-VLM figure snapping anchors crops directly beside their captions—cutting ~7,000 net LOC (`-7,015` in `cb7141b`) versus the legacy multi-pass architecture while raising quality and lowering cost.
+- **PDF & Multi-Image Input (EXIF-Aware)**: Accepts born-digital PDFs, scanned PDFs, and single or multi-page images (`JPG`, `PNG`, `WebP`, `GIF`, `BMP`, multi-page `TIFF`). Smartphone photos with EXIF Orientation (`3`/`6`/`8`) are automatically rotated upright and packed into a single multi-page EPUB.
+- **Pre-Analyzed Interactive Web Showcase (`$0` Instant Replay)**: Six diverse CC0 1.0 real-world examples (Korean ESG report with bar chart & merged table, CS math/code lecture notes, vertical Japanese novel with ruby, aged Korean 3-chapter scan, EXIF-rotated 4-photo Korean book, and light/dark Korean tech blog screenshots) are embedded directly in the binary via `rust-embed`—replaying the full optical-scanning beam, layout overlays, live reflow, and EPUB 3.3 download with zero API or Poppler cost.
 - **Book-Level Editor DSL**: A structural book pass (single-call, automatically switching to overlapping `<26K`-token chunked windows when a full book skeleton exceeds 26K estimated tokens—verified live on a 322-page Japanese book with 3 windows, 282 applied ops, `invariance_score = 1.0`, `rolled_back = false`, `$0.0217` editor cost) reconciles TOC hierarchy, cross-page prose seams, running headers/footers, and split tables. Every rewrite is gated by `O(N)` **`NES >= 0.995`** deterministic text-invariance verification with **atomic rollback** on failure.
 - **Digital PDF Text-Layer Surgical Fusion**: Born-digital PDF spans are aligned onto VLM output with bounded **Myers `O(ND)`** diff only after passing **4 fail-closed Trust-Gate checks**:
   1. Rejects `/Subtype /Type3` fonts.
   2. Audits per-font and script-isolated CMap integrity.
   3. Rejects image-occluded `0 Tr`, degenerate clip, white-on-white, and zero-alpha spans.
-  4. Detects Caesar / `±1`-shifted CMaps and protects Korean Hangul mid-word spacing.
-- **`R4b` 1-Pass Aged-Scan 300-DPI Cascade**: `aged-scan-300` is the default for 0-character archival scans—retrying flagged low-contrast pages at 300 DPI for a fraction of a cent per page. Opt into `--cascade archival` when historical scan fidelity outweighs API cost, or `--cascade off` to disable retries.
-- **Zero-Blocking `ReviewLater` UX & 5 Zero-Cost Diagnostic Badges**: Conversions complete and emit a valid EPUB immediately by default (`--hitl review-later`), attaching actionable review cards and 5 deterministic zero-cost badges:
-  - `aged_scan_low_contrast` — 0-char low-contrast archival scan detected
-  - `tc_sc_mixed_warning` — unexpected Traditional/Simplified Chinese script mixing
-  - `repetition_loop_fallback` — VLM repetition loop caught and recovered
-  - `low_text_coverage` — extracted text coverage fell below page-signal expectation
-  - `mid_word_splice_warning` — suspicious mid-word cross-page or inline splice
-- **Zero-Poisoning CJK & Multilingual Engine**: Deterministic 8-step Unicode hygiene runs before health scoring, fusion, and EPUB emission—repairing macOS Hangul NFD decomposition while preserving Old Hangul (*옛한글*), mapping all 214 Kangxi Radicals (`U+2F00..=2FDF`) to Unified Ideographs, preserving Japanese IVS (`U+E0100..=E01EF`), stripping invisible `3 Tr` legacy OCR layers & faux-bold overstrikes, and splitting 2-up landscape RTL/LTR book spreads.
-- **4-Rung Length/Error Recovery**: Reasoning-model `finish_reason: "length"`, repetition loops, or empty responses traverse budget escalation → 2-strip spatial split & stitch → optional supervisor VLM → clean native / lossless raster fallback, preventing silent blank or dropped pages.
-- **Publication-Grade EPUB 3.3 + Hardened Public Demo Security**: Pure-Rust OCF/ZIP packager (`content.opf`, `nav.xhtml` with `toc`/`landmarks`/`page-list`, `toc.ncx`, W3C `titlepage` landmark separation by default, theme-neutral `:lang(ko)` `keep-all` and Japanese `vertical-rl`/`<ruby>` CSS) paired with:
+  4. Detects Caesar / `±1`-shifted CMaps and protects Korean Hangul mid-word spacing (including monosyllable boundary guards).
+- **`R4b` 1-Pass Aged-Scan 300-DPI Cascade**: `aged-scan-300` is the default for 0-character archival scans—using interior-cropped, dark-mode-safe, grain/speckle-calibrated detection (`0` false positives on crisp PNG screenshots/slides) to retry genuine low-contrast archival pages at 300 DPI. Opt into `--cascade archival` when historical scan fidelity outweighs API cost, or `--cascade off` to disable retries.
+- **Zero-Blocking `ReviewLater` UX & 5 Zero-Cost Diagnostic Badges**: Conversions complete and emit a valid EPUB immediately by default (`--hitl review-later`), attaching actionable review cards and 5 deterministic zero-cost badges (`aged_scan_low_contrast`, `tc_sc_mixed_warning`, `repetition_loop_fallback`, `low_text_coverage`, `mid_word_splice_warning`)—backed by a **CJK-weighted visual text-density under-extraction guard** that catches silent VLM drops on dense scans.
+- **Zero-Poisoning CJK, Table Grid & Inline Math Renderer**: Deterministic 8-step Unicode hygiene runs before health scoring, fusion, and EPUB emission—repairing macOS Hangul NFD decomposition while preserving Old Hangul (*옛한글*), mapping all 214 Kangxi Radicals (`U+2F00..=2FD5`) to Unified Ideographs at the XHTML choke point, preserving Japanese IVS (`U+E0100..=E01EF`), stripping invisible `3 Tr` legacy OCR layers & faux-bold overstrikes, sanitizing HTML `<table>` `rowspan`/`colspan` occupancy grids (`0` column overflows), rendering simple inline LaTeX (`10⁻⁴`, `F₁`, `M̂ₙ`, `\mathcal{D}`, Greek/operators) to XHTML5-safe HTML, and splitting 2-up landscape RTL/LTR book spreads.
+- **4-Rung Length/Error Recovery**: Reasoning-model `finish_reason: "length"`, invalid JSON, silent under-extraction, or repetition loops traverse budget escalation → 2-strip spatial split & stitch (with `VerticalRl` right-to-left tiling, vertical-gutter verification, and single-failing-tile retry) → optional supervisor VLM → clean native / lossless raster fallback.
+- **Publication-Grade EPUB 3.3 + Hardened Public Demo Security**: Pure-Rust OCF/ZIP packager (`content.opf`, `nav.xhtml` with `toc`/`landmarks`/`page-list`, `toc.ncx`, chapter-safe W3C `titlepage` landmark separation by default, theme-neutral `:lang(ko)` `keep-all` and Japanese `vertical-rl`/`<ruby>` CSS) paired with:
   - Poppler resource containment: Linux `RLIMIT_AS=768 MiB` (`UNSPINE_POPPLER_MAX_MEM_MB`), global concurrency semaphore (`UNSPINE_MAX_POPPLER_PROCS=2`), and per-subprocess timeouts.
   - Pre-Poppler `lopdf` **`O(V+E)` Form XObject DAG preflight** (blocks cyclic/deeply nested Form XObjects, `q`-stack bombs, op floods, and giant `/MediaBox` explosions before Poppler runs).
   - Bounded font-key interning (`127 B` cap) and streaming `Content::decode_iter` parsing.
-  - Zero-retention per-job VLM cache in server public mode (`UNSPINE_PUBLIC_MODE=true`, stored under `<job_dir>/cache` and wiped atomically with the TTL reaper) and `HttpOnly; Secure; SameSite=Lax` cookie visitor isolation.
+  - Zero-retention per-job VLM cache in server public mode (`UNSPINE_PUBLIC_MODE=true`, stored under `<job_dir>/cache` and wiped atomically with the TTL reaper) and `HttpOnly; SameSite=Lax` (`; Secure` over HTTPS) cookie visitor isolation.
 
-| Clean Landing & 1-Click Samples | Live Split-Screen Optical Scan & Reflow | Plain-Language Human Review Modal |
+| 6 Pre-Analyzed Real-World Showcases (`$0`) | Live Split-Screen Chart & Merged Table Reflow | EXIF Smartphone Photo → Korean EPUB |
 | :---: | :---: | :---: |
-| ![Landing](docs/screenshots/01-landing.png) | ![Split Studio](docs/screenshots/03-split-studio.png) | ![HITL Review Modal](docs/screenshots/02-hitl-modal.png) |
+| ![Landing](docs/screenshots/01-landing.png) | ![Split Studio](docs/screenshots/03-split-studio.png) | ![Phone Photo EPUB](docs/screenshots/04-phone-photo.png) |
 
 ---
 
@@ -44,41 +41,58 @@
 
 All scores use the frozen deterministic **`eval-ruler-v2.1`** evaluator (`rust_ruler_sha256: a806ee9cc09cc1b9e00de21f0c71cc87072c782aaa7ec5053db0a7ebdaaf951f`) at **`UNSPINE_VISION_CONCURRENCY=2`** with **10,000-resample paired bootstrap 95% CIs**. Failed, crashed, or timed-out books are excluded from completed means and reported separately (`timeouts == 0` gate); EPUB 3.3 `titlepage` landmark separation is always reported in a separate row from raw accuracy.
 
-### 1. Two-Row Reporting on `corpus/v2/dev` (29 Books, 300 Pages)
+### 1. Head-to-Head Open-Source Comparison on `corpus/v2/dev` (29 Books, 300 Pages)
 
-Measured via 2× cold repeat on frozen pre-RC `54f01c9` (`UNSPINE_VISION_CONCURRENCY=2`; pruned RC `0f73f03` verified at `$0` cache parity `+0.63` on 23 exact-hit books + 6-book cold check `90.04`; full 29-book RC cold 2× refresh scheduled alongside Phase 3):
+All 7 tools scored identically under frozen **`eval-ruler-v2.1`** (`rust_ruler_sha256: a806ee9cc09c...`) with W3C EPUBCheck `5.4.0` ON. Markdown-only tools (`MinerU`, `Granite`, `Docling`, `Marker`) use fair Pandoc EPUB 3.3 wrapping with `--shift-heading-level-by` so top headings are never penalized by a synthetic wrapper node:
 
-| Pipeline | Mode | **Book/100** | Δ vs `BASE-v2.1` | 95% Bootstrap CI | Key Sub-Slices | Rev/100p | Silent True-Defect | API $/p | EPUBCheck 5.4.0 |
-|---|---|---:|---:|---:|---|---:|---:|---:|---:|
-| `BASE-v2.1` (`da0e54c`) | Legacy reference | `87.32 ± 0.45` | — | — | — | `133.0` | — | `$0.00206` | `29/29` PASS |
-| **M2 Pre-RC (`54f01c9`) — Row A** | `--no-titlepage-landmark` *(raw accuracy)* | **`92.47 ± 0.26`** | **`+5.15`** | **`[+3.43, +6.86]` `SIG_HIGHER`** | `dev-B` holdout `+4.37` · `real_public` `+5.51` · `ko` `+4.91` | **`0.2`** | **`0.0%`** | **`$0.00189`** *(`$0.113/60p`)* | **`29/29` PASS** |
-| **M2 Pre-RC (`54f01c9`) — Row B** | Default `--titlepage-landmark` | **`93.93`** | *(includes `+1.11` isolated W3C `landmarks` titlepage separation)* | — | — | **`0.2`** | **`0.0%`** | **`$0.00189`** | **`29/29` PASS** |
+| System | Runtime | **Book/100** | Real Docs (13) | Auth. Scans (5) | Korean (14) | Text NES | Pos Stitch | EPUBCheck 5.4.0 | Speed (`s/p`) | API `$/100p` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`unspine` M2 — Row A** (`54f01c9` 2× cold, no `#2`) | Cloud VLM | **`92.47 ± 0.26`** | **`88.53`** | **`87.22`** | **`92.40`** | **`0.934`** | **`81.1%`** | **`29/29`** | ~4–8s | `$0.189` |
+| **`unspine` M2 — Row B** (default `--titlepage-landmark`) | Cloud VLM | **`93.93`** | `89.81` | `88.65` | `93.26` | `0.942` | `81.1%` | **`29/29`** | ~4–8s | `$0.189` |
+| `unspine` `BASE-v2.1` (legacy reference, `da0e54c`) | Cloud VLM+Dec. | `87.32 ± 0.45` | `82.77` | `85.54` | `86.84` | `0.916` | `69.5%` | `29/29` | ~5–9s | `$0.206` |
+| `pdf-craft 2.7.1` | Colab L4 CUDA | **`74.15`** | `73.19` | — | — | `0.880` | `57.3%` | `29/29` | `34.34s` | `$0` *(GPU)* |
+| `MinerU 4.4.6` (`standard`) | M4 Pro local | **`73.34`** | — | `67.36` | `69.53` | `0.873` | `56.4%` | `25/29` | `2.53s` | `$0` |
+| `IBM Granite Docling V2 2B` (BF16) | M4 Pro MLX | **`72.08`** | `69.54` | `71.89` | `71.22` | `0.922` | `0.0%` | `29/29` | `8.07s` | `$0` |
+| `Docling 2.159.1` (multilingual `ocrmac`) | M4 Pro local | **`67.28`** | `64.48` | `59.58` | `65.87` | `0.750` | `11.4%` | `28/29` *(1 fail)* | `1.06s` | `$0` |
+| `Marker 2.2.1` (`auto`) | M4 Pro local | **`63.80`** | `52.89` | `45.27` | `60.64` | `0.878` | `0.0%` | `27/29` *(1 crash)* | `0.39s` | `$0` |
+| `Calibre 9.21.0` (`ebook-convert`) | CPU | **`38.57`** | `42.44` | `40.83` | `36.55` | `0.379` | `8.7%` | `28/29` | `0.10s` | `$0` |
 
-### 2. Full Multi-Page Books (`corpus/v1/test-book` — 8 Real CC BY 4.0 Books, 247 Pages)
+- **Loop-2 Root-Cause Gain (5 Bug-Target `v2/dev` Books, Cold Live):** Mean Row A rose **`86.94 → 92.05` (`+5.11`)** (`v2d_real_ko_phwr_walk_scan` **`+20.19`**, `v2d_real_en_genzh_scan` **`+4.68`** with `0` raster fallback, `v2d_ko_tables_report` table grid overflows **`4 → 0`**, `v2d_real_zhs_pubchoice` tables **`4 → 2`** + intact final TOC + `M̂ₙ`/`10⁻⁴`/`F₁` HTML math).
+- **Hybrid Research Note (`Granite Docling V2 2B` + `unspine` Book Engine):** Combining local Granite V2 2B pages (`$0`) with `unspine`'s cross-page stitching & BookEditor DSL lifts Granite from `72.08` to **`85.08`** (`$0` API) / **`88.99`** (`-93.4%` API cost) / **`90.76`** (`32.7%` selective escalation, `-61.9%` API cost, statistically tied with M2); full Pareto analysis in [`docs/research/v2_dev_hybrid_granite_experiments.md`](docs/research/v2_dev_hybrid_granite_experiments.md). For pure peak accuracy, cloud `unspine` M2 remains #1.
 
-Measured on Wave C (`017d24d`) under `eval-ruler-v2.1` with EPUBCheck ON *(final RC re-benchmark + sealed `test v2.2` run in progress)*:
+### 2. 2-Family Position-Swapped Blind Visual Judge (`dev-B` Holdout, 140 PDF-Image Audits)
+
+Every blind evaluation showed the **actual rendered source PDF page PNGs** alongside strictly anonymized EPUB markup & full `nav.xhtml` TOC in both A/B and B/A orders (100% XML `<table>` parity, zero tool/generator leaks):
+
+| Matchup (`unspine` M2 Row A vs) | Books × Swaps | Meta `wonder-full` W–T–L | Gemini Helium Direct Visual W–T–L | Mean 4-Axis Δ (`U−C`) | Mean TOC Δ (`U−C`) | Detailed Report |
+|---|---:|---:|---:|---:|---:|---|
+| vs **`pdf-craft 2.7.1`** | `10 × 2` | **`8W – 0T – 0L`** *(2 Pos-Inc)* | **`9W – 0T – 1L`** *(100%)* | `+1.03` / `+0.80` | `+1.65` / `+1.60` | [`v2_dev_pdfcraft_blind_judge.md`](docs/research/v2_dev_pdfcraft_blind_judge.md) |
+| vs **`MinerU 4.4.6`** | `10 × 2` | **`9W – 0T – 1L`** *(100%)* | **`10W – 0T – 0L`** *(100%)* | `+0.70` / `+0.95` | `+1.20` / `+1.00` | [`v2_dev_oss_blind_judge.md`](docs/research/v2_dev_oss_blind_judge.md) |
+| vs **`Granite Docling V2 2B`** | `10 × 2` | **`8W – 0T – 1L`** *(1 Pos-Inc)* | **`9W – 0T – 1L`** *(100%)* | `+0.94` / `+0.98` | `+1.90` / `+1.70` | [`v2_dev_granite_blind_judge.md`](docs/research/v2_dev_granite_blind_judge.md) |
+| vs **`Docling 2.159.1`** | `5 × 2` | **`5W – 0T – 0L`** *(100%)* | **`5W – 0T – 0L`** *(100%)* | `+1.40` / `+1.55` | `+2.50` / `+2.20` | [`v2_dev_oss_blind_judge.md`](docs/research/v2_dev_oss_blind_judge.md) |
+| vs `BASE-v2.1` (internal) | `10 × 2` | **`7W – 0T – 3L`** *(100%)* | **`7W – 1T – 2L`** *(100%)* | `+0.44` / `+0.78` | `+1.25` / `+1.30` | [`p1_gate1_blind_judge_devb.md`](docs/research/p1_gate1_blind_judge_devb.md) |
+
+*Note: Across all three top OSS tools (`pdf-craft`, `MinerU`, `Granite V2 2B`), `unspine`'s lone pre-Loop-2 loss was the exact same single book (`v2d_real_en_genzh_scan` p2 raster fallback), which has since been fixed in Loop 2 (`0` raster fallback).*
+
+### 3. Full Multi-Page Books (`corpus/v1/test-book` — 8 Real CC BY 4.0 Books, 247 Pages)
+
+Scored under `eval-ruler-v2.1` with W3C EPUBCheck `5.4.0` ON:
 
 | Tool | **Row A Book/100** | EPUBCheck 5.4.0 | vs `pdf-craft 2.7.1` |
 |---|---:|---:|---|
 | **`unspine` Wave C (`017d24d`)** | **`68.31`** | **`8/8` PASS** | **`+2.94 [+2.04, +3.88]`**, **`8W–0T–0L` `SIG_HIGHER`** |
 | `pdf-craft 2.7.1` *(Colab L4 CUDA)* | `65.37` | `7/8` PASS | — |
-| `BASE-v2` *(legacy reference)* | `64.28` | — | — |
+| `BASE-v2` *(legacy reference)* | `64.28` | `7/8` PASS | — |
+| `MinerU 4.4.6` (`standard`) | `52.52` | `4/8` PASS | — |
+| `Docling 2.159.1` | `51.18` | `5/8` PASS | — |
+| `Marker 2.2.1` | `49.45` | `4/8` PASS | — |
+| `Calibre 9.21.0` | `41.46` | `6/8` PASS | — |
 
-### 3. 2-Family Blind A/B Judge (`dev-B`, 10 Books)
+### 4. Judge-Curated Real-World PDF & Image Suite (`unspine-realworld-v1`) & Long-Doc Stress
 
-Position-swapped blind comparison of Wave C (`017d24d`) vs `BASE-v2.1`:
+- **`unspine-realworld-v1` (16 Judge-Admitted Items: 11 PDFs + 5 Image/Multi-Image Sets):** Curated from 24 candidates via 2-family blind judge (User Realism & Eval Signal; 3/3 trap controls unanimously rejected). Live verified across CLI & HTTP multipart upload: **`16/16` W3C EPUBCheck 5.4.0 PASS (`0/0/0`), `16/16` Rust L1–L7 PASS (`0` errors), `0` table grid overflows, `0` degraded raster pages**, EXIF-rotated 4-photo Korean novel **`NES = 1.000`**. See [`docs/benchmarks/realworld_corpus.md`](docs/benchmarks/realworld_corpus.md) and [`docs/benchmarks/realworld_v1_results.md`](docs/benchmarks/realworld_v1_results.md).
+- **Long-Document Stress Tier (`21/21` books / `2,453` pages):** W3C EPUBCheck `0/0/0/0` across every book; `322p` chunked BookEditor verified live (`202.88 MiB` self Peak RSS, `0` L7 Kangxi errors after Loop 2).
 
-- **Meta judge**: **`7W–0T–3L`**
-- **Gemini judge**: **`7W–1T–2L`**
-- **Position-swap consistency**: **`100%`** (`ρ = 0.916`)
-
-### 4. Long-Document Stress Suite
-
-- **`21/21` books / `2,453` pages**: W3C EPUBCheck `0/0/0/0` errors/warnings across every book.
-- **Peak RSS**: `101–229 MiB` self (`< 250 MiB` 2-up spread tree).
-
-> **Judge-Curated Real-World PDF & Image Suite (`unspine-realworld-v1`)**: For ongoing regression and release gating across real-world PDFs and smartphone/screenshot images (EXIF-rotated multi-photo books, Korean reports, arXiv 2-col papers, vertical Japanese with ruby, aged scans, 2-up spreads, tech blog/slide PNGs), see [`docs/benchmarks/realworld_corpus.md`](docs/benchmarks/realworld_corpus.md) and [`docs/benchmarks/realworld_v1_results.md`](docs/benchmarks/realworld_v1_results.md) (`16/16` EPUBCheck 5.4.0 & Rust L1–L7 PASS, `0` table grid overflows, `0` degraded pages; runner: `python3 bench/realworld_eval.py`).
->
 > **Archival Baseline Reports**: Earlier v1 single-page/book/adversarial runs and the pre-M2 4-layer robustness campaign remain preserved untouched for reproducibility in [`docs/benchmarks/`](docs/benchmarks/), [`docs/validation/REPORT.md`](docs/validation/REPORT.md), and [`bench/VERSIONS.md`](bench/VERSIONS.md) (corpus manifests in [`corpus/v1/`](corpus/v1/)).
 
 ### Honest Limitations & Trade-Offs
@@ -87,7 +101,8 @@ Position-swapped blind comparison of Wave C (`017d24d`) vs `BASE-v2.1`:
 - **Mega-books (`>= 300p`)**: VLM cost scales linearly (`~$0.66` cold for `322p`, exceeding the `$0.50` / `60p` public demo budget), though chunked BookEditor now completes cleanly (`$0.0217` editor cost, `rolled_back = false`) and self Peak RSS dropped to **`202.88 MiB`** at `322p` (tree RSS `~804 MiB` including Poppler workers).
 - **Run-to-run VLM variance**: Complex scanned journals show `mean SD 1.09` with occasional `3–5 pt` swings driven by single-character OCR or heading-level differences.
 - **`titlepage` landmark convention (`+1.11` pts)**: Separating page-1 cover/titlepage from `nav[epub:type="toc"]` into `landmarks` is a W3C EPUB 3.3 convention choice and is always reported separately (`Row B`) from raw accuracy (`Row A`).
-- **Pending verification**: The `v2/dev` cold 2× numbers (`54f01c9`) and `v1/test-book` numbers (`017d24d`) predate the pruned RC (`0f73f03`); full RC cold 2× re-benchmarks and supervisor-executed sealed `test v2.2` evaluation are scheduled in Phase 3.
+- **Complex multi-level math & warm-lit phone photos**: Simple inline LaTeX renders natively to XHTML5 (`<sup>`/`<sub>`/Greek/operators), while complex multi-level display equations (`\frac`, `\sum`, `\begin{...}`) fall back to escaped `<span class="math-fallback">` text. Warm-lit smartphone book photos still trigger `R4b` 300-DPI retries due to genuine yellow paper lighting + camera grain (preserving `NES = 1.000` at slightly higher latency).
+- **Sealed benchmark status**: Full 29-book `v2/dev` cold 2× baselines (`54f01c9`) and 8-book `v1/test-book` baselines (`017d24d`) predate Loop-2/2b fixes (verified `+5.11` on the 5 bug-target books and `16/16` PASS on `unspine-realworld-v1`); supervisor-executed sealed `test v2.2` evaluation remains scheduled in Phase 3.
 
 ---
 
@@ -121,12 +136,12 @@ Validated .epub  +  [unspine-app] Axum 0.8 Live Scanning Web Studio & CLI
 | Crate | Purpose |
 |---|---|
 | `unspine-core` | Canonical `BookIr`, `NormBox`, `PageDraft`, `ReviewItem`, `JobEvent`, `AppConfig`, `PipelineOptions`, and pure 8-step `cjk` normalizer |
-| `unspine-pdf` | Pre-Poppler `lopdf` DAG `preflight`, bounded font-key interning & streaming decode `inspect`, Poppler `RLIMIT_AS`/semaphore `render`, 2-up spread split, whitespace-snap `crop`, image-to-PDF packer |
-| `unspine-ai` | OpenAI-schema `VlmClient`, chunk-parallel `context`, `image_encode`, 4-rung `recovery`, `R4b` `cascade`, `book_editor` DSL, `DiskCache`, `AimdLimiter`, offline `ReplayProvider` |
+| `unspine-pdf` | Pre-Poppler `lopdf` DAG `preflight`, bounded font-key interning & streaming decode `inspect`, Poppler `RLIMIT_AS`/semaphore `render`, 2-up spread split, whitespace-snap `crop`, EXIF-aware image-to-PDF packer |
+| `unspine-ai` | OpenAI-schema `VlmClient`, chunk-parallel `context`, `image_encode`, 4-rung `recovery` (incl. `VerticalRl` tiling & silent under-extraction guard), `R4b` `cascade`, `book_editor` DSL, `DiskCache`, `AimdLimiter`, offline `ReplayProvider` |
 | `unspine-verify` | 4-check Trust-Gate & Myers `fusion`, `tier0` deterministic invariants, `hitl` CAS queue (`ReviewLater` default), `book_audit` |
-| `unspine-epub` | Pure-Rust EPUB 3.3 `pack`, single-renderer Preview/EPUB XHTML5 parity, theme-neutral CJK/`vertical-rl` `css`, 7-layer `validate` + EPUBCheck bridge |
+| `unspine-epub` | Pure-Rust EPUB 3.3 `pack`, single-renderer Preview/EPUB XHTML5 parity (with table occupancy-grid sanitizer, Kangxi normalization & inline LaTeX→HTML), theme-neutral CJK/`vertical-rl` `css`, 7-layer `validate` + EPUBCheck bridge |
 | `unspine-eval` | Frozen `eval-ruler-v2.1` single-page & full-book (`eval-book`) evaluator, pure-Rust table `TEDS`, CJK canonicalization, SHA-256 gates, paired bootstrap 95% CI, Markdown/SVG reporter |
-| `unspine-app` | `unspine` binary: bounded-parallel pipeline engine, CLI (`convert`, `serve`, `inspect`, `validate`, `doctor`, `eval`, `eval-book`), Axum 0.8 REST/SSE server, security guards, and `rust-embed` Web Studio |
+| `unspine-app` | `unspine` binary: bounded-parallel pipeline engine, CLI (`convert`, `serve`, `inspect`, `validate`, `doctor`, `eval`, `eval-book`), Axum 0.8 REST/SSE server, security guards, `rust-embed` Web Studio & 6 pre-analyzed `$0` showcase samples |
 
 ---
 
@@ -232,19 +247,22 @@ The container builds natively for `linux/arm64` and `linux/amd64`, binds `0.0.0.
 ### Reproducing Benchmarks
 
 ```bash
-# 1. Fetch copyright-clean CC BY 4.0 corpora
+# 1. Judge-curated Real-World PDF & Image Suite (unspine-realworld-v1, 16 items)
+python3 corpus/realworld/build_realworld_corpus.py
+python3 corpus/realworld/curate_with_judge.py --verify-checksums
+python3 bench/realworld_eval.py --binary ./target/release/unspine --out-dir bench/results/realworld-latest
+# Or test a live Web Studio server end-to-end (PDFs + multi-image upload):
+python3 bench/realworld_eval.py --server-url http://127.0.0.1:8787 --out-dir bench/results/realworld-server
+
+# 2. Fetch copyright-clean v1 CC BY 4.0 corpora
 python3 corpus/v1/fetch_real_corpus.py   # verifies FROZEN_REAL.sha256 (16 docs)
 python3 corpus/v1/fetch_book_corpus.py   # verifies FROZEN_BOOK.sha256 (8 books, 247 pages)
 
-# 2. Install isolated baseline virtualenvs & W3C EPUBCheck 5.4.0
+# 3. Install isolated baseline virtualenvs & W3C EPUBCheck 5.4.0
 bash bench/setup_baselines.sh
 
-# 3. Run unspine + baselines
-python3 bench/run_baselines.py --corpus corpus/v1 --splits test-real --unspine-bin ./target/release/unspine --env-file .env
+# 4. Run unspine + baselines & score deterministically (eval-ruler-v2.1 + 10k bootstrap 95% CI)
 python3 bench/run_baselines.py --corpus corpus/v1 --splits test-book --timeout 600 --unspine-bin ./target/release/unspine --env-file .env
-
-# 4. Score deterministically (eval-ruler-v2.1 + 10,000-resample paired bootstrap 95% CI)
-./target/release/unspine eval --corpus corpus/v1 --results bench/results/<real-run-id> --split test-real --out-md report.md --out-svg pareto.svg
 ./target/release/unspine eval-book --corpus corpus/v1 --results bench/results/<book-run-id> --out-md book-report.md
 ```
 
