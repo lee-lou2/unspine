@@ -74,6 +74,8 @@ pub struct ChatMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undo_seq: Option<u32>,
     #[serde(default)]
+    pub reverted: bool,
+    #[serde(default)]
     pub created_at_ms: i64,
 }
 
@@ -296,5 +298,22 @@ mod tests {
             let back: EditOp = serde_json::from_str(&json).unwrap();
             assert_eq!(op, back);
         }
+    }
+
+    #[test]
+    fn chat_message_reverted_defaults_false_and_roundtrips() {
+        let legacy = r#"{
+            "id": "m1",
+            "role": "assistant",
+            "text": "done"
+        }"#;
+        let msg: ChatMessage = serde_json::from_str(legacy).unwrap();
+        assert!(!msg.reverted);
+
+        let mut reverted = msg;
+        reverted.reverted = true;
+        let encoded = serde_json::to_string(&reverted).unwrap();
+        let decoded: ChatMessage = serde_json::from_str(&encoded).unwrap();
+        assert!(decoded.reverted);
     }
 }

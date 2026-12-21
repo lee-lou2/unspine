@@ -575,7 +575,88 @@ mod tests {
         let r_ncx = validate_epub_bytes(&bad_ncx, ReaderProfile::Universal);
         assert!(!r_ncx.valid);
         assert!(r_ncx.issues.iter().any(|i| i.code == "NAV-006"));
+    }
 
+    #[test]
+    fn validator_catches_empty_and_whitespace_titles() {
+        let ir = rich_book_ir(LangTag::En, WritingDirection::LtrHorizontal, None);
+        let mut assets = HashMap::new();
+        assets.insert("a-fig".to_string(), make_png(40, 40));
+        let clean = pack_epub_bytes(&ir, &assets, &PackOptions::default()).unwrap();
+
+        let empty_ch_title = rewrite_zip_entry(&clean, "OEBPS/text/ch-001.xhtml", |s| {
+            s.replace("<title>제1장 시작</title>", "<title>   </title>")
+        });
+        let r_ch = validate_epub_bytes(&empty_ch_title, ReaderProfile::Universal);
+        assert!(!r_ch.valid);
+        assert!(
+            r_ch.issues
+                .iter()
+                .any(|i| i.code == "RSC-005" && i.location == "OEBPS/text/ch-001.xhtml"),
+            "expected RSC-005 on ch-001.xhtml, got: {:#?}",
+            r_ch.issues
+        );
+
+        let empty_nav_title = rewrite_zip_entry(&clean, "OEBPS/nav.xhtml", |s| {
+            s.replace("<title>Table of Contents</title>", "<title></title>")
+                .replace("<title>목차</title>", "<title></title>")
+                .replace(
+                    "<title>다국어 테스트 도서 &amp; Guide</title>",
+                    "<title></title>",
+                )
+        });
+        let r_nav = validate_epub_bytes(&empty_nav_title, ReaderProfile::Universal);
+        assert!(!r_nav.valid);
+        assert!(
+            r_nav
+                .issues
+                .iter()
+                .any(|i| i.code == "RSC-005" && i.location == "OEBPS/nav.xhtml"),
+            "expected RSC-005 on nav.xhtml, got: {:#?}",
+            r_nav.issues
+        );
+
+        let empty_opf_title = rewrite_zip_entry(&clean, "OEBPS/content.opf", |s| {
+            s.replace(
+                "<dc:title id=\"title-main\">다국어 테스트 도서 &amp; Guide</dc:title>",
+                "<dc:title id=\"title-main\">  </dc:title>",
+            )
+            .replace(
+                "<dc:title id=\"title-sub\">EPUB 3.3 Edition</dc:title>",
+                "<dc:title id=\"title-sub\"></dc:title>",
+            )
+        });
+        let r_opf = validate_epub_bytes(&empty_opf_title, ReaderProfile::Universal);
+        assert!(!r_opf.valid);
+        assert!(
+            r_opf
+                .issues
+                .iter()
+                .any(|i| i.code == "OPF-003" && i.location == "OEBPS/content.opf"),
+            "expected OPF-003 on content.opf, got: {:#?}",
+            r_opf.issues
+        );
+
+        let dup_empty_opf_title = rewrite_zip_entry(&clean, "OEBPS/content.opf", |s| {
+            s.replace(
+                "<dc:title id=\"title-sub\">EPUB 3.3 Edition</dc:title>",
+                "<dc:title id=\"title-sub\">\t </dc:title>",
+            )
+        });
+        let r_dup = validate_epub_bytes(&dup_empty_opf_title, ReaderProfile::Universal);
+        assert!(!r_dup.valid);
+        assert!(
+            r_dup
+                .issues
+                .iter()
+                .any(|i| i.code == "OPF-003" && i.message.contains("empty")),
+            "expected OPF-003 for duplicate empty dc:title, got: {:#?}",
+            r_dup.issues
+        );
+    }
+
+    #[test]
+    fn validator_catches_webp_manifest_under_universal() {
         // Inject raw WebP asset under StrictEpub3 (allowed), then validate under Universal (forbidden).
         let mut ir_w = rich_book_ir(LangTag::En, WritingDirection::LtrHorizontal, None);
         ir_w.assets = vec![make_asset(

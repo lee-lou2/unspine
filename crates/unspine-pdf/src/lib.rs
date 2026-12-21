@@ -16,12 +16,16 @@ pub use inspect::{
     detect_two_up_spread, inspect_pdf, parse_bbox_layout_xml,
 };
 pub use preflight::{
-    MAX_FORM_XOBJECT_DEPTH, MAX_FORM_XOBJECT_INVOCATIONS_PER_PAGE,
-    MAX_FORM_XOBJECT_NESTED_INVOCATIONS_PER_PAGE, MAX_FORM_XOBJECTS_PER_PAGE, MAX_PAGE_DIM_PT,
-    MAX_PAGE_PIXELS_AT_150_DPI, MAX_PREFLIGHT_DOC_CONTENT_BYTES, MAX_PREFLIGHT_FORM_CONTENT_BYTES,
-    MAX_PREFLIGHT_GSTATE_DEPTH, MAX_PREFLIGHT_OPS_PER_PAGE, MAX_PREFLIGHT_PAGE_CONTENT_BYTES,
-    MAX_PREFLIGHT_TEXT_OPS_PER_PAGE, PdfSafetyError, preflight_pdf_safety,
-    preflight_pdf_safety_mem,
+    DEFAULT_PREFLIGHT_MAX_MEM_MB, DEFAULT_PREFLIGHT_TIMEOUT_SECS, MAX_FORM_XOBJECT_DEPTH,
+    MAX_FORM_XOBJECT_INVOCATIONS_PER_PAGE, MAX_FORM_XOBJECT_NESTED_INVOCATIONS_PER_PAGE,
+    MAX_FORM_XOBJECTS_PER_PAGE, MAX_PAGE_DIM_PT, MAX_PAGE_PIXELS_AT_150_DPI,
+    MAX_PDF_ARRAY_ELEMENTS, MAX_PDF_CONTAINER_DEPTH, MAX_PDF_DICT_ENTRIES,
+    MAX_PDF_TOTAL_ARRAY_ELEMENTS, MAX_PREFLIGHT_DOC_CONTENT_BYTES,
+    MAX_PREFLIGHT_FORM_CONTENT_BYTES, MAX_PREFLIGHT_GSTATE_DEPTH, MAX_PREFLIGHT_OPS_PER_PAGE,
+    MAX_PREFLIGHT_PAGE_CONTENT_BYTES, MAX_PREFLIGHT_RAW_SCAN_FILE_BYTES,
+    MAX_PREFLIGHT_TEXT_OPS_PER_PAGE, MAX_TOTAL_OBJSTM_DECOMPRESS_BYTES, PdfPreflightLimits,
+    PdfSafetyError, preflight_and_count_pdf_isolated, preflight_pdf_safety,
+    preflight_pdf_safety_mem, run_preflight_worker_stdin_or_path,
 };
 pub use render::{
     AgedScanMetrics, DEFAULT_MAX_API_IMAGE_BYTES, DEFAULT_MAX_POPPLER_PROCS,
@@ -1000,7 +1004,14 @@ end end";
             Operation::new("Tf", vec!["F1".into(), 14.into()]),
             Operation::new(
                 "Tm",
-                vec![1.into(), 0.into(), 0.into(), 1.into(), 72.into(), 710.into()],
+                vec![
+                    1.into(),
+                    0.into(),
+                    0.into(),
+                    1.into(),
+                    72.into(),
+                    710.into(),
+                ],
             ),
             Operation::new(
                 "Tj",
@@ -1018,7 +1029,9 @@ end end";
             ));
             tc_ops.push(Operation::new(
                 "Tj",
-                vec![Object::string_literal("Left column academic body line text.")],
+                vec![Object::string_literal(
+                    "Left column academic body line text.",
+                )],
             ));
             tc_ops.push(Operation::new(
                 "Tm",
@@ -1026,7 +1039,9 @@ end end";
             ));
             tc_ops.push(Operation::new(
                 "Tj",
-                vec![Object::string_literal("Right column academic body line text.")],
+                vec![Object::string_literal(
+                    "Right column academic body line text.",
+                )],
             ));
         }
         tc_ops.push(Operation::new("ET", vec![]));
@@ -1233,9 +1248,7 @@ end end";
 
     #[test]
     fn p1_4_poppler_env_parsing_and_concurrency_semaphore() {
-        use crate::render::{
-            SyncSemaphore, parse_poppler_max_mem_bytes, parse_poppler_max_procs,
-        };
+        use crate::render::{SyncSemaphore, parse_poppler_max_mem_bytes, parse_poppler_max_procs};
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::thread;
@@ -1245,7 +1258,10 @@ end end";
         assert_eq!(parse_poppler_max_procs(Some("0")), 1);
         assert_eq!(parse_poppler_max_procs(Some("4")), 4);
         assert_eq!(parse_poppler_max_procs(Some("99")), 16);
-        assert_eq!(parse_poppler_max_procs(Some("bad")), DEFAULT_MAX_POPPLER_PROCS);
+        assert_eq!(
+            parse_poppler_max_procs(Some("bad")),
+            DEFAULT_MAX_POPPLER_PROCS
+        );
 
         assert_eq!(
             parse_poppler_max_mem_bytes(None),
@@ -1313,8 +1329,9 @@ end end";
         // 1. SIGABRT / SIGKILL termination maps to typed pdf_resource_limit error.
         let mut kill_cmd = Command::new("sh");
         kill_cmd.args(["-c", "kill -9 $$"]);
-        let err_sig = run_command_with_timeout(&mut kill_cmd, Duration::from_secs(5), 65_536, "pdftotext")
-            .expect_err("SIGKILL child must return error");
+        let err_sig =
+            run_command_with_timeout(&mut kill_cmd, Duration::from_secs(5), 65_536, "pdftotext")
+                .expect_err("SIGKILL child must return error");
         assert!(
             err_sig.to_string().contains("pdf_resource_limit:"),
             "expected pdf_resource_limit error, got: {err_sig}"
@@ -1323,9 +1340,13 @@ end end";
 
         // 2. std::bad_alloc non-zero exit maps to typed pdf_resource_limit error.
         let mut oom_cmd = Command::new("sh");
-        oom_cmd.args(["-c", "echo 'terminate called after throwing std::bad_alloc' >&2; exit 1"]);
-        let err_oom = run_command_with_timeout(&mut oom_cmd, Duration::from_secs(5), 65_536, "pdftoppm")
-            .expect_err("bad_alloc child must return error");
+        oom_cmd.args([
+            "-c",
+            "echo 'terminate called after throwing std::bad_alloc' >&2; exit 1",
+        ]);
+        let err_oom =
+            run_command_with_timeout(&mut oom_cmd, Duration::from_secs(5), 65_536, "pdftoppm")
+                .expect_err("bad_alloc child must return error");
         assert!(
             err_oom.to_string().contains("pdf_resource_limit:"),
             "expected pdf_resource_limit error, got: {err_oom}"
@@ -1339,8 +1360,9 @@ end end";
             "-c",
             "echo 'libc++abi: terminating due to uncaught exception of type std::out_of_range: basic_string' >&2; kill -6 $$",
         ]);
-        let oor_out = run_command_with_timeout(&mut oor_cmd, Duration::from_secs(5), 65_536, "pdftotext")
-            .expect("std::out_of_range SIGABRT must pass through for plain fallback");
+        let oor_out =
+            run_command_with_timeout(&mut oor_cmd, Duration::from_secs(5), 65_536, "pdftotext")
+                .expect("std::out_of_range SIGABRT must pass through for plain fallback");
         assert!(!oor_out.status.success());
     }
 
@@ -1352,7 +1374,10 @@ end end";
 
         let mut doc = Document::with_version("1.4");
         let pages_id = doc.new_object_id();
-        let content_id = doc.add_object(Stream::new(dictionary! {}, b"BT /F1 12 Tf (X) Tj ET".to_vec()));
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 12 Tf (X) Tj ET".to_vec(),
+        ));
         let page_id = doc.add_object(dictionary! {
             "Type" => "Page",
             "Parent" => pages_id,
@@ -1411,8 +1436,10 @@ end end";
         {
             let mut doc = Document::with_version("1.4");
             let pages_id = doc.new_object_id();
-            let content_id =
-                doc.add_object(Stream::new(dictionary! {}, b"BT /F1 12 Tf (OK) Tj ET".to_vec()));
+            let content_id = doc.add_object(Stream::new(
+                dictionary! {},
+                b"BT /F1 12 Tf (OK) Tj ET".to_vec(),
+            ));
             let page_id = doc.add_object(dictionary! {
                 "Type" => "Page",
                 "Parent" => pages_id,

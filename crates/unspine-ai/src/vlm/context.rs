@@ -271,7 +271,10 @@ impl RollingState {
             });
 
         if let Some(prose_blk) = last_prose {
-            let tail = truncate_tail_chars(&normalize_ws(&prose_blk.plain_text()), MAX_ROLLING_TAIL_CHARS);
+            let tail = truncate_tail_chars(
+                &normalize_ws(&prose_blk.plain_text()),
+                MAX_ROLLING_TAIL_CHARS,
+            );
             self.prev_tail_excerpt = (!tail.is_empty()).then_some(tail);
             self.prev_continues_next = draft.continues_next_page
                 || (matches!(prose_blk, Block::Paragraph { .. })

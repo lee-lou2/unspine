@@ -359,35 +359,27 @@ impl RuleSet {
     }
 
     /// Canonical SHA-256 hex digest of semantically active rules, or `None` when no rule is enabled.
-    /// Excludes cosmetic fields (`title`, `source`, `created_at`) and disabled rules so only
-    /// semantic edits partition pipeline caches.
+    /// Excludes identity and cosmetic fields (`id`, `title`, `source`, `created_at`) and disabled
+    /// rules so semantically identical rules share pipeline caches across uploads.
     pub fn cache_digest(&self) -> Option<String> {
         if self.is_empty_effective() {
             return None;
         }
-        let mut items: Vec<(&str, RuleAction, String, &str)> = self
+        let mut items: Vec<(String, String)> = self
             .active_rules()
             .map(|r| {
                 let canon_action = r.action.canonical_for_digest();
                 let action_json = serde_json::to_string(&canon_action).unwrap_or_default();
-                (
-                    r.id.as_str(),
-                    canon_action,
-                    action_json,
-                    r.instruction.as_str(),
-                )
+                let norm_inst = normalize_instruction(&r.instruction);
+                (action_json, norm_inst)
             })
             .collect();
-        items.sort_by(|a, b| (a.0, a.2.as_str(), a.3).cmp(&(b.0, b.2.as_str(), b.3)));
+        items.sort();
 
-        let payload: Vec<(&str, &RuleAction, &str)> = items
-            .iter()
-            .map(|(id, action, _, inst)| (*id, action, *inst))
-            .collect();
-        let canonical_json = serde_json::to_vec(&payload).unwrap_or_default();
+        let canonical_json = serde_json::to_vec(&items).unwrap_or_default();
 
         let mut hasher = Sha256::new();
-        hasher.update(b"unspine_rules_v1\0");
+        hasher.update(b"unspine_rules_v2\0");
         hasher.update(&canonical_json);
         Some(hex::encode(hasher.finalize()))
     }
@@ -699,6 +691,47 @@ mod tests {
         let mut rs3 = rs2.clone();
         rs3.rules[0].instruction = "Inst 2 modified".into();
         assert_ne!(rs1.cache_digest(), rs3.cache_digest());
+    }
+
+    #[test]
+    fn cache_digest_ignores_random_rule_ids_and_normalizes_instruction() {
+        let upload_a = RuleSet {
+            rules: vec![
+                mk_rule(
+                    "doc_9f8e7d6c5b4a",
+                    "Tables",
+                    "Keep tables as images!",
+                    RuleAction::TablesAsImages,
+                ),
+                mk_rule(
+                    "doc_111111111111",
+                    "Terms",
+                    "Preserve brand names",
+                    RuleAction::PreserveOriginalTerms {
+                        terms: vec!["Zeta".into(), "Alpha".into()],
+                    },
+                ),
+            ],
+        };
+        let upload_b = RuleSet {
+            rules: vec![
+                mk_rule(
+                    "doc_aaaaaaaaaaaa",
+                    "Different Title",
+                    "  keep   tables as images  ",
+                    RuleAction::TablesAsImages,
+                ),
+                mk_rule(
+                    "doc_bbbbbbbbbbbb",
+                    "Other Title",
+                    "preserve brand names",
+                    RuleAction::PreserveOriginalTerms {
+                        terms: vec![" Alpha ".into(), "Zeta".into()],
+                    },
+                ),
+            ],
+        };
+        assert_eq!(upload_a.cache_digest(), upload_b.cache_digest());
     }
 
     #[test]

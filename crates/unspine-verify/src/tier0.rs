@@ -450,7 +450,8 @@ fn has_issue_no_cue(lower: &str) -> bool {
 fn has_cjk_vol_issue(text: &str) -> bool {
     let chars: Vec<char> = text.chars().collect();
     for (idx, &c) in chars.iter().enumerate() {
-        if matches!(c, '권' | '호' | '巻' | '号') && idx > 0 && chars[idx - 1].is_ascii_digit() {
+        if matches!(c, '권' | '호' | '巻' | '号') && idx > 0 && chars[idx - 1].is_ascii_digit()
+        {
             let mut k = idx - 1;
             while k > 0 && chars[k - 1].is_ascii_digit() {
                 k -= 1;
@@ -518,18 +519,12 @@ fn looks_like_bibliographic_journal_hf(text: &str) -> bool {
         lower.contains("eissn") || lower.contains("pissn") || has_ascii_word(&lower, "issn");
     let has_doi =
         lower.contains("doi.org/") || lower.contains("doi:") || has_ascii_word(&lower, "doi");
-    let has_www =
-        lower.contains("www.") || lower.contains("http://") || lower.contains("https://");
+    let has_www = lower.contains("www.") || lower.contains("http://") || lower.contains("https://");
     let has_vol = has_ascii_word(&lower, "vol")
         || has_ascii_word(&lower, "volume")
         || has_cjk_vol_issue(trimmed);
     let has_no = has_issue_no_cue(&lower);
-    has_issn
-        || has_doi
-        || has_www
-        || has_vol
-        || has_no
-        || looks_like_year_only_header(trimmed)
+    has_issn || has_doi || has_www || has_vol || has_no || looks_like_year_only_header(trimmed)
 }
 
 fn has_financial_or_multi_numeric_tokens(text_preview: &str, allow_biblio_hf: bool) -> bool {
@@ -1003,7 +998,8 @@ fn check_slot_accounting_bijection(
             .find(|s| s.slot_id == region.id || s.region_id == region.id)
             && let SlotDisposition::Discarded(reason) = &entry.disposition
         {
-            let verified_source = matches!(entry.verified_by.as_str(), "user_hitl" | "tier0_native");
+            let verified_source =
+                matches!(entry.verified_by.as_str(), "user_hitl" | "tier0_native");
             if region.snapped_bbox.area() >= 0.015 && (!verified_source || reason.trim().is_empty())
             {
                 unverified_discards.push(region.id.clone());
@@ -1687,8 +1683,7 @@ fn is_splice_non_prose_block(blk: &Block) -> bool {
 }
 
 fn continues_broken_word_or_sentence(prev_trim: &str, next_trim: &str) -> bool {
-    let (Some(prev_last), Some(next_first)) =
-        (prev_trim.chars().last(), next_trim.chars().next())
+    let (Some(prev_last), Some(next_first)) = (prev_trim.chars().last(), next_trim.chars().next())
     else {
         return false;
     };
@@ -1713,10 +1708,7 @@ fn continues_broken_word_or_sentence(prev_trim: &str, next_trim: &str) -> bool {
         // Short 1-2 syllable Hangul fragment ending a broken word before punctuation or space
         // (e.g. `말라리` + `아, ...` or `귀솟음 기` + `법이 ...`).
         let first_tok = next_trim.split_whitespace().next().unwrap_or("");
-        let hangul_prefix = first_tok
-            .chars()
-            .take_while(|&c| is_hangul_char(c))
-            .count();
+        let hangul_prefix = first_tok.chars().take_while(|&c| is_hangul_char(c)).count();
         let after_hangul = first_tok
             .chars()
             .nth(hangul_prefix)
@@ -1870,12 +1862,18 @@ mod tests {
 
         // 3. Clean page with normal sentence breaks, cover frontmatter, or equation mid-sentence -> None!
         let clean_case = vec![
-            mk_p("p1_b1", "다중 도메인 평가 결과에서 유의미한 향상을 확인하였다."),
+            mk_p(
+                "p1_b1",
+                "다중 도메인 평가 결과에서 유의미한 향상을 확인하였다.",
+            ),
             mk_p(
                 "p1_b2",
                 "Received August 11, 2025 Revised August 22, 2025 Accepted August 25, 2025",
             ),
-            mk_p("p1_b3", "후속 연구에서는 장기 추적 데이터를 확보할 예정이다."),
+            mk_p(
+                "p1_b3",
+                "후속 연구에서는 장기 추적 데이터를 확보할 예정이다.",
+            ),
         ];
         assert!(detect_mid_word_splice_warning(&clean_case).is_none());
 

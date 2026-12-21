@@ -156,7 +156,9 @@ pub fn has_vertical_gutter(page_img: &DynamicImage) -> bool {
     let y_step = (h / 400).max(1);
 
     let band_w = (x_end - x_start) as usize;
-    let strip_w = ((w as f32 * 0.012).round() as usize).clamp(3, 24).min(band_w);
+    let strip_w = ((w as f32 * 0.012).round() as usize)
+        .clamp(3, 24)
+        .min(band_w);
     let mut row_dark_counts = vec![0u32; band_w];
     let mut sampled_rows = 0u32;
 
@@ -231,7 +233,9 @@ pub fn count_non_figure_text_bands(page_img: &DynamicImage, excluded_boxes: &[No
     let y_end = ((h as f32 * 0.96).ceil() as u32).clamp(y_start + 1, h);
     let x_step = (w / 320).max(1);
     let y_step = (h / 500).max(1);
-    let total_cols = ((x_end - x_start) as usize).div_ceil(x_step as usize).max(1);
+    let total_cols = ((x_end - x_start) as usize)
+        .div_ceil(x_step as usize)
+        .max(1);
     let min_unmasked_cols = (total_cols / 5).max(8);
 
     let mut bands = 0usize;

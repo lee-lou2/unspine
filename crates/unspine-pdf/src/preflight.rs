@@ -9,8 +9,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{LazyLock, Mutex};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use lopdf::content::Content;
 use lopdf::{DecompressError, Dictionary, Document, Object, ObjectId, Stream};
@@ -19,8 +20,9 @@ use thiserror::Error;
 use unspine_core::AppError;
 
 use crate::inspect::{
-    MAX_GSTATE_DEPTH, MAX_OPS_PER_PAGE, inspect_load_options,
+    MAX_GSTATE_DEPTH, MAX_OPS_PER_PAGE, count_pdf_pages_mem, inspect_load_options,
 };
+use crate::render::{SyncSemaphore, run_bounded_command_with_mem};
 
 /// Per-page decompressed content stream cap (4 MiB).
 /// Empirically audited across 2,919 corpus PDFs / 34,114 pages (v1, v2 dev/test,
@@ -84,6 +86,68 @@ const MAX_PARENT_DEPTH: usize = 16;
 
 /// Maximum indirect-reference dereference hops when resolving boxes/resources.
 const MAX_REF_HOPS: usize = 8;
+
+/// Default per-child virtual address space limit for isolated PDF preflight (512 MiB, Linux).
+pub const DEFAULT_PREFLIGHT_MAX_MEM_MB: u64 = 512;
+
+/// Default wall-clock timeout for isolated PDF preflight (15 seconds).
+pub const DEFAULT_PREFLIGHT_TIMEOUT_SECS: u64 = 15;
+
+/// Document-wide total decompressed `/ObjStm` byte cap across all object streams (16 MiB).
+pub const MAX_TOTAL_OBJSTM_DECOMPRESS_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum elements allowed in a single PDF `[...]` array outside stream payloads.
+pub const MAX_PDF_ARRAY_ELEMENTS: usize = 200_000;
+
+/// Maximum cumulative elements allowed across all PDF `[...]` arrays outside stream payloads.
+pub const MAX_PDF_TOTAL_ARRAY_ELEMENTS: usize = 1_000_000;
+
+/// Maximum entries allowed in a single PDF `<<...>>` dictionary outside stream payloads.
+pub const MAX_PDF_DICT_ENTRIES: usize = 200_000;
+
+/// Maximum nested container (`[` / `<<`) depth permitted during pre-parse scanning.
+pub const MAX_PDF_CONTAINER_DEPTH: usize = 128;
+
+/// Maximum file/stdin size buffered for pre-parse raw byte scanning (128 MiB).
+pub const MAX_PREFLIGHT_RAW_SCAN_FILE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Limits governing isolated child-process PDF preflight and pre-parse byte scanning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PdfPreflightLimits {
+    /// Per-child virtual address space limit in bytes (enforced via `RLIMIT_AS` on Linux).
+    pub max_mem_bytes: Option<u64>,
+    /// Wall-clock timeout for the isolated preflight child process.
+    pub timeout: Duration,
+    /// Document-wide total decompressed `/ObjStm` byte cap.
+    pub max_total_objstm_bytes: usize,
+    /// Maximum elements permitted in any single PDF `[...]` array outside streams.
+    pub max_single_array_elements: usize,
+    /// Maximum cumulative elements permitted across all PDF `[...]` arrays outside streams.
+    pub max_total_array_elements: usize,
+    /// Maximum entries permitted in any single PDF `<<...>>` dictionary outside streams.
+    pub max_single_dict_entries: usize,
+}
+
+impl Default for PdfPreflightLimits {
+    fn default() -> Self {
+        Self {
+            max_mem_bytes: Some(DEFAULT_PREFLIGHT_MAX_MEM_MB * 1024 * 1024),
+            timeout: Duration::from_secs(DEFAULT_PREFLIGHT_TIMEOUT_SECS),
+            max_total_objstm_bytes: MAX_TOTAL_OBJSTM_DECOMPRESS_BYTES,
+            max_single_array_elements: MAX_PDF_ARRAY_ELEMENTS,
+            max_total_array_elements: MAX_PDF_TOTAL_ARRAY_ELEMENTS,
+            max_single_dict_entries: MAX_PDF_DICT_ENTRIES,
+        }
+    }
+}
+
+const MAX_PREFLIGHT_CONCURRENT_PROCS: usize = 4;
+const MAX_PREFLIGHT_STDOUT_BYTES: usize = 64 * 1024;
+const MAX_PREFLIGHT_DICT_SLICE_BYTES: usize = 64 * 1024;
+const MAX_PREFLIGHT_DICT_PARSE_DEPTH: usize = 8;
+
+static PREFLIGHT_CONCURRENCY_SEMAPHORE: LazyLock<SyncSemaphore> =
+    LazyLock::new(|| SyncSemaphore::new(MAX_PREFLIGHT_CONCURRENT_PROCS));
 
 /// Bounded cache of recently verified-safe PDF fingerprints so multi-page rendering does not
 /// re-parse an unchanged book on every page.
@@ -225,6 +289,25 @@ pub fn preflight_pdf_safety(pdf_path: &Path) -> Result<(), AppError> {
             pdf_path.display()
         )));
     }
+    let meta = std::fs::metadata(pdf_path)?;
+    if meta.len() <= MAX_PREFLIGHT_RAW_SCAN_FILE_BYTES {
+        let bytes = std::fs::read(pdf_path)?;
+        preflight_scan_raw_pdf_bytes(&bytes, &PdfPreflightLimits::default())
+            .map_err(AppError::from)?;
+        return match Document::load_mem_with_options(&bytes, inspect_load_options()) {
+            Ok(doc) => {
+                preflight_document_safety(&doc).map_err(AppError::from)?;
+                mark_pdf_preflight_safe(pdf_path);
+                Ok(())
+            }
+            Err(err) => {
+                if let Some(safety) = classify_lopdf_load_error(&err) {
+                    return Err(safety.into());
+                }
+                Ok(())
+            }
+        };
+    }
     match Document::load_with_options(pdf_path, inspect_load_options()) {
         Ok(doc) => {
             preflight_document_safety(&doc).map_err(AppError::from)?;
@@ -242,6 +325,7 @@ pub fn preflight_pdf_safety(pdf_path: &Path) -> Result<(), AppError> {
 
 /// Run structural pre-Poppler safety checks on in-memory PDF bytes (used on HTTP upload).
 pub fn preflight_pdf_safety_mem(bytes: &[u8]) -> Result<(), AppError> {
+    preflight_scan_raw_pdf_bytes(bytes, &PdfPreflightLimits::default()).map_err(AppError::from)?;
     match Document::load_mem_with_options(bytes, inspect_load_options()) {
         Ok(doc) => preflight_document_safety(&doc).map_err(AppError::from),
         Err(err) => {
@@ -250,6 +334,785 @@ pub fn preflight_pdf_safety_mem(bytes: &[u8]) -> Result<(), AppError> {
             }
             Ok(())
         }
+    }
+}
+
+/// Worker entrypoint invoked by the hidden `unspine __preflight-pdf <path>` child subprocess.
+///
+/// Pass `"-"` to read PDF bytes from stdin (bounded by `MAX_PREFLIGHT_RAW_SCAN_FILE_BYTES`),
+/// or a filesystem path to validate and count pages from disk.
+pub fn run_preflight_worker_stdin_or_path(path: &Path) -> Result<u32, AppError> {
+    if path == Path::new("-") {
+        let mut bytes = Vec::new();
+        let cap = MAX_PREFLIGHT_RAW_SCAN_FILE_BYTES.saturating_add(1);
+        std::io::stdin().take(cap).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_PREFLIGHT_RAW_SCAN_FILE_BYTES {
+            return Err(PdfSafetyError::DecompressionBomb {
+                detail: format!(
+                    "preflight input exceeds {} byte safety cap",
+                    MAX_PREFLIGHT_RAW_SCAN_FILE_BYTES
+                ),
+            }
+            .into());
+        }
+        return count_pdf_pages_mem(&bytes);
+    }
+    if !path.exists() {
+        return Err(AppError::InvalidPdf(format!(
+            "file does not exist: {}",
+            path.display()
+        )));
+    }
+    let meta = std::fs::metadata(path)?;
+    if meta.len() <= MAX_PREFLIGHT_RAW_SCAN_FILE_BYTES {
+        let bytes = std::fs::read(path)?;
+        return count_pdf_pages_mem(&bytes);
+    }
+    preflight_pdf_safety(path)?;
+    match Document::load_with_options(path, inspect_load_options()) {
+        Ok(doc) => {
+            let pages = doc.get_pages().len() as u32;
+            if pages > 0 {
+                return Ok(pages);
+            }
+        }
+        Err(err) => {
+            if let Some(safety) = classify_lopdf_load_error(&err) {
+                return Err(safety.into());
+            }
+        }
+    }
+    Err(AppError::InvalidPdf(
+        "could not determine PDF page count; file may be corrupted or encrypted".into(),
+    ))
+}
+
+/// Run PDF structural preflight and page counting inside a dedicated child subprocess
+/// (`<exe> __preflight-pdf -- <path>`) capped with `RLIMIT_AS` (on Linux) and a wall timeout.
+///
+/// The child writes the positive `u32` page count to stdout on exit code 0, or a diagnostic
+/// message to stderr on non-zero exit. Any crash, OOM/signal kill, timeout, or malformed
+/// stdout is rejected as `AppError::InvalidPdf`.
+pub fn preflight_and_count_pdf_isolated(
+    path: &Path,
+    limits: &PdfPreflightLimits,
+    exe_path: Option<&Path>,
+) -> Result<u32, AppError> {
+    if !path.exists() {
+        return Err(AppError::InvalidPdf(format!(
+            "file does not exist: {}",
+            path.display()
+        )));
+    }
+    let exe = match exe_path {
+        Some(p) => p.to_path_buf(),
+        None => std::env::current_exe().map_err(|e| {
+            AppError::InvalidPdf(format!(
+                "pdf_safety_rejected: failed to locate preflight executable: {e}"
+            ))
+        })?,
+    };
+    let mut cmd = Command::new(exe);
+    cmd.arg("__preflight-pdf").arg("--").arg(path);
+    let out = run_bounded_command_with_mem(
+        &mut cmd,
+        &PREFLIGHT_CONCURRENCY_SEMAPHORE,
+        limits.max_mem_bytes,
+        limits.timeout,
+        MAX_PREFLIGHT_STDOUT_BYTES,
+        "pdf-preflight",
+    )
+    .map_err(|err| {
+        let msg = err.to_string();
+        if msg.contains("pdf_safety_rejected:") || msg.contains("pdf_resource_limit:") {
+            err
+        } else {
+            let inner = match err {
+                AppError::InvalidPdf(s) => s,
+                other => other.to_string(),
+            };
+            AppError::InvalidPdf(format!("pdf_safety_rejected: {inner}"))
+        }
+    })?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let brief: String = stderr.trim().chars().take(240).collect();
+        if brief.contains("pdf_safety_rejected:") || brief.contains("pdf_resource_limit:") {
+            return Err(AppError::InvalidPdf(brief));
+        }
+        let detail = if brief.is_empty() {
+            format!("exit status {}", out.status)
+        } else {
+            brief
+        };
+        return Err(AppError::InvalidPdf(format!(
+            "pdf_safety_rejected: isolated preflight failed: {detail}"
+        )));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let pages = stdout.trim().parse::<u32>().map_err(|_| {
+        AppError::InvalidPdf(
+            "pdf_safety_rejected: isolated preflight returned invalid page count".into(),
+        )
+    })?;
+    if pages == 0 {
+        return Err(AppError::InvalidPdf(
+            "could not determine PDF page count; file may be corrupted or encrypted".into(),
+        ));
+    }
+    Ok(pages)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ContainerFrame {
+    Array {
+        elem_count: usize,
+    },
+    Dict {
+        start_offset: usize,
+        token_count: usize,
+    },
+}
+
+/// Pre-parse raw PDF bytes and decompressed `/ObjStm` streams BEFORE `lopdf::Document::load_*`
+/// can materialize millions of `Object`s in memory.
+///
+/// Enforces:
+/// - Document-wide cumulative decompressed `/ObjStm` byte cap (`max_total_objstm_bytes`)
+/// - Per-array and cumulative array element caps outside stream payloads
+/// - Per-dictionary entry cap outside stream payloads
+/// - Maximum container nesting depth (`MAX_PDF_CONTAINER_DEPTH`)
+pub(crate) fn preflight_scan_raw_pdf_bytes(
+    bytes: &[u8],
+    limits: &PdfPreflightLimits,
+) -> Result<(), PdfSafetyError> {
+    let mut stack: Vec<ContainerFrame> = Vec::new();
+    let mut last_dict_slice: Option<&[u8]> = None;
+    let mut remaining_objstm_bytes = limits.max_total_objstm_bytes;
+    let mut total_array_elems = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if is_pdf_whitespace(b) {
+            i += 1;
+            continue;
+        }
+        if b == b'%' {
+            i = skip_pdf_comment(bytes, i);
+            continue;
+        }
+        if b == b'(' {
+            record_container_token(&mut stack, limits, &mut total_array_elems)?;
+            i = skip_pdf_literal_string(bytes, i);
+            continue;
+        }
+        if b == b'<' {
+            if bytes.get(i + 1) == Some(&b'<') {
+                record_container_token(&mut stack, limits, &mut total_array_elems)?;
+                if stack.len() >= MAX_PDF_CONTAINER_DEPTH {
+                    return Err(PdfSafetyError::DecompressionBomb {
+                        detail: format!(
+                            "PDF container nesting depth exceeds {MAX_PDF_CONTAINER_DEPTH}"
+                        ),
+                    });
+                }
+                stack.push(ContainerFrame::Dict {
+                    start_offset: i,
+                    token_count: 0,
+                });
+                i += 2;
+            } else {
+                record_container_token(&mut stack, limits, &mut total_array_elems)?;
+                i = skip_pdf_hex_string(bytes, i);
+            }
+            continue;
+        }
+        if b == b'>' && bytes.get(i + 1) == Some(&b'>') {
+            if let Some(ContainerFrame::Dict { start_offset, .. }) = stack.last().copied() {
+                stack.pop();
+                if stack.is_empty() {
+                    last_dict_slice = Some(&bytes[start_offset..i + 2]);
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if b == b'[' {
+            record_container_token(&mut stack, limits, &mut total_array_elems)?;
+            if stack.len() >= MAX_PDF_CONTAINER_DEPTH {
+                return Err(PdfSafetyError::DecompressionBomb {
+                    detail: format!(
+                        "PDF container nesting depth exceeds {MAX_PDF_CONTAINER_DEPTH}"
+                    ),
+                });
+            }
+            stack.push(ContainerFrame::Array { elem_count: 0 });
+            i += 1;
+            continue;
+        }
+        if b == b']' {
+            if matches!(stack.last(), Some(ContainerFrame::Array { .. })) {
+                stack.pop();
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' {
+            record_container_token(&mut stack, limits, &mut total_array_elems)?;
+            i = skip_pdf_name(bytes, i);
+            continue;
+        }
+
+        // Top-level `stream` keyword immediately following a stream dictionary.
+        if stack.is_empty()
+            && let Some(dict_bytes) = last_dict_slice
+            && let Some(stream_start) = match_stream_keyword(bytes, i)
+        {
+            last_dict_slice = None;
+            let (is_objstm, parsed_dict, direct_len) = inspect_stream_dict_header(dict_bytes)?;
+            let (stream_end, next_i) = locate_stream_end(bytes, stream_start, direct_len);
+            if is_objstm {
+                let raw_stream = &bytes[stream_start..stream_end];
+                if remaining_objstm_bytes == 0 {
+                    return Err(PdfSafetyError::DecompressionBomb {
+                        detail: format!(
+                            "document decompressed ObjStm total exceeds {} byte safety cap",
+                            limits.max_total_objstm_bytes
+                        ),
+                    });
+                }
+                if let Some(dict) = parsed_dict {
+                    let has_filter = dict.get(b"Filter").is_ok();
+                    if !has_filter {
+                        if raw_stream.len() > remaining_objstm_bytes {
+                            return Err(PdfSafetyError::DecompressionBomb {
+                                detail: format!(
+                                    "document decompressed ObjStm total exceeds {} byte safety cap",
+                                    limits.max_total_objstm_bytes
+                                ),
+                            });
+                        }
+                        remaining_objstm_bytes -= raw_stream.len();
+                        scan_pdf_token_stream(raw_stream, limits, &mut total_array_elems)?;
+                    } else {
+                        let stream = Stream::new(dict, raw_stream.to_vec());
+                        match stream.get_plain_content_with_limit(remaining_objstm_bytes) {
+                            Ok(decoded) => {
+                                remaining_objstm_bytes =
+                                    remaining_objstm_bytes.saturating_sub(decoded.len());
+                                scan_pdf_token_stream(&decoded, limits, &mut total_array_elems)?;
+                            }
+                            Err(lopdf::Error::Decompress(
+                                DecompressError::MemoryLimitExceeded { .. }
+                                | DecompressError::TooManyFilters { .. },
+                            )) => {
+                                return Err(PdfSafetyError::DecompressionBomb {
+                                    detail: format!(
+                                        "document decompressed ObjStm total exceeds {} byte safety cap",
+                                        limits.max_total_objstm_bytes
+                                    ),
+                                });
+                            }
+                            Err(_) => {
+                                // Encrypted or malformed non-bomb ObjStm; isolated child RLIMIT_AS
+                                // still protects against memory amplification during load.
+                            }
+                        }
+                    }
+                }
+            }
+            i = next_i;
+            continue;
+        }
+
+        // Regular token (number, keyword, indirect ref token, etc.).
+        record_container_token(&mut stack, limits, &mut total_array_elems)?;
+        i += 1;
+        while i < bytes.len() && !is_pdf_whitespace(bytes[i]) && !is_pdf_delimiter(bytes[i]) {
+            i += 1;
+        }
+    }
+
+    Ok(())
+}
+
+/// Scan a decompressed `/ObjStm` body for array/dict element floods and deep nesting.
+fn scan_pdf_token_stream(
+    bytes: &[u8],
+    limits: &PdfPreflightLimits,
+    total_array_elems: &mut usize,
+) -> Result<(), PdfSafetyError> {
+    let mut stack: Vec<ContainerFrame> = Vec::new();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if is_pdf_whitespace(b) {
+            i += 1;
+            continue;
+        }
+        if b == b'%' {
+            i = skip_pdf_comment(bytes, i);
+            continue;
+        }
+        if b == b'(' {
+            record_container_token(&mut stack, limits, total_array_elems)?;
+            i = skip_pdf_literal_string(bytes, i);
+            continue;
+        }
+        if b == b'<' {
+            if bytes.get(i + 1) == Some(&b'<') {
+                record_container_token(&mut stack, limits, total_array_elems)?;
+                if stack.len() >= MAX_PDF_CONTAINER_DEPTH {
+                    return Err(PdfSafetyError::DecompressionBomb {
+                        detail: format!(
+                            "PDF container nesting depth exceeds {MAX_PDF_CONTAINER_DEPTH}"
+                        ),
+                    });
+                }
+                stack.push(ContainerFrame::Dict {
+                    start_offset: i,
+                    token_count: 0,
+                });
+                i += 2;
+            } else {
+                record_container_token(&mut stack, limits, total_array_elems)?;
+                i = skip_pdf_hex_string(bytes, i);
+            }
+            continue;
+        }
+        if b == b'>' && bytes.get(i + 1) == Some(&b'>') {
+            if matches!(stack.last(), Some(ContainerFrame::Dict { .. })) {
+                stack.pop();
+            }
+            i += 2;
+            continue;
+        }
+        if b == b'[' {
+            record_container_token(&mut stack, limits, total_array_elems)?;
+            if stack.len() >= MAX_PDF_CONTAINER_DEPTH {
+                return Err(PdfSafetyError::DecompressionBomb {
+                    detail: format!(
+                        "PDF container nesting depth exceeds {MAX_PDF_CONTAINER_DEPTH}"
+                    ),
+                });
+            }
+            stack.push(ContainerFrame::Array { elem_count: 0 });
+            i += 1;
+            continue;
+        }
+        if b == b']' {
+            if matches!(stack.last(), Some(ContainerFrame::Array { .. })) {
+                stack.pop();
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' {
+            record_container_token(&mut stack, limits, total_array_elems)?;
+            i = skip_pdf_name(bytes, i);
+            continue;
+        }
+
+        record_container_token(&mut stack, limits, total_array_elems)?;
+        i += 1;
+        while i < bytes.len() && !is_pdf_whitespace(bytes[i]) && !is_pdf_delimiter(bytes[i]) {
+            i += 1;
+        }
+    }
+
+    Ok(())
+}
+
+fn record_container_token(
+    stack: &mut [ContainerFrame],
+    limits: &PdfPreflightLimits,
+    total_array_elems: &mut usize,
+) -> Result<(), PdfSafetyError> {
+    let Some(frame) = stack.last_mut() else {
+        return Ok(());
+    };
+    match frame {
+        ContainerFrame::Array { elem_count } => {
+            *elem_count = elem_count.saturating_add(1);
+            *total_array_elems = total_array_elems.saturating_add(1);
+            if *elem_count > limits.max_single_array_elements {
+                return Err(PdfSafetyError::DecompressionBomb {
+                    detail: format!(
+                        "PDF array exceeds {} element safety cap",
+                        limits.max_single_array_elements
+                    ),
+                });
+            }
+            if *total_array_elems > limits.max_total_array_elements {
+                return Err(PdfSafetyError::DecompressionBomb {
+                    detail: format!(
+                        "PDF document total array elements exceed {} safety cap",
+                        limits.max_total_array_elements
+                    ),
+                });
+            }
+        }
+        ContainerFrame::Dict { token_count, .. } => {
+            *token_count = token_count.saturating_add(1);
+            if *token_count > limits.max_single_dict_entries.saturating_mul(2) {
+                return Err(PdfSafetyError::DecompressionBomb {
+                    detail: format!(
+                        "PDF dictionary exceeds {} entry safety cap",
+                        limits.max_single_dict_entries
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_pdf_whitespace(b: u8) -> bool {
+    matches!(b, 0x00 | 0x09 | 0x0A | 0x0C | 0x0D | 0x20)
+}
+
+fn is_pdf_delimiter(b: u8) -> bool {
+    matches!(
+        b,
+        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+    )
+}
+
+fn skip_pdf_comment(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && !matches!(bytes[i], b'\r' | b'\n') {
+        i += 1;
+    }
+    i
+}
+
+fn skip_pdf_literal_string(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    let mut depth = 1usize;
+    while i < bytes.len() && depth > 0 {
+        match bytes[i] {
+            b'\\' => i = (i + 2).min(bytes.len()),
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    i
+}
+
+fn skip_pdf_hex_string(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() && bytes[i] != b'>' {
+        i += 1;
+    }
+    (i + 1).min(bytes.len())
+}
+
+fn skip_pdf_name(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() && !is_pdf_whitespace(bytes[i]) && !is_pdf_delimiter(bytes[i]) {
+        i += 1;
+    }
+    i
+}
+
+fn match_stream_keyword(bytes: &[u8], start: usize) -> Option<usize> {
+    if !bytes[start..].starts_with(b"stream") {
+        return None;
+    }
+    let mut j = start + 6;
+    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+        j += 1;
+    }
+    if bytes.get(j) == Some(&b'\r') {
+        if bytes.get(j + 1) == Some(&b'\n') {
+            Some(j + 2)
+        } else {
+            Some(j + 1)
+        }
+    } else if bytes.get(j) == Some(&b'\n') {
+        Some(j + 1)
+    } else {
+        None
+    }
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn inspect_stream_dict_header(
+    dict_bytes: &[u8],
+) -> Result<(bool, Option<Dictionary>, Option<usize>), PdfSafetyError> {
+    let maybe_objstm = contains_subslice(dict_bytes, b"ObjStm")
+        || (contains_subslice(dict_bytes, b"/Type") && dict_bytes.contains(&b'#'));
+    if maybe_objstm {
+        if dict_bytes.len() > MAX_PREFLIGHT_DICT_SLICE_BYTES {
+            return Err(PdfSafetyError::DecompressionBomb {
+                detail: "ObjStm stream dictionary exceeds 64 KiB safety cap".into(),
+            });
+        }
+        if let Some(dict) = parse_pdf_dict_slice(dict_bytes) {
+            let is_objstm = dict
+                .get(b"Type")
+                .and_then(Object::as_name)
+                .is_ok_and(|n| n == b"ObjStm");
+            let direct_len = dict
+                .get(b"Length")
+                .and_then(Object::as_i64)
+                .ok()
+                .and_then(|v| usize::try_from(v).ok());
+            return Ok((is_objstm, Some(dict), direct_len));
+        }
+    }
+    let direct_len = extract_direct_length_fast(dict_bytes);
+    Ok((false, None, direct_len))
+}
+
+fn extract_direct_length_fast(dict_bytes: &[u8]) -> Option<usize> {
+    let mut pos = 0usize;
+    while pos < dict_bytes.len() {
+        let rel = dict_bytes[pos..].windows(7).position(|w| w == b"/Length")?;
+        let after = pos + rel + 7;
+        if let Some(&b) = dict_bytes.get(after)
+            && !is_pdf_whitespace(b)
+            && !is_pdf_delimiter(b)
+        {
+            pos = after;
+            continue;
+        }
+        let mut cursor = DictCursor {
+            bytes: dict_bytes,
+            pos: after,
+        };
+        cursor.skip_ws_comments();
+        let val = cursor.read_value(0)?;
+        return match val {
+            Object::Integer(n) => usize::try_from(n).ok(),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn locate_stream_end(
+    bytes: &[u8],
+    stream_start: usize,
+    direct_len: Option<usize>,
+) -> (usize, usize) {
+    if let Some(len) = direct_len
+        && let Some(candidate_end) = stream_start.checked_add(len)
+        && candidate_end <= bytes.len()
+    {
+        let mut j = candidate_end;
+        while j < bytes.len() && is_pdf_whitespace(bytes[j]) {
+            j += 1;
+        }
+        if bytes[j..].starts_with(b"endstream")
+            && bytes
+                .get(j + 9)
+                .is_none_or(|&b| is_pdf_whitespace(b) || is_pdf_delimiter(b))
+        {
+            return (candidate_end, j + 9);
+        }
+    }
+    // Fallback when `/Length` is indirect, omitted, or incorrect.
+    let needle = b"endstream";
+    let mut pos = stream_start;
+    while pos + needle.len() <= bytes.len() {
+        let Some(rel) = bytes[pos..].windows(needle.len()).position(|w| w == needle) else {
+            break;
+        };
+        let hit = pos + rel;
+        let prev_ok = hit == stream_start || is_pdf_whitespace(bytes[hit - 1]);
+        let next_ok = bytes
+            .get(hit + needle.len())
+            .is_none_or(|&b| is_pdf_whitespace(b) || is_pdf_delimiter(b));
+        if prev_ok && next_ok {
+            let mut end = hit;
+            if end > stream_start && bytes[end - 1] == b'\n' {
+                end -= 1;
+                if end > stream_start && bytes[end - 1] == b'\r' {
+                    end -= 1;
+                }
+            } else if end > stream_start && bytes[end - 1] == b'\r' {
+                end -= 1;
+            }
+            return (end, hit + needle.len());
+        }
+        pos = hit + 1;
+    }
+    (bytes.len(), bytes.len())
+}
+
+struct DictCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> DictCursor<'a> {
+    fn skip_ws_comments(&mut self) {
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if is_pdf_whitespace(b) {
+                self.pos += 1;
+            } else if b == b'%' {
+                self.pos = skip_pdf_comment(self.bytes, self.pos);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn read_name(&mut self) -> Option<Vec<u8>> {
+        if self.bytes.get(self.pos) != Some(&b'/') {
+            return None;
+        }
+        self.pos += 1;
+        let mut out = Vec::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if is_pdf_whitespace(b) || is_pdf_delimiter(b) {
+                break;
+            }
+            if b == b'#'
+                && let (Some(&hi), Some(&lo)) =
+                    (self.bytes.get(self.pos + 1), self.bytes.get(self.pos + 2))
+                && let (Some(h), Some(l)) = (hex_nibble(hi), hex_nibble(lo))
+            {
+                out.push((h << 4) | l);
+                self.pos += 3;
+                continue;
+            }
+            out.push(b);
+            self.pos += 1;
+        }
+        Some(out)
+    }
+
+    fn read_token(&mut self) -> Option<&'a [u8]> {
+        self.skip_ws_comments();
+        let start = self.pos;
+        while self.pos < self.bytes.len()
+            && !is_pdf_whitespace(self.bytes[self.pos])
+            && !is_pdf_delimiter(self.bytes[self.pos])
+        {
+            self.pos += 1;
+        }
+        (self.pos > start).then_some(&self.bytes[start..self.pos])
+    }
+
+    fn read_dict(&mut self, depth: usize) -> Option<Dictionary> {
+        if depth > MAX_PREFLIGHT_DICT_PARSE_DEPTH {
+            return None;
+        }
+        self.skip_ws_comments();
+        if !self.bytes[self.pos..].starts_with(b"<<") {
+            return None;
+        }
+        self.pos += 2;
+        let mut dict = Dictionary::new();
+        for _ in 0..512 {
+            self.skip_ws_comments();
+            if self.bytes[self.pos..].starts_with(b">>") {
+                self.pos += 2;
+                return Some(dict);
+            }
+            let key = self.read_name()?;
+            let val = self.read_value(depth + 1)?;
+            dict.set(key, val);
+        }
+        None
+    }
+
+    fn read_value(&mut self, depth: usize) -> Option<Object> {
+        if depth > MAX_PREFLIGHT_DICT_PARSE_DEPTH {
+            return None;
+        }
+        self.skip_ws_comments();
+        let &b = self.bytes.get(self.pos)?;
+        if b == b'/' {
+            return self.read_name().map(Object::Name);
+        }
+        if b == b'<' {
+            if self.bytes.get(self.pos + 1) == Some(&b'<') {
+                return self.read_dict(depth + 1).map(Object::Dictionary);
+            }
+            self.pos = skip_pdf_hex_string(self.bytes, self.pos);
+            return Some(Object::Null);
+        }
+        if b == b'(' {
+            self.pos = skip_pdf_literal_string(self.bytes, self.pos);
+            return Some(Object::Null);
+        }
+        if b == b'[' {
+            self.pos += 1;
+            let mut items = Vec::new();
+            for _ in 0..256 {
+                self.skip_ws_comments();
+                if self.bytes.get(self.pos) == Some(&b']') {
+                    self.pos += 1;
+                    return Some(Object::Array(items));
+                }
+                items.push(self.read_value(depth + 1)?);
+            }
+            return None;
+        }
+        let tok = self.read_token()?;
+        let tok_str = std::str::from_utf8(tok).ok()?;
+        match tok_str {
+            "true" => Some(Object::Boolean(true)),
+            "false" => Some(Object::Boolean(false)),
+            "null" => Some(Object::Null),
+            _ => {
+                if let Ok(n) = tok_str.parse::<i64>() {
+                    // Distinguish direct integers from indirect references (`N G R`).
+                    let saved = self.pos;
+                    if let (Some(gen_tok), Some(r_tok)) = (self.read_token(), self.read_token())
+                        && r_tok == b"R"
+                        && let (Ok(obj_num), Ok(gen_num)) = (
+                            u32::try_from(n),
+                            std::str::from_utf8(gen_tok)
+                                .ok()
+                                .and_then(|s| s.parse::<u16>().ok())
+                                .ok_or(()),
+                        )
+                    {
+                        return Some(Object::Reference((obj_num, gen_num)));
+                    }
+                    self.pos = saved;
+                    Some(Object::Integer(n))
+                } else if let Ok(r) = tok_str.parse::<f64>() {
+                    Some(Object::Real(r))
+                } else {
+                    Some(Object::Null)
+                }
+            }
+        }
+    }
+}
+
+fn parse_pdf_dict_slice(slice: &[u8]) -> Option<Dictionary> {
+    let mut cursor = DictCursor {
+        bytes: slice,
+        pos: 0,
+    };
+    cursor.read_dict(0)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -408,7 +1271,11 @@ fn check_parent_chain(doc: &Document, page_id: ObjectId) -> Result<(), PdfSafety
     Err(PdfSafetyError::InvalidPageTree)
 }
 
-fn check_page_boxes(doc: &Document, page_num: u32, page_id: ObjectId) -> Result<(), PdfSafetyError> {
+fn check_page_boxes(
+    doc: &Document,
+    page_num: u32,
+    page_id: ObjectId,
+) -> Result<(), PdfSafetyError> {
     for (key, name) in [
         (b"MediaBox".as_slice(), "MediaBox"),
         (b"CropBox".as_slice(), "CropBox"),
@@ -427,8 +1294,16 @@ fn check_page_boxes(doc: &Document, page_num: u32, page_id: ObjectId) -> Result<
                 return Err(PdfSafetyError::GiantPageBox {
                     page: page_num,
                     box_name: name,
-                    width_pt: if w.is_finite() { w.round() as u64 } else { u64::MAX },
-                    height_pt: if h.is_finite() { h.round() as u64 } else { u64::MAX },
+                    width_pt: if w.is_finite() {
+                        w.round() as u64
+                    } else {
+                        u64::MAX
+                    },
+                    height_pt: if h.is_finite() {
+                        h.round() as u64
+                    } else {
+                        u64::MAX
+                    },
                 });
             }
         }
@@ -803,8 +1678,7 @@ fn inspect_form_xobject(
     let form_bytes = match xobj.decompressed_content_with_limit(form_limit) {
         Ok(b) => b,
         Err(lopdf::Error::Decompress(
-            DecompressError::MemoryLimitExceeded { .. }
-            | DecompressError::TooManyFilters { .. },
+            DecompressError::MemoryLimitExceeded { .. } | DecompressError::TooManyFilters { .. },
         )) => {
             if !already_charged && *state.remaining_doc_bytes < MAX_PREFLIGHT_FORM_CONTENT_BYTES {
                 return Err(PdfSafetyError::DocumentContentTooLarge {
@@ -988,11 +1862,7 @@ mod tests {
     use super::*;
     use lopdf::dictionary;
 
-    fn build_single_page_doc(
-        media_box: Vec<Object>,
-        content: Vec<u8>,
-        compress: bool,
-    ) -> Vec<u8> {
+    fn build_single_page_doc(media_box: Vec<Object>, content: Vec<u8>, compress: bool) -> Vec<u8> {
         let mut doc = Document::with_version("1.4");
         let pages_id = doc.new_object_id();
         let mut stream = Stream::new(dictionary! {}, content);
@@ -1084,7 +1954,12 @@ mod tests {
     #[test]
     fn rejects_giant_mediabox_and_cropbox() {
         let giant_mb = build_single_page_doc(
-            vec![0.0.into(), 0.0.into(), 1_000_000.0.into(), 1_000_000.0.into()],
+            vec![
+                0.0.into(),
+                0.0.into(),
+                1_000_000.0.into(),
+                1_000_000.0.into(),
+            ],
             b"BT /F1 12 Tf (Huge) Tj ET".to_vec(),
             false,
         );
@@ -1259,7 +2134,7 @@ mod tests {
 
     #[test]
     fn allows_scatter_plot_markers_and_cumulative_resources_but_rejects_exponential_and_indirect_cycle()
-    {
+     {
         use std::time::Instant;
 
         // 1. Flat depth-1 scatter plot: 2,500 flat `/M0 Do` invocations on a page -> PASS.
@@ -1278,9 +2153,8 @@ mod tests {
             for i in 0..2_500usize {
                 let x = (i % 50) * 10;
                 let y = (i / 50) * 10;
-                page_stream.extend_from_slice(
-                    format!("q 1 0 0 1 {x} {y} cm /M0 Do Q\n").as_bytes(),
-                );
+                page_stream
+                    .extend_from_slice(format!("q 1 0 0 1 {x} {y} cm /M0 Do Q\n").as_bytes());
             }
             let content_id = doc.add_object(Stream::new(dictionary! {}, page_stream));
             let page_id = doc.add_object(dictionary! {
@@ -1360,8 +2234,9 @@ mod tests {
             doc.trailer.set("Root", cat);
             let mut bytes = Vec::new();
             doc.save_to(&mut bytes).expect("save nested scatter pdf");
-            preflight_pdf_safety_mem(&bytes)
-                .expect("12,500 depth-2 scatter-plot marker calls inside embedded figure must PASS");
+            preflight_pdf_safety_mem(&bytes).expect(
+                "12,500 depth-2 scatter-plot marker calls inside embedded figure must PASS",
+            );
         }
 
         // 3. Cumulative uninvoked /Resources snapshot (simulates pdfjs_0335 / pdfjs_0116):
@@ -1538,5 +2413,135 @@ mod tests {
                 "expected cyclic Form XObject error, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn raw_scanner_enforces_array_dict_and_depth_caps_with_tiny_inputs() {
+        let small = PdfPreflightLimits {
+            max_total_objstm_bytes: 128,
+            max_single_array_elements: 10,
+            max_total_array_elements: 15,
+            max_single_dict_entries: 5,
+            ..Default::default()
+        };
+        let arr_pdf = b"%PDF-1.7\n1 0 obj [0 1 2 3 4 5 6 7 8 9 10] endobj\n";
+        assert!(
+            preflight_scan_raw_pdf_bytes(arr_pdf, &small)
+                .unwrap_err()
+                .to_string()
+                .contains("array exceeds")
+        );
+
+        let split_arr =
+            b"%PDF-1.7\n1 0 obj [1 2 3 4 5 6 7 8] endobj\n2 0 obj [1 2 3 4 5 6 7 8] endobj\n";
+        assert!(
+            preflight_scan_raw_pdf_bytes(split_arr, &small)
+                .unwrap_err()
+                .to_string()
+                .contains("total array elements")
+        );
+
+        let dict_pdf = b"%PDF-1.7\n1 0 obj <</A 1 /B 2 /C 3 /D 4 /E 5 /F 6>> endobj\n";
+        assert!(
+            preflight_scan_raw_pdf_bytes(dict_pdf, &small)
+                .unwrap_err()
+                .to_string()
+                .contains("dictionary exceeds")
+        );
+
+        let deep_pdf = format!(
+            "%PDF-1.7\n1 0 obj {}{} endobj\n",
+            "[".repeat(MAX_PDF_CONTAINER_DEPTH + 2),
+            "]".repeat(MAX_PDF_CONTAINER_DEPTH + 2)
+        );
+        assert!(
+            preflight_scan_raw_pdf_bytes(deep_pdf.as_bytes(), &PdfPreflightLimits::default())
+                .unwrap_err()
+                .to_string()
+                .contains("nesting depth")
+        );
+
+        // Literal strings containing brackets/ObjStm tokens must not false-positive.
+        let benign = b"%PDF-1.7\n1 0 obj ([[[[[[[[[[[[[ /ObjStm) endobj\n";
+        preflight_scan_raw_pdf_bytes(benign, &small).expect("literal string ignored");
+
+        // Encoded `/Type /ObjStm` using `#4f` hex escape must still be detected and capped.
+        let mut s = Stream::new(Dictionary::new(), vec![b' '; 200]);
+        s.compress().expect("compress");
+        let mut escaped_objstm = format!(
+            "%PDF-1.7\n4 0 obj\n<</Type /#4fbjStm /Filter /FlateDecode /Length {}>>\nstream\n",
+            s.content.len()
+        )
+        .into_bytes();
+        escaped_objstm.extend_from_slice(&s.content);
+        escaped_objstm.extend_from_slice(b"\nendstream\nendobj\n");
+        assert!(
+            preflight_scan_raw_pdf_bytes(&escaped_objstm, &small)
+                .unwrap_err()
+                .to_string()
+                .contains("ObjStm total exceeds")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn isolated_preflight_handles_ok_reject_timeout_and_signal_kill() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().expect("dir");
+        let pdf_path = dir.path().join("doc.pdf");
+        std::fs::write(&pdf_path, b"%PDF-1.4\n").expect("write pdf");
+
+        let write_script = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).expect("write script");
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).unwrap();
+            p
+        };
+
+        let limits = PdfPreflightLimits {
+            max_mem_bytes: None,
+            timeout: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let timeout_limits = PdfPreflightLimits {
+            max_mem_bytes: None,
+            timeout: Duration::from_millis(200),
+            ..Default::default()
+        };
+
+        let ok_exe = write_script("ok.sh", "echo 7");
+        assert_eq!(
+            preflight_and_count_pdf_isolated(&pdf_path, &limits, Some(&ok_exe)).unwrap(),
+            7
+        );
+
+        let rej_exe = write_script(
+            "rej.sh",
+            "echo 'pdf_safety_rejected: bomb detected' >&2\nexit 2",
+        );
+        let rej_err =
+            preflight_and_count_pdf_isolated(&pdf_path, &limits, Some(&rej_exe)).unwrap_err();
+        assert!(
+            rej_err
+                .to_string()
+                .contains("pdf_safety_rejected: bomb detected")
+        );
+
+        let slow_exe = write_script("slow.sh", "sleep 5");
+        let slow_err =
+            preflight_and_count_pdf_isolated(&pdf_path, &timeout_limits, Some(&slow_exe))
+                .unwrap_err();
+        assert!(slow_err.to_string().contains("timed out after"));
+
+        let kill_exe = write_script("kill.sh", "kill -9 $$");
+        let kill_err =
+            preflight_and_count_pdf_isolated(&pdf_path, &limits, Some(&kill_exe)).unwrap_err();
+        assert!(
+            kill_err.to_string().contains("pdf_resource_limit:"),
+            "unexpected kill err: {kill_err}"
+        );
     }
 }

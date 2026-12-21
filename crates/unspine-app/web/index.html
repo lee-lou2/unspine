@@ -408,6 +408,7 @@
               id="chatInput"
               class="chat-input"
               rows="1"
+              maxlength="2000"
               placeholder="Type @ to mention a page, click an element, or describe an edit…"
               aria-label="Edit instruction"
             ></textarea>
@@ -433,6 +434,7 @@
                   <span data-i18n="chatPickLabel">Pick</span>
                 </button>
                 <span id="chatStatusMeta" class="chat-status-meta"></span>
+                <span id="chatCharCount" class="chat-char-count mono" hidden></span>
               </div>
               <button id="chatSendBtn" class="chat-send-btn" type="button" disabled aria-label="Send">
                 <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M8 12.5V3.5m0 0-3.5 3.5M8 3.5l3.5 3.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>

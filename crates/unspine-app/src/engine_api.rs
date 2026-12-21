@@ -5,9 +5,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use unspine_core::{
     AppConfig, AppError, BatchSnapshot, ChatScope, ChatStateResponse, ChatTurnResponse,
-    ChatUndoResponse, ConversionRule, HitlMode, JobEvent, JobSnapshot, NormBox,
-    PageBlocksResponse, Preset, ReaderProfile, ReviewAction, ReviewItem, RuleSet, SafeConfigView,
-    VerifyReport,
+    ChatUndoResponse, ConversionRule, HitlMode, JobEvent, JobSnapshot, NormBox, PageBlocksResponse,
+    Preset, ReaderProfile, ReviewAction, ReviewItem, RuleSet, SafeConfigView, VerifyReport,
 };
 
 use crate::chat_edit::GlobalRuleRef;
@@ -219,6 +218,19 @@ pub trait EngineHandle: Send + Sync {
         _req: CreateRuleRequest,
     ) -> Result<(ConversionRule, Vec<ConversionRule>), AppError> {
         Err(AppError::Other("rules store unavailable".into()))
+    }
+
+    async fn check_rule_write_rate(&self, _client_ip: &str) -> Result<Option<String>, AppError> {
+        Ok(None)
+    }
+
+    async fn create_rule_for_ip(
+        &self,
+        session_key: Option<&str>,
+        _ip_bucket: Option<&str>,
+        req: CreateRuleRequest,
+    ) -> Result<(ConversionRule, Vec<ConversionRule>), AppError> {
+        self.create_rule(session_key, req).await
     }
 
     async fn update_rule(

@@ -65,9 +65,23 @@ const I18N = {
     },
     chatUpdatedToast: "EPUB preview updated",
     chatNotEditable: "This document does not currently support AI chat edits.",
+    chatPreparing: "AI Edit will be available once conversion finishes.",
+    chatEditDoneBg: (name) => `Edit finished for ${name}`,
+    chatEditErrBg: (name, msg) => `${name}: ${msg}`,
+    chatUndoDoneBg: (name) => `Reverted last edit for ${name}`,
+    chatUndoErrBg: (name, msg) => `${name}: ${msg}`,
     chatErrBusy: "Another edit is already in progress. Please wait a moment.",
     chatErrRate: "Too many requests. Please wait a moment and try again.",
     chatErrBudget: "Budget cap reached for chat edits.",
+    errProviderUnavailable: "No AI API key is configured for free-form edits. Try a preset edit (e.g. tables as images, line height) or set a key in Settings.",
+    errIpConcurrency: "Another conversion is already running from your connection. Please wait for it to finish.",
+    errRateLimited: "Too many requests right now. Please wait a moment and try again.",
+    errRateLimitedRetry: (sec) => `Too many requests right now. Please retry in ${sec}s.`,
+    errBudgetCap: "Budget cap reached. Built-in showcases remain free to use.",
+    errInvalidFile: "This file is not supported or could not be validated. Upload a valid PDF or image.",
+    errStorageFull: "Server storage is temporarily full. Please try again shortly.",
+    errMsgTooLong: "Messages are limited to 2,000 characters.",
+    errGeneric: "Something went wrong. Please try again.",
     promoteTitle: "Apply this rule to all future documents?",
     promoteDefaultRationale: "Saving this as a global rule applies it automatically to your future conversions.",
     promoteOnce: "This document only",
@@ -161,6 +175,11 @@ const I18N = {
     cancelledStatus: "Conversion cancelled.",
     preflightSummary: (p, nf, vlm, cost) =>
       `Estimate ($0): ${p} pages · ${nf} fast text · ${vlm} AI vision · Est. $${cost}`,
+    preflightDoneSummary: (p, nf, vlm, cost) =>
+      `Estimate complete · ${p} pp (${nf} fast text · ${vlm} AI vision) · Est. $${cost}`,
+    preflightDoneFallback: "Estimate complete · No EPUB generated in estimate-only mode.",
+    preflightStartConvert: "Start conversion",
+    preflightNewUpload: "Convert a file",
     queuedToast: (n) => `Started ${n} conversion${n > 1 ? "s" : ""}`,
     queuedImagesToast: (n) => `Combining ${n} images into 1 EPUB`,
     pageDivider: (n) => `PAGE ${n}`,
@@ -206,7 +225,6 @@ const I18N = {
       footer: "Footer",
       watermark: "Watermark",
       footnote: "Footnote",
-      callout: "Callout",
       caption: "Caption",
     },
     moreOptions: "More ▾",
@@ -287,9 +305,23 @@ const I18N = {
     },
     chatUpdatedToast: "EPUB 미리보기가 갱신되었습니다",
     chatNotEditable: "이 문서는 현재 채팅 수정을 지원하지 않습니다.",
+    chatPreparing: "변환이 끝나면 AI 편집을 사용할 수 있습니다.",
+    chatEditDoneBg: (name) => `${name} 수정이 완료되었습니다`,
+    chatEditErrBg: (name, msg) => `${name}: ${msg}`,
+    chatUndoDoneBg: (name) => `${name}의 마지막 수정을 되돌렸습니다`,
+    chatUndoErrBg: (name, msg) => `${name}: ${msg}`,
     chatErrBusy: "이전 수정을 적용하는 중입니다. 잠시 후 다시 시도하세요.",
     chatErrRate: "요청이 너무 빠릅니다. 잠시 후 다시 시도해 주세요.",
     chatErrBudget: "채팅 수정 예산 한도에 도달했습니다.",
+    errProviderUnavailable: "자유 형식 AI 편집을 위한 API 키가 설정되어 있지 않습니다. 표 이미지 변환·줄간격 조정 같은 즉시 편집을 쓰거나 설정에서 키를 등록해 주세요.",
+    errIpConcurrency: "현재 진행 중인 변환 작업이 있습니다. 끝난 뒤 다시 시도해 주세요.",
+    errRateLimited: "요청이 많습니다. 잠시 후 다시 시도해 주세요.",
+    errRateLimitedRetry: (sec) => `요청이 많습니다. ${sec}초 후 다시 시도해 주세요.`,
+    errBudgetCap: "예산 한도에 도달했습니다. 내장 샘플은 계속 무료로 체험할 수 있습니다.",
+    errInvalidFile: "지원하지 않거나 손상된 파일입니다. 정상적인 PDF 또는 이미지를 올려 주세요.",
+    errStorageFull: "서버 저장 공간이 부족합니다. 잠시 후 다시 시도해 주세요.",
+    errMsgTooLong: "메시지는 최대 2,000자까지 입력할 수 있습니다.",
+    errGeneric: "요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.",
     promoteTitle: "이 규칙을 앞으로 모든 문서 분석에 적용할까요?",
     promoteDefaultRationale: "방금 요청하신 수정 기준을 전역 규칙으로 저장하면 다음 변환부터 자동 적용됩니다.",
     promoteOnce: "이번 문서만",
@@ -383,6 +415,11 @@ const I18N = {
     cancelledStatus: "변환이 취소되었습니다.",
     preflightSummary: (p, nf, vlm, cost) =>
       `사전 견적 ($0): 총 ${p}쪽 · 고속 텍스트 ${nf}쪽 · AI 비전 ${vlm}쪽 · 예상 비용 $${cost}`,
+    preflightDoneSummary: (p, nf, vlm, cost) =>
+      `사전 견적 완료 · ${p}쪽 (고속 텍스트 ${nf}쪽 · AI 비전 ${vlm}쪽) · 예상 비용 $${cost}`,
+    preflightDoneFallback: "사전 견적이 완료되었습니다. 견적 모드에서는 EPUB 파일을 생성하지 않습니다.",
+    preflightStartConvert: "바로 변환 시작",
+    preflightNewUpload: "변환할 파일 선택",
     queuedToast: (n) => `${n}건 변환을 시작했습니다`,
     queuedImagesToast: (n) => `이미지 ${n}장을 한 권의 EPUB으로 변환합니다`,
     pageDivider: (n) => `${n}쪽`,
@@ -428,7 +465,6 @@ const I18N = {
       footer: "꼬리말",
       watermark: "워터마크",
       footnote: "각주",
-      callout: "콜아웃",
       caption: "캡션",
     },
     moreOptions: "기타 옵션 ▾",
@@ -464,6 +500,7 @@ const DEFAULT_SAMPLES = [
 ];
 
 const GLOBAL_RULES_STORAGE_KEY = "unspine.globalRules.v1";
+const SAMPLE_JOBS_STORAGE_KEY = "unspine.sampleJobs.v1";
 
 const RULE_CATEGORY_LABELS = {
   tables: { en: "Tables", ko: "표/그림" },
@@ -593,7 +630,12 @@ const state = {
   activeView: "hero",
   activeBatchId: null,
   activeJobId: null,
+  selectJobGen: 0,
   jobs: new Map(), // jobId -> JobSnapshot
+  dryRunJobs: new Set(),
+  preflightByJob: new Map(), // jobId -> PreflightReady payload
+  dryRunSourceFiles: new Map(), // jobId -> File[]
+  sampleJobById: new Map(), // sampleId -> jobId
   pages: new Map(), // pageNum -> pageState
   chapters: [],
   selectedChapter: "__live__",
@@ -626,14 +668,15 @@ const state = {
   docQuickChips: new Set(),
   bypassGlobalRules: false,
   chatOpen: false,
-  chatContextTags: [], // Array<{ kind: "document"|"page"|"block", key, pageNum?, blockId?, blockKind?, label, selectedText? }>
   chatPickActive: false,
   mentionOpen: false,
   mentionItems: [],
   mentionIndex: 0,
   mentionRange: null, // { start, end, query }
+  mentionBtnInsert: null, // { start, end, text }
   chatByJob: new Map(), // jobId -> session state
   pendingSuggestedRule: null,
+  pendingSuggestedRuleJobId: null,
   pickModeOnMobile: false,
 };
 
@@ -714,7 +757,12 @@ function applyI18n() {
   updateTelemetry();
   updateReviewTrayBadge();
   renderRulesUi();
+  refreshContextTagLabels();
+  refreshLivePageDividers();
   renderChatPanel();
+  if (state.activeJobId && isDryRunFinalized(state.activeJobId)) {
+    renderDryRunBanner(state.activeJobId);
+  }
   if (!$("promoteBackdrop").hidden && state.pendingSuggestedRule) {
     renderPromoteCategoryBadge(state.pendingSuggestedRule.category);
   }
@@ -740,18 +788,84 @@ function toast(msg, kind = "") {
   setTimeout(() => { if (el.parentNode === root) el.remove(); }, 2800);
 }
 
+function parseRetryAfterSecs(raw) {
+  const s = String(raw || "");
+  const m = s.match(/retry_after\s*=\s*(?:Some\()?(\d+)\)?s?/i);
+  if (m) return Number(m[1]);
+  return null;
+}
+
+function formatApiError(err) {
+  const code = String(err?.code || "").toLowerCase();
+  const raw = String(err?.rawMessage || err?.message || "");
+  const lower = raw.toLowerCase();
+  const status = Number(err?.status || 0);
+
+  if (code === "chat_provider_unavailable" || lower.includes("chat_provider_unavailable")) {
+    return t("errProviderUnavailable");
+  }
+  if (code === "ip_concurrency_limit" || lower.includes("ip_concurrency_limit")) {
+    return t("errIpConcurrency");
+  }
+  if (code === "chat_busy" || lower.includes("chat_busy") || status === 409) {
+    if (code === "chat_busy" || lower.includes("chat_busy")) return t("chatErrBusy");
+  }
+  if (
+    code === "budget_cap_hit" ||
+    lower.includes("budget_cap_hit") ||
+    lower.includes("daily_budget_exceeded") ||
+    status === 402
+  ) {
+    return t("errBudgetCap");
+  }
+  if (
+    code === "rate_limited" ||
+    code === "chat_rate_limited" ||
+    lower.includes("rate_limited") ||
+    lower.includes("rate limited") ||
+    lower.includes("ip_free_daily_limit") ||
+    lower.includes("ip_daily_limit") ||
+    status === 429
+  ) {
+    const secs = parseRetryAfterSecs(raw);
+    return secs && Number.isFinite(secs) && secs > 0
+      ? t("errRateLimitedRetry")(secs)
+      : t("errRateLimited");
+  }
+  if (code === "invalid_file" || code === "invalid_pdf" || lower.includes("invalid_file")) {
+    return t("errInvalidFile");
+  }
+  if (code === "storage_full" || lower.includes("storage_full")) {
+    return t("errStorageFull");
+  }
+  if (lower.includes("2000") && lower.includes("character")) {
+    return t("errMsgTooLong");
+  }
+  if (!raw) return t("errGeneric");
+  // Strip raw Rust Debug wrappers or snake_case slug prefixes
+  const cleaned = raw
+    .replace(/,\s*retry_after\s*=\s*(?:Some\([^)]*\)|None)s?/gi, "")
+    .replace(/^[a-z][a-z0-9_]{2,}:\s*/, "")
+    .trim();
+  return cleaned || t("errGeneric");
+}
+
 async function apiFetch(path, opts = {}) {
   const res = await fetch(path, opts);
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
+    let code = "";
     try {
       const data = await res.json();
-      if (data?.error?.message) msg = data.error.message;
+      if (data?.error?.code) code = String(data.error.code);
+      if (data?.error?.message) msg = String(data.error.message);
     } catch {
       /* ignore non-json error */
     }
     const err = new Error(msg);
     err.status = res.status;
+    err.code = code;
+    err.rawMessage = msg;
     throw err;
   }
   const ct = res.headers.get("content-type") || "";
@@ -996,10 +1110,53 @@ async function testConnection() {
 }
 
 // --- Multi-File Upload & Sample Launch ---
-async function uploadFiles(fileList) {
+function resetHeroDocRules() {
+  state.bypassGlobalRules = false;
+  state.docRuleText = "";
+  state.docQuickChips.clear();
+  const docInput = $("docRuleInput");
+  if (docInput) docInput.value = "";
+  const bypassChk = $("bypassGlobalRulesChk");
+  if (bypassChk) bypassChk.checked = false;
+  renderHeroRulesBar();
+}
+
+function setRunMode(preflight) {
+  const chk = $("dryRunCheckbox");
+  if (chk) chk.checked = !!preflight;
+  document.querySelectorAll("[data-run-mode]").forEach((b) => {
+    const active = (b.dataset.runMode === "preflight") === !!preflight;
+    b.classList.toggle("is-active", active);
+    b.setAttribute("aria-pressed", String(active));
+  });
+}
+
+function readSampleJobMap() {
+  try {
+    const raw = window.sessionStorage.getItem(SAMPLE_JOBS_STORAGE_KEY);
+    if (!raw) return;
+    const obj = JSON.parse(raw);
+    if (obj && typeof obj === "object") {
+      for (const [k, v] of Object.entries(obj)) {
+        if (k && typeof v === "string") state.sampleJobById.set(k, v);
+      }
+    }
+  } catch { /* ignore */ }
+}
+
+function persistSampleJobMap() {
+  try {
+    const obj = {};
+    for (const [k, v] of state.sampleJobById.entries()) obj[k] = v;
+    window.sessionStorage.setItem(SAMPLE_JOBS_STORAGE_KEY, JSON.stringify(obj));
+  } catch { /* ignore */ }
+}
+
+async function uploadFiles(fileList, opts = {}) {
   const picked = Array.from(fileList || []).filter((f) => f && f.size > 0);
   if (picked.length === 0) return;
 
+  const isDryRun = opts.forceConvert ? false : $("dryRunCheckbox").checked;
   const isImgFile = (f) =>
     (f.type && f.type.startsWith("image/")) ||
     /\.(png|jpe?g|webp|gif|bmp|tiff?)$/i.test(f.name || "");
@@ -1009,7 +1166,7 @@ async function uploadFiles(fileList) {
   const form = new FormData();
   for (const f of picked) form.append("files[]", f, f.name);
   const params = new URLSearchParams();
-  if ($("dryRunCheckbox").checked) params.set("dry_run", "true");
+  if (isDryRun) params.set("dry_run", "true");
   if (state.localJobOpts) {
     if (state.localJobOpts.preset) params.set("preset", state.localJobOpts.preset);
     if (state.localJobOpts.hitl_mode) params.set("hitl_mode", state.localJobOpts.hitl_mode);
@@ -1060,8 +1217,16 @@ async function uploadFiles(fileList) {
       method: "POST",
       body: form,
     });
+    // Reset per-document rules & bypass flag right after successful upload POST (P1-8)
+    resetHeroDocRules();
     state.activeBatchId = batch.batch_id;
-    for (const j of batch.jobs || []) state.jobs.set(j.job_id, j);
+    for (const j of batch.jobs || []) {
+      state.jobs.set(j.job_id, j);
+      if (isDryRun) {
+        state.dryRunJobs.add(j.job_id);
+        state.dryRunSourceFiles.set(j.job_id, picked);
+      }
+    }
     renderQueue();
     if (isPublicMode()) connectGlobalSse();
     if (batch.jobs?.length) {
@@ -1074,7 +1239,7 @@ async function uploadFiles(fileList) {
       toast(t("queuedToast")(batch.jobs?.length || 1), "ok");
     }
   } catch (err) {
-    toast(err.message, "error");
+    toast(formatApiError(err), "error");
     if (err.status === 429 || err.status === 402) loadConfig();
   } finally {
     $("fileInput").value = "";
@@ -1082,6 +1247,23 @@ async function uploadFiles(fileList) {
 }
 
 async function launchSample(sampleId) {
+  const existingId = state.sampleJobById.get(sampleId);
+  if (existingId) {
+    const existing = state.jobs.get(existingId);
+    if (
+      existing &&
+      (existing.status === "completed" ||
+        existing.status === "waiting_review" ||
+        existing.status === "running" ||
+        existing.status === "queued")
+    ) {
+      selectJob(existingId);
+      switchView("studio");
+      return;
+    }
+    state.sampleJobById.delete(sampleId);
+    persistSampleJobMap();
+  }
   try {
     const snap = await apiFetch("/api/jobs/sample", {
       method: "POST",
@@ -1089,12 +1271,14 @@ async function launchSample(sampleId) {
       body: JSON.stringify({ sample_id: sampleId, mode: "replay" }),
     });
     state.jobs.set(snap.job_id, snap);
+    state.sampleJobById.set(sampleId, snap.job_id);
+    persistSampleJobMap();
     renderQueue();
     if (isPublicMode()) connectGlobalSse();
     selectJob(snap.job_id);
     switchView("studio");
   } catch (err) {
-    toast(err.message, "error");
+    toast(formatApiError(err), "error");
   }
 }
 
@@ -1103,6 +1287,10 @@ async function loadInitialJobs() {
     const jobs = await apiFetch("/api/jobs");
     if (Array.isArray(jobs)) {
       for (const j of jobs) state.jobs.set(j.job_id, j);
+      for (const [sId, jId] of Array.from(state.sampleJobById.entries())) {
+        if (!state.jobs.has(jId)) state.sampleJobById.delete(sId);
+      }
+      persistSampleJobMap();
       renderQueue();
     }
   } catch {
@@ -1184,7 +1372,13 @@ function connectGlobalSse() {
           snap.pending_reviews = Math.max(0, (snap.pending_reviews || 1) - 1);
         } else if (name === "job_completed") {
           snap.status = "completed";
-          snap.epub_ready = true;
+          const isDry = !!parsed.payload?.dry_run || state.dryRunJobs.has(parsed.job_id);
+          if (isDry) {
+            state.dryRunJobs.add(parsed.job_id);
+            snap.epub_ready = false;
+          } else {
+            snap.epub_ready = true;
+          }
           const rep = parsed.payload.report;
           if (rep?.structure_proxy_score != null) {
             snap.structure_proxy_score = rep.structure_proxy_score;
@@ -1213,8 +1407,62 @@ function connectGlobalSse() {
   state.globalSse = es;
 }
 
+function isDryRunFinalized(jobId) {
+  const snap = state.jobs.get(jobId);
+  if (!snap) return false;
+  return snap.status === "completed" && !snap.epub_ready && !snap.error;
+}
+
+function renderDryRunBanner(jobId) {
+  const pl = state.preflightByJob.get(jobId);
+  const srcFiles = state.dryRunSourceFiles.get(jobId);
+  const msg = pl
+    ? t("preflightDoneSummary")(
+        pl.total_pages,
+        pl.estimated_native_pages,
+        pl.estimated_vlm_pages,
+        Number(pl.estimated_cost_usd || 0).toFixed(4),
+      )
+    : t("preflightDoneFallback");
+  showBanner(msg, "is-info", {
+    label: srcFiles?.length ? t("preflightStartConvert") : t("preflightNewUpload"),
+    onClick: () => {
+      setRunMode(false);
+      if (srcFiles?.length) {
+        state.dryRunSourceFiles.delete(jobId);
+        uploadFiles(srcFiles, { forceConvert: true });
+      } else {
+        switchView("hero");
+        $("fileInput").click();
+      }
+    },
+  });
+}
+
+function finalizeDryRunJob(jobId, pl = null) {
+  if (pl) state.preflightByJob.set(jobId, pl);
+  state.dryRunJobs.add(jobId);
+  const snap = state.jobs.get(jobId);
+  if (snap) {
+    snap.status = "completed";
+    snap.epub_ready = false;
+    if (pl?.total_pages) snap.total_pages = pl.total_pages;
+  }
+  renderQueue();
+  if (jobId !== state.activeJobId) return;
+  updateDownloadButton();
+  updateJobControls();
+  updateTelemetry();
+  renderFilmstrip();
+  renderDryRunBanner(jobId);
+}
+
 async function selectJob(jobId) {
   if (state.activeJobId === jobId && state.jobSse) return;
+  // Save outgoing job's draft text before switching
+  if (state.activeJobId && state.activeJobId !== jobId) {
+    saveActiveChatDraft();
+  }
   if (state.jobSse) {
     state.jobSse.close();
     state.jobSse = null;
@@ -1223,7 +1471,11 @@ async function selectJob(jobId) {
     clearTimeout(state.sequencerTimer);
     state.sequencerTimer = null;
   }
+  if (!$("promoteBackdrop").hidden && state.pendingSuggestedRuleJobId && state.pendingSuggestedRuleJobId !== jobId) {
+    closePromoteModal();
+  }
 
+  const gen = ++state.selectJobGen;
   state.activeJobId = jobId;
   state.pages.clear();
   state.chapters = [];
@@ -1235,12 +1487,20 @@ async function selectJob(jobId) {
   state.lastSeqByJob.delete(jobId);
   state.iframeDocReady = false;
   state.latestReport = null;
-  state.chatContextTags = [];
   state.chatPickActive = false;
   state.pickModeOnMobile = false;
   closeMentionMenu();
   state.followLive = true;
   $("followLiveCheckbox").checked = true;
+
+  // Restore target job's saved composer draft immediately
+  const nextCs = getChatState(jobId);
+  const chatInput = $("chatInput");
+  if (chatInput) {
+    chatInput.value = nextCs.draftText || "";
+    autoResizeChatInput();
+    updateChatCharCount();
+  }
 
   $("regionLayer").innerHTML = "";
   $("legendPill").hidden = true;
@@ -1264,6 +1524,7 @@ async function selectJob(jobId) {
   renderChatPanel();
   renderQueue();
 
+  let freshSnap = snap || null;
   try {
     const [fresh, css, chapters, reviews] = await Promise.all([
       apiFetch(`/api/jobs/${encodeURIComponent(jobId)}`),
@@ -1271,10 +1532,24 @@ async function selectJob(jobId) {
       apiFetch(`/api/jobs/${encodeURIComponent(jobId)}/chapters`).catch(() => []),
       apiFetch(`/api/jobs/${encodeURIComponent(jobId)}/reviews?status=pending`).catch(() => []),
     ]);
+    if (gen !== state.selectJobGen || state.activeJobId !== jobId) return;
+
+    freshSnap = fresh;
     state.jobs.set(jobId, fresh);
     state.epubCss = css || "";
     state.chapters = Array.isArray(chapters) ? chapters : [];
     state.reviews = Array.isArray(reviews) ? reviews : [];
+
+    // P1-3: Default completed/waiting_review jobs with epub_ready to first server-rendered chapter
+    // so reload / switch-back shows post-edit content rather than stale __live__ SSE fragments.
+    const preferChapterView =
+      !!fresh.epub_ready &&
+      (fresh.status === "completed" || fresh.status === "waiting_review") &&
+      state.chapters.length > 0;
+    if (preferChapterView) {
+      state.selectedChapter = state.chapters[0].id;
+    }
+
     renderChapterSelect();
     updateTelemetry();
     updateReviewTrayBadge();
@@ -1282,18 +1557,29 @@ async function selectJob(jobId) {
     updateDownloadButton();
     updateJobControls();
     updateChatTriggers();
-    loadChatSession(jobId);
-    if (fresh.status === "completed") {
+    loadChatSession(jobId, { force: !!nextCs.needsPreviewRefresh });
+    nextCs.needsPreviewRefresh = false;
+
+    if (preferChapterView) {
+      loadSelectedChapter(jobId);
+    }
+
+    if (fresh.status === "completed" && !fresh.epub_ready) {
+      finalizeDryRunJob(jobId, state.preflightByJob.get(jobId) || null);
+    } else if (fresh.status === "completed") {
       loadReport(jobId).then((r) => {
+        if (gen !== state.selectJobGen || state.activeJobId !== jobId) return;
         if (fresh.epub_ready) showCompletionSeal(r);
         updateJobControls();
         updateChatTriggers();
       }).catch(() => {});
     }
   } catch (err) {
-    toast(err.message, "error");
+    if (gen !== state.selectJobGen || state.activeJobId !== jobId) return;
+    toast(formatApiError(err), "error");
   }
 
+  if (gen !== state.selectJobGen || state.activeJobId !== jobId) return;
   const es = new EventSource(`/api/jobs/${encodeURIComponent(jobId)}/events?after_seq=0`);
   const types = [
     "job_started", "preflight_ready", "page_rendered", "page_routed",
@@ -1361,8 +1647,10 @@ function handleJobEvent(ev) {
       break;
 
     case "preflight_ready":
-      // Show preflight banner ONLY when user explicitly ran dry-run (estimate only) or while estimating before pages complete.
-      if (pl.dry_run || $("dryRunCheckbox").checked) {
+      state.preflightByJob.set(ev.job_id, pl);
+      if (pl.dry_run || state.dryRunJobs.has(ev.job_id) || isDryRunFinalized(ev.job_id)) {
+        finalizeDryRunJob(ev.job_id, pl);
+      } else if (snap && (snap.status === "running" || snap.status === "queued")) {
         showBanner(
           t("preflightSummary")(
             pl.total_pages,
@@ -1540,11 +1828,16 @@ function handleJobEvent(ev) {
       refreshChapters();
       break;
 
-    case "job_completed":
+    case "job_completed": {
+      const isDry = !!pl.dry_run || state.dryRunJobs.has(ev.job_id);
+      if (isDry) {
+        finalizeDryRunJob(ev.job_id, state.preflightByJob.get(ev.job_id) || null);
+        break;
+      }
       if (snap) {
         snap.status = "completed";
         if (pl.report?.pages_total) snap.completed_pages = pl.report.pages_total;
-        if (!pl.dry_run) snap.epub_ready = true;
+        snap.epub_ready = true;
         if (pl.report?.structure_proxy_score != null) {
           snap.structure_proxy_score = pl.report.structure_proxy_score;
         }
@@ -1555,17 +1848,17 @@ function handleJobEvent(ev) {
       }
       state.latestReport = pl.report || null;
       if (snap?.epub_ready) {
-        // Clear any transient backoff/info banners when finished cleanly
-        if (!$("dryRunCheckbox").checked) $("statusBanner").hidden = true;
+        // Clear any transient backoff/preflight banners when finished cleanly
+        $("statusBanner").hidden = true;
         showCompletionSeal(pl.report);
-        if (state.activeJobId) loadChatSession(state.activeJobId);
+        if (state.activeJobId) loadChatSession(state.activeJobId, { force: true });
       }
       updateDownloadButton();
       updateJobControls();
       updateChatTriggers();
       updateTelemetry();
       renderQueue();
-      refreshChapters();
+      refreshChapters(ev.job_id);
       if (state.activeJobId) {
         const jid = state.activeJobId;
         apiFetch(`/api/jobs/${encodeURIComponent(jid)}`)
@@ -1579,6 +1872,7 @@ function handleJobEvent(ev) {
           .catch(() => {});
       }
       break;
+    }
 
     case "job_failed":
       if (snap) {
@@ -1961,10 +2255,22 @@ function syncRootAttributes(doc, parsedDoc) {
   if (keepPick) doc.body.classList.add("unspine-pick-active");
 }
 
-async function refreshChapters() {
-  if (!state.activeJobId) return;
+function refreshLivePageDividers() {
+  const doc = $("readerIframe")?.contentDocument;
+  if (!doc) return;
+  doc.querySelectorAll("section.page-chunk[data-chunk-page]").forEach((sec) => {
+    const pNum = Number(sec.dataset.chunkPage);
+    const div = sec.querySelector(".page-divider");
+    if (div && pNum > 0) div.textContent = t("pageDivider")(pNum);
+  });
+}
+
+async function refreshChapters(targetJobId = null) {
+  const jobId = targetJobId || state.activeJobId;
+  if (!jobId) return;
   try {
-    const list = await apiFetch(`/api/jobs/${encodeURIComponent(state.activeJobId)}/chapters`);
+    const list = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}/chapters`);
+    if (jobId !== state.activeJobId) return;
     if (Array.isArray(list)) {
       state.chapters = list;
       renderChapterSelect();
@@ -1985,7 +2291,9 @@ function renderChapterSelect() {
   sel.value = Array.from(sel.options).some((o) => o.value === cur) ? cur : "__live__";
 }
 
-async function loadSelectedChapter() {
+async function loadSelectedChapter(targetJobId = null) {
+  const jobId = targetJobId || state.activeJobId;
+  if (!jobId) return;
   if (state.selectedChapter === "__live__") {
     state.iframeDocReady = false;
     const sorted = Array.from(state.pages.values())
@@ -1999,9 +2307,10 @@ async function loadSelectedChapter() {
     ensureLiveIframe();
     const iframe = $("readerIframe");
     const renderAll = () => {
+      if (jobId !== state.activeJobId) return;
       for (const p of sorted) appendLiveFragment(p, false);
       applyReaderTheme();
-      refreshEpubCss(state.activeJobId);
+      refreshEpubCss(jobId);
     };
     if (iframe.contentDocument?.readyState === "complete" && iframe.contentDocument?.getElementById("liveRoot")) {
       renderAll();
@@ -2010,24 +2319,27 @@ async function loadSelectedChapter() {
     }
     return;
   }
+  const chId = state.selectedChapter;
   try {
-    const jobId = state.activeJobId;
     const html = await apiFetch(
-      `/api/jobs/${encodeURIComponent(jobId)}/chapters/${encodeURIComponent(state.selectedChapter)}/html`,
+      `/api/jobs/${encodeURIComponent(jobId)}/chapters/${encodeURIComponent(chId)}/html`,
     );
+    if (jobId !== state.activeJobId || chId !== state.selectedChapter) return;
     $("readerEmptyState").hidden = true;
     const iframe = $("readerIframe");
     iframe.hidden = false;
     state.iframeDocReady = false;
     iframe.srcdoc = html;
     iframe.addEventListener("load", () => {
+      if (jobId !== state.activeJobId) return;
       applyReaderTheme();
       injectChatPickHooks(iframe);
       syncIframeChatHighlight();
       refreshEpubCss(jobId);
     }, { once: true });
   } catch (err) {
-    toast(err.message, "error");
+    if (jobId !== state.activeJobId) return;
+    toast(formatApiError(err), "error");
   }
 }
 
@@ -2273,11 +2585,33 @@ function updateReviewTrayBadge() {
   $("reviewTrayLabel").textContent = t("needsReview")(n);
 }
 
-function showBanner(msg, cls = "") {
+function showBanner(msg, cls = "", action = null) {
   const b = $("statusBanner");
   b.className = `status-banner ${cls}`;
-  b.innerHTML = `<span>${escapeHtml(msg)}</span><button class="btn btn-ghost btn-xs" type="button" aria-label="Dismiss">✕</button>`;
-  b.querySelector("button").addEventListener("click", () => { b.hidden = true; });
+  b.innerHTML = "";
+  const main = document.createElement("div");
+  main.className = "status-banner-main";
+  const textSpan = document.createElement("span");
+  textSpan.textContent = msg;
+  main.appendChild(textSpan);
+  const acts = document.createElement("div");
+  acts.className = "status-banner-actions";
+  if (action?.label && typeof action.onClick === "function") {
+    const actBtn = document.createElement("button");
+    actBtn.type = "button";
+    actBtn.className = "btn btn-primary btn-xs";
+    actBtn.textContent = action.label;
+    actBtn.addEventListener("click", action.onClick);
+    acts.appendChild(actBtn);
+  }
+  const dismiss = document.createElement("button");
+  dismiss.type = "button";
+  dismiss.className = "btn btn-ghost btn-xs";
+  dismiss.setAttribute("aria-label", "Dismiss");
+  dismiss.textContent = "✕";
+  dismiss.addEventListener("click", () => { b.hidden = true; });
+  acts.appendChild(dismiss);
+  b.append(main, acts);
   b.hidden = false;
 }
 
@@ -3233,9 +3567,11 @@ function closeRulesDrawer() {
   $("rulesBackdrop").hidden = true;
 }
 
-function openPromoteModal(suggestedRule) {
+function openPromoteModal(suggestedRule, jobId = null) {
   if (!suggestedRule) return;
+  closeMentionMenu();
   state.pendingSuggestedRule = suggestedRule;
+  state.pendingSuggestedRuleJobId = jobId || state.activeJobId;
   renderPromoteCategoryBadge(suggestedRule.category);
   $("promoteRationale").textContent =
     suggestedRule.rationale || suggestedRule.reason || t("promoteDefaultRationale");
@@ -3243,6 +3579,12 @@ function openPromoteModal(suggestedRule) {
   $("promoteInstructionInput").value = suggestedRule.instruction || "";
   $("promoteBackdrop").hidden = false;
   updateChatTriggers();
+  // P2-3: Move focus into the modal immediately so typing/Enter never goes to #chatInput behind it
+  setTimeout(() => {
+    if (!$("promoteBackdrop").hidden) {
+      $("promoteTitleInput")?.focus();
+    }
+  }, 0);
 }
 
 function renderPromoteCategoryBadge(cat) {
@@ -3252,6 +3594,7 @@ function renderPromoteCategoryBadge(cat) {
 
 function closePromoteModal() {
   state.pendingSuggestedRule = null;
+  state.pendingSuggestedRuleJobId = null;
   $("promoteBackdrop").hidden = true;
 }
 
@@ -3299,6 +3642,9 @@ function getChatState(jobId) {
       sending: false,
       errorText: "",
       loaded: false,
+      needsPreviewRefresh: false,
+      draftText: "",
+      contextTags: [],
       blocksCache: new Map(),
       revertedMsgIds: new Set(),
     };
@@ -3318,12 +3664,59 @@ function getChatState(jobId) {
       sending: false,
       errorText: "",
       loaded: false,
+      needsPreviewRefresh: false,
+      draftText: "",
+      contextTags: [],
       blocksCache: new Map(),
       revertedMsgIds: new Set(),
     };
     state.chatByJob.set(jobId, cs);
   }
   return cs;
+}
+
+function getActiveChatTags() {
+  return getChatState(state.activeJobId).contextTags;
+}
+
+function saveActiveChatDraft() {
+  if (!state.activeJobId) return;
+  const input = $("chatInput");
+  if (input) getChatState(state.activeJobId).draftText = input.value;
+}
+
+function formatTagLabel(tag) {
+  if (!tag) return "";
+  if (tag.kind === "document") return t("chatDocLabel");
+  if (tag.kind === "page" && tag.pageNum) return t("chatPageLabel")(tag.pageNum);
+  if (tag.kind === "block") {
+    const regLabels = t("regions") || {};
+    const kind = String(tag.blockKind || "").toLowerCase();
+    const kindLabel = kind ? (regLabels[kind] || kind) : t("chatScopeBlock");
+    const pagePrefix = tag.pageNum ? `p.${tag.pageNum} ` : "";
+    if (tag.selectedText) {
+      const snippet = tag.selectedText.slice(0, 18);
+      const ellipsis = tag.selectedText.length > 18 ? "…" : "";
+      return tag.blockId
+        ? `${pagePrefix}${kindLabel} "${snippet}${ellipsis}"`
+        : `${pagePrefix}"${snippet}${ellipsis}"`;
+    }
+    if (tag.ordinal) {
+      return `${pagePrefix}${kindLabel} #${tag.ordinal}`;
+    }
+    return `${pagePrefix}${kindLabel}`;
+  }
+  return tag.label || "";
+}
+
+function refreshContextTagLabels() {
+  for (const cs of state.chatByJob.values()) {
+    if (!Array.isArray(cs.contextTags)) continue;
+    for (const tag of cs.contextTags) {
+      tag.label = formatTagLabel(tag);
+    }
+  }
+  renderChatContextTags();
 }
 
 function getChatMsgKey(msg, idx) {
@@ -3401,15 +3794,23 @@ function setChatOpen(open) {
   setTimeout(realign, 230);
 }
 
-async function loadChatSession(jobId) {
+async function loadChatSession(jobId, opts = {}) {
   if (!jobId) return;
   const cs = getChatState(jobId);
-  if (cs.loading) return;
+  if (cs.loading && !opts.force) return;
   cs.loading = true;
   try {
     const res = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}/chat`);
     const sess = res?.session || {};
-    cs.messages = Array.isArray(sess.messages) ? sess.messages : [];
+    if (!(cs.revertedMsgIds instanceof Set)) cs.revertedMsgIds = new Set();
+    const serverMsgs = Array.isArray(sess.messages) ? sess.messages : [];
+    // Preserve any client-side reverted flag if server hasn't persisted it yet,
+    // while trusting server-persisted `msg.reverted === true`.
+    cs.messages = serverMsgs.map((m, idx) => {
+      const mKey = getChatMsgKey(m, idx);
+      if (m?.reverted === true) cs.revertedMsgIds.add(mKey);
+      return cs.revertedMsgIds.has(mKey) ? { ...m, reverted: true } : m;
+    });
     cs.undoDepth = Number(sess.undo_depth ?? res?.undo_depth ?? 0);
     cs.canUndo = Boolean(res?.can_undo ?? cs.undoDepth > 0);
     cs.editable = res?.editable !== false;
@@ -3417,7 +3818,6 @@ async function loadChatSession(jobId) {
     cs.pages = Array.isArray(res?.pages) ? res.pages : [];
     cs.activeJobRules = Array.isArray(sess.active_job_rules) ? sess.active_job_rules : [];
     cs.totalCostUsd = Number(sess.total_cost_usd ?? 0);
-    if (!(cs.revertedMsgIds instanceof Set)) cs.revertedMsgIds = new Set();
     cs.loaded = true;
     cs.errorText = "";
   } catch (err) {
@@ -3458,25 +3858,27 @@ function updateChatPickButton() {
 function renderChatContextTags() {
   const wrap = $("chatContextTags");
   if (!wrap) return;
-  const tags = state.chatContextTags;
+  const tags = getActiveChatTags();
   wrap.hidden = tags.length === 0;
   wrap.innerHTML = "";
   for (const tag of tags) {
+    const labelText = formatTagLabel(tag);
+    tag.label = labelText;
     const pill = document.createElement("span");
     pill.className = "chat-ctx-tag";
-    pill.title = tag.selectedText ? `${tag.label} · "${tag.selectedText}"` : tag.label;
+    pill.title = tag.selectedText ? `${labelText} · "${tag.selectedText}"` : labelText;
 
     const labelSpan = document.createElement("span");
     labelSpan.className = "chat-ctx-tag-label";
     const atSpan = document.createElement("span");
     atSpan.className = "chat-ctx-tag-at";
     atSpan.textContent = "@";
-    labelSpan.append(atSpan, document.createTextNode(tag.label));
+    labelSpan.append(atSpan, document.createTextNode(labelText));
 
     const rm = document.createElement("button");
     rm.type = "button";
     rm.className = "chat-ctx-tag-remove";
-    rm.setAttribute("aria-label", `Remove ${tag.label}`);
+    rm.setAttribute("aria-label", `Remove ${labelText}`);
     rm.textContent = "×";
     rm.addEventListener("click", () => removeChatContextTag(tag.key));
 
@@ -3486,36 +3888,40 @@ function renderChatContextTags() {
 }
 
 function addChatContextTag(tag, { toggleIfExists = false } = {}) {
-  if (!tag || !tag.key) return;
-  const existingIdx = state.chatContextTags.findIndex((tItem) => tItem.key === tag.key);
+  if (!tag || !tag.key || !state.activeJobId) return;
+  const cs = getChatState(state.activeJobId);
+  tag.label = formatTagLabel(tag);
+  const existingIdx = cs.contextTags.findIndex((tItem) => tItem.key === tag.key);
   if (existingIdx >= 0) {
     if (toggleIfExists) {
-      state.chatContextTags.splice(existingIdx, 1);
+      cs.contextTags.splice(existingIdx, 1);
     } else {
-      state.chatContextTags[existingIdx] = { ...state.chatContextTags[existingIdx], ...tag };
+      cs.contextTags[existingIdx] = { ...cs.contextTags[existingIdx], ...tag };
     }
   } else if (tag.kind === "document") {
-    state.chatContextTags = [tag];
-  } else if (tag.kind === "page") {
-    state.chatContextTags = state.chatContextTags.filter((tItem) => tItem.kind !== "document" && tItem.kind !== "page");
-    state.chatContextTags.push(tag);
+    cs.contextTags = [tag];
   } else {
-    state.chatContextTags = state.chatContextTags.filter((tItem) => tItem.kind !== "document");
-    state.chatContextTags.push(tag);
+    // Allow combining multiple page and/or block tags together (only drop "document").
+    cs.contextTags = cs.contextTags.filter((tItem) => tItem.kind !== "document");
+    cs.contextTags.push(tag);
   }
   renderChatContextTags();
   syncIframeChatHighlight();
 }
 
 function removeChatContextTag(key) {
-  state.chatContextTags = state.chatContextTags.filter((tItem) => tItem.key !== key);
+  if (!state.activeJobId) return;
+  const cs = getChatState(state.activeJobId);
+  cs.contextTags = cs.contextTags.filter((tItem) => tItem.key !== key);
   renderChatContextTags();
   syncIframeChatHighlight();
 }
 
 function popLastChatContextTag() {
-  if (state.chatContextTags.length === 0) return;
-  state.chatContextTags.pop();
+  if (!state.activeJobId) return;
+  const cs = getChatState(state.activeJobId);
+  if (cs.contextTags.length === 0) return;
+  cs.contextTags.pop();
   renderChatContextTags();
   syncIframeChatHighlight();
 }
@@ -3585,35 +3991,38 @@ function buildMentionItems(queryRaw) {
     state.pages.size,
   );
   const q = String(queryRaw || "").trim().toLowerCase();
+  const pageNumQueryMatch = q.match(/^(?:p\.?\s*)?(\d+)$/i);
+  const queriedPageNum = pageNumQueryMatch ? Number(pageNumQueryMatch[1]) : null;
+  const isBareNumberQuery = /^\d+$/.test(q);
 
-  const matches = (item) => {
+  const matches = (item, skipMeta = false) => {
     if (!q) return true;
-    const hay = `${item.tag.label} ${item.meta || ""} ${item.sub || ""} ${item.searchExtra || ""}`.toLowerCase();
+    const hay = `${item.tag.label} ${skipMeta ? "" : (item.meta || "")} ${item.sub || ""} ${item.searchExtra || ""}`.toLowerCase();
     return hay.includes(q);
   };
 
-  const out = [];
+  const scopeOut = [];
+  const pageOut = [];
+  const blockOut = [];
 
-  // 1. Scope
-  const scopeItems = [
-    {
-      group: groups.scope || "Scope",
-      tag: { kind: "document", key: "doc", label: t("chatDocLabel") },
-      meta: totalPages > 0 ? (state.lang === "ko" ? `${totalPages}쪽 전체` : `${totalPages} pp`) : "",
-      searchExtra: "document all entire 전체 문서",
-    },
-  ];
+  // 1. Scope (do not match "@전체 문서" via its "2쪽 전체" meta when query is a bare page number)
+  const docItem = {
+    group: groups.scope || "Scope",
+    tag: { kind: "document", key: "doc", label: t("chatDocLabel") },
+    meta: totalPages > 0 ? (state.lang === "ko" ? `${totalPages}쪽 전체` : `${totalPages} pp`) : "",
+    searchExtra: "document all entire 전체 문서",
+  };
+  if (matches(docItem, isBareNumberQuery)) scopeOut.push(docItem);
+
   if (activePage > 0) {
-    scopeItems.push({
+    const curPageItem = {
       group: groups.scope || "Scope",
       tag: { kind: "page", key: `page:${activePage}`, pageNum: activePage, label: t("chatPageLabel")(activePage) },
       displayLabel: t("chatCurPageLabel"),
       meta: `p.${activePage}`,
       searchExtra: `current page 현재 페이지 ${activePage} p.${activePage}`,
-    });
-  }
-  for (const it of scopeItems) {
-    if (matches(it)) out.push(it);
+    };
+    if (matches(curPageItem)) scopeOut.push(curPageItem);
   }
 
   // 2. Pages
@@ -3636,7 +4045,7 @@ function buildMentionItems(queryRaw) {
       meta: formatMentionPageMeta(pg),
       searchExtra: `page 페이지 p.${num} ${num}`,
     };
-    if (matches(it)) out.push(it);
+    if (matches(it)) pageOut.push(it);
   }
 
   // 3. Current page elements (blocks)
@@ -3658,16 +4067,26 @@ function buildMentionItems(queryRaw) {
         pageNum: activePage,
         blockId: blk.id,
         blockKind: kind,
+        ordinal,
         label: tagLabel,
       },
       sub: preview,
       meta: blk.render_mode === "image" ? (state.lang === "ko" ? "이미지" : "img") : "",
       searchExtra: `${kind} ${kindLabel} ${preview} ${blk.id}`,
     };
-    if (matches(it)) out.push(it);
+    if (matches(it)) blockOut.push(it);
   }
 
-  return out;
+  // P2-2: Rank exact page-number matches ahead of scope ("@2" -> "@페이지 2", not "@전체 문서")
+  if (queriedPageNum != null) {
+    pageOut.sort((a, b) => {
+      const ae = a.tag.pageNum === queriedPageNum ? 0 : 1;
+      const be = b.tag.pageNum === queriedPageNum ? 0 : 1;
+      return ae - be || a.tag.pageNum - b.tag.pageNum;
+    });
+    return [...pageOut, ...scopeOut, ...blockOut];
+  }
+  return [...scopeOut, ...pageOut, ...blockOut];
 }
 
 function renderMentionMenu() {
@@ -3764,6 +4183,7 @@ function closeMentionMenu() {
   state.mentionItems = [];
   state.mentionIndex = 0;
   state.mentionRange = null;
+  state.mentionBtnInsert = null;
   const menu = $("chatMentionMenu");
   const triggerBtn = $("chatMentionBtn");
   if (menu) {
@@ -3816,8 +4236,10 @@ function selectMentionItem(idx) {
 
   addChatContextTag(item.tag);
   closeMentionMenu();
+  saveActiveChatDraft();
   autoResizeChatInput();
   updateChatSendEnabled();
+  updateChatCharCount();
   input.focus();
 }
 
@@ -3832,7 +4254,22 @@ function triggerMentionFromButton() {
   const input = $("chatInput");
   if (!input || input.disabled) return;
   if (state.mentionOpen) {
+    const ins = state.mentionBtnInsert;
     closeMentionMenu();
+    // P2-15: Strip the auto-inserted lone "@" when toggling #chatMentionBtn closed
+    if (
+      ins &&
+      input.value.slice(ins.start, ins.end) === ins.text &&
+      (!state.mentionRange || !state.mentionRange.query) &&
+      (ins.end === input.value.length || /\s/.test(input.value[ins.end]))
+    ) {
+      input.value = `${input.value.slice(0, ins.start)}${input.value.slice(ins.end)}`;
+      input.setSelectionRange(ins.start, ins.start);
+      saveActiveChatDraft();
+      autoResizeChatInput();
+      updateChatSendEnabled();
+      updateChatCharCount();
+    }
     input.focus();
     return;
   }
@@ -3846,14 +4283,23 @@ function triggerMentionFromButton() {
   const caret = before.length + insert.length;
   input.focus();
   input.setSelectionRange(caret, caret);
+  saveActiveChatDraft();
   autoResizeChatInput();
   updateChatSendEnabled();
+  updateChatCharCount();
   detectMentionTrigger();
+  state.mentionBtnInsert = { start, end: caret, text: insert };
+}
+
+function parsePageFromBlockId(blockId) {
+  const m = String(blockId || "").match(/^p0*(\d+)_/i);
+  if (m) return Number(m[1]);
+  return null;
 }
 
 function synthesizeTagsFromMessage(msg) {
   if (Array.isArray(msg?.tags) && msg.tags.length > 0) {
-    return msg.tags.map((tItem) => tItem.label).filter(Boolean);
+    return msg.tags.map((tItem) => formatTagLabel(tItem) || tItem.label).filter(Boolean);
   }
   const sc = msg?.scope;
   if (!sc || sc.mode === "document") return [];
@@ -3863,14 +4309,20 @@ function synthesizeTagsFromMessage(msg) {
   if (sc.mode === "block") {
     const out = [];
     if (Array.isArray(sc.block_ids) && sc.block_ids.length > 0) {
-      if (sc.page_number) {
-        out.push(
-          sc.block_ids.length > 1
-            ? `p.${sc.page_number} · ${sc.block_ids.length}`
-            : `p.${sc.page_number} · ${t("chatScopeBlock")}`,
-        );
-      } else {
-        out.push(t("chatScopeBlock"));
+      // P1-1(b) / P1-4: Parse actual page number from each block_id instead of using scope.page_number for all
+      const countsByPage = new Map();
+      for (const bid of sc.block_ids) {
+        const pNum = parsePageFromBlockId(bid) || sc.page_number || 0;
+        countsByPage.set(pNum, (countsByPage.get(pNum) || 0) + 1);
+      }
+      const sortedPages = Array.from(countsByPage.keys()).sort((a, b) => a - b);
+      for (const pNum of sortedPages) {
+        const cnt = countsByPage.get(pNum);
+        if (pNum > 0) {
+          out.push(cnt > 1 ? `p.${pNum} · ${cnt}` : `p.${pNum} · ${t("chatScopeBlock")}`);
+        } else {
+          out.push(cnt > 1 ? `${t("chatScopeBlock")} · ${cnt}` : t("chatScopeBlock"));
+        }
       }
     } else if (sc.selected_text) {
       const snip = sc.selected_text.slice(0, 18);
@@ -3948,14 +4400,14 @@ function renderChatPanel() {
     } else {
       const revertedSet = cs.revertedMsgIds instanceof Set ? cs.revertedMsgIds : new Set();
 
-      // Determine the latest non-reverted undoable assistant turn
+      // Determine the latest non-reverted undoable assistant turn (respecting server-persisted msg.reverted)
       let latestUndoableIdx = -1;
       if (cs.canUndo && cs.undoDepth > 0) {
         for (let i = cs.messages.length - 1; i >= 0; i--) {
           const m = cs.messages[i];
           if (!m || m.role !== "assistant") continue;
           const mKey = getChatMsgKey(m, i);
-          if (revertedSet.has(mKey)) continue;
+          if (m.reverted === true || revertedSet.has(mKey)) continue;
           const hasChanges = Array.isArray(m.changes) && m.changes.length > 0;
           if (m.undo_seq != null || hasChanges) {
             latestUndoableIdx = i;
@@ -3966,7 +4418,7 @@ function renderChatPanel() {
           for (let i = cs.messages.length - 1; i >= 0; i--) {
             const m = cs.messages[i];
             if (!m || m.role !== "assistant") continue;
-            if (revertedSet.has(getChatMsgKey(m, i))) continue;
+            if (m.reverted === true || revertedSet.has(getChatMsgKey(m, i))) continue;
             latestUndoableIdx = i;
             break;
           }
@@ -4043,7 +4495,7 @@ function renderChatPanel() {
           });
           acts.appendChild(copyBtn);
 
-          const isReverted = revertedSet.has(msgKey);
+          const isReverted = msg.reverted === true || revertedSet.has(msgKey);
           if (isReverted) {
             const revLabel = document.createElement("span");
             revLabel.className = "chat-reverted-label";
@@ -4086,10 +4538,15 @@ function renderChatPanel() {
 
   const banner = $("chatComposerBanner");
   if (banner) {
+    const isJobPreparing =
+      snap?.status === "queued" ||
+      snap?.status === "running" ||
+      snap?.status === "paused" ||
+      cs.editMode === "pending";
     if (!cs.editable) {
       banner.hidden = false;
       banner.className = "chat-composer-banner";
-      banner.textContent = t("chatNotEditable");
+      banner.textContent = isJobPreparing ? t("chatPreparing") : t("chatNotEditable");
     } else if (cs.errorText) {
       banner.hidden = false;
       banner.className = "chat-composer-banner is-error";
@@ -4116,6 +4573,7 @@ function renderChatPanel() {
     statusMeta.textContent = formatEditModeLabel(cs.editMode);
   }
 
+  updateChatCharCount();
   updateChatSendEnabled();
 }
 
@@ -4150,65 +4608,140 @@ function autoResizeChatInput() {
   el.style.height = `${Math.min(160, Math.max(44, el.scrollHeight))}px`;
 }
 
-function formatChatError(err) {
-  if (err?.status === 409) return t("chatErrBusy");
-  if (err?.status === 429) return t("chatErrRate");
-  if (err?.status === 402) return t("chatErrBudget");
-  return err?.message || "Request failed";
+function updateChatCharCount() {
+  const input = $("chatInput");
+  const counter = $("chatCharCount");
+  if (!input || !counter) return;
+  const len = input.value.length;
+  if (len > 1800) {
+    counter.hidden = false;
+    counter.textContent = `${len}/2000`;
+    counter.classList.toggle("is-limit", len >= 2000);
+  } else {
+    counter.hidden = true;
+  }
 }
 
-function buildScopeFromTags(tags) {
+function formatChatError(err) {
+  return formatApiError(err);
+}
+
+async function resolveScopeAndPromptFromTags(jobId, tags, rawMessage) {
   const blockTags = tags.filter((tItem) => tItem.kind === "block");
+  const pageTags = tags.filter((tItem) => tItem.kind === "page" && tItem.pageNum > 0);
+  const uniquePageNums = Array.from(new Set(pageTags.map((tItem) => Number(tItem.pageNum)))).sort((a, b) => a - b);
+
+  // Case 1: Mixed block + page tags, OR multiple page tags
+  if ((blockTags.length > 0 && uniquePageNums.length > 0) || uniquePageNums.length > 1) {
+    const blockIdSet = new Set(blockTags.map((tItem) => tItem.blockId).filter(Boolean));
+    const missingPages = [];
+    for (const pNum of uniquePageNums) {
+      const blocks = await ensurePageBlocksLoaded(jobId, pNum);
+      if (Array.isArray(blocks) && blocks.length > 0) {
+        for (const blk of blocks) {
+          if (blk?.id) blockIdSet.add(blk.id);
+        }
+      } else {
+        missingPages.push(pNum);
+      }
+    }
+
+    if (missingPages.length === 0 && blockIdSet.size > 0) {
+      const blockIds = Array.from(blockIdSet);
+      const distinctPages = new Set();
+      for (const bid of blockIds) {
+        const parsed = parsePageFromBlockId(bid);
+        if (parsed) distinctPages.add(parsed);
+      }
+      for (const tItem of blockTags) {
+        if (tItem.pageNum) distinctPages.add(Number(tItem.pageNum));
+      }
+      const scope = { mode: "block", block_ids: blockIds };
+      if (distinctPages.size === 1) scope.page_number = Array.from(distinctPages)[0];
+      const selText = blockTags.find((tItem) => tItem.selectedText)?.selectedText;
+      if (selText) scope.selected_text = selText;
+      return { scope, messageToSend: rawMessage };
+    }
+
+    // Fallback when page blocks are unavailable: send document scope with explicit page context prefix
+    const allPages = new Set(uniquePageNums);
+    for (const tItem of blockTags) {
+      if (tItem.pageNum) allPages.add(Number(tItem.pageNum));
+    }
+    const pageList = Array.from(allPages).sort((a, b) => a - b).join(", ");
+    const prefix = pageList ? `[p.${pageList}] ` : "";
+    return { scope: { mode: "document" }, messageToSend: `${prefix}${rawMessage}` };
+  }
+
+  // Case 2: Block tag(s) only (keep ALL block_ids; omit page_number if spanning multiple pages)
   if (blockTags.length > 0) {
-    const first = blockTags[0];
-    const scope = {
-      mode: "block",
-      block_ids: blockTags.map((tItem) => tItem.blockId).filter(Boolean),
-    };
-    const pageNum = first.pageNum || (state.spotlightPage > 0 ? state.spotlightPage : null);
-    if (pageNum) scope.page_number = pageNum;
+    const blockIds = Array.from(new Set(blockTags.map((tItem) => tItem.blockId).filter(Boolean)));
+    const scope = { mode: "block", block_ids: blockIds };
+    const distinctPages = new Set();
+    for (const tItem of blockTags) {
+      const pNum = tItem.pageNum || parsePageFromBlockId(tItem.blockId);
+      if (pNum) distinctPages.add(Number(pNum));
+    }
+    if (distinctPages.size === 1) {
+      scope.page_number = Array.from(distinctPages)[0];
+    } else if (distinctPages.size === 0 && state.spotlightPage > 0) {
+      scope.page_number = state.spotlightPage;
+    }
     const selText = blockTags.find((tItem) => tItem.selectedText)?.selectedText;
     if (selText) scope.selected_text = selText;
-    return scope;
+    return { scope, messageToSend: rawMessage };
   }
-  const pageTag = tags.find((tItem) => tItem.kind === "page" && tItem.pageNum);
-  if (pageTag) {
-    return { mode: "page", page_number: pageTag.pageNum };
+
+  // Case 3: Single page tag
+  if (uniquePageNums.length === 1) {
+    return { scope: { mode: "page", page_number: uniquePageNums[0] }, messageToSend: rawMessage };
   }
-  return { mode: "document" };
+
+  return { scope: { mode: "document" }, messageToSend: rawMessage };
 }
 
 async function sendChatMessage() {
+  // P2-3: Never send edits behind an open rule promotion modal
+  if (!$("promoteBackdrop").hidden) return;
   const jobId = state.activeJobId;
   if (!jobId) return;
   const input = $("chatInput");
   const message = input.value.trim();
   if (!message) return;
+  if (message.length > 2000) {
+    toast(t("errMsgTooLong"), "error");
+    return;
+  }
 
   const cs = getChatState(jobId);
   if (!cs.editable || cs.sending) return;
 
   closeMentionMenu();
-  const usedTags = state.chatContextTags.map((tItem) => ({ ...tItem }));
-  const scope = buildScopeFromTags(usedTags);
-
+  const usedTags = cs.contextTags.map((tItem) => ({ ...tItem }));
   const savedInput = input.value;
+  const jobName = state.jobs.get(jobId)?.filename || jobId;
+
   input.value = "";
-  state.chatContextTags = [];
+  cs.draftText = "";
+  cs.contextTags = [];
   syncIframeChatHighlight();
   autoResizeChatInput();
+  updateChatCharCount();
   cs.errorText = "";
   cs.sending = true;
-  const optimisticUser = { role: "user", content: message, scope, tags: usedTags };
+  const optimisticUser = { role: "user", content: message, scope: { mode: "document" }, tags: usedTags };
   cs.messages.push(optimisticUser);
   renderChatPanel();
 
   try {
+    const { scope, messageToSend } = await resolveScopeAndPromptFromTags(jobId, usedTags, message);
+    optimisticUser.scope = scope;
+
     const res = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}/chat`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        message,
+        message: messageToSend,
         scope,
         active_global_rules: state.globalRules.filter((r) => r && r.enabled !== false),
       }),
@@ -4229,30 +4762,51 @@ async function sendChatMessage() {
     cs.undoDepth = Number(res?.undo_depth ?? cs.undoDepth + 1);
     cs.canUndo = Boolean(res?.can_undo ?? cs.undoDepth > 0);
     if (res?.total_cost_usd != null) cs.totalCostUsd = Number(res.total_cost_usd);
+    cs.blocksCache.clear();
 
-    if (res?.preview) {
-      await refreshEpubPreviewAfterEdit(res.preview);
-    }
-    toast(t("chatUpdatedToast"), "ok");
-
-    if (res?.suggested_rule) {
-      openPromoteModal(res.suggested_rule);
+    if (state.activeJobId === jobId) {
+      if (res?.preview) {
+        await refreshEpubPreviewAfterEdit(jobId, res.preview, res.changes);
+      }
+      if (state.activeJobId === jobId) {
+        toast(t("chatUpdatedToast"), "ok");
+        if (res?.suggested_rule) {
+          openPromoteModal(res.suggested_rule, jobId);
+        }
+      } else {
+        cs.needsPreviewRefresh = true;
+        toast(t("chatEditDoneBg")(jobName), "ok");
+      }
+    } else {
+      // P1-2: Finished in background while user switched documents — never clobber active doc!
+      cs.needsPreviewRefresh = true;
+      toast(t("chatEditDoneBg")(jobName), "ok");
     }
   } catch (err) {
-    // Roll back optimistic user bubble and restore typed text + tags so nothing is lost.
+    // Roll back optimistic user bubble and restore typed text + tags into the ORIGINAL job's state.
     const idx = cs.messages.lastIndexOf(optimisticUser);
     if (idx >= 0) cs.messages.splice(idx, 1);
     const msg = formatChatError(err);
     cs.errorText = msg;
-    input.value = savedInput;
-    state.chatContextTags = usedTags;
-    syncIframeChatHighlight();
-    autoResizeChatInput();
-    toast(msg, "error");
+    if (!cs.draftText) cs.draftText = savedInput;
+    if (cs.contextTags.length === 0) cs.contextTags = usedTags;
+    if (state.activeJobId === jobId) {
+      input.value = cs.draftText;
+      syncIframeChatHighlight();
+      autoResizeChatInput();
+      updateChatCharCount();
+      toast(msg, "error");
+    } else {
+      toast(t("chatEditErrBg")(jobName, msg), "error");
+    }
   } finally {
     cs.sending = false;
-    renderChatPanel();
-    if (!input.disabled && !isMobileChatLayout()) input.focus();
+    if (state.activeJobId === jobId) {
+      renderChatPanel();
+      if (!input.disabled && !isMobileChatLayout() && $("promoteBackdrop").hidden) {
+        input.focus();
+      }
+    }
   }
 }
 
@@ -4261,6 +4815,7 @@ async function undoChatTurn(msgKey) {
   if (!jobId) return;
   const cs = getChatState(jobId);
   if (!cs.canUndo || cs.sending) return;
+  const jobName = state.jobs.get(jobId)?.filename || jobId;
 
   cs.sending = true;
   cs.errorText = "";
@@ -4273,41 +4828,70 @@ async function undoChatTurn(msgKey) {
     cs.undoDepth = Number.isFinite(nextDepth) ? Math.max(0, nextDepth) : 0;
     cs.canUndo = Boolean(res?.can_undo ?? cs.undoDepth > 0) && cs.undoDepth > 0;
     if (!(cs.revertedMsgIds instanceof Set)) cs.revertedMsgIds = new Set();
-    if (msgKey) cs.revertedMsgIds.add(msgKey);
-    if (res?.preview) {
-      await refreshEpubPreviewAfterEdit(res.preview);
+    if (msgKey) {
+      cs.revertedMsgIds.add(msgKey);
+      cs.messages.forEach((m, i) => {
+        if (getChatMsgKey(m, i) === msgKey) m.reverted = true;
+      });
     }
-    toast(t("chatRevertedToast"), "ok");
+    cs.blocksCache.clear();
+
+    if (state.activeJobId === jobId) {
+      if (res?.preview) {
+        await refreshEpubPreviewAfterEdit(jobId, res.preview, null);
+      }
+      await loadChatSession(jobId, { force: true });
+      if (state.activeJobId === jobId) {
+        toast(t("chatRevertedToast"), "ok");
+      }
+    } else {
+      cs.needsPreviewRefresh = true;
+      await loadChatSession(jobId, { force: true });
+      toast(t("chatUndoDoneBg")(jobName), "ok");
+    }
   } catch (err) {
     const msg = formatChatError(err);
     cs.errorText = msg;
-    toast(msg, "error");
+    if (state.activeJobId === jobId) {
+      toast(msg, "error");
+    } else {
+      toast(t("chatUndoErrBg")(jobName, msg), "error");
+    }
   } finally {
     cs.sending = false;
-    renderChatPanel();
+    if (state.activeJobId === jobId) renderChatPanel();
   }
 }
 
-async function refreshEpubPreviewAfterEdit(preview) {
-  const jobId = state.activeJobId;
-  if (!jobId) return;
+async function refreshEpubPreviewAfterEdit(jobId, preview, changes = null) {
+  if (!jobId || state.activeJobId !== jobId) return;
 
-  if (Array.isArray(preview?.chapters) && preview.chapters.length > 0) {
+  const hasChapterObjects =
+    Array.isArray(preview?.chapters) &&
+    preview.chapters.length > 0 &&
+    typeof preview.chapters[0] === "object" &&
+    preview.chapters[0] !== null &&
+    "id" in preview.chapters[0];
+  if (hasChapterObjects) {
     state.chapters = preview.chapters;
     renderChapterSelect();
   } else {
-    await refreshChapters();
+    await refreshChapters(jobId);
   }
+  if (state.activeJobId !== jobId) return;
 
   // Update job snapshot & download size info cleanly
   try {
     const fresh = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}`);
     if (fresh?.job_id) {
       state.jobs.set(jobId, fresh);
-      updateDownloadButton();
-      updateJobControls();
+      if (state.activeJobId === jobId) {
+        updateDownloadButton();
+        updateJobControls();
+      }
     }
   } catch { /* ignore */ }
+  if (state.activeJobId !== jobId) return;
 
   if (preview?.epub_size_bytes != null) {
     const kb = (Number(preview.epub_size_bytes) / 1024).toFixed(1);
@@ -4315,15 +4899,32 @@ async function refreshEpubPreviewAfterEdit(preview) {
     if (dlBtn) dlBtn.title = `${kb} KB`;
   }
 
+  // Clear stale block cache so subsequent block listings reflect new structure.
+  const cs = getChatState(jobId);
+  cs.blocksCache.clear();
+
+  const updatedIds = Array.isArray(preview?.updated_chapter_ids) ? preview.updated_chapter_ids : [];
+  const updatedPages = Array.isArray(preview?.updated_pages) ? preview.updated_pages : [];
+  const isStyleOnly =
+    (updatedIds.length === 0 && updatedPages.length === 0) ||
+    (Array.isArray(changes) &&
+      changes.length > 0 &&
+      changes.every((c) => c?.op === "update_style_overrides"));
+
+  // P2-11: Style-only edits refresh CSS in-place WITHOUT jumping chapter or scroll position.
+  if (isStyleOnly) {
+    await refreshEpubCss(jobId);
+    return;
+  }
+
   // Preserve scroll position in #readerIframe while refreshing content in-place.
   const iframe = $("readerIframe");
   const doc = iframe?.contentDocument;
   const prevScroll = doc?.documentElement?.scrollTop || doc?.body?.scrollTop || 0;
-  const updatedIds = Array.isArray(preview?.updated_chapter_ids) ? preview.updated_chapter_ids : [];
 
   // Patch live stream chunks directly if backend sent updated_pages.
-  if (state.selectedChapter === "__live__" && Array.isArray(preview?.updated_pages) && preview.updated_pages.length > 0) {
-    for (const up of preview.updated_pages) {
+  if (state.selectedChapter === "__live__" && updatedPages.length > 0) {
+    for (const up of updatedPages) {
       if (!up?.page_num) continue;
       const p = getOrCreatePage(up.page_num);
       if (typeof up.html_fragment === "string") {
@@ -4332,6 +4933,7 @@ async function refreshEpubPreviewAfterEdit(preview) {
       }
     }
     await refreshEpubCss(jobId);
+    if (state.activeJobId !== jobId) return;
     if (doc?.documentElement) doc.documentElement.scrollTop = prevScroll;
     syncIframePickState();
     syncIframeChatHighlight();
@@ -4348,6 +4950,7 @@ async function refreshEpubPreviewAfterEdit(preview) {
       const html = await apiFetch(
         `/api/jobs/${encodeURIComponent(jobId)}/chapters/${encodeURIComponent(targetChapterId)}/html`,
       );
+      if (state.activeJobId !== jobId) return;
       if (doc?.body && !iframe.hidden) {
         const parsed = new DOMParser().parseFromString(html, "text/html");
         syncRootAttributes(doc, parsed);
@@ -4360,6 +4963,7 @@ async function refreshEpubPreviewAfterEdit(preview) {
         injectChatPickHooks(iframe);
         syncIframeChatHighlight();
         await refreshEpubCss(jobId);
+        if (state.activeJobId !== jobId) return;
         requestAnimationFrame(() => {
           if (doc.documentElement) doc.documentElement.scrollTop = prevScroll;
           if (doc.body) doc.body.scrollTop = prevScroll;
@@ -4367,6 +4971,7 @@ async function refreshEpubPreviewAfterEdit(preview) {
       } else {
         iframe.srcdoc = html;
         iframe.addEventListener("load", () => {
+          if (state.activeJobId !== jobId) return;
           applyReaderTheme();
           injectChatPickHooks(iframe);
           syncIframeChatHighlight();
@@ -4385,11 +4990,13 @@ async function refreshEpubPreviewAfterEdit(preview) {
       const html = await apiFetch(
         `/api/jobs/${encodeURIComponent(jobId)}/chapters/${encodeURIComponent(state.selectedChapter)}/html`,
       );
+      if (state.activeJobId !== jobId) return;
       $("readerEmptyState").hidden = true;
       iframe.hidden = false;
       state.iframeDocReady = false;
       iframe.srcdoc = html;
       iframe.addEventListener("load", () => {
+        if (state.activeJobId !== jobId) return;
         applyReaderTheme();
         injectChatPickHooks(iframe);
         syncIframeChatHighlight();
@@ -4400,29 +5007,56 @@ async function refreshEpubPreviewAfterEdit(preview) {
       }, { once: true });
     } catch { /* ignore */ }
   } else {
-    // Style-only edits may have no updated_chapter_ids/updated_pages; still refresh live EPUB CSS.
     await refreshEpubCss(jobId);
   }
-
-  // Clear stale block cache so subsequent block listings reflect new structure.
-  const cs = getChatState(jobId);
-  cs.blocksCache.clear();
 }
 
 function inferChatBlockKind(el) {
   if (!el) return "paragraph";
   const explicit = el.getAttribute?.("data-kind");
-  if (explicit) return explicit;
+  if (explicit) return String(explicit).toLowerCase();
   const tagName = (el.tagName || "").toLowerCase();
+  const cls = el.classList;
   if (
     el.matches?.("table, .table-wrap") ||
-    el.classList?.contains("table-fallback-text") ||
+    cls?.contains("table-fallback-text") ||
     !!el.querySelector?.("table")
   ) {
     return "table";
   }
-  if (tagName === "figure" || tagName === "img" || el.classList?.contains("figure")) {
+  if (tagName === "figure" || tagName === "img" || cls?.contains("figure")) {
     return "figure";
+  }
+  if (
+    tagName === "pre" ||
+    tagName === "code" ||
+    cls?.contains("code-block") ||
+    (tagName === "div" && !!el.querySelector?.(":scope > pre"))
+  ) {
+    return "code";
+  }
+  if (
+    tagName === "math" ||
+    cls?.contains("equation") ||
+    cls?.contains("eq-wrap") ||
+    el.matches?.(".equation, .eq-wrap, math")
+  ) {
+    return "equation";
+  }
+  if (tagName === "ul" || tagName === "ol") return "list";
+  if (tagName === "blockquote") return "blockquote";
+  if (
+    (tagName === "aside" && cls?.contains("callout")) ||
+    cls?.contains("callout")
+  ) {
+    return "callout";
+  }
+  if (
+    el.getAttribute?.("epub:type") === "footnote" ||
+    el.getAttribute?.("role") === "doc-footnote" ||
+    cls?.contains("footnote")
+  ) {
+    return "footnote_def";
   }
   if (/^h[1-6]$/.test(tagName)) return "heading";
   return "paragraph";
@@ -4502,6 +5136,7 @@ function injectChatPickHooks(iframe) {
           pageNum,
           blockId,
           blockKind: kind,
+          ordinal,
           label,
         },
         { toggleIfExists: true },
@@ -4576,7 +5211,7 @@ function syncIframeChatHighlight() {
   const doc = $("readerIframe")?.contentDocument;
   if (!doc) return;
   doc.querySelectorAll(".is-chat-selected").forEach((n) => n.classList.remove("is-chat-selected"));
-  const blockIds = state.chatContextTags
+  const blockIds = getActiveChatTags()
     .filter((tItem) => tItem.kind === "block" && tItem.blockId)
     .map((tItem) => tItem.blockId);
   for (const id of blockIds) {
@@ -4675,7 +5310,7 @@ function wireEvents() {
           : (state.lang === "ko" ? "변환을 재개했습니다" : "Conversion resumed"),
       );
     } catch (err) {
-      toast(err.message, "error");
+      toast(formatApiError(err), "error");
     }
   });
 
@@ -4689,7 +5324,7 @@ function wireEvents() {
       showBanner(t("cancelledStatus"), "is-warn");
       toast(t("cancelledStatus"));
     } catch (err) {
-      toast(err.message, "error");
+      toast(formatApiError(err), "error");
     }
   });
 
@@ -4844,7 +5479,14 @@ function wireEvents() {
   $("chatMentionBtn").addEventListener("click", triggerMentionFromButton);
   $("chatPickToggleBtn").addEventListener("click", toggleChatPickMode);
   $("chatInput").addEventListener("input", () => {
+    saveActiveChatDraft();
+    // Clear tracked mentionBtnInsert if user modifies the inserted text
+    const ins = state.mentionBtnInsert;
+    if (ins && $("chatInput").value.slice(ins.start, ins.end) !== ins.text) {
+      state.mentionBtnInsert = null;
+    }
     autoResizeChatInput();
+    updateChatCharCount();
     updateChatSendEnabled();
     detectMentionTrigger();
   });
@@ -4888,7 +5530,7 @@ function wireEvents() {
       !e.currentTarget.value &&
       e.currentTarget.selectionStart === 0 &&
       e.currentTarget.selectionEnd === 0 &&
-      state.chatContextTags.length > 0
+      getActiveChatTags().length > 0
     ) {
       e.preventDefault();
       popLastChatContextTag();
@@ -5044,6 +5686,7 @@ function wireEvents() {
 }
 
 // --- Init ---
+readSampleJobMap();
 applyI18n();
 wireEvents();
 loadSamples();

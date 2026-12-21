@@ -434,8 +434,8 @@ fn aggregate_tools(ledgers: &[RunLedger]) -> Vec<ToolAgg> {
             doc_scores.insert(r.doc_id.clone(), doc_core);
         }
         cer_vals.sort_by(|a, b| a.total_cmp(b));
-        let cer_macro = (!cer_vals.is_empty())
-            .then(|| cer_vals.iter().sum::<f64>() / cer_vals.len() as f64);
+        let cer_macro =
+            (!cer_vals.is_empty()).then(|| cer_vals.iter().sum::<f64>() / cer_vals.len() as f64);
         let cer_median = if cer_vals.is_empty() {
             None
         } else {
@@ -446,8 +446,7 @@ fn aggregate_tools(ledgers: &[RunLedger]) -> Vec<ToolAgg> {
                 0.5 * (cer_vals[mid - 1] + cer_vals[mid])
             })
         };
-        let cer_micro =
-            (gt_chars_sum > 0).then(|| edit_dist_sum as f64 / gt_chars_sum as f64);
+        let cer_micro = (gt_chars_sum > 0).then(|| edit_dist_sum as f64 / gt_chars_sum as f64);
         let cost_usd: f64 = rows.iter().map(|r| r.api_usd).sum();
         let cold_ms_avg: f64 = rows.iter().map(|r| r.cold_ms as f64).sum::<f64>() / total;
         let warm_ms_avg: f64 = rows.iter().map(|r| r.warm_ms as f64).sum::<f64>() / total;

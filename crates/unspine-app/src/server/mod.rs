@@ -2,9 +2,9 @@
 
 pub mod guard;
 mod handlers;
-pub mod telemetry;
 #[cfg(test)]
 mod rules_chat_tests;
+pub mod telemetry;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -12,21 +12,23 @@ use std::time::Instant;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, MatchedPath, Request};
+use axum::extract::{DefaultBodyLimit, MatchedPath, Request, State};
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderName, REFERRER_POLICY,
-    X_CONTENT_TYPE_OPTIONS,
+    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST, HeaderName, ORIGIN,
+    REFERRER_POLICY, STRICT_TRANSPORT_SECURITY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use axum::http::{HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use rust_embed::RustEmbed;
+use tokio::sync::watch;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::engine_api::EngineHandle;
 
 const MAX_UPLOAD_BYTES: usize = 250 * 1024 * 1024;
+const MAX_RULES_BODY_BYTES: usize = 64 * 1024;
 
 #[derive(RustEmbed)]
 #[folder = "web/"]
@@ -57,6 +59,14 @@ pub fn build_router_with_body_limit(
     engine: Arc<dyn EngineHandle>,
     max_body_bytes: usize,
 ) -> Router {
+    build_router_with_body_limit_and_shutdown(engine, max_body_bytes, None)
+}
+
+pub fn build_router_with_body_limit_and_shutdown(
+    engine: Arc<dyn EngineHandle>,
+    max_body_bytes: usize,
+    shutdown_rx: Option<watch::Receiver<bool>>,
+) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(|origin, _req| {
             is_loopback_origin(origin)
@@ -71,7 +81,20 @@ pub fn build_router_with_body_limit(
         ])
         .allow_headers([CONTENT_TYPE, HeaderName::from_static("last-event-id")]);
 
-    Router::new()
+    let rules_router = Router::new()
+        .route(
+            "/api/rules",
+            get(handlers::list_rules).post(handlers::create_rule),
+        )
+        .route(
+            "/api/rules/{id}",
+            put(handlers::update_rule)
+                .patch(handlers::update_rule)
+                .delete(handlers::delete_rule),
+        )
+        .layer(DefaultBodyLimit::max(MAX_RULES_BODY_BYTES));
+
+    let mut router = Router::new()
         .route("/api/health", get(handlers::health))
         .route("/api/events", get(handlers::stream_all_events))
         .route("/api/samples", get(handlers::list_samples))
@@ -112,16 +135,7 @@ pub fn build_router_with_body_limit(
         .route("/api/jobs/{id}/epub/css", get(handlers::get_epub_css))
         .route("/api/jobs/{id}/epub", get(handlers::download_epub))
         .route("/api/jobs/{id}/report", get(handlers::get_report))
-        .route(
-            "/api/rules",
-            get(handlers::list_rules).post(handlers::create_rule),
-        )
-        .route(
-            "/api/rules/{id}",
-            put(handlers::update_rule)
-                .patch(handlers::update_rule)
-                .delete(handlers::delete_rule),
-        )
+        .merge(rules_router)
         .route("/api/jobs/{id}/chat", get(handlers::get_chat_state))
         .merge(
             Router::new()
@@ -139,10 +153,19 @@ pub fn build_router_with_body_limit(
         )
         .fallback(serve_static)
         .route_layer(middleware::from_fn(trace_http_privacy_safe))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&engine),
+            verify_same_origin_on_writes,
+        ))
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .layer(cors)
-        .layer(middleware::from_fn(apply_security_headers))
-        .with_state(engine)
+        .layer(middleware::from_fn(apply_security_headers));
+
+    if let Some(rx) = shutdown_rx {
+        router = router.layer(axum::Extension(rx));
+    }
+
+    router.with_state(engine)
 }
 
 pub async fn serve(engine: Arc<dyn EngineHandle>, host: &str, port: u16) -> anyhow::Result<()> {
@@ -184,7 +207,8 @@ pub async fn serve(engine: Arc<dyn EngineHandle>, host: &str, port: u16) -> anyh
         .saturating_mul(1024 * 1024)
         .clamp(4 * 1024 * 1024, MAX_UPLOAD_BYTES as u64) as usize;
 
-    let app = build_router_with_body_limit(engine, body_limit);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let app = build_router_with_body_limit_and_shutdown(engine, body_limit, Some(shutdown_rx));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(
         "unspine Web Studio listening on http://{addr} (body_limit={}MB, ttl={}s, public_mode={})",
@@ -196,14 +220,101 @@ pub async fn serve(engine: Arc<dyn EngineHandle>, host: &str, port: u16) -> anyh
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(shutdown_signal(shutdown_tx))
     .await?;
     Ok(())
 }
 
-async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
-    tracing::info!("shutdown signal received, stopping Web Studio");
+async fn shutdown_signal(shutdown_tx: watch::Sender<bool>) {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm =
+            signal(SignalKind::terminate()).expect("failed to install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+    let _ = shutdown_tx.send(true);
+    tracing::info!("shutdown signal received, draining SSE streams and stopping Web Studio");
+}
+
+fn split_host_and_port(authority: &str) -> (String, Option<u16>) {
+    let raw = authority.trim();
+    if let Some(rest) = raw.strip_prefix('[') {
+        let end = rest.find(']').unwrap_or(rest.len());
+        let host = rest[..end].to_ascii_lowercase();
+        let port = rest[end..]
+            .strip_prefix("]:")
+            .and_then(|p| p.parse::<u16>().ok());
+        (host, port)
+    } else if let Some((h, p)) = raw.rsplit_once(':')
+        && let Ok(port) = p.parse::<u16>()
+    {
+        (h.to_ascii_lowercase(), Some(port))
+    } else {
+        (raw.to_ascii_lowercase(), None)
+    }
+}
+
+async fn verify_same_origin_on_writes(
+    State(engine): State<Arc<dyn EngineHandle>>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let is_write = matches!(
+        *req.method(),
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    );
+    if is_write && engine.get_raw_config().await.server.public_mode {
+        let headers = req.headers();
+        if let Some(sfs) = headers
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_ascii_lowercase())
+            && sfs == "cross-site"
+        {
+            return (
+                StatusCode::FORBIDDEN,
+                [(CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+                "{\"error\":{\"code\":\"csrf_origin_mismatch\",\"message\":\"Cross-site write request rejected\"}}",
+            )
+                .into_response();
+        }
+        if let Some(origin_raw) = headers.get(ORIGIN).and_then(|v| v.to_str().ok()) {
+            let origin_ok = if let Ok(origin_uri) = origin_raw.trim().parse::<Uri>()
+                && let Some(origin_host) = origin_uri.host()
+                && let Some(host_raw) = headers.get(HOST).and_then(|v| v.to_str().ok())
+            {
+                let (req_host, req_port) = split_host_and_port(host_raw);
+                let orig_host_norm = origin_host
+                    .trim_matches(|c| c == '[' || c == ']')
+                    .to_ascii_lowercase();
+                let orig_port = origin_uri.port_u16();
+                orig_host_norm == req_host
+                    && match (orig_port, req_port) {
+                        (Some(op), Some(rp)) => op == rp,
+                        _ => true,
+                    }
+            } else {
+                false
+            };
+            if !origin_ok {
+                return (
+                    StatusCode::FORBIDDEN,
+                    [(CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+                    "{\"error\":{\"code\":\"csrf_origin_mismatch\",\"message\":\"Origin does not match request host\"}}",
+                )
+                    .into_response();
+            }
+        }
+    }
+    next.run(req).await
 }
 
 async fn trace_http_privacy_safe(req: Request<Body>, next: Next) -> Response {
@@ -229,14 +340,30 @@ async fn trace_http_privacy_safe(req: Request<Body>, next: Next) -> Response {
 }
 
 async fn apply_security_headers(req: Request<Body>, next: Next) -> Response {
+    let is_https = req
+        .headers()
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"));
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
     headers
         .entry(X_CONTENT_TYPE_OPTIONS)
         .or_insert(HeaderValue::from_static("nosniff"));
     headers
+        .entry(X_FRAME_OPTIONS)
+        .or_insert(HeaderValue::from_static("SAMEORIGIN"));
+    headers
         .entry(REFERRER_POLICY)
-        .or_insert(HeaderValue::from_static("no-referrer"));
+        .or_insert(HeaderValue::from_static("same-origin"));
+    if is_https {
+        headers
+            .entry(STRICT_TRANSPORT_SECURITY)
+            .or_insert(HeaderValue::from_static(
+                "max-age=31536000; includeSubDomains",
+            ));
+    }
     // Chapter HTML 200 responses already set a stricter script-blocking CSP before reaching here;
     // error responses (400/404) on `/html` still receive the default CSP.
     if !headers.contains_key(CONTENT_SECURITY_POLICY) {
@@ -922,7 +1049,7 @@ mod tests {
         {
             let mut cfg = engine.cfg.write().await;
             cfg.server.public_mode = true;
-            cfg.vision.base_url = "https://private-proxy.example.internal/v1".into();
+            cfg.vision.base_url = "https://private-proxy.example.test/v1".into();
             cfg.vision.model = "acct1/muse-ember-1.1".into();
         }
         let (addr, handle) = spawn_test_server(engine).await;
@@ -935,7 +1062,7 @@ mod tests {
         assert!(cfg.starts_with("HTTP/1.1 200 OK"), "{cfg}");
         assert!(cfg.contains("\"public_mode\":true"), "{cfg}");
         assert!(cfg.contains("\"model\":\"muse-ember-1.1\""), "{cfg}");
-        assert!(!cfg.contains("private-proxy.example.internal"), "{cfg}");
+        assert!(!cfg.contains("private-proxy.example.test"), "{cfg}");
         assert!(!cfg.contains("acct1/"), "{cfg}");
         assert!(!cfg.contains("1111"), "{cfg}");
 
@@ -1056,10 +1183,7 @@ mod tests {
         let resp_b = raw_request(addr, &https_req).await;
         assert!(resp_b.starts_with("HTTP/1.1 201 Created"), "{resp_b}");
         let (cookie_b, full_set_cookie_b) = extract_set_cookie_pair(&resp_b);
-        assert!(
-            full_set_cookie_b.contains("Secure"),
-            "{full_set_cookie_b}"
-        );
+        assert!(full_set_cookie_b.contains("Secure"), "{full_set_cookie_b}");
         assert_ne!(cookie_a, cookie_b);
         let job_b_id = extract_json_body(&resp_b)["job_id"]
             .as_str()
@@ -2093,9 +2217,11 @@ mod tests {
             ("attack4_exp_form_2p20", attack4_exp.as_slice()),
         ] {
             for path in ["/api/jobs?dry_run=true", "/api/jobs"] {
-                let resp = raw_request_bytes(addr, &upload(path, &format!("{label}.pdf"), pdf)).await;
+                let resp =
+                    raw_request_bytes(addr, &upload(path, &format!("{label}.pdf"), pdf)).await;
                 assert!(
-                    resp.starts_with("HTTP/1.1 400 Bad Request") && resp.contains("\"invalid_file\""),
+                    resp.starts_with("HTTP/1.1 400 Bad Request")
+                        && resp.contains("\"invalid_file\""),
                     "{label} on {path} must return 400 invalid_file, got: {resp}"
                 );
                 assert_eq!(

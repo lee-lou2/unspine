@@ -1080,7 +1080,9 @@ pub fn apply_book_edit_plan(
         if from_page == 0 || to_page != from_page.saturating_add(1) {
             ops_rejected += 1;
             hard_ops_rejected += 1;
-            rejected_reasons.push(format!("set_seam non-adjacent pages {from_page}->{to_page}"));
+            rejected_reasons.push(format!(
+                "set_seam non-adjacent pages {from_page}->{to_page}"
+            ));
             continue;
         }
         let from_idx = working.iter().position(|d| d.page_num == from_page);
@@ -1434,7 +1436,8 @@ pub fn merge_window_edit_plans(
                         .get(block_id)
                         .copied()
                         .unwrap_or((usize::MAX, usize::MAX));
-                    let is_owner = owns_page(*own_start, *own_end, (ord.0 != usize::MAX).then_some(ord.0));
+                    let is_owner =
+                        owns_page(*own_start, *own_end, (ord.0 != usize::MAX).then_some(ord.0));
                     match heading_ops.get(block_id) {
                         Some((prev_owner, _, _)) if *prev_owner && !is_owner => {}
                         Some((prev_owner, _, _)) if *prev_owner == is_owner => {}
@@ -1449,11 +1452,8 @@ pub fn merge_window_edit_plans(
                             .get(rid)
                             .copied()
                             .unwrap_or((usize::MAX, usize::MAX));
-                        let is_owner = owns_page(
-                            *own_start,
-                            *own_end,
-                            (ord.0 != usize::MAX).then_some(ord.0),
-                        );
+                        let is_owner =
+                            owns_page(*own_start, *own_end, (ord.0 != usize::MAX).then_some(ord.0));
                         match hf_entries.get(rid) {
                             Some((prev_owner, _, _)) if *prev_owner && !is_owner => {}
                             Some((prev_owner, _, _)) if *prev_owner == is_owner => {}
@@ -1471,11 +1471,8 @@ pub fn merge_window_edit_plans(
                         .get(first_block_id)
                         .copied()
                         .unwrap_or((usize::MAX, usize::MAX));
-                    let is_owner = owns_page(
-                        *own_start,
-                        *own_end,
-                        (ord.0 != usize::MAX).then_some(ord.0),
-                    );
+                    let is_owner =
+                        owns_page(*own_start, *own_end, (ord.0 != usize::MAX).then_some(ord.0));
                     let key = (first_block_id.clone(), second_block_id.clone());
                     match table_merges.get(&key) {
                         Some((prev_owner, _)) if *prev_owner && !is_owner => {}
@@ -1722,12 +1719,8 @@ pub async fn run_book_editor_with_rules(
         .await
         {
             Ok(w) => {
-                let applied = apply_book_edit_plan(
-                    drafts,
-                    &w.plan,
-                    &built.alias_to_real,
-                    &built.block_geoms,
-                );
+                let applied =
+                    apply_book_edit_plan(drafts, &w.plan, &built.alias_to_real, &built.block_geoms);
                 return BookEditorResult {
                     drafts_modified: applied.committed && applied.ops_applied > 0,
                     seam_overrides: applied.seam_overrides,
@@ -1866,8 +1859,8 @@ pub async fn run_book_editor_with_rules(
                     cached_tok += c.cached_tokens;
                     est_usd += c.estimated_usd;
                 }
-                let cost_opt = (agg_cost.calls > 0 || agg_cost.cached_tokens > 0)
-                    .then_some(agg_cost);
+                let cost_opt =
+                    (agg_cost.calls > 0 || agg_cost.cached_tokens > 0).then_some(agg_cost);
                 return BookEditorResult {
                     drafts_modified: false,
                     seam_overrides: HashMap::new(),
@@ -3299,34 +3292,38 @@ mod tests {
             ),
             draft(
                 2,
-                vec![
-                    para("p2_start", 2, "Next paragraph on page two ends with CJK period。"),
-                ],
+                vec![para(
+                    "p2_start",
+                    2,
+                    "Next paragraph on page two ends with CJK period。",
+                )],
             ),
             draft(
                 3,
-                vec![
-                    para("p3_start", 3, "한국어 문장이 마침표로 끝난다."),
-                ],
+                vec![para("p3_start", 3, "한국어 문장이 마침표로 끝난다.")],
             ),
             draft(
                 4,
-                vec![
-                    para("p4_mid", 4, "Mid-sentence clause without terminal punctuation"),
-                ],
+                vec![para(
+                    "p4_mid",
+                    4,
+                    "Mid-sentence clause without terminal punctuation",
+                )],
             ),
             draft(
                 5,
                 vec![
                     heading("p5_h", 5, 2, "Section 2 Heading"),
-                    para("p5_mid", 5, "Another mid-sentence clause without punctuation"),
+                    para(
+                        "p5_mid",
+                        5,
+                        "Another mid-sentence clause without punctuation",
+                    ),
                 ],
             ),
             draft(
                 6,
-                vec![
-                    para("p6_indent", 6, "\u{3000}Indented new CJK paragraph."),
-                ],
+                vec![para("p6_indent", 6, "\u{3000}Indented new CJK paragraph.")],
             ),
         ];
 
@@ -3412,14 +3409,15 @@ mod tests {
                     source_page: 2,
                 },
                 para("p2_note", 2, "최대 인력 수임."),
-                para("p2_prose", 2, "알 수 있었다. 지자체 대응 역량이 강화되었다."),
+                para(
+                    "p2_prose",
+                    2,
+                    "알 수 있었다. 지자체 대응 역량이 강화되었다.",
+                ),
             ],
         );
 
-        let d3 = draft(
-            3,
-            vec![para("p3_end", 3, "本データセットが転用できる．")],
-        );
+        let d3 = draft(3, vec![para("p3_end", 3, "本データセットが転用できる．")]);
         let d4 = draft(4, vec![para("p4_next", 4, "図 1 に示すように")]);
 
         let built = build_book_skeleton(
@@ -3532,12 +3530,7 @@ mod tests {
                 },
             ],
         };
-        let out = apply_book_edit_plan(
-            &mut drafts,
-            &plan,
-            &skel.alias_to_real,
-            &skel.block_geoms,
-        );
+        let out = apply_book_edit_plan(&mut drafts, &plan, &skel.alias_to_real, &skel.block_geoms);
         assert!(
             out.committed && !out.rolled_back,
             "chained merge_tables must not roll back: {:?}",
@@ -3547,7 +3540,10 @@ mod tests {
         assert_eq!(out.ops_applied, 5);
         assert!((out.invariance_score - 1.0).abs() < 1e-6);
         assert!(matches!(drafts[0].blocks[0], Block::Paragraph { .. }));
-        assert!(matches!(drafts[1].blocks[0], Block::Heading { level: 1, .. }));
+        assert!(matches!(
+            drafts[1].blocks[0],
+            Block::Heading { level: 1, .. }
+        ));
         let Block::Table { rows, .. } = &drafts[1].blocks[1] else {
             panic!("expected merged table on page 2");
         };
@@ -3742,9 +3738,16 @@ mod tests {
         assert!((res.telemetry.invariance_score - 1.0).abs() < 1e-6);
         assert!(res.telemetry.skeleton_tokens_est < CHUNKED_SKELETON_TOKEN_THRESHOLD);
         assert_eq!(mock.calls.lock().unwrap().len(), windows.len());
-        assert_eq!(res.seam_overrides.get(&(116, 117)), Some(&SeamAction::Merge));
+        assert_eq!(
+            res.seam_overrides.get(&(116, 117)),
+            Some(&SeamAction::Merge)
+        );
         // Running header removed cleanly across all 350 pages without duplicating overlap drops.
-        assert!(drafts.iter().all(|d| !d.blocks.iter().any(|b| b.id().ends_with("_hf"))));
+        assert!(
+            drafts
+                .iter()
+                .all(|d| !d.blocks.iter().any(|b| b.id().ends_with("_hf")))
+        );
         // Promoted headings on page 1, 36, ..., 316 committed globally.
         assert!(matches!(
             drafts[0].blocks[0],

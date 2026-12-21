@@ -167,7 +167,12 @@ fn assert_epubcheck_passed(label: &str, epub_bytes: &[u8]) {
     let ec = run_epubcheck_cli(tmp.path());
     if !matches!(ec, EpubCheckStatus::Passed) {
         let diag = std::process::Command::new("java")
-            .args(["-jar", "../../bench/.tools/epubcheck/epubcheck.jar", "--json", "-"])
+            .args([
+                "-jar",
+                "../../bench/.tools/epubcheck/epubcheck.jar",
+                "--json",
+                "-",
+            ])
             .arg(tmp.path())
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
@@ -209,8 +214,7 @@ async fn submit_and_wait_showcase(
     let minted = extract_cookie_pair(&head);
     for _ in 0..100 {
         let snap = engine.get_job(&job_id).await.expect("get_job");
-        if matches!(snap.status, JobStatus::Completed | JobStatus::WaitingReview)
-            && snap.epub_ready
+        if matches!(snap.status, JobStatus::Completed | JobStatus::WaitingReview) && snap.epub_ready
         {
             return (job_id, minted);
         }
@@ -371,7 +375,8 @@ async fn u1_rule_crud_local_persistence_and_validation() {
     )
     .await;
     assert_eq!(st_put404, 404);
-    let (st_del404, _, _) = http_json(addr, "DELETE", "/api/rules/rule_does_not_exist", None, "").await;
+    let (st_del404, _, _) =
+        http_json(addr, "DELETE", "/api/rules/rule_does_not_exist", None, "").await;
     assert_eq!(st_del404, 404);
 
     // Empty / whitespace-only -> 400
@@ -493,8 +498,14 @@ fn u2_rule_serialization_merge_precedence_and_dedup() {
     // Duplicate normalization: "표는 사진으로" vs "모든 표는 이미지로"
     let (cat_a, act_a) = infer_rule_action_and_category("표는 사진으로", None, None);
     let (cat_b, act_b) = infer_rule_action_and_category("모든 표는 이미지로", None, None);
-    assert_eq!((cat_a, &act_a), (RuleCategory::Table, &RuleAction::TablesAsImages));
-    assert_eq!((cat_b, &act_b), (RuleCategory::Table, &RuleAction::TablesAsImages));
+    assert_eq!(
+        (cat_a, &act_a),
+        (RuleCategory::Table, &RuleAction::TablesAsImages)
+    );
+    assert_eq!(
+        (cat_b, &act_b),
+        (RuleCategory::Table, &RuleAction::TablesAsImages)
+    );
 
     let pre_analysis = RuleSet {
         rules: vec![ConversionRule {
@@ -630,7 +641,11 @@ async fn u3_u10_tables_as_images_creates_png_preserves_fallback_and_passes_epubc
         EpubCheckStatus::Passed,
         Default::default(),
     );
-    assert_eq!(audit.orphan_assets, 0, "expected 0 orphan assets: {:?}", audit.caveats);
+    assert_eq!(
+        audit.orphan_assets, 0,
+        "expected 0 orphan assets: {:?}",
+        audit.caveats
+    );
 
     srv.abort();
 }
@@ -887,7 +902,11 @@ fn u6_u7_u8_ir_patches_replace_delete_and_merge() {
     let (chgs, pages) = apply_structural_edit_op(&mut ir, &op_rep).unwrap();
     assert_eq!(chgs.len(), 1);
     assert_eq!(pages, vec![1]);
-    for (orig_b, new_b) in orig_ir.chapters[0].blocks.iter().zip(&ir.chapters[0].blocks) {
+    for (orig_b, new_b) in orig_ir.chapters[0]
+        .blocks
+        .iter()
+        .zip(&ir.chapters[0].blocks)
+    {
         if orig_b.id() == "p0001_b002" {
             assert_eq!(new_b.plain_text(), "수정된 요약 문단입니다.");
         } else {
@@ -960,7 +979,12 @@ fn u6_u7_u8_ir_patches_replace_delete_and_merge() {
     };
     validate_edit_ops(std::slice::from_ref(&op_merge_ok), &merge_ir).unwrap();
     apply_structural_edit_op(&mut merge_ir, &op_merge_ok).unwrap();
-    assert!(!merge_ir.chapters[0].blocks.iter().any(|b| b.id() == "p0002_b099"));
+    assert!(
+        !merge_ir.chapters[0]
+            .blocks
+            .iter()
+            .any(|b| b.id() == "p0002_b099")
+    );
     let merged_b = merge_ir.chapters[0]
         .blocks
         .iter()
@@ -971,7 +995,7 @@ fn u6_u7_u8_ir_patches_replace_delete_and_merge() {
     // U8 (incompatible): Table + Heading merge MUST be rejected cleanly!
     let mut incompat_ir = orig_ir.clone();
     let op_merge_bad = EditOp::MergeBlocks {
-        target_block_id: "p0001_b003".into(), // Table
+        target_block_id: "p0001_b003".into(),          // Table
         absorbed_block_ids: vec!["p0002_b003".into()], // Heading
     };
     let val_res = validate_edit_ops(std::slice::from_ref(&op_merge_bad), &incompat_ir);
@@ -1017,12 +1041,17 @@ async fn u9_single_table_convert_keeps_sibling_html_and_reverts_cleanly() {
             .blocks
             .iter()
             .find_map(|b| match b {
-                Block::Table { id, render_mode, .. } if id == bid => Some(*render_mode),
+                Block::Table {
+                    id, render_mode, ..
+                } if id == bid => Some(*render_mode),
                 _ => None,
             })
             .unwrap()
     };
-    assert_eq!(mode_of("p0002_b001"), TableRenderMode::ImageWithAccessibleFallback);
+    assert_eq!(
+        mode_of("p0002_b001"),
+        TableRenderMode::ImageWithAccessibleFallback
+    );
     assert_eq!(mode_of("p0001_b003"), TableRenderMode::NativeHtml);
 
     let (_, epub_bytes) = engine.get_epub_bytes(&job_id).await.unwrap();
@@ -1043,7 +1072,9 @@ async fn u9_single_table_convert_keeps_sibling_html_and_reverts_cleanly() {
         .blocks
         .iter()
         .find_map(|b| match b {
-            Block::Table { id, render_mode, .. } if id == "p0002_b001" => Some(*render_mode),
+            Block::Table {
+                id, render_mode, ..
+            } if id == "p0002_b001" => Some(*render_mode),
             _ => None,
         })
         .unwrap();
@@ -1134,7 +1165,10 @@ fn u11_u12_metadata_xml_escape_and_style_override_clamping_plus_css_validator() 
     assert!(css.contains("line-height: 1.20;"), "{css}");
     assert!(css.contains("text-align: justify;"), "{css}");
     assert!(css.contains("margin-bottom: 0.00em;"), "{css}");
-    assert!(!css.contains("margin-left:"), "NaN margin should be dropped: {css}");
+    assert!(
+        !css.contains("margin-left:"),
+        "NaN margin should be dropped: {css}"
+    );
     assert!(!css.contains("@import"));
     assert!(!css.contains("expression("));
 
@@ -1187,8 +1221,14 @@ async fn u13_u14_multiturn_persistence_byte_equal_undo_and_empty_stack_409() {
     let job_dir = dir.path().join("jobs").join(&job_id);
 
     // Undo on empty stack -> 409 nothing_to_undo
-    let (st_empty_undo, _, body_eu) =
-        http_json(addr, "POST", &format!("/api/jobs/{job_id}/chat/undo"), None, "").await;
+    let (st_empty_undo, _, body_eu) = http_json(
+        addr,
+        "POST",
+        &format!("/api/jobs/{job_id}/chat/undo"),
+        None,
+        "",
+    )
+    .await;
     assert_eq!(st_empty_undo, 409, "{body_eu}");
     assert!(body_eu.contains("nothing_to_undo"), "{body_eu}");
 
@@ -1245,20 +1285,38 @@ async fn u13_u14_multiturn_persistence_byte_equal_undo_and_empty_stack_409() {
     assert_eq!(sess.undo_depth, 3);
 
     // Undo Turn 3 -> p0001_b003 reverts to HTML, p0002_b001 stays PNG
-    let (su3, _, bu3) =
-        http_json(addr, "POST", &format!("/api/jobs/{job_id}/chat/undo"), None, "").await;
+    let (su3, _, bu3) = http_json(
+        addr,
+        "POST",
+        &format!("/api/jobs/{job_id}/chat/undo"),
+        None,
+        "",
+    )
+    .await;
     assert_eq!(su3, 200, "undo 3 failed: {bu3}");
     let (_, epub_u3) = engine.get_epub_bytes(&job_id).await.unwrap();
     assert_epubcheck_passed("U14 after undo turn 3", &epub_u3);
 
     // Undo Turn 2 -> both tables HTML again
-    let (su2, _, bu2) =
-        http_json(addr, "POST", &format!("/api/jobs/{job_id}/chat/undo"), None, "").await;
+    let (su2, _, bu2) = http_json(
+        addr,
+        "POST",
+        &format!("/api/jobs/{job_id}/chat/undo"),
+        None,
+        "",
+    )
+    .await;
     assert_eq!(su2, 200, "undo 2 failed: {bu2}");
 
     // Undo Turn 1 -> back to Turn 0, BYTE-EQUAL book_ir.json!
-    let (su1, _, bu1) =
-        http_json(addr, "POST", &format!("/api/jobs/{job_id}/chat/undo"), None, "").await;
+    let (su1, _, bu1) = http_json(
+        addr,
+        "POST",
+        &format!("/api/jobs/{job_id}/chat/undo"),
+        None,
+        "",
+    )
+    .await;
     assert_eq!(su1, 200, "undo 1 failed: {bu1}");
     let u1_json: serde_json::Value = serde_json::from_str(&bu1).unwrap();
     assert_eq!(u1_json["can_undo"], false);
@@ -1275,8 +1333,14 @@ async fn u13_u14_multiturn_persistence_byte_equal_undo_and_empty_stack_409() {
     assert_epubcheck_passed("U14 restored Turn 0", &epub_t0);
 
     // Check empty undo stack again -> 409 nothing_to_undo
-    let (su0, _, bu0) =
-        http_json(addr, "POST", &format!("/api/jobs/{job_id}/chat/undo"), None, "").await;
+    let (su0, _, bu0) = http_json(
+        addr,
+        "POST",
+        &format!("/api/jobs/{job_id}/chat/undo"),
+        None,
+        "",
+    )
+    .await;
     assert_eq!(su0, 409);
     assert!(bu0.contains("nothing_to_undo"));
 
@@ -1394,10 +1458,15 @@ async fn u15_public_mode_visitor_isolation_no_disk_file_and_ttl_eviction() {
     assert_eq!(st_b_del_a, 404);
 
     // Visitor A submits job -> Visitor B gets 404 on EVERY job/chat/blocks/epub route
-    let (job_a, _) = submit_and_wait_showcase(addr, &engine, Some(&cookie_a), "ko-annual-report").await;
+    let (job_a, _) =
+        submit_and_wait_showcase(addr, &engine, Some(&cookie_a), "ko-annual-report").await;
     for (method, path, body) in [
         ("GET", format!("/api/jobs/{job_a}/chat"), ""),
-        ("POST", format!("/api/jobs/{job_a}/chat"), r#"{"message":"줄간격 1.9"}"#),
+        (
+            "POST",
+            format!("/api/jobs/{job_a}/chat"),
+            r#"{"message":"줄간격 1.9"}"#,
+        ),
         ("POST", format!("/api/jobs/{job_a}/chat/undo"), ""),
         ("GET", format!("/api/jobs/{job_a}/pages/1/blocks"), ""),
         ("GET", format!("/api/jobs/{job_a}/chapters/ch-001/html"), ""),
@@ -1524,10 +1593,14 @@ async fn u16_rate_limits_budget_cap_body_limit_and_concurrent_chat_lock() {
     let u1 = url.clone();
     let u2 = url.clone();
     let f1 = tokio::spawn(async move {
-        http_json(addr, "POST", &u1, Some(&c1), r#"{"message":"줄간격 1.7"}"#).await.0
+        http_json(addr, "POST", &u1, Some(&c1), r#"{"message":"줄간격 1.7"}"#)
+            .await
+            .0
     });
     let f2 = tokio::spawn(async move {
-        http_json(addr, "POST", &u2, Some(&c2), r#"{"message":"줄간격 1.8"}"#).await.0
+        http_json(addr, "POST", &u2, Some(&c2), r#"{"message":"줄간격 1.8"}"#)
+            .await
+            .0
     });
     let (s1, s2) = (f1.await.unwrap(), f2.await.unwrap());
     assert!(
@@ -1623,10 +1696,22 @@ async fn u17_adversarial_xss_css_prompt_injection_and_strict_csp() {
             .1,
     )
     .into_owned();
-    assert!(!ch1.contains("<script"), "unescaped <script> found in XHTML!");
-    assert!(!ch1.contains("<img src=x"), "unescaped <img> found in XHTML!");
-    assert!(!ch1.contains("href=\"javascript:"), "javascript: href leaked!");
-    assert!(!ch1.contains("href=\"//evil.example"), "protocol-relative href leaked!");
+    assert!(
+        !ch1.contains("<script"),
+        "unescaped <script> found in XHTML!"
+    );
+    assert!(
+        !ch1.contains("<img src=x"),
+        "unescaped <img> found in XHTML!"
+    );
+    assert!(
+        !ch1.contains("href=\"javascript:"),
+        "javascript: href leaked!"
+    );
+    assert!(
+        !ch1.contains("href=\"//evil.example"),
+        "protocol-relative href leaked!"
+    );
     assert!(ch1.contains("&lt;img src=x onerror=alert(1)&gt;"));
     assert_epubcheck_passed("U17 XSS-escaped BookIr", &epub);
 
@@ -1733,6 +1818,967 @@ async fn u17_adversarial_xss_css_prompt_injection_and_strict_csp() {
             &sess,
         )
         .is_none()
+    );
+
+    srv.abort();
+}
+
+// ---------------------------------------------------------------------------
+// Round-1 Hardening Regression Tests (W1, W2, W3)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn hardening_negated_rules_and_table_word_boundaries() {
+    use crate::chat_edit::deterministic_fast_path;
+    use unspine_core::{ChatScope, ScopeMode};
+
+    let manifest = load_manifest("ko-annual-report").expect("showcase");
+    let ir = showcase_to_book_ir("job_neg", &manifest, &BTreeMap::new());
+    let doc_scope = ChatScope::default();
+
+    // Every negated / false-positive instruction from W1 P0-1 and W2 P1-1 MUST stay CustomPrompt
+    // and MUST skip the deterministic $0 chat fast path.
+    let must_not_trigger = [
+        "표는 이미지로 바꾸지 마",
+        "표는 이미지로 바꾸지 마세요",
+        "Do not convert tables to images",
+        "Never convert tables to images.",
+        "표를 사진으로 바꾸지 말고 그대로 둬",
+        "표를 이미지로 바꾸지 마. 그대로 둬.",
+        "표지 이미지는 그대로 유지해줘.",
+        "발표 자료의 그림 설명을 빠뜨리지 마.",
+        "수식은 그림으로 만들지 마",
+        "수식을 그림으로 만들지 말고 텍스트로 유지해.",
+        "머리글은 절대 삭제하지 말고 남겨줘",
+        "Do not remove headers or footers",
+        "Do not remove page headers.",
+        "Keep the table header row, never drop it.",
+        "표 머리글은 지우지 마",
+        "표 헤더 제거해줘",
+        "머리글은 삭제하지 말 것",
+        "머리글은 삭제하지 말고 그대로 둬",
+    ];
+    for text in must_not_trigger {
+        let (_, act) = infer_rule_action_and_category(text, None, None);
+        assert_eq!(
+            act,
+            RuleAction::CustomPrompt,
+            "rule inference misclassified negated/false-positive instruction: {text}"
+        );
+        assert!(
+            deterministic_fast_path(text, &doc_scope, &ir, false).is_none(),
+            "chat fast path wrongly triggered on negated/false-positive instruction: {text}"
+        );
+    }
+
+    // Positive directives still match cleanly.
+    assert_eq!(
+        infer_rule_action_and_category("모든 표는 사진으로 처리해줘", None, None).1,
+        RuleAction::TablesAsImages
+    );
+    assert_eq!(
+        infer_rule_action_and_category("표는 이미지로 유지해줘", None, None).1,
+        RuleAction::TablesAsImages
+    );
+    assert_eq!(
+        infer_rule_action_and_category("Keep tables as images", None, None).1,
+        RuleAction::TablesAsImages
+    );
+    assert_eq!(
+        infer_rule_action_and_category("수식은 항상 이미지로 변환해줘", None, None).1,
+        RuleAction::MathAsImages
+    );
+    assert_eq!(
+        infer_rule_action_and_category("반복되는 머리글과 바닥글을 제거해줘", None, None).1,
+        RuleAction::StripHeadersFooters
+    );
+    assert_eq!(
+        infer_rule_action_and_category("Remove running headers and footers", None, None).1,
+        RuleAction::StripHeadersFooters
+    );
+
+    // Multi-block fast path (W1 P1-1(a)) emits one op per tagged table, not just `.first()`.
+    let table_ids: Vec<String> = ir
+        .chapters
+        .iter()
+        .flat_map(|c| c.blocks.iter())
+        .filter(|b| matches!(b, Block::Table { .. }))
+        .map(|b| b.id().to_string())
+        .collect();
+    assert!(
+        table_ids.len() >= 2,
+        "expected >=2 tables in ko-annual-report"
+    );
+    let multi_scope = ChatScope {
+        mode: ScopeMode::Block,
+        block_ids: table_ids[..2].to_vec(),
+        page_number: Some(1),
+        selected_text: None,
+    };
+    let conv_plan = deterministic_fast_path("표를 사진으로 바꿔줘", &multi_scope, &ir, false)
+        .expect("multi-table convert fast path");
+    assert_eq!(conv_plan.ops.len(), 2);
+    let rev_plan = deterministic_fast_path("다시 HTML 표로 되돌려줘", &multi_scope, &ir, false)
+        .expect("multi-table revert fast path");
+    assert_eq!(rev_plan.ops.len(), 2);
+}
+
+#[test]
+fn hardening_long_paragraph_shrink_guard_and_mentioned_block_ids() {
+    use crate::chat_edit::{extract_mentioned_block_ids, validate_edit_ops_with_context};
+    use std::collections::HashSet;
+
+    assert_eq!(
+        extract_mentioned_block_ids("p0003_b007 문단 앞에 'NOTE: ' 붙이고 p0001_b002 도 봐줘"),
+        vec!["p0003_b007".to_string(), "p0001_b002".to_string()]
+    );
+
+    let long_text = "This is a deliberately long academic paragraph explaining variational inference and sparse attention mechanisms across multiple sentences. ".repeat(12);
+    assert!(long_text.chars().count() > 1000);
+    let ir = unspine_core::BookIr {
+        schema_version: 1,
+        metadata: unspine_core::BookMetadata {
+            identifier: "urn:uuid:00000000-0000-4000-8000-000000000001".into(),
+            title: "Long Doc".into(),
+            subtitle: None,
+            authors: Vec::new(),
+            language: unspine_core::LangTag::En,
+            writing_direction: unspine_core::WritingDirection::LtrHorizontal,
+            cover_asset_id: None,
+            source_filename: "long.pdf".into(),
+            source_pages: 1,
+            modified_utc: "2026-01-01T00:00:00Z".into(),
+        },
+        chapters: vec![unspine_core::Chapter {
+            id: "ch-001".into(),
+            title: "Ch 1".into(),
+            language: Some("en".into()),
+            writing_direction: None,
+            start_page: 1,
+            end_page: 1,
+            blocks: vec![Block::Paragraph {
+                id: "p0003_b007".into(),
+                content: vec![Inline::Text {
+                    text: long_text.clone(),
+                }],
+                source_page: 3,
+                origin: unspine_core::OriginTier::VlmPrimary,
+                human_locked: false,
+            }],
+            footnotes: Vec::new(),
+            is_titlepage: false,
+        }],
+        assets: Vec::new(),
+        style_overrides: None,
+    };
+
+    // Truncated block ID rejected.
+    let mut trunc = HashSet::new();
+    trunc.insert("p0003_b007".to_string());
+    let op_prefix = EditOp::ReplaceBlockText {
+        block_id: "p0003_b007".into(),
+        new_text: format!("NOTE: {long_text}"),
+    };
+    assert!(validate_edit_ops_with_context(&[op_prefix], &ir, "add NOTE", &trunc).is_err());
+
+    // Trailing ellipsis rejected when original had none.
+    let op_ellipsis = EditOp::ReplaceBlockText {
+        block_id: "p0003_b007".into(),
+        new_text: format!("{}…", &long_text[..200]),
+    };
+    assert!(
+        validate_edit_ops_with_context(&[op_ellipsis], &ir, "add NOTE", &HashSet::new()).is_err()
+    );
+
+    // >55% shrink rejected without shorten/summarize cue.
+    let op_shrink = EditOp::ReplaceBlockText {
+        block_id: "p0003_b007".into(),
+        new_text: "NOTE: Shortened accidentally.".into(),
+    };
+    assert!(
+        validate_edit_ops_with_context(
+            std::slice::from_ref(&op_shrink),
+            &ir,
+            "p0003_b007 앞에 NOTE: 만 붙여줘",
+            &HashSet::new(),
+        )
+        .is_err()
+    );
+
+    // Explicit summarize cue allows shortening.
+    assert!(
+        validate_edit_ops_with_context(
+            &[op_shrink],
+            &ir,
+            "이 문단을 짧게 요약해줘",
+            &HashSet::new()
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn hardening_convert_kind_and_empty_titles_rejected() {
+    let ir = unspine_core::BookIr {
+        schema_version: 1,
+        metadata: unspine_core::BookMetadata {
+            identifier: "urn:uuid:00000000-0000-4000-8000-000000000002".into(),
+            title: "Book".into(),
+            subtitle: None,
+            authors: Vec::new(),
+            language: unspine_core::LangTag::Ko,
+            writing_direction: unspine_core::WritingDirection::LtrHorizontal,
+            cover_asset_id: None,
+            source_filename: "b.pdf".into(),
+            source_pages: 1,
+            modified_utc: "2026-01-01T00:00:00Z".into(),
+        },
+        chapters: vec![unspine_core::Chapter {
+            id: "ch-001".into(),
+            title: "1장".into(),
+            language: Some("ko".into()),
+            writing_direction: None,
+            start_page: 1,
+            end_page: 1,
+            blocks: vec![
+                Block::Paragraph {
+                    id: "p0001_b001".into(),
+                    content: vec![Inline::Text {
+                        text: "본문".into(),
+                    }],
+                    source_page: 1,
+                    origin: unspine_core::OriginTier::VlmPrimary,
+                    human_locked: false,
+                },
+                Block::Table {
+                    id: "p0001_tbl1".into(),
+                    caption: None,
+                    headers: Vec::new(),
+                    rows: Vec::new(),
+                    render_mode: TableRenderMode::NativeHtml,
+                    fallback_asset_id: None,
+                    original_bbox: None,
+                    source_page: 1,
+                },
+            ],
+            footnotes: vec![Block::FootnoteDef {
+                id: "fn_1".into(),
+                note_id: "fn_1".into(),
+                label: "1".into(),
+                note_kind: unspine_core::NoteKind::Footnote,
+                content: vec![Inline::Text {
+                    text: "각주 내용".into(),
+                }],
+                source_page: 1,
+            }],
+            is_titlepage: false,
+        }],
+        assets: Vec::new(),
+        style_overrides: None,
+    };
+
+    // FootnoteDef & Table rejected for ConvertBlockKind and SetHeadingLevel.
+    for bid in ["fn_1", "p0001_tbl1"] {
+        assert!(
+            validate_edit_ops(
+                &[EditOp::ConvertBlockKind {
+                    block_id: bid.into(),
+                    to_kind: unspine_core::SimpleBlockKind::Paragraph,
+                }],
+                &ir,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_edit_ops(
+                &[EditOp::SetHeadingLevel {
+                    block_id: bid.into(),
+                    level: 2,
+                }],
+                &ir,
+            )
+            .is_err()
+        );
+    }
+
+    // Paragraph still allowed.
+    assert!(
+        validate_edit_ops(
+            &[EditOp::SetHeadingLevel {
+                block_id: "p0001_b001".into(),
+                level: 2,
+            }],
+            &ir,
+        )
+        .is_ok()
+    );
+
+    // Empty / whitespace-only titles rejected (W2 P1-2).
+    assert!(
+        validate_edit_ops(
+            &[EditOp::UpdateMetadata {
+                title: Some("   ".into()),
+                subtitle: None,
+                authors: None,
+                language: None,
+            }],
+            &ir,
+        )
+        .is_err()
+    );
+    assert!(
+        validate_edit_ops(
+            &[EditOp::RenameChapter {
+                chapter_id: "ch-001".into(),
+                new_title: "".into(),
+            }],
+            &ir,
+        )
+        .is_err()
+    );
+    assert!(
+        validate_edit_ops(
+            &[EditOp::SplitChapterBeforeBlock {
+                block_id: "p0001_tbl1".into(),
+                new_title: "   ".into(),
+            }],
+            &ir,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn hardening_merge_replace_and_global_replace_preserve_ruby_and_noteref() {
+    use unspine_core::RubySegment;
+
+    let mut ir = unspine_core::BookIr {
+        schema_version: 1,
+        metadata: unspine_core::BookMetadata {
+            identifier: "urn:uuid:00000000-0000-4000-8000-000000000003".into(),
+            title: "Ruby Test".into(),
+            subtitle: None,
+            authors: Vec::new(),
+            language: unspine_core::LangTag::Ja,
+            writing_direction: unspine_core::WritingDirection::LtrHorizontal,
+            cover_asset_id: None,
+            source_filename: "ruby.pdf".into(),
+            source_pages: 1,
+            modified_utc: "2026-01-01T00:00:00Z".into(),
+        },
+        chapters: vec![unspine_core::Chapter {
+            id: "ch-001".into(),
+            title: "Ch 1".into(),
+            language: Some("ja".into()),
+            writing_direction: None,
+            start_page: 1,
+            end_page: 1,
+            blocks: vec![
+                Block::Paragraph {
+                    id: "p0001_b001".into(),
+                    content: vec![
+                        Inline::Text {
+                            text: "「静かな".into(),
+                        },
+                        Inline::Ruby {
+                            segments: vec![RubySegment {
+                                base: "紙".into(),
+                                rt: "かみ".into(),
+                            }],
+                            emit_rp: true,
+                        },
+                        Inline::Text {
+                            text: "の朝".into(),
+                        },
+                    ],
+                    source_page: 1,
+                    origin: unspine_core::OriginTier::VlmPrimary,
+                    human_locked: false,
+                },
+                Block::Paragraph {
+                    id: "p0001_b002".into(),
+                    content: vec![
+                        Inline::Text {
+                            text: "補足".into(),
+                        },
+                        Inline::NoteRef {
+                            note_id: "p0001_fn_1".into(),
+                            label: "1".into(),
+                            target_href: Some("#fn-p0001_fn_1".into()),
+                        },
+                        Inline::Text {
+                            text: "あり".into(),
+                        },
+                    ],
+                    source_page: 1,
+                    origin: unspine_core::OriginTier::VlmPrimary,
+                    human_locked: false,
+                },
+            ],
+            footnotes: Vec::new(),
+            is_titlepage: false,
+        }],
+        assets: Vec::new(),
+        style_overrides: None,
+    };
+
+    // 1. ReplaceBlockText edits one leading quote while preserving <ruby>.
+    apply_structural_edit_op(
+        &mut ir,
+        &EditOp::ReplaceBlockText {
+            block_id: "p0001_b001".into(),
+            new_text: "『静かな紙の朝".into(),
+        },
+    )
+    .unwrap();
+    let Block::Paragraph { content, .. } = &ir.chapters[0].blocks[0] else {
+        panic!("expected paragraph");
+    };
+    assert!(
+        content
+            .iter()
+            .any(|i| matches!(i, Inline::Ruby { segments, .. } if segments[0].base == "紙" && segments[0].rt == "かみ")),
+        "ruby must survive single-char ReplaceBlockText: {content:?}"
+    );
+
+    // 2. ReplaceTextGlobal updates Ruby base text (W2 P2-1).
+    let (chgs, _) = apply_structural_edit_op(
+        &mut ir,
+        &EditOp::ReplaceTextGlobal {
+            find: "紙".into(),
+            replace: "帋".into(),
+            case_sensitive: true,
+        },
+    )
+    .unwrap();
+    assert!(chgs[0].summary.contains("(1건)"), "{chgs:?}");
+    let Block::Paragraph { content, .. } = &ir.chapters[0].blocks[0] else {
+        panic!("expected paragraph");
+    };
+    assert!(content.iter().any(|i| matches!(
+        i,
+        Inline::Ruby { segments, .. } if segments[0].base == "帋" && segments[0].rt == "かみ"
+    )));
+
+    // 3. MergeBlocks preserves BOTH <ruby> and NoteRef!
+    apply_structural_edit_op(
+        &mut ir,
+        &EditOp::MergeBlocks {
+            target_block_id: "p0001_b001".into(),
+            absorbed_block_ids: vec!["p0001_b002".into()],
+        },
+    )
+    .unwrap();
+    assert_eq!(ir.chapters[0].blocks.len(), 1);
+    let Block::Paragraph { content, .. } = &ir.chapters[0].blocks[0] else {
+        panic!("expected merged paragraph");
+    };
+    assert!(content.iter().any(|i| matches!(i, Inline::Ruby { .. })));
+    assert!(
+        content
+            .iter()
+            .any(|i| matches!(i, Inline::NoteRef { note_id, .. } if note_id == "p0001_fn_1"))
+    );
+}
+
+#[tokio::test]
+async fn hardening_ipv6_64_bucketing_day_salt_persistence_and_batch_slot() {
+    use crate::server::guard::JobQuotaKind;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = unspine_core::ServerConfig {
+        daily_budget_usd: 10.0,
+        max_concurrent_jobs: 4,
+        ip_max_concurrent_jobs: 1,
+        ip_max_jobs_per_day: 2,
+        ..Default::default()
+    };
+
+    // 1. Multi-file batch of 2 PDFs shares 1 IP slot when ip_max_concurrent_jobs == 1.
+    let guard = AdmissionGuard::new(tmp.path());
+    guard
+        .try_admit_jobs_with_kind(
+            &cfg,
+            "2001:db8:abcd:1::1",
+            &["job_a1".into(), "job_a2".into()],
+            JobQuotaKind::Paid,
+        )
+        .await
+        .expect("single batch of 2 PDFs should fit in 1 IP slot");
+
+    // Same IPv6 /64 address MUST hit both concurrency and daily quota even after rotation.
+    assert!(
+        guard
+            .check_admission_with_kind(&cfg, "2001:db8:abcd:1::ffff", 1, JobQuotaKind::Paid)
+            .await
+            .is_err()
+    );
+    guard.finish_active_job("job_a1").await;
+    guard.finish_active_job("job_a2").await;
+    assert!(
+        guard
+            .check_admission_with_kind(&cfg, "2001:db8:abcd:1::9999", 1, JobQuotaKind::Paid)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("ip_daily_limit")
+    );
+
+    // Different /64 gets its own quota.
+    assert!(
+        guard
+            .check_admission_with_kind(&cfg, "2001:db8:abcd:2::1", 1, JobQuotaKind::Paid)
+            .await
+            .is_ok()
+    );
+
+    // 2. Restarting AdmissionGuard persists day_salt_hex so IP limits survive restarts!
+    let reloaded = AdmissionGuard::new(tmp.path());
+    assert!(
+        reloaded
+            .check_admission_with_kind(&cfg, "2001:db8:abcd:1::42", 1, JobQuotaKind::Paid)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("ip_daily_limit")
+    );
+}
+
+#[tokio::test]
+async fn hardening_rules_dos_caps_rate_limit_and_64k_body_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = RulesStore::new(dir.path(), true, 20, 300);
+
+    // 1. PreserveOriginalTerms caps: > 20 items OR > 1,000 total chars rejected.
+    let too_many_terms = vec!["t".to_string(); 21];
+    assert!(
+        store
+            .create_with_ip(
+                Some("s_1"),
+                Some("h_ip1"),
+                CreateRuleRequest {
+                    title: "T".into(),
+                    instruction: "i".into(),
+                    category: None,
+                    action: Some(crate::rules_store::ApiRuleAction::PreserveOriginalTerms {
+                        terms: too_many_terms,
+                    }),
+                    enabled: Some(true),
+                    source: Some(RuleSource::User),
+                },
+            )
+            .is_err()
+    );
+    let oversized_terms = vec!["가".repeat(120); 10]; // 1,200 chars > 1,000 cap
+    assert!(
+        store
+            .create_with_ip(
+                Some("s_1"),
+                Some("h_ip1"),
+                CreateRuleRequest {
+                    title: "T".into(),
+                    instruction: "i".into(),
+                    category: None,
+                    action: Some(crate::rules_store::ApiRuleAction::PreserveOriginalTerms {
+                        terms: oversized_terms,
+                    }),
+                    enabled: Some(true),
+                    source: Some(RuleSource::User),
+                },
+            )
+            .is_err()
+    );
+
+    // 2. Max 5 rule sessions per IP bucket.
+    for idx in 0..5 {
+        store
+            .create_with_ip(
+                Some(&format!("s_ip1_{idx}")),
+                Some("h_ip1"),
+                CreateRuleRequest {
+                    title: "T".into(),
+                    instruction: "custom".into(),
+                    category: None,
+                    action: None,
+                    enabled: Some(true),
+                    source: Some(RuleSource::User),
+                },
+            )
+            .unwrap();
+    }
+    let sixth = store.create_with_ip(
+        Some("s_ip1_5"),
+        Some("h_ip1"),
+        CreateRuleRequest {
+            title: "T".into(),
+            instruction: "custom".into(),
+            category: None,
+            action: None,
+            enabled: Some(true),
+            source: Some(RuleSource::User),
+        },
+    );
+    assert!(matches!(sixth, Err(AppError::RateLimited { .. })));
+
+    // 3. Per-IP rule write rate limit (60/hr).
+    let guard = AdmissionGuard::new(dir.path());
+    for _ in 0..60 {
+        assert!(
+            guard
+                .check_rule_write_rate("203.0.113.10", 60)
+                .await
+                .is_ok()
+        );
+    }
+    assert!(matches!(
+        guard.check_rule_write_rate("203.0.113.10", 60).await,
+        Err(AppError::RateLimited { .. })
+    ));
+
+    // 4. Route-level 64 KiB body limit on /api/rules.
+    let mut cfg = AppConfig::default();
+    cfg.server.data_dir = dir.path().join("jobs").to_string_lossy().into_owned();
+    cfg.server.public_mode = true;
+    let engine = PipelineEngine::new(cfg).unwrap();
+    let (addr, srv) = spawn_engine_server(engine).await;
+    let big_body = format!(
+        r#"{{"title":"t","instruction":"{}"}}"#,
+        "x".repeat(70 * 1024)
+    );
+    let (st_big, _, _) = http_json(addr, "POST", "/api/rules", None, &big_body).await;
+    assert_eq!(st_big, 413);
+    srv.abort();
+}
+
+#[tokio::test]
+async fn hardening_public_mode_csrf_origin_and_security_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.server.data_dir = dir.path().to_string_lossy().into_owned();
+    cfg.server.public_mode = true;
+    let engine = PipelineEngine::new(cfg).unwrap();
+    let (addr, srv) = spawn_engine_server(engine).await;
+
+    let valid_rule = br#"{"title":"OK","instruction":"custom rule"}"#;
+
+    // Cross-site Origin rejected.
+    let (st_evil, _, b_evil) = http_raw(
+        addr,
+        "POST",
+        "/api/rules",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", "https://evil.example"),
+        ],
+        valid_rule,
+    )
+    .await;
+    assert_eq!(st_evil, 403);
+    assert!(String::from_utf8_lossy(&b_evil).contains("csrf_origin_mismatch"));
+
+    // Sec-Fetch-Site: cross-site rejected.
+    let (st_sfs, _, _) = http_raw(
+        addr,
+        "POST",
+        "/api/rules",
+        &[
+            ("Content-Type", "application/json"),
+            ("Sec-Fetch-Site", "cross-site"),
+        ],
+        valid_rule,
+    )
+    .await;
+    assert_eq!(st_sfs, 403);
+
+    // Same-origin succeeds and returns security headers (incl. HSTS on forwarded HTTPS).
+    let (st_same, head_same, _) = http_raw(
+        addr,
+        "POST",
+        "/api/rules",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", "http://127.0.0.1"),
+            ("X-Forwarded-Proto", "https"),
+        ],
+        valid_rule,
+    )
+    .await;
+    assert_eq!(st_same, 201, "{head_same}");
+    let head_lower = head_same.to_ascii_lowercase();
+    assert!(
+        head_lower.contains("x-frame-options: sameorigin"),
+        "{head_same}"
+    );
+    assert!(
+        head_lower.contains("x-content-type-options: nosniff"),
+        "{head_same}"
+    );
+    assert!(
+        head_lower.contains("referrer-policy: same-origin"),
+        "{head_same}"
+    );
+    assert!(
+        head_lower.contains("strict-transport-security:"),
+        "{head_same}"
+    );
+
+    // Non-browser client (no Origin, no Sec-Fetch-Site) still works.
+    let (st_api, _, _) = http_raw(
+        addr,
+        "POST",
+        "/api/rules",
+        &[("Content-Type", "application/json")],
+        valid_rule,
+    )
+    .await;
+    assert_eq!(st_api, 201);
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn hardening_showcase_fidelity_quality_undo_reverted_and_phantom_pages() {
+    // 1. en-math-code entity decoding (no `&amp;amp;`).
+    let math_manifest = load_manifest("en-math-code").expect("en-math-code");
+    let math_ir = showcase_to_book_ir("job_math", &math_manifest, &BTreeMap::new());
+    let summary_ch = math_ir
+        .chapters
+        .iter()
+        .find(|c| c.id == "ch-005")
+        .expect("ch-005");
+    assert_eq!(summary_ch.title, "7.4 Summary & Exercise");
+
+    // 2. img-ko-novel-phone physical pages stay 1..=4 (never printed labels 49/50/51).
+    let novel_manifest = load_manifest("img-ko-novel-phone").expect("img-ko-novel-phone");
+    let novel_ir = showcase_to_book_ir("job_novel", &novel_manifest, &BTreeMap::new());
+    let pages: Vec<u32> = novel_ir
+        .chapters
+        .iter()
+        .flat_map(|c| c.blocks.iter())
+        .map(crate::chat_edit::block_source_page)
+        .collect();
+    assert!(
+        pages.iter().all(|&p| (1..=4).contains(&p)),
+        "unexpected pages: {pages:?}"
+    );
+
+    // 3. ko-aged-scan edit -> quality > 0 & EPUBCheck Passed & no `fn-fn-` / `1 1 ` duplication -> Undo restores pristine bytes + `reverted=true`.
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.server.data_dir = dir.path().to_string_lossy().into_owned();
+    let engine = PipelineEngine::new(cfg).unwrap();
+    let (addr, srv) = spawn_engine_server(engine.clone()).await;
+    let (job_id, _) = submit_and_wait_showcase(addr, &engine, None, "ko-aged-scan").await;
+    let (_, orig_epub) = engine.get_epub_bytes(&job_id).await.unwrap();
+    let orig_report = engine.get_verify_report(&job_id).await.unwrap();
+    assert!(orig_report.structure_proxy_score > 0.0);
+
+    let (st_edit, _, body_edit) = http_json(
+        addr,
+        "POST",
+        &format!("/api/jobs/{job_id}/chat"),
+        None,
+        r#"{"message":"줄간격 1.9","scope":{"mode":"document"}}"#,
+    )
+    .await;
+    assert_eq!(st_edit, 200, "{body_edit}");
+
+    let edited_report = engine.get_verify_report(&job_id).await.unwrap();
+    assert!(
+        (edited_report.structure_proxy_score - orig_report.structure_proxy_score).abs() < 0.01,
+        "showcase edit must preserve quality score: {edited_report:?}"
+    );
+    assert_eq!(
+        format!("{:?}", edited_report.epubcheck_status),
+        format!("{:?}", orig_report.epubcheck_status)
+    );
+
+    let (_, edited_epub) = engine.get_epub_bytes(&job_id).await.unwrap();
+    let mut zip = ZipArchive::new(Cursor::new(&edited_epub)).unwrap();
+    let mut saw_fn = false;
+    for i in 0..zip.len() {
+        let mut f = zip.by_index(i).unwrap();
+        let entry_name = f.name().unwrap().into_owned();
+        if entry_name.ends_with(".xhtml") {
+            let mut xml = String::new();
+            f.read_to_string(&mut xml).unwrap();
+            assert!(
+                !xml.contains("fn-fn-"),
+                "duplicate fn- prefix in {entry_name}: {xml}"
+            );
+            assert!(
+                !xml.contains("1 1 1978"),
+                "duplicated footnote label in {entry_name}: {xml}"
+            );
+            assert!(
+                !xml.contains("1 2 디지털"),
+                "duplicated footnote label in {entry_name}: {xml}"
+            );
+            if xml.contains("fn-p0001_fn_1") {
+                saw_fn = true;
+            }
+        }
+    }
+    assert!(saw_fn, "expected fn-p0001_fn_1 in edited ko-aged-scan EPUB");
+    assert_epubcheck_passed("hardening ko-aged-scan after style edit", &edited_epub);
+
+    let (st_undo, _, _) = http_json(
+        addr,
+        "POST",
+        &format!("/api/jobs/{job_id}/chat/undo"),
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(st_undo, 200);
+    let (_, restored_epub) = engine.get_epub_bytes(&job_id).await.unwrap();
+    assert_eq!(
+        restored_epub, orig_epub,
+        "undo to depth 0 must restore byte-identical pristine showcase EPUB"
+    );
+    let restored_report = engine.get_verify_report(&job_id).await.unwrap();
+    assert!(restored_report.structure_proxy_score > 0.0);
+    assert_eq!(
+        format!("{:?}", restored_report.epubcheck_status),
+        format!("{:?}", orig_report.epubcheck_status)
+    );
+
+    let chat_st = engine.get_chat_state(&job_id).await.unwrap();
+    assert!(
+        chat_st
+            .session
+            .messages
+            .iter()
+            .any(|m| m.role == unspine_core::ChatRole::Assistant && m.reverted),
+        "reverted=true must be persisted in chat_session.json: {:?}",
+        chat_st.session.messages
+    );
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn hardening_review_approve_preserves_chat_edits_and_blocks_destructive_review() {
+    use unspine_core::{
+        PageDraft, PageRoute, PageVerifyState, ReviewAction, ReviewItem, ReviewKind, ReviewPhase,
+        ReviewSeverity, ReviewStatus,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.server.data_dir = dir.path().to_string_lossy().into_owned();
+    cfg.hitl_mode = unspine_core::HitlMode::AlwaysReviewComplex;
+    let engine = PipelineEngine::new(cfg).unwrap();
+    let (addr, srv) = spawn_engine_server(engine.clone()).await;
+
+    let (job_id, _) = submit_and_wait_showcase(addr, &engine, None, "ko-annual-report").await;
+
+    // Seed a pending review item + draft directly via engine internals (inside the same crate).
+    let (st_edit, _, body_edit) = http_json(
+        addr,
+        "POST",
+        &format!("/api/jobs/{job_id}/chat"),
+        None,
+        r#"{"message":"줄간격 1.9","scope":{"mode":"document"}}"#,
+    )
+    .await;
+    assert_eq!(st_edit, 200, "{body_edit}");
+    let (_, epub_after_chat) = engine.get_epub_bytes(&job_id).await.unwrap();
+
+    engine
+        .seed_test_review_for_hardening(
+            &job_id,
+            ReviewItem {
+                review_id: "rev_hardening_1".into(),
+                job_id: job_id.clone(),
+                phase: ReviewPhase::Page,
+                page_num: 1,
+                affected_pages: vec![1],
+                region_id: None,
+                expected_revision: 1,
+                kind: ReviewKind::LowConfCjk,
+                severity: ReviewSeverity::Warn,
+                auto_rule_key: "low_conf_cjk".into(),
+                confidence: Some(0.6),
+                reason_short: "Synthetic hardening review card".into(),
+                bbox: None,
+                context_bbox: None,
+                proposed_text: Some("edited".into()),
+                diff_before: Some("orig".into()),
+                diff_after: Some("edited".into()),
+                recommended_action: unspine_core::ReviewActionKind::Approve,
+                allowed_actions: vec![
+                    unspine_core::ReviewActionKind::Approve,
+                    unspine_core::ReviewActionKind::EditText,
+                ],
+                tier_evidence: Vec::new(),
+                status: ReviewStatus::Pending,
+            },
+            PageDraft {
+                page_num: 1,
+                revision: 1,
+                route: PageRoute::NativeFastPath,
+                anchor_trust: unspine_core::AnchorTrust::High,
+                verify_state: PageVerifyState::PendingReview,
+                human_locked: false,
+                writing_direction: unspine_core::WritingDirection::LtrHorizontal,
+                printed_folio: None,
+                is_chapter_break: false,
+                continues_prev_page: false,
+                continues_next_page: false,
+                blocks: vec![Block::Paragraph {
+                    id: "p0001_b001".into(),
+                    content: vec![Inline::Text {
+                        text: "orig".into(),
+                    }],
+                    source_page: 1,
+                    origin: unspine_core::OriginTier::VlmPrimary,
+                    human_locked: false,
+                }],
+                slot_accounting: Vec::new(),
+                dropped_elements: Vec::new(),
+                anchor_discrepancies: Vec::new(),
+                uncertainty_flags: Vec::new(),
+                degraded: None,
+            },
+        )
+        .await;
+
+    // 1. Content-modifying review action (EditText) is blocked with 409 while chat edits exist.
+    let edit_body = serde_json::to_string(&ReviewAction::EditText {
+        content: "from review".into(),
+        re_verify_tier0: true,
+    })
+    .unwrap();
+    let (st_block, _, body_block) = http_json(
+        addr,
+        "POST",
+        &format!("/api/jobs/{job_id}/reviews/rev_hardening_1/resolve"),
+        None,
+        &edit_body,
+    )
+    .await;
+    assert_eq!(st_block, 409, "{body_block}");
+    assert!(
+        body_block.contains("review_blocked_by_chat_edits"),
+        "{body_block}"
+    );
+
+    // 2. Approve succeeds (200) and leaves output.epub byte-identical (ZERO chat edits wiped!).
+    let approve_body = serde_json::to_string(&ReviewAction::Approve).unwrap();
+    let (st_app, _, body_app) = http_json(
+        addr,
+        "POST",
+        &format!("/api/jobs/{job_id}/reviews/rev_hardening_1/resolve"),
+        None,
+        &approve_body,
+    )
+    .await;
+    assert_eq!(st_app, 200, "{body_app}");
+    let (_, epub_after_approve) = engine.get_epub_bytes(&job_id).await.unwrap();
+    assert_eq!(
+        epub_after_approve, epub_after_chat,
+        "review approve must NOT rebuild EPUB or wipe chat edits"
     );
 
     srv.abort();

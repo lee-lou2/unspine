@@ -2,12 +2,19 @@ use thiserror::Error;
 
 use crate::types::CostEntry;
 
+fn format_retry_after(retry_after_secs: &Option<u64>) -> String {
+    match retry_after_secs {
+        Some(secs) => format!(", retry after {secs}s"),
+        None => String::new(),
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum AppError {
     #[error("non-retryable provider error (HTTP {status}): {message}")]
     NonRetryable { status: u16, message: String },
 
-    #[error("rate limited (HTTP {status}), retry_after={retry_after_secs:?}s: {message}")]
+    #[error("rate limited (HTTP {status}){}: {message}", format_retry_after(.retry_after_secs))]
     RateLimited {
         status: u16,
         retry_after_secs: Option<u64>,
@@ -154,5 +161,28 @@ mod tests {
 
         assert!(!AppError::Transient("timeout".into()).is_model_output_defect());
         assert!(!AppError::Other("unrelated".into()).is_model_output_defect());
+    }
+
+    #[test]
+    fn rate_limited_display_omits_debug_option() {
+        let with_wait = AppError::RateLimited {
+            status: 429,
+            retry_after_secs: Some(15),
+            message: "ip_concurrency_limit".into(),
+        };
+        assert_eq!(
+            with_wait.to_string(),
+            "rate limited (HTTP 429), retry after 15s: ip_concurrency_limit"
+        );
+
+        let without_wait = AppError::RateLimited {
+            status: 429,
+            retry_after_secs: None,
+            message: "too_many_requests".into(),
+        };
+        assert_eq!(
+            without_wait.to_string(),
+            "rate limited (HTTP 429): too_many_requests"
+        );
     }
 }

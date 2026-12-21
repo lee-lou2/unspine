@@ -513,8 +513,16 @@ mod tests {
         assert!(!stale_path.exists());
         assert!(!dec_path.exists());
         assert!(!tmp_path.exists());
-        assert!(!dir.0.join("decisions").exists(), "empty decisions dir pruned");
-        assert!(cache.get::<SamplePayload>(&k_fresh).expect("get fresh").is_some());
+        assert!(
+            !dir.0.join("decisions").exists(),
+            "empty decisions dir pruned"
+        );
+        assert!(
+            cache
+                .get::<SamplePayload>(&k_fresh)
+                .expect("get fresh")
+                .is_some()
+        );
 
         // Duration::ZERO evicts all remaining entries immediately.
         let purged = cache.evict_older_than(Duration::ZERO);

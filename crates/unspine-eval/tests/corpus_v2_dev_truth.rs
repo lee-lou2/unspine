@@ -36,7 +36,11 @@ fn all_corpus_v2_dev_truth_files_load_cleanly() {
         let doc = load_book_truth(path).unwrap_or_else(|e| {
             panic!("failed to load {}: {e}", path.display());
         });
-        assert!(!doc.book_id.is_empty(), "empty book_id in {}", path.display());
+        assert!(
+            !doc.book_id.is_empty(),
+            "empty book_id in {}",
+            path.display()
+        );
         assert!(doc.pages > 0, "pages == 0 in {}", path.display());
         for seam in &doc.sample_cross_page_seams {
             assert!(

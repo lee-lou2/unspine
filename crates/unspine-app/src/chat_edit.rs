@@ -13,15 +13,16 @@ use serde::{Deserialize, Serialize};
 use unspine_ai::vlm::{OpenAiVlmClient, TextJsonRequest};
 use unspine_core::{
     AppError, AppliedChange, AssetEntry, Block, BlockSummary, BookIr, BookMetadata, CalloutKind,
-    Chapter, ChatPageSummary, ChatRole, ChatScope, ChatSession, ConversionRule,
-    EditOp, FigurePlacement, Inline, LangTag, NormBox, NoteKind, OriginTier, PageBlocksResponse,
-    RegionBox, RubySegment, RuleAction, RuleCategory, ScopeMode, SimpleBlockKind, StyleOverrides,
+    Chapter, ChatPageSummary, ChatRole, ChatScope, ChatSession, ConversionRule, EditOp,
+    FigurePlacement, Inline, LangTag, NormBox, NoteKind, OriginTier, PageBlocksResponse, RegionBox,
+    RubySegment, RuleAction, RuleCategory, ScopeMode, SimpleBlockKind, StyleOverrides,
     SuggestedRule, TableCell, TableRenderMode, TableRow, WritingDirection,
 };
 
 use crate::pipeline::atomic_write_bytes;
 use crate::rules_store::{
-    extract_quoted_terms, infer_rule_action_and_category, parse_style_overrides_from_text,
+    extract_quoted_terms, has_negation, infer_rule_action_and_category,
+    is_page_header_footer_mention, mentions_table_word, parse_style_overrides_from_text,
 };
 use crate::showcase::ShowcaseManifest;
 
@@ -166,7 +167,9 @@ pub fn push_undo_snapshot(
 pub fn peek_undo_snapshot(job_dir: &Path) -> Result<(BookIr, UndoMeta), AppError> {
     let seqs = list_undo_seqs(job_dir);
     let Some(&latest) = seqs.last() else {
-        return Err(AppError::Other("nothing_to_undo: no previous edits to revert".into()));
+        return Err(AppError::Other(
+            "nothing_to_undo: no previous edits to revert".into(),
+        ));
     };
     let hist_dir = job_dir.join("ir_history");
     let ir_path = hist_dir.join(format!("{latest:04}.json"));
@@ -232,11 +235,7 @@ pub fn summarize_ir_pages(ir: &BookIr) -> Vec<ChatPageSummary> {
 }
 
 /// Build the `GET /api/jobs/{id}/pages/{page}/blocks` response for a given page.
-pub fn list_page_blocks(
-    ir: &BookIr,
-    page_num: u32,
-    regions: &[RegionBox],
-) -> PageBlocksResponse {
+pub fn list_page_blocks(ir: &BookIr, page_num: u32, regions: &[RegionBox]) -> PageBlocksResponse {
     let mut chapter_id = String::new();
     let mut blocks = Vec::new();
     for ch in &ir.chapters {
@@ -273,12 +272,8 @@ pub fn list_page_blocks(
                 } => (None, fallback_asset_id.clone(), *original_bbox),
                 _ => (None, None, None),
             };
-            let bbox = own_bbox.or_else(|| {
-                regions
-                    .iter()
-                    .find(|r| r.id == id)
-                    .map(|r| r.snapped_bbox)
-            });
+            let bbox =
+                own_bbox.or_else(|| regions.iter().find(|r| r.id == id).map(|r| r.snapped_bbox));
             blocks.push(BlockSummary {
                 id,
                 kind,
@@ -316,7 +311,8 @@ pub fn showcase_to_book_ir(
 
     for sc in &manifest.chapters {
         let dir = parse_writing_dir(&sc.writing_direction);
-        let parsed = parse_showcase_blocks(&sc.body_html, sc.start_page, &region_bboxes, assets_map);
+        let parsed =
+            parse_showcase_blocks(&sc.body_html, sc.start_page, &region_bboxes, assets_map);
         let mut blocks = Vec::new();
         let mut footnotes = Vec::new();
         for blk in parsed {
@@ -335,10 +331,14 @@ pub fn showcase_to_book_ir(
             }
             _ => None,
         });
-        let chapter_title = if sc.title.trim().is_empty() || sc.title.trim().eq_ignore_ascii_case("start") {
-            first_heading_title.unwrap_or_else(|| manifest.title.clone())
-        } else {
-            sc.title.clone()
+        let chapter_title = {
+            let decoded_title = decode_xml_entities(&sc.title);
+            if decoded_title.trim().is_empty() || decoded_title.trim().eq_ignore_ascii_case("start")
+            {
+                first_heading_title.unwrap_or_else(|| decode_xml_entities(&manifest.title))
+            } else {
+                decoded_title
+            }
         };
         chapters.push(Chapter {
             id: sc.id.clone(),
@@ -370,7 +370,7 @@ pub fn showcase_to_book_ir(
         schema_version: 1,
         metadata: BookMetadata {
             identifier: deterministic_urn_uuid(job_id),
-            title: manifest.title.clone(),
+            title: decode_xml_entities(&manifest.title),
             subtitle: None,
             authors: Vec::new(),
             language: parse_lang_tag(&manifest.language),
@@ -565,7 +565,10 @@ fn parse_showcase_blocks(
                     let lang = code_el
                         .attrs
                         .get("class")
-                        .and_then(|c| c.split_whitespace().find_map(|tok| tok.strip_prefix("language-")))
+                        .and_then(|c| {
+                            c.split_whitespace()
+                                .find_map(|tok| tok.strip_prefix("language-"))
+                        })
                         .map(str::to_string);
                     (lang, decode_xml_entities(&strip_tags(&code_el.inner)))
                 } else {
@@ -579,9 +582,7 @@ fn parse_showcase_blocks(
                 });
             }
             "figure" => {
-                if class.contains("table-wrap")
-                    || elem.inner.contains("<table")
-                {
+                if class.contains("table-wrap") || elem.inner.contains("<table") {
                     let (caption, headers, rows) = parse_table_from_html(&elem.inner);
                     blocks.push(Block::Table {
                         id,
@@ -641,13 +642,15 @@ fn parse_showcase_blocks(
             }
             "aside" => {
                 if class.contains("footnote") {
-                    let note_id = id.clone();
-                    let content = parse_inlines(&elem.inner);
+                    let note_id = id.strip_prefix("fn-").unwrap_or(&id).to_string();
+                    let (extracted_label, body_html) = extract_footnote_label_and_body(&elem.inner);
                     let label = elem
                         .attrs
                         .get("data-label")
                         .cloned()
+                        .or(extracted_label)
                         .unwrap_or_else(|| "1".into());
+                    let content = parse_inlines(&body_html);
                     blocks.push(Block::FootnoteDef {
                         id,
                         note_id,
@@ -676,19 +679,17 @@ fn parse_showcase_blocks(
                                 .get("class")
                                 .is_some_and(|cl| cl.contains("callout-title"))
                         })
-                        .map(|t| decode_xml_entities(&strip_tags(&t.inner)).trim().to_string())
+                        .map(|t| {
+                            decode_xml_entities(&strip_tags(&t.inner))
+                                .trim()
+                                .to_string()
+                        })
                         .filter(|s| !s.is_empty());
-                    let body_blocks: Vec<Block> = parse_showcase_blocks(
-                        &elem.inner,
-                        current_page,
-                        region_bboxes,
-                        assets_map,
-                    )
-                    .into_iter()
-                    .filter(|b| {
-                        title.as_deref() != Some(b.plain_text().trim())
-                    })
-                    .collect();
+                    let body_blocks: Vec<Block> =
+                        parse_showcase_blocks(&elem.inner, current_page, region_bboxes, assets_map)
+                            .into_iter()
+                            .filter(|b| title.as_deref() != Some(b.plain_text().trim()))
+                            .collect();
                     blocks.push(Block::Callout {
                         id,
                         callout_kind,
@@ -726,10 +727,14 @@ fn parse_showcase_blocks(
                 });
             }
             "span" if elem.attrs.get("epub:type").map(String::as_str) == Some("pagebreak") => {
+                // Physical page MUST come from marker id (`pb-p0002` / `p0002_...`) or `data-page`,
+                // never from printed page labels like `aria-label="49"`.
                 if let Some(p) = elem
                     .attrs
-                    .get("aria-label")
+                    .get("data-page")
                     .and_then(|s| s.trim().parse::<u32>().ok())
+                    .filter(|&p| p > 0)
+                    .or_else(|| extract_physical_page_from_marker_id(&id))
                 {
                     current_page = p;
                 }
@@ -867,6 +872,55 @@ fn extract_page_from_block_id(id: &str) -> Option<u32> {
     }
 }
 
+fn extract_physical_page_from_marker_id(id: &str) -> Option<u32> {
+    if let Some(p) = extract_page_from_block_id(id) {
+        return Some(p);
+    }
+    let rest = id
+        .strip_prefix("pb-p")
+        .or_else(|| id.strip_prefix("pb_p"))?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if !digits.is_empty() {
+        digits.parse::<u32>().ok().filter(|&p| p > 0)
+    } else {
+        None
+    }
+}
+
+/// Extract a leading `<span>LABEL</span>` from showcase footnote `<aside>` HTML and return
+/// `(Some(label), remaining_html)` so footnote text does not duplicate the marker label.
+fn extract_footnote_label_and_body(inner_html: &str) -> (Option<String>, String) {
+    let trimmed = inner_html.trim();
+    // Unwrap a single outer `<p>...</p>` when present so we can inspect the leading label `<span>`.
+    let (candidate, wrapped_in_p) = {
+        let mut elems = extract_top_level_elements(trimmed);
+        if elems.len() == 1 && elems[0].tag == "p" {
+            (std::mem::take(&mut elems[0].inner), true)
+        } else {
+            (trimmed.to_string(), false)
+        }
+    };
+    let cand_trim = candidate.trim_start();
+    if let Some((tag, _attrs, open_end, self_closing)) = parse_open_tag(cand_trim, 0)
+        && tag == "span"
+        && !self_closing
+    {
+        let (span_inner, after_close) = find_matching_close(cand_trim, "span", open_end);
+        let label_text = decode_xml_entities(&strip_tags(span_inner))
+            .trim()
+            .to_string();
+        if !label_text.is_empty() && label_text.chars().count() <= 8 {
+            let rest = cand_trim[after_close..].trim_start().to_string();
+            return (Some(label_text), rest);
+        }
+    }
+    if wrapped_in_p {
+        (None, candidate)
+    } else {
+        (None, trimmed.to_string())
+    }
+}
+
 fn extract_top_level_elements(html: &str) -> Vec<HtmlElem> {
     let mut out = Vec::new();
     let bytes = html.as_bytes();
@@ -876,7 +930,10 @@ fn extract_top_level_elements(html: &str) -> Vec<HtmlElem> {
             break;
         };
         let lt = i + lt_rel;
-        if html[lt..].starts_with("</") || html[lt..].starts_with("<!--") || html[lt..].starts_with("<!") {
+        if html[lt..].starts_with("</")
+            || html[lt..].starts_with("<!--")
+            || html[lt..].starts_with("<!")
+        {
             let Some(gt_rel) = html[lt..].find('>') else {
                 break;
             };
@@ -944,7 +1001,11 @@ fn parse_open_tag(html: &str, lt: usize) -> Option<(String, HashMap<String, Stri
         chars.next();
     }
     let tag = inside[..name_end].to_ascii_lowercase();
-    if tag.is_empty() || !tag.chars().all(|c| c.is_ascii_alphanumeric() || c == ':' || c == '-') {
+    if tag.is_empty()
+        || !tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == ':' || c == '-')
+    {
         return None;
     }
     let attrs_str = &inside[name_end..];
@@ -1055,7 +1116,10 @@ fn parse_inlines(html: &str) -> Vec<Inline> {
             let txt = decode_xml_entities(&html[i..lt]);
             push_inline_text(&mut out, &txt);
         }
-        if html[lt..].starts_with("</") || html[lt..].starts_with("<!--") || html[lt..].starts_with("<!") {
+        if html[lt..].starts_with("</")
+            || html[lt..].starts_with("<!--")
+            || html[lt..].starts_with("<!")
+        {
             let Some(gt_rel) = html[lt..].find('>') else {
                 break;
             };
@@ -1220,6 +1284,7 @@ pub struct PlannedTurn {
     pub ops: Vec<EditOp>,
     pub suggested_rule: Option<SuggestedRuleCandidate>,
     pub used_fast_path: bool,
+    pub truncated_block_ids: HashSet<String>,
 }
 
 /// Deterministic `$0.00` fast path for unambiguous structural/style commands.
@@ -1232,25 +1297,29 @@ pub fn deterministic_fast_path(
     let trimmed = message.trim();
     let lower = trimmed.to_lowercase();
 
+    let negated = has_negation(trimmed);
     let explicit_page = extract_explicit_page_number(&lower);
     let restricted = has_single_restriction_cue(&lower, scope, explicit_page);
     let generalizing = has_generalizing_cue(&lower);
     let table_num_mention = extract_table_number_mention(&lower);
 
-    let mentions_table = lower.contains("표") || lower.contains("table");
+    let mentions_table = mentions_table_word(&lower);
     let mentions_image = lower.contains("사진")
         || lower.contains("이미지")
         || lower.contains("그림")
         || lower.contains("캡처")
-        || lower.contains("image")
-        || lower.contains("photo")
-        || lower.contains("picture");
+        || has_word_token(&lower, "image")
+        || has_word_token(&lower, "images")
+        || has_word_token(&lower, "photo")
+        || has_word_token(&lower, "photos")
+        || has_word_token(&lower, "picture")
+        || has_word_token(&lower, "pictures");
     let mentions_revert_html = lower.contains("다시 표")
         || lower.contains("html 표")
         || lower.contains("html로")
         || lower.contains("표로 되돌")
         || lower.contains("표로 복원")
-        || lower.contains("revert")
+        || has_word_token(&lower, "revert")
         || lower.contains("back to html");
     let mentions_all = lower.contains("모든")
         || lower.contains("전체")
@@ -1258,50 +1327,88 @@ pub fn deterministic_fast_path(
         || lower.contains("다 ")
         || has_word_token(&lower, "all")
         || lower.contains("every ");
-    let mentions_page_only = lower.contains("이 페이지")
-        || lower.contains("현재 페이지")
-        || lower.contains("this page");
+    let mentions_page_only =
+        lower.contains("이 페이지") || lower.contains("현재 페이지") || lower.contains("this page");
 
-    if mentions_table
-        && mentions_revert_html
-        && scope.mode == ScopeMode::Block
-        && let Some(bid) = scope.block_ids.first()
-        && matches!(find_block_by_id(ir, bid), Some((_, Block::Table { .. })))
-    {
-        return Some(PlannedTurn {
-            reply: "선택한 표를 다시 HTML 표로 복원했습니다.".into(),
-            ops: vec![EditOp::RevertTableToHtml {
-                block_id: bid.clone(),
-            }],
-            suggested_rule: None,
-            used_fast_path: true,
-        });
+    if !negated && mentions_table && mentions_revert_html && scope.mode == ScopeMode::Block {
+        let mut seen = HashSet::new();
+        let table_ids: Vec<String> = scope
+            .block_ids
+            .iter()
+            .filter(|bid| {
+                seen.insert(bid.as_str())
+                    && matches!(find_block_by_id(ir, bid), Some((_, Block::Table { .. })))
+            })
+            .cloned()
+            .collect();
+        if !table_ids.is_empty() {
+            let reply = if table_ids.len() == 1 {
+                "선택한 표를 다시 HTML 표로 복원했습니다.".into()
+            } else {
+                format!(
+                    "선택한 표 {}개를 다시 HTML 표로 복원했습니다.",
+                    table_ids.len()
+                )
+            };
+            let ops = table_ids
+                .into_iter()
+                .map(|block_id| EditOp::RevertTableToHtml { block_id })
+                .collect();
+            return Some(PlannedTurn {
+                reply,
+                ops,
+                suggested_rule: None,
+                used_fast_path: true,
+                truncated_block_ids: HashSet::new(),
+            });
+        }
     }
 
-    if mentions_table && mentions_image && !mentions_revert_html {
-        if scope.mode == ScopeMode::Block
-            && !mentions_all
-            && let Some(bid) = scope.block_ids.first()
-            && matches!(find_block_by_id(ir, bid), Some((_, Block::Table { .. })))
-        {
-            let candidate = (generalizing && !restricted).then(|| SuggestedRuleCandidate {
-                id: "rule_tables_as_images".into(),
-                title: "표는 이미지로 유지".into(),
-                instruction: "모든 표는 원본 레이아웃을 보존하기 위해 이미지로 변환하고 접근성 대체 텍스트를 유지하세요.".into(),
-                category: RuleCategory::Table,
-                action: RuleAction::TablesAsImages,
-                confidence: 0.90,
-                rationale: "표 이미지 변환을 향후 변환에도 기본 규칙으로 저장할 수 있습니다.".into(),
-            });
-            return Some(PlannedTurn {
-                reply: "선택한 표를 고해상도 이미지(대체 텍스트 포함)로 변환했습니다.".into(),
-                ops: vec![EditOp::ConvertTableToImage {
-                    block_id: bid.clone(),
-                    bbox_override: None,
-                }],
-                suggested_rule: candidate,
-                used_fast_path: true,
-            });
+    if !negated && mentions_table && mentions_image && !mentions_revert_html {
+        if scope.mode == ScopeMode::Block && !mentions_all {
+            let mut seen = HashSet::new();
+            let table_ids: Vec<String> = scope
+                .block_ids
+                .iter()
+                .filter(|bid| {
+                    seen.insert(bid.as_str())
+                        && matches!(find_block_by_id(ir, bid), Some((_, Block::Table { .. })))
+                })
+                .cloned()
+                .collect();
+            if !table_ids.is_empty() {
+                let candidate = (generalizing && !restricted).then(|| SuggestedRuleCandidate {
+                    id: "rule_tables_as_images".into(),
+                    title: "표는 이미지로 유지".into(),
+                    instruction: "모든 표는 원본 레이아웃을 보존하기 위해 이미지로 변환하고 접근성 대체 텍스트를 유지하세요.".into(),
+                    category: RuleCategory::Table,
+                    action: RuleAction::TablesAsImages,
+                    confidence: 0.90,
+                    rationale: "표 이미지 변환을 향후 변환에도 기본 규칙으로 저장할 수 있습니다.".into(),
+                });
+                let reply = if table_ids.len() == 1 {
+                    "선택한 표를 고해상도 이미지(대체 텍스트 포함)로 변환했습니다.".into()
+                } else {
+                    format!(
+                        "선택한 표 {}개를 고해상도 이미지(대체 텍스트 포함)로 변환했습니다.",
+                        table_ids.len()
+                    )
+                };
+                let ops = table_ids
+                    .into_iter()
+                    .map(|block_id| EditOp::ConvertTableToImage {
+                        block_id,
+                        bbox_override: None,
+                    })
+                    .collect();
+                return Some(PlannedTurn {
+                    reply,
+                    ops,
+                    suggested_rule: candidate,
+                    used_fast_path: true,
+                    truncated_block_ids: HashSet::new(),
+                });
+            }
         }
 
         // Page-restricted or single-table-restricted request (e.g. "2쪽 ESG 표만 사진으로 바꿔줘",
@@ -1314,35 +1421,44 @@ pub fn deterministic_fast_path(
                     && let Some(bid) = find_table_on_page_by_number(ir, pn, tnum)
                 {
                     return Some(PlannedTurn {
-                        reply: format!("{pn}쪽의 지정한 표를 고해상도 이미지(대체 텍스트 포함)로 변환했습니다."),
+                        reply: format!(
+                            "{pn}쪽의 지정한 표를 고해상도 이미지(대체 텍스트 포함)로 변환했습니다."
+                        ),
                         ops: vec![EditOp::ConvertTableToImage {
                             block_id: bid,
                             bbox_override: None,
                         }],
                         suggested_rule: None,
                         used_fast_path: true,
+                        truncated_block_ids: HashSet::new(),
                     });
                 }
                 return Some(PlannedTurn {
-                    reply: format!("{pn}페이지의 표를 고해상도 이미지(대체 텍스트 포함)로 변환했습니다."),
+                    reply: format!(
+                        "{pn}페이지의 표를 고해상도 이미지(대체 텍스트 포함)로 변환했습니다."
+                    ),
                     ops: vec![EditOp::ConvertAllTablesToImages {
                         page_number: Some(pn),
                     }],
                     suggested_rule: None,
                     used_fast_path: true,
+                    truncated_block_ids: HashSet::new(),
                 });
             }
             if let Some(tnum) = table_num_mention
                 && let Some(bid) = find_table_by_caption_number(ir, tnum)
             {
                 return Some(PlannedTurn {
-                    reply: format!("표 {tnum}을(를) 고해상도 이미지(대체 텍스트 포함)로 변환했습니다."),
+                    reply: format!(
+                        "표 {tnum}을(를) 고해상도 이미지(대체 텍스트 포함)로 변환했습니다."
+                    ),
                     ops: vec![EditOp::ConvertTableToImage {
                         block_id: bid,
                         bbox_override: None,
                     }],
                     suggested_rule: None,
                     used_fast_path: true,
+                    truncated_block_ids: HashSet::new(),
                 });
             }
             return None;
@@ -1362,16 +1478,20 @@ pub fn deterministic_fast_path(
                     rationale: "모든 표를 이미지로 유지하는 선호를 향후 변환에도 자동 적용할 수 있습니다.".into(),
                 }),
                 used_fast_path: true,
+                truncated_block_ids: HashSet::new(),
             });
         }
     }
 
     // Generalizable MathAsImages rule intent (e.g. "수식은 항상 이미지로 변환해줘").
     let mentions_math = lower.contains("수식")
-        || lower.contains("formula")
-        || lower.contains("equation")
-        || lower.contains("math");
-    if mentions_math
+        || has_word_token(&lower, "formula")
+        || has_word_token(&lower, "formulas")
+        || has_word_token(&lower, "equation")
+        || has_word_token(&lower, "equations")
+        || has_word_token(&lower, "math");
+    if !negated
+        && mentions_math
         && mentions_image
         && !restricted
         && explicit_page.is_none()
@@ -1403,29 +1523,21 @@ pub fn deterministic_fast_path(
                 rationale: "수식 이미지 변환 선호를 향후 문서 변환에도 기본 규칙으로 저장할 수 있습니다.".into(),
             }),
             used_fast_path: true,
+            truncated_block_ids: HashSet::new(),
         });
     }
 
     // Generalizable StripHeadersFooters rule intent (e.g. "페이지 머리글과 바닥글은 항상 제거해줘").
-    let mentions_hf = lower.contains("머리글")
-        || lower.contains("머리말")
-        || lower.contains("바닥글")
-        || lower.contains("꼬리글")
-        || lower.contains("꼬리말")
-        || lower.contains("러닝 타이틀")
-        || lower.contains("running header")
-        || lower.contains("header")
-        || lower.contains("footer")
-        || lower.contains("헤더")
-        || lower.contains("푸터");
+    let mentions_hf = is_page_header_footer_mention(&lower);
     let mentions_strip = lower.contains("제거")
         || lower.contains("삭제")
         || lower.contains("빼")
-        || lower.contains("strip")
-        || lower.contains("remove")
-        || lower.contains("omit")
-        || lower.contains("drop");
-    if mentions_hf
+        || has_word_token(&lower, "strip")
+        || has_word_token(&lower, "remove")
+        || has_word_token(&lower, "omit")
+        || has_word_token(&lower, "drop");
+    if !negated
+        && mentions_hf
         && mentions_strip
         && !restricted
         && explicit_page.is_none()
@@ -1452,13 +1564,17 @@ pub fn deterministic_fast_path(
             suggested_rule: Some(SuggestedRuleCandidate {
                 id: "rule_strip_headers_footers".into(),
                 title: "머리글·바닥글 제거".into(),
-                instruction: "반복되는 페이지 머리글과 바닥글을 모든 문서에서 자동으로 제거하세요.".into(),
+                instruction: "반복되는 페이지 머리글과 바닥글을 모든 문서에서 자동으로 제거하세요."
+                    .into(),
                 category: RuleCategory::HeaderFooter,
                 action: RuleAction::StripHeadersFooters,
                 confidence: 0.92,
-                rationale: "머리글·바닥글 제거 선호를 향후 모든 문서 변환에 자동 적용할 수 있습니다.".into(),
+                rationale:
+                    "머리글·바닥글 제거 선호를 향후 모든 문서 변환에 자동 적용할 수 있습니다."
+                        .into(),
             }),
             used_fast_path: true,
+            truncated_block_ids: HashSet::new(),
         });
     }
 
@@ -1494,11 +1610,13 @@ pub fn deterministic_fast_path(
                 rationale: "원어·전문용어 유지 선호를 향후 변환에도 자동 적용할 수 있습니다.".into(),
             }),
             used_fast_path: true,
+            truncated_block_ids: HashSet::new(),
         });
     }
 
     // Explicit short typography command (e.g. "줄간격 1.9", "본문 줄간격은 1.9로 넉넉하게 고정해줘").
-    if trimmed.chars().count() <= 60
+    if !negated
+        && trimmed.chars().count() <= 60
         && !restricted
         && explicit_page.is_none()
         && let Some(overrides) = parse_style_overrides_from_text(trimmed)
@@ -1519,14 +1637,17 @@ pub fn deterministic_fast_path(
                 category: RuleCategory::Style,
                 action: RuleAction::StyleOverride { overrides },
                 confidence: 0.85,
-                rationale: "자주 쓰는 줄간격·스타일 설정을 다음 변환에도 자동 적용할 수 있습니다.".into(),
+                rationale: "자주 쓰는 줄간격·스타일 설정을 다음 변환에도 자동 적용할 수 있습니다."
+                    .into(),
             }),
             used_fast_path: true,
+            truncated_block_ids: HashSet::new(),
         });
     }
 
     // Explicit "페이지 N 다시 분석" / "reanalyze page N".
-    if allow_reanalyze
+    if !negated
+        && allow_reanalyze
         && (lower.contains("다시 분석") || lower.contains("재분석") || lower.contains("reanalyze"))
         && let Some(pn) = explicit_page
             .or(scope.page_number)
@@ -1540,6 +1661,7 @@ pub fn deterministic_fast_path(
             }],
             suggested_rule: None,
             used_fast_path: true,
+            truncated_block_ids: HashSet::new(),
         });
     }
 
@@ -1588,7 +1710,10 @@ pub fn extract_explicit_page_number(lower: &str) -> Option<u32> {
                     .chars()
                     .next_back()
                     .is_none_or(|c| !c.is_ascii_alphanumeric());
-                if prev_ok && let Ok(n) = digits.parse::<u32>() && n > 0 {
+                if prev_ok
+                    && let Ok(n) = digits.parse::<u32>()
+                    && n > 0
+                {
                     return Some(n);
                 }
             }
@@ -1614,7 +1739,11 @@ pub fn extract_explicit_page_number(lower: &str) -> Option<u32> {
                     .chars()
                     .next()
                     .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
-                if !digits.is_empty() && right_ok && let Ok(n) = digits.parse::<u32>() && n > 0 {
+                if !digits.is_empty()
+                    && right_ok
+                    && let Ok(n) = digits.parse::<u32>()
+                    && n > 0
+                {
                     return Some(n);
                 }
             }
@@ -1654,10 +1783,31 @@ fn has_korean_only_particle(lower: &str) -> bool {
         let prev = i.checked_sub(1).and_then(|j| chars.get(j)).copied();
         let next = chars.get(i + 1).copied();
         // Exclude common words containing '만' as part of a root: 다만, 만약, 만들, 만일, 만큼, 만족, 그만, 충만, 불만, 오만, 만능.
-        let is_lexical = matches!(prev, Some('다' | '그' | '충' | '불' | '오' | '얼' | '하' | '지' | '만'))
-            || matches!(next, Some('약' | '들' | '일' | '큼' | '족' | '능' | '년' | '원' | '개' | '명' | '번'));
+        let is_lexical = matches!(
+            prev,
+            Some('다' | '그' | '충' | '불' | '오' | '얼' | '하' | '지' | '만')
+        ) || matches!(
+            next,
+            Some('약' | '들' | '일' | '큼' | '족' | '능' | '년' | '원' | '개' | '명' | '번')
+        );
         let next_is_boundary = next.is_none_or(|c| {
-            c.is_whitespace() || matches!(c, '.' | ',' | '!' | '?' | ')' | ']' | ':' | ';' | '은' | '는' | '이' | '가' | '을' | '를')
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '.' | ','
+                        | '!'
+                        | '?'
+                        | ')'
+                        | ']'
+                        | ':'
+                        | ';'
+                        | '은'
+                        | '는'
+                        | '이'
+                        | '가'
+                        | '을'
+                        | '를'
+                )
         });
         if !is_lexical && prev.is_some() && next_is_boundary {
             return true;
@@ -1843,7 +1993,11 @@ fn describe_style_overrides(ov: &StyleOverrides) -> String {
         parts.push(format!("정렬 {ta:?}"));
     }
     if let Some(tc) = ov.table_compact {
-        parts.push(if tc { "표 압축".into() } else { "표 기본".into() });
+        parts.push(if tc {
+            "표 압축".into()
+        } else {
+            "표 기본".into()
+        });
     }
     parts.join(", ")
 }
@@ -1970,8 +2124,18 @@ pub async fn plan_chat_ops_with_llm(
     };
 
     let history_text = {
-        let start = session.messages.len().saturating_sub(CHAT_HISTORY_TURNS);
-        let turns: Vec<String> = session.messages[start..]
+        let mut active_msgs: Vec<&unspine_core::ChatMessage> = Vec::new();
+        for m in &session.messages {
+            if m.reverted {
+                if matches!(active_msgs.last(), Some(prev) if prev.role == ChatRole::User) {
+                    active_msgs.pop();
+                }
+                continue;
+            }
+            active_msgs.push(m);
+        }
+        let start = active_msgs.len().saturating_sub(CHAT_HISTORY_TURNS);
+        let turns: Vec<String> = active_msgs[start..]
             .iter()
             .map(|m| {
                 let role = match m.role {
@@ -1988,7 +2152,8 @@ pub async fn plan_chat_ops_with_llm(
         }
     };
 
-    let doc_window = neutralize_prompt_delimiters(&build_scoped_ir_window(ir, scope, message));
+    let (raw_window, truncated_block_ids) = build_scoped_ir_window(ir, scope, message);
+    let doc_window = neutralize_prompt_delimiters(&raw_window);
     let user_msg = neutralize_prompt_delimiters(message);
 
     let user_prompt = format!(
@@ -2015,6 +2180,7 @@ pub async fn plan_chat_ops_with_llm(
             ops: parsed.ops,
             suggested_rule: parsed.suggested_rule,
             used_fast_path: false,
+            truncated_block_ids,
         },
         cost_usd,
     ))
@@ -2027,12 +2193,74 @@ fn parse_planned_turn_json(raw: &str) -> Result<RawPlannedTurn, AppError> {
         .or_else(|| trimmed.strip_prefix("```"))
         .map(|s| s.trim_start().trim_end_matches("```").trim())
         .unwrap_or(trimmed);
-    serde_json::from_str::<RawPlannedTurn>(stripped)
-        .map_err(|e| AppError::Other(format!("invalid_chat_plan: model returned invalid EditOp JSON ({e})")))
+    serde_json::from_str::<RawPlannedTurn>(stripped).map_err(|e| {
+        AppError::Other(format!(
+            "invalid_chat_plan: model returned invalid EditOp JSON ({e})"
+        ))
+    })
 }
 
-fn build_scoped_ir_window(ir: &BookIr, scope: &ChatScope, query: &str) -> String {
+/// Extract block IDs (`p0001_b002`, etc.) explicitly mentioned in a user chat message.
+pub fn extract_mentioned_block_ids(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i + 6 < bytes.len() {
+        let is_p = bytes[i] == b'p' || bytes[i] == b'P';
+        let left_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if is_p
+            && left_ok
+            && bytes[i + 1..i + 5].iter().all(u8::is_ascii_digit)
+            && bytes[i + 5] == b'_'
+        {
+            let mut j = i + 6;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            if j > i + 6 {
+                let candidate = text[i..j].to_ascii_lowercase();
+                if seen.insert(candidate.clone()) {
+                    out.push(candidate);
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn has_shorten_cue(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    [
+        "요약",
+        "간결",
+        "줄여",
+        "짧게",
+        "압축",
+        "축약",
+        "summarize",
+        "shorten",
+        "concise",
+        "condense",
+        "abbreviate",
+    ]
+    .iter()
+    .any(|cue| lower.contains(cue))
+}
+
+fn build_scoped_ir_window(
+    ir: &BookIr,
+    scope: &ChatScope,
+    query: &str,
+) -> (String, HashSet<String>) {
+    const TARGET_FULL_TEXT_LIMIT: usize = 8_000;
     let mut lines = Vec::new();
+    let mut truncated_block_ids: HashSet<String> = HashSet::new();
+    let mut emitted_full_ids: HashSet<String> = HashSet::new();
+
     lines.push(format!(
         "metadata: title={:?}, language={:?}, chapters={}",
         ir.metadata.title,
@@ -2042,7 +2270,10 @@ fn build_scoped_ir_window(ir: &BookIr, scope: &ChatScope, query: &str) -> String
     if let Some(sel) = scope.selected_text.as_deref()
         && !sel.trim().is_empty()
     {
-        lines.push(format!("selected_text: {:?}", truncate_chars(sel.trim(), 240)));
+        lines.push(format!(
+            "selected_text: {:?}",
+            truncate_chars(sel.trim(), 240)
+        ));
     }
     lines.push(format!(
         "scope: mode={:?}, page={:?}, block_ids={:?}",
@@ -2060,26 +2291,60 @@ fn build_scoped_ir_window(ir: &BookIr, scope: &ChatScope, query: &str) -> String
         ));
     }
 
+    let mentioned_ids: HashSet<String> = extract_mentioned_block_ids(query).into_iter().collect();
+    let scope_target_ids: HashSet<String> = scope.block_ids.iter().cloned().collect();
+    let mut push_block = |prefix: &str, ch_id: &str, blk: &Block, limit: usize| {
+        let preview = if matches!(blk, Block::Table { .. }) && limit < TARGET_FULL_TEXT_LIMIT {
+            describe_block_for_planner(blk)
+        } else {
+            blk.plain_text()
+        };
+        let char_len = preview.chars().count();
+        if char_len > limit {
+            truncated_block_ids.insert(blk.id().to_string());
+        } else if limit >= TARGET_FULL_TEXT_LIMIT {
+            truncated_block_ids.remove(blk.id());
+        }
+        lines.push(format!(
+            "{prefix}chapter={} page={} id={} kind={} text={:?}",
+            ch_id,
+            block_source_page(blk),
+            blk.id(),
+            block_kind_label(blk),
+            truncate_chars(&preview, limit)
+        ));
+    };
+
+    // Always include full untruncated text (up to 8,000 chars) for any block ID explicitly
+    // mentioned in the user message, regardless of current scope mode.
+    if !mentioned_ids.is_empty() {
+        for ch in &ir.chapters {
+            for blk in ch.blocks.iter().chain(ch.footnotes.iter()) {
+                if mentioned_ids.contains(&blk.id().to_ascii_lowercase())
+                    && emitted_full_ids.insert(blk.id().to_string())
+                {
+                    push_block("[MENTIONED] ", &ch.id, blk, TARGET_FULL_TEXT_LIMIT);
+                }
+            }
+        }
+    }
+
     match scope.mode {
         ScopeMode::Block if !scope.block_ids.is_empty() => {
-            let targets: HashSet<&str> = scope.block_ids.iter().map(String::as_str).collect();
             for ch in &ir.chapters {
                 let all: Vec<&Block> = ch.blocks.iter().chain(ch.footnotes.iter()).collect();
                 for (idx, blk) in all.iter().enumerate() {
-                    if targets.contains(blk.id()) {
+                    if scope_target_ids.contains(blk.id()) {
                         let start = idx.saturating_sub(2);
                         let end = (idx + 3).min(all.len());
                         for (j, nb) in all[start..end].iter().enumerate() {
-                            let marker = if start + j == idx { "[TARGET] " } else { "[neighbor] " };
-                            let limit = if start + j == idx { 1800 } else { 200 };
-                            lines.push(format!(
-                                "{marker}chapter={} page={} id={} kind={} text={:?}",
-                                ch.id,
-                                block_source_page(nb),
-                                nb.id(),
-                                block_kind_label(nb),
-                                truncate_chars(&nb.plain_text(), limit)
-                            ));
+                            if start + j == idx {
+                                if emitted_full_ids.insert(nb.id().to_string()) {
+                                    push_block("[TARGET] ", &ch.id, nb, TARGET_FULL_TEXT_LIMIT);
+                                }
+                            } else if !emitted_full_ids.contains(nb.id()) {
+                                push_block("[neighbor] ", &ch.id, nb, 200);
+                            }
                         }
                     }
                 }
@@ -2089,15 +2354,8 @@ fn build_scoped_ir_window(ir: &BookIr, scope: &ChatScope, query: &str) -> String
             let pn = scope.page_number.unwrap_or(1);
             for ch in &ir.chapters {
                 for blk in ch.blocks.iter().chain(ch.footnotes.iter()) {
-                    if block_source_page(blk) == pn {
-                        lines.push(format!(
-                            "chapter={} page={} id={} kind={} text={:?}",
-                            ch.id,
-                            pn,
-                            blk.id(),
-                            block_kind_label(blk),
-                            truncate_chars(&describe_block_for_planner(blk), 400)
-                        ));
+                    if block_source_page(blk) == pn && !emitted_full_ids.contains(blk.id()) {
+                        push_block("", &ch.id, blk, 400);
                     }
                 }
             }
@@ -2107,26 +2365,22 @@ fn build_scoped_ir_window(ir: &BookIr, scope: &ChatScope, query: &str) -> String
             let mut count = 0usize;
             for ch in &ir.chapters {
                 for blk in ch.blocks.iter().chain(ch.footnotes.iter()) {
+                    if emitted_full_ids.contains(blk.id()) {
+                        continue;
+                    }
                     let preview = describe_block_for_planner(blk);
                     let relevant = matches!(blk, Block::Table { .. } | Block::Heading { .. })
                         || (!q_lower.is_empty() && preview.to_lowercase().contains(&q_lower))
                         || count < 40;
                     if relevant && count < 80 {
-                        lines.push(format!(
-                            "chapter={} page={} id={} kind={} text={:?}",
-                            ch.id,
-                            block_source_page(blk),
-                            blk.id(),
-                            block_kind_label(blk),
-                            truncate_chars(&preview, 240)
-                        ));
+                        push_block("", &ch.id, blk, 240);
                         count += 1;
                     }
                 }
             }
         }
     }
-    lines.join("\n")
+    (lines.join("\n"), truncated_block_ids)
 }
 
 fn describe_block_for_planner(blk: &Block) -> String {
@@ -2142,12 +2396,7 @@ fn describe_block_for_planner(blk: &Block) -> String {
                 .map(|r| {
                     r.cells
                         .iter()
-                        .map(|c| {
-                            c.content
-                                .iter()
-                                .map(Inline::plain_text)
-                                .collect::<String>()
-                        })
+                        .map(|c| c.content.iter().map(Inline::plain_text).collect::<String>())
                         .collect()
                 })
                 .unwrap_or_default();
@@ -2166,22 +2415,63 @@ fn describe_block_for_planner(blk: &Block) -> String {
 // Validation & Deterministic EditOp Execution
 // =========================================================================
 
+#[cfg(test)]
 pub fn validate_edit_ops(ops: &[EditOp], ir: &BookIr) -> Result<(), AppError> {
+    let empty_truncated = HashSet::new();
+    validate_edit_ops_with_context(ops, ir, "", &empty_truncated)
+}
+
+pub fn validate_edit_ops_with_context(
+    ops: &[EditOp],
+    ir: &BookIr,
+    user_message: &str,
+    truncated_block_ids: &HashSet<String>,
+) -> Result<(), AppError> {
     if ops.len() > MAX_CHAT_OPS_PER_TURN {
         return Err(AppError::Other(format!(
             "invalid_edit_ops: too many operations ({} > {MAX_CHAT_OPS_PER_TURN})",
             ops.len()
         )));
     }
+    let allow_shorten = has_shorten_cue(user_message);
     for op in ops {
         match op {
             EditOp::ReplaceBlockText { block_id, new_text } => {
-                ensure_block_exists(ir, block_id)?;
+                let (_, blk) = find_block_by_id(ir, block_id).ok_or_else(|| {
+                    AppError::Other(format!("invalid_edit_ops: unknown block_id '{block_id}'"))
+                })?;
                 ensure_safe_text(new_text)?;
+                if truncated_block_ids.contains(block_id) {
+                    return Err(AppError::Other(format!(
+                        "invalid_edit_ops: block '{block_id}' was truncated in planner context; target the block directly or use replace_text_global"
+                    )));
+                }
+                let orig_plain = blk.plain_text();
+                let orig_trim = orig_plain.trim();
+                let new_trim = new_text.trim();
+                let orig_ellipsis = orig_trim.ends_with('…') || orig_trim.ends_with("...");
+                let new_ellipsis = new_trim.ends_with('…') || new_trim.ends_with("...");
+                if new_ellipsis && !orig_ellipsis {
+                    return Err(AppError::Other(format!(
+                        "invalid_edit_ops: rejected truncated replacement ending with ellipsis on block '{block_id}'; target the block directly or use replace_text_global"
+                    )));
+                }
+                let orig_chars = orig_trim.chars().count();
+                let new_chars = new_trim.chars().count();
+                if orig_chars > 200
+                    && !allow_shorten
+                    && (new_chars as f64) < (orig_chars as f64 * 0.45)
+                {
+                    return Err(AppError::Other(format!(
+                        "invalid_edit_ops: rejected replacement shrinking block '{block_id}' from {orig_chars} to {new_chars} chars without a shorten/summarize request; target the block directly or use replace_text_global"
+                    )));
+                }
             }
             EditOp::ReplaceTextGlobal { find, replace, .. } => {
                 if find.is_empty() {
-                    return Err(AppError::Other("invalid_edit_ops: find must not be empty".into()));
+                    return Err(AppError::Other(
+                        "invalid_edit_ops: find must not be empty".into(),
+                    ));
                 }
                 ensure_safe_text(find)?;
                 ensure_safe_text(replace)?;
@@ -2244,11 +2534,31 @@ pub fn validate_edit_ops(ops: &[EditOp], ir: &BookIr) -> Result<(), AppError> {
                     ensure_chapter_exists(ir, cid)?;
                 }
             }
-            EditOp::SetHeadingLevel { block_id, .. } => {
-                ensure_block_exists(ir, block_id)?;
-            }
-            EditOp::ConvertBlockKind { block_id, .. } => {
-                ensure_block_exists(ir, block_id)?;
+            EditOp::SetHeadingLevel { block_id, .. }
+            | EditOp::ConvertBlockKind { block_id, .. } => {
+                if find_footnote_def_by_id(ir, block_id).is_some() {
+                    return Err(AppError::Other(format!(
+                        "invalid_edit_ops: cannot convert or change heading level on footnote definition '{block_id}'"
+                    )));
+                }
+                let (_, blk) = find_block_by_id(ir, block_id).ok_or_else(|| {
+                    AppError::Other(format!("invalid_edit_ops: unknown block_id '{block_id}'"))
+                })?;
+                if matches!(
+                    blk,
+                    Block::FootnoteDef { .. }
+                        | Block::Table { .. }
+                        | Block::Figure { .. }
+                        | Block::Equation { .. }
+                        | Block::CodeBlock { .. }
+                        | Block::PageBreak { .. }
+                        | Block::ThematicBreak { .. }
+                ) {
+                    return Err(AppError::Other(format!(
+                        "invalid_edit_ops: cannot convert or change heading level on structural block type '{}' ({block_id})",
+                        block_kind_label(blk)
+                    )));
+                }
             }
             EditOp::RenameChapter {
                 chapter_id,
@@ -2256,14 +2566,20 @@ pub fn validate_edit_ops(ops: &[EditOp], ir: &BookIr) -> Result<(), AppError> {
             } => {
                 ensure_chapter_exists(ir, chapter_id)?;
                 ensure_safe_text(new_title)?;
+                if new_title.trim().is_empty() {
+                    return Err(AppError::Other(
+                        "invalid_edit_ops: chapter new_title must not be empty".into(),
+                    ));
+                }
             }
             EditOp::SplitChapterBeforeBlock {
                 block_id,
                 new_title,
             } => {
-                let pos = ir.chapters.iter().find_map(|ch| {
-                    ch.blocks.iter().position(|b| b.id() == block_id)
-                });
+                let pos = ir
+                    .chapters
+                    .iter()
+                    .find_map(|ch| ch.blocks.iter().position(|b| b.id() == block_id));
                 match pos {
                     None => {
                         return Err(AppError::Other(format!(
@@ -2278,6 +2594,11 @@ pub fn validate_edit_ops(ops: &[EditOp], ir: &BookIr) -> Result<(), AppError> {
                     Some(_) => {}
                 }
                 ensure_safe_text(new_title)?;
+                if new_title.trim().is_empty() {
+                    return Err(AppError::Other(
+                        "invalid_edit_ops: split chapter new_title must not be empty".into(),
+                    ));
+                }
             }
             EditOp::UpdateMetadata {
                 title,
@@ -2287,6 +2608,11 @@ pub fn validate_edit_ops(ops: &[EditOp], ir: &BookIr) -> Result<(), AppError> {
             } => {
                 if let Some(t) = title {
                     ensure_safe_text(t)?;
+                    if t.trim().is_empty() {
+                        return Err(AppError::Other(
+                            "invalid_edit_ops: book title must not be empty".into(),
+                        ));
+                    }
                 }
                 if let Some(s) = subtitle {
                     ensure_safe_text(s)?;
@@ -2357,6 +2683,17 @@ fn is_mergeable_block(blk: &Block) -> bool {
 fn find_body_block_by_id<'a>(ir: &'a BookIr, block_id: &str) -> Option<&'a Block> {
     for ch in &ir.chapters {
         for blk in &ch.blocks {
+            if blk.id() == block_id {
+                return Some(blk);
+            }
+        }
+    }
+    None
+}
+
+fn find_footnote_def_by_id<'a>(ir: &'a BookIr, block_id: &str) -> Option<&'a Block> {
+    for ch in &ir.chapters {
+        for blk in &ch.footnotes {
             if blk.id() == block_id {
                 return Some(blk);
             }
@@ -2443,7 +2780,10 @@ fn sanitize_plain_reply(reply: &str) -> String {
 /// Apply all non-async/structural `EditOp`s onto `ir`, returning `(changes, changed_pages)`.
 /// Async table-to-image cropping and `ReanalyzePage` are executed by `pipeline.rs` using the
 /// job's image renderer, cropper, and asset registration helpers.
-pub fn apply_structural_edit_op(ir: &mut BookIr, op: &EditOp) -> Result<(Vec<AppliedChange>, Vec<u32>), AppError> {
+pub fn apply_structural_edit_op(
+    ir: &mut BookIr,
+    op: &EditOp,
+) -> Result<(Vec<AppliedChange>, Vec<u32>), AppError> {
     let mut changes = Vec::new();
     let mut pages = Vec::new();
 
@@ -2452,7 +2792,7 @@ pub fn apply_structural_edit_op(ir: &mut BookIr, op: &EditOp) -> Result<(Vec<App
             if let Some(blk) = find_block_mut_by_id(ir, block_id) {
                 let page = block_source_page(blk);
                 let before = truncate_chars(&blk.plain_text(), 80);
-                replace_block_plain_text(blk, new_text);
+                replace_block_text_preserving_inlines(blk, new_text);
                 pages.push(page);
                 changes.push(AppliedChange {
                     op: "replace_block_text".into(),
@@ -2524,7 +2864,7 @@ pub fn apply_structural_edit_op(ir: &mut BookIr, op: &EditOp) -> Result<(Vec<App
             target_block_id,
             absorbed_block_ids,
         } => {
-            let mut merged_text = String::new();
+            let mut merged_inlines: Vec<Inline> = Vec::new();
             let mut absorbed_count = 0usize;
             for aid in absorbed_block_ids {
                 if aid == target_block_id {
@@ -2534,12 +2874,9 @@ pub fn apply_structural_edit_op(ir: &mut BookIr, op: &EditOp) -> Result<(Vec<App
                     if let Some(pos) = ch.blocks.iter().position(|b| b.id() == aid) {
                         let rem = ch.blocks.remove(pos);
                         pages.push(block_source_page(&rem));
-                        let t = rem.plain_text();
-                        if !t.trim().is_empty() {
-                            if !merged_text.is_empty() {
-                                merged_text.push(' ');
-                            }
-                            merged_text.push_str(t.trim());
+                        let inls = extract_block_inlines(&rem);
+                        if !inls.is_empty() {
+                            append_inlines_with_space(&mut merged_inlines, inls);
                         }
                         absorbed_count += 1;
                         break;
@@ -2549,12 +2886,10 @@ pub fn apply_structural_edit_op(ir: &mut BookIr, op: &EditOp) -> Result<(Vec<App
             if let Some(target) = find_block_mut_by_id(ir, target_block_id) {
                 let page = block_source_page(target);
                 let before = truncate_chars(&target.plain_text(), 80);
-                let combined = if merged_text.is_empty() {
-                    target.plain_text()
-                } else {
-                    format!("{} {}", target.plain_text().trim_end(), merged_text)
-                };
-                replace_block_plain_text(target, &combined);
+                if !merged_inlines.is_empty() {
+                    append_inlines_to_block(target, merged_inlines);
+                }
+                let after = truncate_chars(&target.plain_text(), 80);
                 pages.push(page);
                 changes.push(AppliedChange {
                     op: "merge_blocks".into(),
@@ -2562,7 +2897,7 @@ pub fn apply_structural_edit_op(ir: &mut BookIr, op: &EditOp) -> Result<(Vec<App
                     target_block_id: Some(target_block_id.clone()),
                     summary: format!("블록 {absorbed_count}개를 {target_block_id}에 병합"),
                     before_preview: Some(before),
-                    after_preview: Some(truncate_chars(&combined, 80)),
+                    after_preview: Some(after),
                 });
             }
         }
@@ -2596,7 +2931,12 @@ pub fn apply_structural_edit_op(ir: &mut BookIr, op: &EditOp) -> Result<(Vec<App
                 if let Some(dest) = ir.chapters.iter_mut().find(|c| c.id == dest_ch_id) {
                     let insert_idx = after_block_id
                         .as_deref()
-                        .and_then(|aid| dest.blocks.iter().position(|b| b.id() == aid).map(|p| p + 1))
+                        .and_then(|aid| {
+                            dest.blocks
+                                .iter()
+                                .position(|b| b.id() == aid)
+                                .map(|p| p + 1)
+                        })
                         .unwrap_or(0)
                         .min(dest.blocks.len());
                     dest.blocks.insert(insert_idx, blk);
@@ -2722,16 +3062,23 @@ pub fn apply_structural_edit_op(ir: &mut BookIr, op: &EditOp) -> Result<(Vec<App
             block_id,
             new_title,
         } => {
-            if let Some((ci, bi)) = ir
-                .chapters
-                .iter()
-                .enumerate()
-                .find_map(|(ci, ch)| ch.blocks.iter().position(|b| b.id() == block_id).map(|bi| (ci, bi)))
-                && bi > 0
+            if let Some((ci, bi)) = ir.chapters.iter().enumerate().find_map(|(ci, ch)| {
+                ch.blocks
+                    .iter()
+                    .position(|b| b.id() == block_id)
+                    .map(|bi| (ci, bi))
+            }) && bi > 0
             {
                 let tail = ir.chapters[ci].blocks.split_off(bi);
-                let start_page = tail.first().map(block_source_page).unwrap_or(ir.chapters[ci].end_page);
-                let end_page = tail.last().map(block_source_page).unwrap_or(start_page).max(start_page);
+                let start_page = tail
+                    .first()
+                    .map(block_source_page)
+                    .unwrap_or(ir.chapters[ci].end_page);
+                let end_page = tail
+                    .last()
+                    .map(block_source_page)
+                    .unwrap_or(start_page)
+                    .max(start_page);
                 ir.chapters[ci].end_page = ir.chapters[ci]
                     .blocks
                     .last()
@@ -2836,7 +3183,10 @@ pub fn apply_structural_edit_op(ir: &mut BookIr, op: &EditOp) -> Result<(Vec<App
                 op: "update_style_overrides".into(),
                 target_page: None,
                 target_block_id: None,
-                summary: format!("스타일 조정 ({})", describe_style_overrides(&overrides.sanitized())),
+                summary: format!(
+                    "스타일 조정 ({})",
+                    describe_style_overrides(&overrides.sanitized())
+                ),
                 before_preview: None,
                 after_preview: Some(describe_style_overrides(&merged)),
             });
@@ -2871,6 +3221,521 @@ fn find_block_mut_by_id<'a>(ir: &'a mut BookIr, block_id: &str) -> Option<&'a mu
     None
 }
 
+fn has_rich_inlines(inlines: &[Inline]) -> bool {
+    inlines.iter().any(|i| !matches!(i, Inline::Text { .. }))
+}
+
+fn inlines_plain_text(inlines: &[Inline]) -> String {
+    inlines.iter().map(Inline::plain_text).collect()
+}
+
+fn inlines_end_with_ws(inlines: &[Inline]) -> bool {
+    inlines
+        .last()
+        .map(|i| {
+            let txt = i.plain_text();
+            txt.chars().next_back().is_some_and(char::is_whitespace)
+        })
+        .unwrap_or(true)
+}
+
+fn inlines_start_with_ws(inlines: &[Inline]) -> bool {
+    inlines
+        .first()
+        .map(|i| {
+            let txt = i.plain_text();
+            txt.chars().next().is_some_and(char::is_whitespace)
+        })
+        .unwrap_or(true)
+}
+
+fn append_inlines_with_space(target: &mut Vec<Inline>, extra: Vec<Inline>) {
+    if extra.is_empty() {
+        return;
+    }
+    if !target.is_empty() && !inlines_end_with_ws(target) && !inlines_start_with_ws(&extra) {
+        target.push(Inline::Text { text: " ".into() });
+    }
+    target.extend(extra);
+}
+
+fn extract_block_inlines(blk: &Block) -> Vec<Inline> {
+    match blk {
+        Block::Paragraph { content, .. }
+        | Block::Heading { content, .. }
+        | Block::FootnoteDef { content, .. } => content.clone(),
+        Block::List { items, .. } => {
+            let mut out = Vec::new();
+            for item in items {
+                append_inlines_with_space(&mut out, item.clone());
+            }
+            out
+        }
+        Block::Blockquote { blocks, .. } | Block::Callout { blocks, .. } => {
+            let mut out = Vec::new();
+            for b in blocks {
+                append_inlines_with_space(&mut out, extract_block_inlines(b));
+            }
+            out
+        }
+        other => {
+            let t = other.plain_text();
+            if t.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![Inline::Text {
+                    text: t.trim().to_string(),
+                }]
+            }
+        }
+    }
+}
+
+fn append_inlines_to_block(target: &mut Block, extra: Vec<Inline>) {
+    match target {
+        Block::Paragraph {
+            content,
+            origin,
+            human_locked,
+            ..
+        } => {
+            append_inlines_with_space(content, extra);
+            *origin = OriginTier::HumanEdited;
+            *human_locked = true;
+        }
+        Block::Heading {
+            content, origin, ..
+        } => {
+            append_inlines_with_space(content, extra);
+            *origin = OriginTier::HumanEdited;
+        }
+        Block::List { items, origin, .. } => {
+            items.push(extra);
+            *origin = OriginTier::HumanEdited;
+        }
+        Block::Blockquote { blocks, .. } | Block::Callout { blocks, .. } => {
+            if let Some(last) = blocks.last_mut()
+                && matches!(last, Block::Paragraph { .. })
+            {
+                append_inlines_to_block(last, extra);
+            } else {
+                let page = block_source_page_from_slice(blocks);
+                blocks.push(Block::Paragraph {
+                    id: format!("{}_merged", blk_id_fallback(blocks)),
+                    content: extra,
+                    source_page: page,
+                    origin: OriginTier::HumanEdited,
+                    human_locked: true,
+                });
+            }
+        }
+        other => {
+            let mut combined = extract_block_inlines(other);
+            append_inlines_with_space(&mut combined, extra);
+            let txt = inlines_plain_text(&combined);
+            replace_block_plain_text(other, &txt);
+        }
+    }
+}
+
+fn splice_str_chars(s: &str, start: usize, end: usize, replacement: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let s_idx = start.min(chars.len());
+    let e_idx = end.min(chars.len()).max(s_idx);
+    let mut out = String::with_capacity(s.len() + replacement.len());
+    for ch in &chars[..s_idx] {
+        out.push(*ch);
+    }
+    out.push_str(replacement);
+    for ch in &chars[e_idx..] {
+        out.push(*ch);
+    }
+    out
+}
+
+fn splice_inlines_range(
+    inlines: &[Inline],
+    edit_start: usize,
+    edit_end: usize,
+    replacement: &str,
+    cursor: &mut usize,
+    inserted: &mut bool,
+) -> Vec<Inline> {
+    let mut out = Vec::with_capacity(inlines.len() + 1);
+    let pure_insert = edit_start == edit_end;
+
+    for inl in inlines {
+        if pure_insert && !*inserted && *cursor == edit_start && !matches!(inl, Inline::Text { .. })
+        {
+            if !replacement.is_empty() {
+                out.push(Inline::Text {
+                    text: replacement.to_string(),
+                });
+            }
+            *inserted = true;
+        }
+        let node_start = *cursor;
+        let node_len = inl.plain_text().chars().count();
+        let node_end = node_start + node_len;
+
+        let overlaps = if pure_insert {
+            !*inserted && edit_start >= node_start && edit_start <= node_end
+        } else {
+            edit_start < node_end && edit_end > node_start
+        };
+
+        if !overlaps {
+            *cursor = node_end;
+            out.push(inl.clone());
+            continue;
+        }
+
+        match inl {
+            Inline::Text { text } => {
+                let rel_s = edit_start.saturating_sub(node_start).min(node_len);
+                let rel_e = edit_end.saturating_sub(node_start).min(node_len);
+                let rep = if !*inserted {
+                    *inserted = true;
+                    replacement
+                } else {
+                    ""
+                };
+                let next = splice_str_chars(text, rel_s, rel_e, rep);
+                if !next.is_empty() {
+                    out.push(Inline::Text { text: next });
+                }
+                *cursor = node_end;
+            }
+            Inline::Code { text } => {
+                let rel_s = edit_start.saturating_sub(node_start).min(node_len);
+                let rel_e = edit_end.saturating_sub(node_start).min(node_len);
+                let rep = if !*inserted {
+                    *inserted = true;
+                    replacement
+                } else {
+                    ""
+                };
+                let next = splice_str_chars(text, rel_s, rel_e, rep);
+                if !next.is_empty() {
+                    out.push(Inline::Code { text: next });
+                }
+                *cursor = node_end;
+            }
+            Inline::Tcy { text } => {
+                let rel_s = edit_start.saturating_sub(node_start).min(node_len);
+                let rel_e = edit_end.saturating_sub(node_start).min(node_len);
+                let rep = if !*inserted {
+                    *inserted = true;
+                    replacement
+                } else {
+                    ""
+                };
+                let next = splice_str_chars(text, rel_s, rel_e, rep);
+                if !next.is_empty() {
+                    out.push(Inline::Tcy { text: next });
+                }
+                *cursor = node_end;
+            }
+            Inline::EmDot { text } => {
+                let rel_s = edit_start.saturating_sub(node_start).min(node_len);
+                let rel_e = edit_end.saturating_sub(node_start).min(node_len);
+                let rep = if !*inserted {
+                    *inserted = true;
+                    replacement
+                } else {
+                    ""
+                };
+                let next = splice_str_chars(text, rel_s, rel_e, rep);
+                if !next.is_empty() {
+                    out.push(Inline::EmDot { text: next });
+                }
+                *cursor = node_end;
+            }
+            Inline::Link { text, href } => {
+                let rel_s = edit_start.saturating_sub(node_start).min(node_len);
+                let rel_e = edit_end.saturating_sub(node_start).min(node_len);
+                let rep = if !*inserted {
+                    *inserted = true;
+                    replacement
+                } else {
+                    ""
+                };
+                let next = splice_str_chars(text, rel_s, rel_e, rep);
+                if !next.is_empty() {
+                    out.push(Inline::Link {
+                        text: next,
+                        href: href.clone(),
+                    });
+                }
+                *cursor = node_end;
+            }
+            Inline::Ruby { segments, emit_rp } => {
+                let mut next_segs = Vec::with_capacity(segments.len());
+                for seg in segments {
+                    let seg_start = *cursor;
+                    let seg_len = seg.base.chars().count();
+                    let seg_end = seg_start + seg_len;
+                    let seg_overlaps = if pure_insert {
+                        !*inserted && edit_start >= seg_start && edit_start <= seg_end
+                    } else {
+                        edit_start < seg_end && edit_end > seg_start
+                    };
+                    if seg_overlaps {
+                        let rel_s = edit_start.saturating_sub(seg_start).min(seg_len);
+                        let rel_e = edit_end.saturating_sub(seg_start).min(seg_len);
+                        let rep = if !*inserted {
+                            *inserted = true;
+                            replacement
+                        } else {
+                            ""
+                        };
+                        let next_base = splice_str_chars(&seg.base, rel_s, rel_e, rep);
+                        if !next_base.is_empty() {
+                            next_segs.push(RubySegment {
+                                base: next_base,
+                                rt: seg.rt.clone(),
+                            });
+                        }
+                    } else {
+                        next_segs.push(seg.clone());
+                    }
+                    *cursor = seg_end;
+                }
+                if !next_segs.is_empty() {
+                    out.push(Inline::Ruby {
+                        segments: next_segs,
+                        emit_rp: *emit_rp,
+                    });
+                }
+            }
+            Inline::Strong { children } => {
+                let c = splice_inlines_range(
+                    children,
+                    edit_start,
+                    edit_end,
+                    replacement,
+                    cursor,
+                    inserted,
+                );
+                if !c.is_empty() {
+                    out.push(Inline::Strong { children: c });
+                }
+            }
+            Inline::Emphasis { children } => {
+                let c = splice_inlines_range(
+                    children,
+                    edit_start,
+                    edit_end,
+                    replacement,
+                    cursor,
+                    inserted,
+                );
+                if !c.is_empty() {
+                    out.push(Inline::Emphasis { children: c });
+                }
+            }
+            Inline::Underline { children } => {
+                let c = splice_inlines_range(
+                    children,
+                    edit_start,
+                    edit_end,
+                    replacement,
+                    cursor,
+                    inserted,
+                );
+                if !c.is_empty() {
+                    out.push(Inline::Underline { children: c });
+                }
+            }
+            Inline::Strike { children } => {
+                let c = splice_inlines_range(
+                    children,
+                    edit_start,
+                    edit_end,
+                    replacement,
+                    cursor,
+                    inserted,
+                );
+                if !c.is_empty() {
+                    out.push(Inline::Strike { children: c });
+                }
+            }
+            Inline::Sup { children } => {
+                let c = splice_inlines_range(
+                    children,
+                    edit_start,
+                    edit_end,
+                    replacement,
+                    cursor,
+                    inserted,
+                );
+                if !c.is_empty() {
+                    out.push(Inline::Sup { children: c });
+                }
+            }
+            Inline::Sub { children } => {
+                let c = splice_inlines_range(
+                    children,
+                    edit_start,
+                    edit_end,
+                    replacement,
+                    cursor,
+                    inserted,
+                );
+                if !c.is_empty() {
+                    out.push(Inline::Sub { children: c });
+                }
+            }
+            Inline::SmallCaps { children } => {
+                let c = splice_inlines_range(
+                    children,
+                    edit_start,
+                    edit_end,
+                    replacement,
+                    cursor,
+                    inserted,
+                );
+                if !c.is_empty() {
+                    out.push(Inline::SmallCaps { children: c });
+                }
+            }
+            Inline::Bidi { children, rtl } => {
+                let c = splice_inlines_range(
+                    children,
+                    edit_start,
+                    edit_end,
+                    replacement,
+                    cursor,
+                    inserted,
+                );
+                if !c.is_empty() {
+                    out.push(Inline::Bidi {
+                        children: c,
+                        rtl: *rtl,
+                    });
+                }
+            }
+            Inline::Lang { children, lang } => {
+                let c = splice_inlines_range(
+                    children,
+                    edit_start,
+                    edit_end,
+                    replacement,
+                    cursor,
+                    inserted,
+                );
+                if !c.is_empty() {
+                    out.push(Inline::Lang {
+                        children: c,
+                        lang: lang.clone(),
+                    });
+                }
+            }
+            // Preserve NoteRef / InlineFigure / InlineMath / PageBreak unless explicitly covered.
+            Inline::NoteRef { .. }
+            | Inline::InlineFigure { .. }
+            | Inline::InlineMath { .. }
+            | Inline::PageBreak { .. } => {
+                if !pure_insert && edit_start <= node_start && edit_end >= node_end {
+                    if !*inserted && !replacement.is_empty() {
+                        *inserted = true;
+                        out.push(Inline::Text {
+                            text: replacement.to_string(),
+                        });
+                    }
+                } else {
+                    out.push(inl.clone());
+                }
+                *cursor = node_end;
+            }
+        }
+    }
+
+    if pure_insert && !*inserted && *cursor == edit_start && !replacement.is_empty() {
+        *inserted = true;
+        out.push(Inline::Text {
+            text: replacement.to_string(),
+        });
+    }
+    out
+}
+
+fn patch_inlines_minimal_diff(existing: &[Inline], new_text: &str) -> Vec<Inline> {
+    if !has_rich_inlines(existing) {
+        return vec![Inline::Text {
+            text: new_text.to_string(),
+        }];
+    }
+    let old_plain = inlines_plain_text(existing);
+    if old_plain == new_text {
+        return existing.to_vec();
+    }
+    let old_chars: Vec<char> = old_plain.chars().collect();
+    let new_chars: Vec<char> = new_text.chars().collect();
+    let mut prefix = 0usize;
+    while prefix < old_chars.len()
+        && prefix < new_chars.len()
+        && old_chars[prefix] == new_chars[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < old_chars.len() - prefix
+        && suffix < new_chars.len() - prefix
+        && old_chars[old_chars.len() - 1 - suffix] == new_chars[new_chars.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let edit_start = prefix;
+    let edit_end = old_chars.len() - suffix;
+    let replacement: String = new_chars[prefix..new_chars.len() - suffix].iter().collect();
+
+    let mut cursor = 0usize;
+    let mut inserted = false;
+    let patched = splice_inlines_range(
+        existing,
+        edit_start,
+        edit_end,
+        &replacement,
+        &mut cursor,
+        &mut inserted,
+    );
+    if inlines_plain_text(&patched) == new_text {
+        patched
+    } else if !inserted {
+        existing.to_vec()
+    } else {
+        vec![Inline::Text {
+            text: new_text.to_string(),
+        }]
+    }
+}
+
+fn replace_block_text_preserving_inlines(blk: &mut Block, new_text: &str) {
+    match blk {
+        Block::Heading {
+            content, origin, ..
+        } => {
+            *content = patch_inlines_minimal_diff(content, new_text);
+            *origin = OriginTier::HumanEdited;
+        }
+        Block::Paragraph {
+            content,
+            origin,
+            human_locked,
+            ..
+        } => {
+            *content = patch_inlines_minimal_diff(content, new_text);
+            *origin = OriginTier::HumanEdited;
+            *human_locked = true;
+        }
+        Block::FootnoteDef { content, .. } => {
+            *content = patch_inlines_minimal_diff(content, new_text);
+        }
+        other => replace_block_plain_text(other, new_text),
+    }
+}
+
 fn replace_block_plain_text(blk: &mut Block, new_text: &str) {
     let inlines = vec![Inline::Text {
         text: new_text.to_string(),
@@ -2903,7 +3768,11 @@ fn replace_block_plain_text(blk: &mut Block, new_text: &str) {
                 .lines()
                 .map(|l| l.trim())
                 .filter(|l| !l.is_empty())
-                .map(|l| vec![Inline::Text { text: l.to_string() }])
+                .map(|l| {
+                    vec![Inline::Text {
+                        text: l.to_string(),
+                    }]
+                })
                 .collect();
             *origin = OriginTier::HumanEdited;
         }
@@ -2941,7 +3810,12 @@ fn blk_id_fallback(blocks: &[Block]) -> String {
         .unwrap_or_else(|| "blk".into())
 }
 
-fn replace_text_in_block(blk: &mut Block, find: &str, replace: &str, case_sensitive: bool) -> usize {
+fn replace_text_in_block(
+    blk: &mut Block,
+    find: &str,
+    replace: &str,
+    case_sensitive: bool,
+) -> usize {
     let mut hits = 0usize;
     match blk {
         Block::Paragraph {
@@ -3024,11 +3898,19 @@ fn replace_text_in_block(blk: &mut Block, find: &str, replace: &str, case_sensit
     hits
 }
 
-fn replace_in_inlines(inlines: &mut [Inline], find: &str, replace: &str, case_sensitive: bool) -> usize {
+fn replace_in_inlines(
+    inlines: &mut [Inline],
+    find: &str,
+    replace: &str,
+    case_sensitive: bool,
+) -> usize {
     let mut total = 0;
     for inl in inlines {
         match inl {
-            Inline::Text { text } | Inline::Code { text } | Inline::Tcy { text } | Inline::EmDot { text } => {
+            Inline::Text { text }
+            | Inline::Code { text }
+            | Inline::Tcy { text }
+            | Inline::EmDot { text } => {
                 let (next, n) = replace_occurrences(text, find, replace, case_sensitive);
                 if n > 0 {
                     *text = next;
@@ -3046,6 +3928,15 @@ fn replace_in_inlines(inlines: &mut [Inline], find: &str, replace: &str, case_se
             | Inline::Lang { children, .. } => {
                 total += replace_in_inlines(children, find, replace, case_sensitive);
             }
+            Inline::Ruby { segments, .. } => {
+                for seg in segments {
+                    let (next, n) = replace_occurrences(&seg.base, find, replace, case_sensitive);
+                    if n > 0 {
+                        seg.base = next;
+                        total += n;
+                    }
+                }
+            }
             Inline::Link { text, .. } => {
                 let (next, n) = replace_occurrences(text, find, replace, case_sensitive);
                 if n > 0 {
@@ -3059,7 +3950,12 @@ fn replace_in_inlines(inlines: &mut [Inline], find: &str, replace: &str, case_se
     total
 }
 
-fn replace_occurrences(input: &str, find: &str, replace: &str, case_sensitive: bool) -> (String, usize) {
+fn replace_occurrences(
+    input: &str,
+    find: &str,
+    replace: &str,
+    case_sensitive: bool,
+) -> (String, usize) {
     if find.is_empty() {
         return (input.to_string(), 0);
     }
@@ -3155,7 +4051,9 @@ pub fn evaluate_suggested_rule(
                 ..
             } => generalizing && !restricted,
             EditOp::DeleteBlock { .. } => {
-                generalizing && !restricted && matches!(cand.action, RuleAction::StripHeadersFooters)
+                generalizing
+                    && !restricted
+                    && matches!(cand.action, RuleAction::StripHeadersFooters)
             }
             _ => false,
         })
@@ -3185,7 +4083,14 @@ pub fn evaluate_suggested_rule(
             if prev.id == cand.id {
                 return None;
             }
-            if is_duplicate_rule(inst, &norm_cand, &cand_tokens, &cand.action, &prev.instruction, Some(&prev.action)) {
+            if is_duplicate_rule(
+                inst,
+                &norm_cand,
+                &cand_tokens,
+                &cand.action,
+                &prev.instruction,
+                Some(&prev.action),
+            ) {
                 return None;
             }
         }
@@ -3193,14 +4098,28 @@ pub fn evaluate_suggested_rule(
 
     // 4. Dedup against active global rules and active job rules
     for gr in active_global_rules {
-        if is_duplicate_rule(inst, &norm_cand, &cand_tokens, &cand.action, &gr.instruction, gr.action.as_ref()) {
+        if is_duplicate_rule(
+            inst,
+            &norm_cand,
+            &cand_tokens,
+            &cand.action,
+            &gr.instruction,
+            gr.action.as_ref(),
+        ) {
             return None;
         }
     }
     for jr in &session.active_job_rules {
         let (_, jr_act) = infer_rule_action_and_category(jr, None, None);
         let opt_act = (jr_act != RuleAction::CustomPrompt).then_some(jr_act);
-        if is_duplicate_rule(inst, &norm_cand, &cand_tokens, &cand.action, jr, opt_act.as_ref()) {
+        if is_duplicate_rule(
+            inst,
+            &norm_cand,
+            &cand_tokens,
+            &cand.action,
+            jr,
+            opt_act.as_ref(),
+        ) {
             return None;
         }
     }
@@ -3237,7 +4156,8 @@ fn has_generalizing_cue(lower: &str) -> bool {
 fn references_specific_instance(lower: &str) -> bool {
     let has_page_ref = lower.contains("페이지") && lower.chars().any(|c| c.is_ascii_digit())
         || lower.contains("page ") && lower.chars().any(|c| c.is_ascii_digit());
-    let has_block_ref = lower.contains("_b0") || lower.contains("p000") || lower.contains("block_id");
+    let has_block_ref =
+        lower.contains("_b0") || lower.contains("p000") || lower.contains("block_id");
     has_page_ref || has_block_ref
 }
 
@@ -3558,7 +4478,10 @@ mod tests {
         assert_eq!(ir.metadata.title, manifest.title);
         assert_ne!(ir.chapters[0].title, "Start");
         assert!(ir.metadata.identifier.starts_with("urn:uuid:"));
-        assert!(uuid::Uuid::parse_str(ir.metadata.identifier.strip_prefix("urn:uuid:").unwrap()).is_ok());
+        assert!(
+            uuid::Uuid::parse_str(ir.metadata.identifier.strip_prefix("urn:uuid:").unwrap())
+                .is_ok()
+        );
 
         // B-T2: page-only table request -> ONLY page 2, NO suggested_rule
         let page2_scope = ChatScope {
@@ -3566,13 +4489,21 @@ mod tests {
             page_number: Some(2),
             ..Default::default()
         };
-        let bt2 = deterministic_fast_path("2쪽 ESG 표만 사진으로 바꿔줘.", &page2_scope, &ir, false).unwrap();
-        assert_eq!(bt2.ops, vec![EditOp::ConvertAllTablesToImages { page_number: Some(2) }]);
+        let bt2 =
+            deterministic_fast_path("2쪽 ESG 표만 사진으로 바꿔줘.", &page2_scope, &ir, false)
+                .unwrap();
+        assert_eq!(
+            bt2.ops,
+            vec![EditOp::ConvertAllTablesToImages {
+                page_number: Some(2)
+            }]
+        );
         assert!(bt2.suggested_rule.is_none());
 
         // C Neg 5: "표 1(2쪽)만 사진으로 바꿔줘" on document scope -> ONLY page 2 table, NO suggested_rule
         let doc_scope = ChatScope::default();
-        let neg5 = deterministic_fast_path("표 1(2쪽)만 사진으로 바꿔줘", &doc_scope, &ir, false).unwrap();
+        let neg5 =
+            deterministic_fast_path("표 1(2쪽)만 사진으로 바꿔줘", &doc_scope, &ir, false).unwrap();
         assert_eq!(
             neg5.ops,
             vec![EditOp::ConvertTableToImage {
@@ -3580,59 +4511,131 @@ mod tests {
                 bbox_override: None
             }]
         );
-        assert!(evaluate_suggested_rule(neg5.suggested_rule, "표 1(2쪽)만 사진으로 바꿔줘", &neg5.ops, &[], &sess).is_none());
+        assert!(
+            evaluate_suggested_rule(
+                neg5.suggested_rule,
+                "표 1(2쪽)만 사진으로 바꿔줘",
+                &neg5.ops,
+                &[],
+                &sess
+            )
+            .is_none()
+        );
 
         // C Pos 1: "앞으로 모든 표는 사진으로 넣어줘" -> ConvertAllTablesToImages(None) + TablesAsImages
-        let pos1 = deterministic_fast_path("앞으로 모든 표는 사진으로 넣어줘", &doc_scope, &ir, false).unwrap();
-        assert_eq!(pos1.ops, vec![EditOp::ConvertAllTablesToImages { page_number: None }]);
+        let pos1 =
+            deterministic_fast_path("앞으로 모든 표는 사진으로 넣어줘", &doc_scope, &ir, false)
+                .unwrap();
         assert_eq!(
-            evaluate_suggested_rule(pos1.suggested_rule, "앞으로 모든 표는 사진으로 넣어줘", &pos1.ops, &[], &sess)
-                .unwrap()
-                .action,
+            pos1.ops,
+            vec![EditOp::ConvertAllTablesToImages { page_number: None }]
+        );
+        assert_eq!(
+            evaluate_suggested_rule(
+                pos1.suggested_rule,
+                "앞으로 모든 표는 사진으로 넣어줘",
+                &pos1.ops,
+                &[],
+                &sess
+            )
+            .unwrap()
+            .action,
             RuleAction::TablesAsImages
         );
 
         // C Pos 2: "수식은 항상 이미지로 변환해줘" -> MathAsImages even with 0 equations
-        let pos2 = deterministic_fast_path("수식은 항상 이미지로 변환해줘", &doc_scope, &ir, false).unwrap();
+        let pos2 = deterministic_fast_path("수식은 항상 이미지로 변환해줘", &doc_scope, &ir, false)
+            .unwrap();
         assert!(pos2.ops.is_empty());
         assert_eq!(
-            evaluate_suggested_rule(pos2.suggested_rule, "수식은 항상 이미지로 변환해줘", &pos2.ops, &[], &sess)
-                .unwrap()
-                .action,
+            evaluate_suggested_rule(
+                pos2.suggested_rule,
+                "수식은 항상 이미지로 변환해줘",
+                &pos2.ops,
+                &[],
+                &sess
+            )
+            .unwrap()
+            .action,
             RuleAction::MathAsImages
         );
 
         // C Pos 3: "페이지 머리글과 바닥글은 항상 제거해줘" -> StripHeadersFooters
-        let pos3 = deterministic_fast_path("페이지 머리글과 바닥글은 항상 제거해줘", &doc_scope, &ir, false).unwrap();
+        let pos3 = deterministic_fast_path(
+            "페이지 머리글과 바닥글은 항상 제거해줘",
+            &doc_scope,
+            &ir,
+            false,
+        )
+        .unwrap();
         assert_eq!(
-            evaluate_suggested_rule(pos3.suggested_rule, "페이지 머리글과 바닥글은 항상 제거해줘", &pos3.ops, &[], &sess)
-                .unwrap()
-                .action,
+            evaluate_suggested_rule(
+                pos3.suggested_rule,
+                "페이지 머리글과 바닥글은 항상 제거해줘",
+                &pos3.ops,
+                &[],
+                &sess
+            )
+            .unwrap()
+            .action,
             RuleAction::StripHeadersFooters
         );
 
         // C Pos 4: "본문 줄간격은 1.9로 넉넉하게 고정해줘" -> StyleOverride
-        let pos4 = deterministic_fast_path("본문 줄간격은 1.9로 넉넉하게 고정해줘", &doc_scope, &ir, false).unwrap();
+        let pos4 = deterministic_fast_path(
+            "본문 줄간격은 1.9로 넉넉하게 고정해줘",
+            &doc_scope,
+            &ir,
+            false,
+        )
+        .unwrap();
         assert_eq!(
-            evaluate_suggested_rule(pos4.suggested_rule, "본문 줄간격은 1.9로 넉넉하게 고정해줘", &pos4.ops, &[], &sess)
-                .unwrap()
-                .category,
+            evaluate_suggested_rule(
+                pos4.suggested_rule,
+                "본문 줄간격은 1.9로 넉넉하게 고정해줘",
+                &pos4.ops,
+                &[],
+                &sess
+            )
+            .unwrap()
+            .category,
             RuleCategory::Style
         );
 
         // C Pos 5: "표는 사진으로 처리해" after TablesAsImages approved -> deduped (None)
         let pos5 = deterministic_fast_path("표는 사진으로 처리해", &doc_scope, &ir, false).unwrap();
-        let active = vec![GlobalRuleRef::from_instruction("앞으로 모든 표는 사진으로 넣어줘")];
+        let active = vec![GlobalRuleRef::from_instruction(
+            "앞으로 모든 표는 사진으로 넣어줘",
+        )];
         assert!(
-            evaluate_suggested_rule(pos5.suggested_rule, "표는 사진으로 처리해", &pos5.ops, &active, &sess).is_none()
+            evaluate_suggested_rule(
+                pos5.suggested_rule,
+                "표는 사진으로 처리해",
+                &pos5.ops,
+                &active,
+                &sess
+            )
+            .is_none()
         );
 
         // PreserveOriginalTerms generalizing rule
-        let term = deterministic_fast_path("앞으로 전문용어는 항상 원문 그대로 유지해줘", &doc_scope, &ir, false).unwrap();
+        let term = deterministic_fast_path(
+            "앞으로 전문용어는 항상 원문 그대로 유지해줘",
+            &doc_scope,
+            &ir,
+            false,
+        )
+        .unwrap();
         assert!(matches!(
-            evaluate_suggested_rule(term.suggested_rule, "앞으로 전문용어는 항상 원문 그대로 유지해줘", &term.ops, &[], &sess)
-                .unwrap()
-                .action,
+            evaluate_suggested_rule(
+                term.suggested_rule,
+                "앞으로 전문용어는 항상 원문 그대로 유지해줘",
+                &term.ops,
+                &[],
+                &sess
+            )
+            .unwrap()
+            .action,
             RuleAction::PreserveOriginalTerms { .. }
         ));
 
@@ -3641,22 +4644,50 @@ mod tests {
         assert!(ensure_safe_text("onmouseover = evil()").is_err());
         assert!(ensure_safe_text("</style><script>").is_err());
         assert!(ensure_safe_text("version=2 section=1").is_ok());
-        assert!(validate_edit_ops(&[EditOp::MoveBlock {
-            block_id: "p0001_b002".into(),
-            after_block_id: Some("p0001_b002".into()),
-            target_chapter_id: None,
-        }], &ir).is_err());
-        assert!(validate_edit_ops(&[EditOp::SplitChapterBeforeBlock {
-            block_id: ir.chapters[0].blocks[0].id().to_string(),
-            new_title: "Bad Split".into(),
-        }], &ir).is_err());
-        assert!(validate_edit_ops(&[EditOp::MergeBlocks {
-            target_block_id: "p0001_b002".into(),
-            absorbed_block_ids: vec!["p0001_b003".into()], // Table
-        }], &ir).is_err());
-        assert!(validate_edit_ops(&[EditOp::MergeBlocks {
-            target_block_id: "p0001_b002".into(),
-            absorbed_block_ids: vec!["p0002_b002".into()], // Footnote or check non-mergeable
-        }], &ir).is_ok() || ir.chapters[0].footnotes.iter().any(|f| f.id() == "p0002_b002"));
+        assert!(
+            validate_edit_ops(
+                &[EditOp::MoveBlock {
+                    block_id: "p0001_b002".into(),
+                    after_block_id: Some("p0001_b002".into()),
+                    target_chapter_id: None,
+                }],
+                &ir
+            )
+            .is_err()
+        );
+        assert!(
+            validate_edit_ops(
+                &[EditOp::SplitChapterBeforeBlock {
+                    block_id: ir.chapters[0].blocks[0].id().to_string(),
+                    new_title: "Bad Split".into(),
+                }],
+                &ir
+            )
+            .is_err()
+        );
+        assert!(
+            validate_edit_ops(
+                &[EditOp::MergeBlocks {
+                    target_block_id: "p0001_b002".into(),
+                    absorbed_block_ids: vec!["p0001_b003".into()], // Table
+                }],
+                &ir
+            )
+            .is_err()
+        );
+        assert!(
+            validate_edit_ops(
+                &[EditOp::MergeBlocks {
+                    target_block_id: "p0001_b002".into(),
+                    absorbed_block_ids: vec!["p0002_b002".into()], // Footnote or check non-mergeable
+                }],
+                &ir
+            )
+            .is_ok()
+                || ir.chapters[0]
+                    .footnotes
+                    .iter()
+                    .any(|f| f.id() == "p0002_b002")
+        );
     }
 }

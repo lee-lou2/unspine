@@ -1,6 +1,6 @@
 //! Dual-mode conversion rules store (atomic disk JSON locally, bounded in-memory per-session in public mode).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -13,11 +13,14 @@ use unspine_core::{
 };
 
 pub const MAX_PUBLIC_RULE_SESSIONS: usize = 10_000;
+pub const MAX_PUBLIC_RULE_SESSIONS_PER_IP: usize = 5;
+pub const MAX_PUBLIC_RULES_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_LOCAL_STORED_RULES: usize = 50;
 pub const MAX_RULES_MULTIPART_BYTES: usize = 32 * 1024;
 const DEFAULT_MAX_ACTIVE_RULES: usize = 20;
 const DEFAULT_MAX_RULE_CHARS: usize = 300;
-const MAX_PRESERVED_TERMS: usize = 50;
+pub const MAX_PRESERVED_TERMS: usize = 20;
+pub const MAX_PRESERVED_TERMS_TOTAL_CHARS: usize = 1_000;
 
 /// Non-reversible session bucket key (`s_<16 hex>`) derived from the `unspine_owner` cookie token.
 /// Never logs or persists raw cookie tokens.
@@ -32,7 +35,16 @@ pub fn hash_owner_session_key(owner_token: &str) -> String {
 #[derive(Debug, Clone)]
 struct SessionRules {
     rules: Vec<ConversionRule>,
+    ip_bucket: Option<String>,
+    estimated_bytes: usize,
     last_access_ms: i64,
+}
+
+#[derive(Debug, Default)]
+struct PublicRulesState {
+    sessions: HashMap<String, SessionRules>,
+    ip_sessions: HashMap<String, HashSet<String>>,
+    total_bytes: usize,
 }
 
 enum RulesBacking {
@@ -41,7 +53,7 @@ enum RulesBacking {
         rules: Mutex<Vec<ConversionRule>>,
     },
     Public {
-        sessions: Mutex<HashMap<String, SessionRules>>,
+        state: Mutex<PublicRulesState>,
     },
 }
 
@@ -77,7 +89,7 @@ impl RulesStore {
         };
         let backing = if public_mode {
             RulesBacking::Public {
-                sessions: Mutex::new(HashMap::new()),
+                state: Mutex::new(PublicRulesState::default()),
             }
         } else {
             let path = data_dir.join("global_rules.json");
@@ -114,12 +126,12 @@ impl RulesStore {
     pub fn list(&self, session_key: Option<&str>) -> Vec<ConversionRule> {
         match &self.backing {
             RulesBacking::Local { rules, .. } => rules.lock().expect("rules lock").clone(),
-            RulesBacking::Public { sessions } => {
+            RulesBacking::Public { state } => {
                 let Some(key) = session_key else {
                     return Vec::new();
                 };
-                let mut map = sessions.lock().expect("public rules lock");
-                if let Some(entry) = map.get_mut(key) {
+                let mut st = state.lock().expect("public rules lock");
+                if let Some(entry) = st.sessions.get_mut(key) {
                     entry.last_access_ms = now_ms();
                     entry.rules.clone()
                 } else {
@@ -144,6 +156,15 @@ impl RulesStore {
         session_key: Option<&str>,
         req: CreateRuleRequest,
     ) -> Result<(ConversionRule, Vec<ConversionRule>), AppError> {
+        self.create_with_ip(session_key, None, req)
+    }
+
+    pub fn create_with_ip(
+        &self,
+        session_key: Option<&str>,
+        ip_bucket: Option<&str>,
+        req: CreateRuleRequest,
+    ) -> Result<(ConversionRule, Vec<ConversionRule>), AppError> {
         let title = sanitize_rule_text(&req.title, self.max_rule_chars);
         let instruction = sanitize_rule_text(&req.instruction, self.max_rule_chars);
         if title.is_empty() || instruction.is_empty() {
@@ -159,10 +180,7 @@ impl RulesStore {
                 self.max_rule_chars
             )));
         }
-        let explicit_cat = req
-            .category
-            .as_deref()
-            .and_then(parse_rule_category_alias);
+        let explicit_cat = req.category.as_deref().and_then(parse_rule_category_alias);
         let explicit_action = req
             .action
             .map(|a| a.into_core(self.max_rule_chars))
@@ -189,8 +207,8 @@ impl RulesStore {
                         "invalid_rules: maximum {MAX_LOCAL_STORED_RULES} stored rules reached"
                     )));
                 }
-                let next_active = guard.iter().filter(|r| r.enabled).count()
-                    + usize::from(rule.enabled);
+                let next_active =
+                    guard.iter().filter(|r| r.enabled).count() + usize::from(rule.enabled);
                 if next_active > self.max_active_rules {
                     return Err(AppError::Other(format!(
                         "invalid_rules: maximum {} active rules reached",
@@ -205,29 +223,81 @@ impl RulesStore {
                 *guard = candidate.clone();
                 candidate
             }
-            RulesBacking::Public { sessions } => {
+            RulesBacking::Public { state } => {
                 let key = session_key.ok_or_else(|| {
                     AppError::Other("invalid_rules: missing session owner key".into())
                 })?;
-                let mut map = sessions.lock().expect("public rules lock");
-                evict_if_over_cap(&mut map, key);
+                let rule_bytes = estimate_rule_bytes(&rule);
+                let mut st = state.lock().expect("public rules lock");
                 let now = now_ms();
-                let entry = map.entry(key.to_string()).or_insert_with(|| SessionRules {
-                    rules: Vec::new(),
-                    last_access_ms: now,
-                });
-                entry.last_access_ms = now;
-                if entry.rules.len() >= self.max_active_rules {
+                let is_new_session = !st.sessions.contains_key(key);
+                if is_new_session {
+                    if let Some(ip) = ip_bucket {
+                        let count = st.ip_sessions.get(ip).map(HashSet::len).unwrap_or(0);
+                        if count >= MAX_PUBLIC_RULE_SESSIONS_PER_IP {
+                            return Err(AppError::RateLimited {
+                                status: 429,
+                                retry_after_secs: Some(300),
+                                message: format!(
+                                    "rules_session_limit: maximum {MAX_PUBLIC_RULE_SESSIONS_PER_IP} rule sessions per address reached"
+                                ),
+                            });
+                        }
+                    }
+                    if st.sessions.len() >= MAX_PUBLIC_RULE_SESSIONS {
+                        return Err(AppError::RateLimited {
+                            status: 429,
+                            retry_after_secs: Some(60),
+                            message: "rules_storage_full: public rules capacity reached; please retry later".into(),
+                        });
+                    }
+                }
+                if st.total_bytes.saturating_add(rule_bytes) > MAX_PUBLIC_RULES_TOTAL_BYTES {
+                    return Err(AppError::RateLimited {
+                        status: 429,
+                        retry_after_secs: Some(60),
+                        message: "rules_storage_full: public rules memory cap reached; please retry later".into(),
+                    });
+                }
+
+                let existing_rules = st
+                    .sessions
+                    .get(key)
+                    .map(|e| e.rules.clone())
+                    .unwrap_or_default();
+                if existing_rules.len() >= self.max_active_rules {
                     return Err(AppError::Other(format!(
                         "invalid_rules: maximum {} rules reached",
                         self.max_active_rules
                     )));
                 }
-                let mut candidate = entry.rules.clone();
+                let mut candidate = existing_rules;
                 candidate.push(rule.clone());
                 validate_rules(&candidate, self.max_active_rules, self.max_rule_chars)
                     .map_err(|e| AppError::Other(format!("invalid_rules: {e}")))?;
-                entry.rules = candidate.clone();
+
+                if is_new_session {
+                    if let Some(ip) = ip_bucket {
+                        st.ip_sessions
+                            .entry(ip.to_string())
+                            .or_default()
+                            .insert(key.to_string());
+                    }
+                    st.sessions.insert(
+                        key.to_string(),
+                        SessionRules {
+                            rules: candidate.clone(),
+                            ip_bucket: ip_bucket.map(str::to_string),
+                            estimated_bytes: rule_bytes,
+                            last_access_ms: now,
+                        },
+                    );
+                } else if let Some(entry) = st.sessions.get_mut(key) {
+                    entry.rules = candidate.clone();
+                    entry.estimated_bytes = entry.estimated_bytes.saturating_add(rule_bytes);
+                    entry.last_access_ms = now;
+                }
+                st.total_bytes = st.total_bytes.saturating_add(rule_bytes);
                 candidate
             }
         };
@@ -339,16 +409,37 @@ impl RulesStore {
                 *guard = candidate.clone();
                 (u, candidate)
             }
-            RulesBacking::Public { sessions } => {
-                let key = session_key
-                    .ok_or_else(|| AppError::Other(format!("rule not found: {id}")))?;
-                let mut map = sessions.lock().expect("public rules lock");
-                let entry = map
-                    .get_mut(key)
-                    .ok_or_else(|| AppError::Other(format!("rule not found: {id}")))?;
-                entry.last_access_ms = now_ms();
-                let u = apply_patch(&mut entry.rules)?;
-                (u, entry.rules.clone())
+            RulesBacking::Public { state } => {
+                let key =
+                    session_key.ok_or_else(|| AppError::Other(format!("rule not found: {id}")))?;
+                let mut st = state.lock().expect("public rules lock");
+                let (old_bytes, mut candidate) = {
+                    let entry = st
+                        .sessions
+                        .get(key)
+                        .ok_or_else(|| AppError::Other(format!("rule not found: {id}")))?;
+                    (entry.estimated_bytes, entry.rules.clone())
+                };
+                let u = apply_patch(&mut candidate)?;
+                let new_bytes: usize = candidate.iter().map(estimate_rule_bytes).sum();
+                let projected_total = st
+                    .total_bytes
+                    .saturating_sub(old_bytes)
+                    .saturating_add(new_bytes);
+                if projected_total > MAX_PUBLIC_RULES_TOTAL_BYTES {
+                    return Err(AppError::RateLimited {
+                        status: 429,
+                        retry_after_secs: Some(60),
+                        message: "rules_storage_full: public rules memory cap reached; please retry later".into(),
+                    });
+                }
+                if let Some(entry) = st.sessions.get_mut(key) {
+                    entry.rules = candidate.clone();
+                    entry.estimated_bytes = new_bytes;
+                    entry.last_access_ms = now_ms();
+                }
+                st.total_bytes = projected_total;
+                (u, candidate)
             }
         };
 
@@ -373,22 +464,36 @@ impl RulesStore {
                 *guard = candidate.clone();
                 Ok(candidate)
             }
-            RulesBacking::Public { sessions } => {
-                let key = session_key
-                    .ok_or_else(|| AppError::Other(format!("rule not found: {id}")))?;
-                let mut map = sessions.lock().expect("public rules lock");
-                let entry = map
-                    .get_mut(key)
-                    .ok_or_else(|| AppError::Other(format!("rule not found: {id}")))?;
-                let before = entry.rules.len();
-                entry.rules.retain(|r| r.id != id);
-                if entry.rules.len() == before {
-                    return Err(AppError::Other(format!("rule not found: {id}")));
-                }
-                entry.last_access_ms = now_ms();
-                let out = entry.rules.clone();
+            RulesBacking::Public { state } => {
+                let key =
+                    session_key.ok_or_else(|| AppError::Other(format!("rule not found: {id}")))?;
+                let mut st = state.lock().expect("public rules lock");
+                let (old_bytes, ip_bucket, out) = {
+                    let entry = st
+                        .sessions
+                        .get_mut(key)
+                        .ok_or_else(|| AppError::Other(format!("rule not found: {id}")))?;
+                    let before = entry.rules.len();
+                    let old_bytes = entry.estimated_bytes;
+                    entry.rules.retain(|r| r.id != id);
+                    if entry.rules.len() == before {
+                        return Err(AppError::Other(format!("rule not found: {id}")));
+                    }
+                    entry.last_access_ms = now_ms();
+                    let new_bytes: usize = entry.rules.iter().map(estimate_rule_bytes).sum();
+                    entry.estimated_bytes = new_bytes;
+                    (
+                        old_bytes.saturating_sub(new_bytes),
+                        entry.ip_bucket.clone(),
+                        entry.rules.clone(),
+                    )
+                };
+                st.total_bytes = st.total_bytes.saturating_sub(old_bytes);
                 if out.is_empty() {
-                    map.remove(key);
+                    st.sessions.remove(key);
+                    if let Some(ip) = ip_bucket {
+                        remove_session_from_ip_index(&mut st.ip_sessions, &ip, key);
+                    }
                 }
                 Ok(out)
             }
@@ -439,30 +544,53 @@ impl RulesStore {
         if ttl_secs == 0 {
             return 0;
         }
-        let RulesBacking::Public { sessions } = &self.backing else {
+        let RulesBacking::Public { state } = &self.backing else {
             return 0;
         };
         let ttl_ms = ttl_secs.saturating_mul(1000).min(i64::MAX as u64) as i64;
         let cutoff_ms = now_ms().saturating_sub(ttl_ms);
-        let mut map = sessions.lock().expect("public rules lock");
-        let before = map.len();
-        map.retain(|_, entry| entry.last_access_ms > cutoff_ms);
-        before.saturating_sub(map.len())
+        let mut st = state.lock().expect("public rules lock");
+        let expired: Vec<(String, Option<String>, usize)> = st
+            .sessions
+            .iter()
+            .filter(|(_, entry)| entry.last_access_ms <= cutoff_ms)
+            .map(|(k, entry)| (k.clone(), entry.ip_bucket.clone(), entry.estimated_bytes))
+            .collect();
+        let removed = expired.len();
+        for (k, ip_bucket, bytes) in expired {
+            st.sessions.remove(&k);
+            st.total_bytes = st.total_bytes.saturating_sub(bytes);
+            if let Some(ip) = ip_bucket {
+                remove_session_from_ip_index(&mut st.ip_sessions, &ip, &k);
+            }
+        }
+        removed
     }
 }
 
-fn evict_if_over_cap(map: &mut HashMap<String, SessionRules>, keep_key: &str) {
-    if map.contains_key(keep_key) || map.len() < MAX_PUBLIC_RULE_SESSIONS {
-        return;
-    }
-    let to_remove = (map.len() + 1).saturating_sub(MAX_PUBLIC_RULE_SESSIONS);
-    let mut keys_by_age: Vec<(String, i64)> = map
-        .iter()
-        .map(|(k, v)| (k.clone(), v.last_access_ms))
-        .collect();
-    keys_by_age.sort_by_key(|(_, ts)| *ts);
-    for (k, _) in keys_by_age.into_iter().take(to_remove) {
-        map.remove(&k);
+fn estimate_rule_bytes(rule: &ConversionRule) -> usize {
+    let action_bytes = match &rule.action {
+        RuleAction::PreserveOriginalTerms { terms } => terms.iter().map(|t| t.len()).sum::<usize>(),
+        _ => 0,
+    };
+    rule.id.len()
+        + rule.title.len()
+        + rule.instruction.len()
+        + rule.created_at.len()
+        + action_bytes
+        + 256
+}
+
+fn remove_session_from_ip_index(
+    ip_sessions: &mut HashMap<String, HashSet<String>>,
+    ip: &str,
+    session_key: &str,
+) {
+    if let Some(set) = ip_sessions.get_mut(ip) {
+        set.remove(session_key);
+        if set.is_empty() {
+            ip_sessions.remove(ip);
+        }
     }
 }
 
@@ -550,6 +678,12 @@ impl ApiRuleAction {
                     .map(|t| sanitize_rule_text(&t, max_chars))
                     .filter(|t| !t.is_empty())
                     .collect();
+                let total_chars: usize = cleaned.iter().map(|t| t.chars().count()).sum();
+                if total_chars > MAX_PRESERVED_TERMS_TOTAL_CHARS {
+                    return Err(AppError::Other(format!(
+                        "invalid_rules: preserved terms total characters ({total_chars}) exceed {MAX_PRESERVED_TERMS_TOTAL_CHARS}"
+                    )));
+                }
                 Ok(RuleAction::PreserveOriginalTerms { terms: cleaned })
             }
             Self::StyleOverride { overrides } => Ok(RuleAction::StyleOverride {
@@ -665,12 +799,7 @@ pub fn preset_rule_views() -> Vec<PresetRuleView> {
         .into_iter()
         .zip(en_copy)
         .map(|(r, (title_en, instruction_en))| {
-            let ko_title = r
-                .title
-                .split(" / ")
-                .next()
-                .unwrap_or(&r.title)
-                .to_string();
+            let ko_title = r.title.split(" / ").next().unwrap_or(&r.title).to_string();
             PresetRuleView {
                 id: r.id,
                 title: ko_title,
@@ -770,9 +899,9 @@ pub fn parse_rules_json_strict(
                 "invalid_rules: rule instruction must not be empty".into(),
             ));
         }
-        let raw_title = item.title.unwrap_or_else(|| {
-            instruction.chars().take(48).collect::<String>()
-        });
+        let raw_title = item
+            .title
+            .unwrap_or_else(|| instruction.chars().take(48).collect::<String>());
         if raw_title.chars().count() > max_rule_chars {
             return Err(AppError::Other(format!(
                 "invalid_rules: rule title exceeds {max_rule_chars} characters"
@@ -784,10 +913,7 @@ pub fn parse_rules_json_strict(
                 "invalid_rules: rule title must not be empty".into(),
             ));
         }
-        let explicit_cat = item
-            .category
-            .as_deref()
-            .and_then(parse_rule_category_alias);
+        let explicit_cat = item.category.as_deref().and_then(parse_rule_category_alias);
         let explicit_action = item
             .action
             .map(|a| a.into_core(max_rule_chars))
@@ -812,7 +938,10 @@ pub fn parse_rules_json_strict(
 }
 
 /// Build a single `ConversionRule` from a CLI `--rule "..."` text flag.
-pub fn build_rule_from_cli_text(raw: &str, max_rule_chars: usize) -> Result<ConversionRule, AppError> {
+pub fn build_rule_from_cli_text(
+    raw: &str,
+    max_rule_chars: usize,
+) -> Result<ConversionRule, AppError> {
     let instruction = sanitize_rule_text(raw, max_rule_chars);
     if instruction.is_empty() {
         return Err(AppError::Config("--rule text must not be empty".into()));
@@ -829,6 +958,227 @@ pub fn build_rule_from_cli_text(raw: &str, max_rule_chars: usize) -> Result<Conv
         source: RuleSource::User,
         created_at: Utc::now().to_rfc3339(),
     })
+}
+
+fn is_hangul_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0xAC00..=0xD7A3 | 0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xD7B0..=0xD7FF
+    )
+}
+
+fn has_ascii_word(lower: &str, word: &str) -> bool {
+    let mut from = 0usize;
+    while let Some(rel) = lower[from..].find(word) {
+        let start = from + rel;
+        let end = start + word.len();
+        let left_ok = lower[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let right_ok = lower[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if left_ok && right_ok {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
+/// Returns `true` when `text` refers to a document table (`표`, `표는`, `표를`, `표가`, `표만`,
+/// `표들`, `표에`, `표의`, `table`, `tables`) and NEVER matches substrings like `표지`, `발표`,
+/// `목표`, `지표`, `대표`, `표현`, `표준`, `표시`, `투표`, `도표`.
+pub fn mentions_table_word(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    if has_ascii_word(&lower, "table") || has_ascii_word(&lower, "tables") {
+        return true;
+    }
+    const ALLOWED_SUFFIXES: &[&str] = &[
+        "들은",
+        "들을",
+        "들이",
+        "들만",
+        "들에",
+        "들의",
+        "들도",
+        "들로",
+        "들과",
+        "들와",
+        "들까지",
+        "까지",
+        "부터",
+        "마다",
+        "라도",
+        "이나",
+        "이며",
+        "이고",
+        "는",
+        "를",
+        "가",
+        "만",
+        "들",
+        "에",
+        "의",
+        "도",
+        "와",
+        "과",
+        "로",
+        "은",
+        "인",
+    ];
+    let mut from = 0usize;
+    while let Some(rel) = lower[from..].find('표') {
+        let start = from + rel;
+        let end = start + '표'.len_utf8();
+        let prev_char = lower[..start].chars().next_back();
+        let left_ok = prev_char.is_none_or(|c| !is_hangul_char(c));
+        if left_ok {
+            let tail = &lower[end..];
+            let next_char = tail.chars().next();
+            let right_ok = match next_char {
+                None => true,
+                Some(c) if !is_hangul_char(c) => true,
+                Some(_) => ALLOWED_SUFFIXES.iter().any(|sfx| {
+                    if let Some(after) = tail.strip_prefix(sfx) {
+                        after
+                            .chars()
+                            .next()
+                            .is_none_or(|c| !is_hangul_char(c) && !c.is_alphanumeric())
+                    } else {
+                        false
+                    }
+                }),
+            };
+            if right_ok {
+                return true;
+            }
+        }
+        from = end;
+    }
+    false
+}
+
+/// Returns `true` when `lower` mentions a page running header/footer, ignoring phrases such as
+/// `table header`, `표 머리글`, or `표 헤더`.
+pub fn is_page_header_footer_mention(lower: &str) -> bool {
+    let mut cleaned = lower.to_string();
+    for ignore in [
+        "table headers",
+        "table header",
+        "table-header",
+        "column headers",
+        "column header",
+        "row headers",
+        "row header",
+        "표의 머리글",
+        "표의 헤더",
+        "표 머리글",
+        "표 헤더",
+        "http header",
+        "request header",
+        "response header",
+    ] {
+        cleaned = cleaned.replace(ignore, " ");
+    }
+    cleaned.contains("머리글")
+        || cleaned.contains("머리말")
+        || cleaned.contains("바닥글")
+        || cleaned.contains("꼬리글")
+        || cleaned.contains("꼬리말")
+        || cleaned.contains("러닝 타이틀")
+        || cleaned.contains("running header")
+        || has_ascii_word(&cleaned, "header")
+        || has_ascii_word(&cleaned, "headers")
+        || has_ascii_word(&cleaned, "footer")
+        || has_ascii_word(&cleaned, "footers")
+        || cleaned.contains("헤더")
+        || cleaned.contains("푸터")
+}
+
+/// Returns `true` when `text` contains a Korean or English negation cue indicating that a
+/// conversion/removal directive MUST NOT be executed or stored as a destructive rule action.
+pub fn has_negation(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    for ko in [
+        "지 마",
+        "지마",
+        "하지 말",
+        "말고",
+        "말아",
+        "말 것",
+        "말것",
+        "지 않",
+        "않고",
+        "않아",
+        "않도록",
+        "금지",
+        "제외",
+        "그대로 둬",
+        "그대로 두",
+        "바꾸지",
+        "만들지",
+        "변환하지",
+        "삭제하지",
+        "제거하지",
+        "빼지",
+        "없애지",
+        "지우지",
+        "남겨",
+        "살려",
+        "건드리지",
+    ] {
+        if lower.contains(ko) {
+            return true;
+        }
+    }
+    // Word-boundary Korean "안 " (avoid matching inside words like "보안 " / "제안 ").
+    let mut from = 0usize;
+    while let Some(rel) = lower[from..].find("안 ") {
+        let start = from + rel;
+        let left_ok = lower[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_hangul_char(c) && !c.is_alphanumeric());
+        if left_ok {
+            return true;
+        }
+        from = start + "안 ".len();
+    }
+    // English word-boundary negation cues.
+    for en in [
+        "don't", "dont", "do not", "never", "not", "no", "avoid", "without", "stop", "skip",
+        "leave",
+    ] {
+        if has_ascii_word(&lower, en) {
+            return true;
+        }
+    }
+    // English "keep ... as html/text" or "keep ... intact/unchanged" or "keep ... header/footer".
+    if has_ascii_word(&lower, "keep") {
+        let is_positive_image_keep = lower.contains("as image")
+            || lower.contains("as images")
+            || lower.contains("as photo")
+            || lower.contains("as photos")
+            || lower.contains("as picture")
+            || lower.contains("as pictures");
+        if !is_positive_image_keep
+            && (lower.contains("as html")
+                || lower.contains("as text")
+                || lower.contains("intact")
+                || lower.contains("unchanged")
+                || lower.contains("as-is")
+                || lower.contains("as is")
+                || is_page_header_footer_mention(&lower)
+                || lower.contains("table header")
+                || lower.contains("표 머리글"))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Infer a canonical `RuleCategory` and `RuleAction` from a Korean or English natural-language
@@ -853,46 +1203,43 @@ pub fn infer_rule_action_and_category(
     }
 
     let lower = instruction.to_lowercase();
-    let has_table = lower.contains("표") || lower.contains("table");
+    let negated = has_negation(instruction);
+    let has_table = mentions_table_word(&lower);
     let has_image_cue = lower.contains("사진")
         || lower.contains("이미지")
         || lower.contains("그림")
         || lower.contains("캡처")
-        || lower.contains("image")
-        || lower.contains("photo")
-        || lower.contains("picture");
+        || has_ascii_word(&lower, "image")
+        || has_ascii_word(&lower, "images")
+        || has_ascii_word(&lower, "photo")
+        || has_ascii_word(&lower, "photos")
+        || has_ascii_word(&lower, "picture")
+        || has_ascii_word(&lower, "pictures");
     let wants_html_revert = lower.contains("html") || lower.contains("텍스트 표");
-    if has_table && has_image_cue && !wants_html_revert {
-        return (RuleCategory::Table, RuleAction::TablesAsImages);
-    }
-
     let has_math = lower.contains("수식")
-        || lower.contains("formula")
-        || lower.contains("equation")
-        || lower.contains("math");
-    if has_math && has_image_cue {
-        return (RuleCategory::Math, RuleAction::MathAsImages);
-    }
-
-    let has_hf = lower.contains("머리글")
-        || lower.contains("머리말")
-        || lower.contains("바닥글")
-        || lower.contains("꼬리글")
-        || lower.contains("꼬리말")
-        || lower.contains("러닝 타이틀")
-        || lower.contains("running header")
-        || lower.contains("header")
-        || lower.contains("footer")
-        || lower.contains("헤더")
-        || lower.contains("푸터");
+        || has_ascii_word(&lower, "formula")
+        || has_ascii_word(&lower, "formulas")
+        || has_ascii_word(&lower, "equation")
+        || has_ascii_word(&lower, "equations")
+        || has_ascii_word(&lower, "math");
+    let has_hf = is_page_header_footer_mention(&lower);
     let has_strip = lower.contains("제거")
         || lower.contains("삭제")
         || lower.contains("빼")
-        || lower.contains("strip")
-        || lower.contains("remove")
-        || lower.contains("omit")
-        || lower.contains("drop");
-    if has_hf && has_strip {
+        || has_ascii_word(&lower, "strip")
+        || has_ascii_word(&lower, "remove")
+        || has_ascii_word(&lower, "omit")
+        || has_ascii_word(&lower, "drop");
+
+    if !negated && has_table && has_image_cue && !wants_html_revert {
+        return (RuleCategory::Table, RuleAction::TablesAsImages);
+    }
+
+    if !negated && has_math && has_image_cue {
+        return (RuleCategory::Math, RuleAction::MathAsImages);
+    }
+
+    if !negated && has_hf && has_strip {
         return (RuleCategory::HeaderFooter, RuleAction::StripHeadersFooters);
     }
 
@@ -915,7 +1262,7 @@ pub fn infer_rule_action_and_category(
         );
     }
 
-    if let Some(overrides) = parse_style_overrides_from_text(instruction) {
+    if !negated && let Some(overrides) = parse_style_overrides_from_text(instruction) {
         return (
             explicit_category.unwrap_or(RuleCategory::Style),
             RuleAction::StyleOverride { overrides },
@@ -929,7 +1276,8 @@ pub fn infer_rule_action_and_category(
             RuleCategory::Math
         } else if has_hf {
             RuleCategory::HeaderFooter
-        } else if lower.contains("각주") || lower.contains("footnote") || lower.contains("레이아웃") {
+        } else if lower.contains("각주") || lower.contains("footnote") || lower.contains("레이아웃")
+        {
             RuleCategory::Layout
         } else {
             RuleCategory::Other
@@ -943,6 +1291,7 @@ pub fn extract_quoted_terms(text: &str) -> Vec<String> {
     let mut terms = Vec::new();
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0;
+    let mut total_chars = 0usize;
     while i < chars.len() {
         let close = match chars[i] {
             '"' => Some('"'),
@@ -961,7 +1310,14 @@ pub fn extract_quoted_terms(text: &str) -> Vec<String> {
             if j < chars.len() && j > start {
                 let candidate: String = chars[start..j].iter().collect();
                 let t = candidate.trim();
-                if !t.is_empty() && t.chars().count() <= 80 && !terms.iter().any(|x| x == t) {
+                let t_chars = t.chars().count();
+                if !t.is_empty()
+                    && t_chars <= 80
+                    && !terms.iter().any(|x| x == t)
+                    && terms.len() < MAX_PRESERVED_TERMS
+                    && total_chars.saturating_add(t_chars) <= MAX_PRESERVED_TERMS_TOTAL_CHARS
+                {
+                    total_chars += t_chars;
                     terms.push(t.to_string());
                 }
                 i = j + 1;
@@ -970,7 +1326,6 @@ pub fn extract_quoted_terms(text: &str) -> Vec<String> {
         }
         i += 1;
     }
-    terms.truncate(MAX_PRESERVED_TERMS);
     terms
 }
 
@@ -1009,7 +1364,8 @@ pub fn parse_style_overrides_from_text(text: &str) -> Option<StyleOverrides> {
     ]) {
         ov.line_height = Some(v);
     }
-    if let Some(v) = extract_number_after(&["글자 크기", "폰트 크기", "font-size", "font size"]) {
+    if let Some(v) = extract_number_after(&["글자 크기", "폰트 크기", "font-size", "font size"])
+    {
         ov.font_size_em = Some(v);
     }
     if let Some(v) = extract_number_after(&["문단 간격", "paragraph spacing"]) {
@@ -1021,12 +1377,17 @@ pub fn parse_style_overrides_from_text(text: &str) -> Option<StyleOverrides> {
     if let Some(v) = extract_number_after(&["제목 크기", "heading scale"]) {
         ov.heading_scale = Some(v);
     }
-    if lower.contains("양쪽 정렬") || lower.contains("양쪽정렬") || lower.contains("justify") {
+    if lower.contains("양쪽 정렬") || lower.contains("양쪽정렬") || lower.contains("justify")
+    {
         ov.text_align = Some(StyleTextAlign::Justify);
-    } else if lower.contains("왼쪽 정렬") || lower.contains("왼쪽정렬") || lower.contains("left align") {
+    } else if lower.contains("왼쪽 정렬")
+        || lower.contains("왼쪽정렬")
+        || lower.contains("left align")
+    {
         ov.text_align = Some(StyleTextAlign::Start);
     }
-    if lower.contains("표 압축") || lower.contains("컴팩트 표") || lower.contains("compact table") {
+    if lower.contains("표 압축") || lower.contains("컴팩트 표") || lower.contains("compact table")
+    {
         ov.table_compact = Some(true);
     }
 

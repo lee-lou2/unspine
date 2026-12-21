@@ -633,10 +633,7 @@ mod tests {
         // Raw Kangxi radicals U+2F00..=U+2FD5 + U+2E9F + U+2EF3 fold cleanly in eval text comparison.
         let dirty_gt = "\u{2F00}\u{2F08}\u{2F24}\u{2FAE}\u{2F8F}\u{2F64}\u{2F3E}\u{2E9F}\u{2EF3}";
         let clean_pred = "一人大非行用\u{6236}母龟";
-        assert_eq!(
-            canonicalize_cjk_text(dirty_gt, LangTag::ZhHans),
-            clean_pred
-        );
+        assert_eq!(canonicalize_cjk_text(dirty_gt, LangTag::ZhHans), clean_pred);
         let stats = compute_cer_stats(
             &canonicalize_cjk_text(dirty_gt, LangTag::ZhHans),
             &canonicalize_cjk_text(clean_pred, LangTag::ZhHans),
@@ -700,55 +697,63 @@ mod tests {
             toc_hierarchy: Vec::new(),
         };
         let sc = score_document(&gt, &pred_with_kangxi, 1.0);
-        assert!(!sc.binary_assertions.zero_kangxi, "raw zero_kangxi must stay strict");
-        assert_eq!(sc.cer, Some(0.0), "eval canonicalization folds Kangxi for text CER");
+        assert!(
+            !sc.binary_assertions.zero_kangxi,
+            "raw zero_kangxi must stay strict"
+        );
+        assert_eq!(
+            sc.cer,
+            Some(0.0),
+            "eval canonicalization folds Kangxi for text CER"
+        );
         assert_eq!(sc.ruler_version, RULER_VERSION);
         assert_eq!(sc.ruler_sha256, ruler_sha256());
     }
 
     #[test]
     fn empty_gt_excluded_from_cer_macro_median_and_micro_and_reported_separately() {
-        let mk_doc = |id: &str, cer: Option<f64>, gt_c: usize, dist: usize, hall: usize| RunLedger {
-            tool: "t".into(),
-            tool_version: "1".into(),
-            model_id: None,
-            provider: Some("local".into()),
-            split: "dev".into(),
-            doc_id: id.into(),
-            cold_ms: 100,
-            warm_ms: 100,
-            api_usd: 0.0,
-            tokens: 0,
-            exit_code: 0,
-            score: Some(DocScore {
+        let mk_doc =
+            |id: &str, cer: Option<f64>, gt_c: usize, dist: usize, hall: usize| RunLedger {
+                tool: "t".into(),
+                tool_version: "1".into(),
+                model_id: None,
+                provider: Some("local".into()),
+                split: "dev".into(),
                 doc_id: id.into(),
-                lang: LangTag::En,
-                m1_text: if gt_c == 0 { 0.0 } else { 0.9 },
-                cer,
-                gt_chars: gt_c,
-                edit_dist: dist,
-                empty_gt_hallucination_chars: hall,
-                crit_tok_f1: 1.0,
-                m2_reading_order: 1.0,
-                m3_structure: 1.0,
-                m4_tables: 1.0,
-                m5_figures: 1.0,
-                m6_epub_valid: 1.0,
-                core_score_90: 80.0,
-                composite_100: 90.0,
-                binary_assertions: BinaryAssertions {
-                    zero_nfd_jamo: true,
-                    zero_pua_fffd: true,
-                    zero_kangxi: true,
-                    noteref_bijection: true,
-                    zero_dot_leaders: true,
-                    zero_raw_figure_placeholders: true,
-                },
-                ruler_version: RULER_VERSION.to_string(),
-                ruler_sha256: ruler_sha256(),
-                notes: Vec::new(),
-            }),
-        };
+                cold_ms: 100,
+                warm_ms: 100,
+                api_usd: 0.0,
+                tokens: 0,
+                exit_code: 0,
+                score: Some(DocScore {
+                    doc_id: id.into(),
+                    lang: LangTag::En,
+                    m1_text: if gt_c == 0 { 0.0 } else { 0.9 },
+                    cer,
+                    gt_chars: gt_c,
+                    edit_dist: dist,
+                    empty_gt_hallucination_chars: hall,
+                    crit_tok_f1: 1.0,
+                    m2_reading_order: 1.0,
+                    m3_structure: 1.0,
+                    m4_tables: 1.0,
+                    m5_figures: 1.0,
+                    m6_epub_valid: 1.0,
+                    core_score_90: 80.0,
+                    composite_100: 90.0,
+                    binary_assertions: BinaryAssertions {
+                        zero_nfd_jamo: true,
+                        zero_pua_fffd: true,
+                        zero_kangxi: true,
+                        noteref_bijection: true,
+                        zero_dot_leaders: true,
+                        zero_raw_figure_placeholders: true,
+                    },
+                    ruler_version: RULER_VERSION.to_string(),
+                    ruler_sha256: ruler_sha256(),
+                    notes: Vec::new(),
+                }),
+            };
         // 3 empty-GT hallucinating docs (3870 + 1804 + 136 = 5810 chars) + 2 normal docs.
         let ledgers = vec![
             mk_doc("empty1", None, 0, 3870, 3870),
@@ -823,10 +828,22 @@ mod tests {
         assert_eq!(
             doc.toc_hierarchy,
             vec![
-                TocEntry { level: 1, title: "Ch 1".into() },
-                TocEntry { level: 2, title: "1.1 Sub".into() },
-                TocEntry { level: 3, title: "1.1.1 Deep".into() },
-                TocEntry { level: 1, title: "Ch 2".into() },
+                TocEntry {
+                    level: 1,
+                    title: "Ch 1".into()
+                },
+                TocEntry {
+                    level: 2,
+                    title: "1.1 Sub".into()
+                },
+                TocEntry {
+                    level: 3,
+                    title: "1.1.1 Deep".into()
+                },
+                TocEntry {
+                    level: 1,
+                    title: "Ch 2".into()
+                },
             ]
         );
         Ok(())

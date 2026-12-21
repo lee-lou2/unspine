@@ -231,7 +231,9 @@ fn is_kana(c: char) -> bool {
 }
 
 pub(crate) fn is_cjk_script_char(c: char) -> bool {
-    is_han(c) || is_kana(c) || matches!(c as u32, 0xAC00..=0xD7AF | 0x1100..=0x11FF | 0x3130..=0x318F)
+    is_han(c)
+        || is_kana(c)
+        || matches!(c as u32, 0xAC00..=0xD7AF | 0x1100..=0x11FF | 0x3130..=0x318F)
 }
 
 fn is_cjk_open_punct(c: char) -> bool {

@@ -654,7 +654,20 @@ fn validate_layer3_opf(
                         pub_id = Some(text.to_string());
                     }
                 }
-                "title" if !text.is_empty() => has_title = true,
+                "title" => {
+                    if text.is_empty() {
+                        push_issue(
+                            issues,
+                            "OPF-003",
+                            3,
+                            IssueSeverity::Error,
+                            opf_path,
+                            "<dc:title> must not be empty or whitespace-only (RSC-005)",
+                        );
+                    } else {
+                        has_title = true;
+                    }
+                }
                 "language" if !text.is_empty() => has_lang = true,
                 "meta" => match child.attribute("property") {
                     Some("dcterms:modified") => {
@@ -1446,6 +1459,38 @@ fn validate_layer7_a11y_theme_cjk(
             continue;
         };
         let is_nav = item.properties.contains("nav");
+
+        if let Some(head) = doc.descendants().find(|n| n.has_tag_name("head")) {
+            let titles: Vec<_> = head
+                .children()
+                .filter(|n| n.is_element() && n.has_tag_name("title"))
+                .collect();
+            if titles.is_empty() {
+                push_issue(
+                    issues,
+                    "RSC-005",
+                    7,
+                    IssueSeverity::Error,
+                    &item.zip_path,
+                    "<head> is missing required <title> element",
+                );
+            } else {
+                for title_node in titles {
+                    let title_text: String =
+                        title_node.descendants().filter_map(|d| d.text()).collect();
+                    if title_text.trim().is_empty() {
+                        push_issue(
+                            issues,
+                            "RSC-005",
+                            7,
+                            IssueSeverity::Error,
+                            &item.zip_path,
+                            "<title> must not be empty or whitespace-only",
+                        );
+                    }
+                }
+            }
+        }
 
         for node in doc.descendants().filter(|n| n.is_element()) {
             let tag = node.tag_name().name();

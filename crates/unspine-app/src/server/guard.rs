@@ -135,18 +135,39 @@ pub fn extract_client_ip(
 }
 
 /// Fast PDF page count check in memory before admitting a job or touching any AI provider.
+#[cfg(test)]
 pub fn count_pdf_pages_fast(bytes: &[u8]) -> Result<u32, AppError> {
     unspine_pdf::inspect::count_pdf_pages_mem(bytes)
+}
+
+/// Maximum `dry_run` uploads allowed per IP bucket per UTC day in `public_mode`.
+pub const PUBLIC_DRY_RUN_DAILY_LIMIT: u32 = 20;
+
+/// Default per-IP rule write rate limit (writes per rolling 60-minute window) in `public_mode`.
+pub const PUBLIC_RULE_WRITES_PER_HOUR: usize = 60;
+
+const RULE_WRITE_WINDOW_MS: i64 = 3_600_000;
+const MAX_RULE_WRITE_TRACKED_IPS: usize = 20_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobQuotaKind {
+    Paid,
+    FreeSample,
+    DryRun,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DailyBudgetFile {
     utc_day: String,
+    #[serde(default)]
+    day_salt_hex: Option<String>,
     spent_usd: f64,
     #[serde(default)]
     ip_jobs: HashMap<String, u32>,
     #[serde(default)]
     ip_free_jobs: HashMap<String, u32>,
+    #[serde(default)]
+    ip_dry_run_jobs: HashMap<String, u32>,
     #[serde(default)]
     ip_chat_turns: HashMap<String, u32>,
 }
@@ -159,12 +180,16 @@ struct GuardState {
     daily_reserved_usd: f64,
     ip_daily_jobs: HashMap<String, u32>,
     ip_daily_free_jobs: HashMap<String, u32>,
+    ip_daily_dry_run_jobs: HashMap<String, u32>,
     ip_chat_turns: HashMap<String, u32>,
+    /// Strictly in-memory per-IP rule write timestamps (sliding 1-hour window).
+    rule_write_timestamps: HashMap<String, Vec<i64>>,
     /// Strictly in-memory session-keyed chat turn counts (never persisted to disk).
     session_chat_turns: HashMap<String, u32>,
-    /// `job_id` -> `(client_ip, is_free_tier)` so rollback decrements the matching daily counter.
-    active_by_job: HashMap<String, (String, bool)>,
-    active_by_ip: HashMap<String, HashSet<String>>,
+    /// `job_id` -> `(ip_key, slot_key, quota_kind)` so rollback decrements matching counters.
+    active_by_job: HashMap<String, (String, String, JobQuotaKind)>,
+    /// `ip_key` -> `slot_key` -> set of active `job_id`s sharing that upload batch slot.
+    active_slots_by_ip: HashMap<String, HashMap<String, HashSet<String>>>,
 }
 
 /// Token returned by `try_admit_chat_turn` and finalized via `reconcile_chat_turn`.
@@ -185,14 +210,44 @@ fn fresh_day_salt() -> [u8; 32] {
     salt
 }
 
-/// Derive a non-reversible, per-UTC-day salted bucket key for a client IP.
+fn decode_day_salt(hex_opt: Option<&str>) -> Option<[u8; 32]> {
+    let raw = hex_opt?.trim();
+    let bytes = hex::decode(raw).ok()?;
+    if bytes.len() != 32 {
+        return None;
+    }
+    let mut salt = [0u8; 32];
+    salt.copy_from_slice(&bytes);
+    Some(salt)
+}
+
+/// Normalize client IP strings before hashing: unwrap IPv4-mapped IPv6 addresses to IPv4
+/// and mask IPv6 addresses to their `/64` prefix so rotating interface IDs share one bucket.
+pub(crate) fn normalize_ip_for_bucket(client_ip: &str) -> String {
+    let trimmed = client_ip.trim();
+    match trimmed.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => v4.to_string(),
+        Ok(IpAddr::V6(v6)) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                v4.to_string()
+            } else {
+                let s = v6.segments();
+                Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0).to_string()
+            }
+        }
+        Err(_) => trimmed.to_string(),
+    }
+}
+
+/// Derive a non-reversible, per-UTC-day salted bucket key for a client IP (IPv6 grouped by `/64`).
 /// Never stores or persists raw IP strings in memory dumps or `daily_budget.json`.
 fn hash_client_ip(day_salt: &[u8; 32], client_ip: &str) -> String {
+    let normalized = normalize_ip_for_bucket(client_ip);
     let mut hasher = Sha256::new();
     hasher.update(b"unspine-ip-v1:");
     hasher.update(day_salt);
     hasher.update(b":");
-    hasher.update(client_ip.trim().as_bytes());
+    hasher.update(normalized.as_bytes());
     let digest = hasher.finalize();
     let hex_str = hex::encode(&digest[..8]);
     format!("h_{hex_str}")
@@ -209,44 +264,56 @@ impl AdmissionGuard {
     pub fn new(data_dir: &Path) -> Self {
         let today = current_utc_day();
         let budget_file = data_dir.join("daily_budget.json");
+        let mut day_salt = fresh_day_salt();
         let mut daily_spent_usd = 0.0;
         let mut ip_daily_jobs = HashMap::new();
         let mut ip_daily_free_jobs = HashMap::new();
+        let mut ip_daily_dry_run_jobs = HashMap::new();
         let mut ip_chat_turns = HashMap::new();
         if let Ok(raw) = std::fs::read_to_string(&budget_file)
             && let Ok(parsed) = serde_json::from_str::<DailyBudgetFile>(&raw)
             && parsed.utc_day == today
         {
             daily_spent_usd = parsed.spent_usd.max(0.0);
-            // Only keep already-hashed bucket keys (`h_...`); drop any legacy plaintext IPs.
-            ip_daily_jobs = parsed
-                .ip_jobs
-                .into_iter()
-                .filter(|(k, _)| k.starts_with("h_"))
-                .collect();
-            ip_daily_free_jobs = parsed
-                .ip_free_jobs
-                .into_iter()
-                .filter(|(k, _)| k.starts_with("h_"))
-                .collect();
-            ip_chat_turns = parsed
-                .ip_chat_turns
-                .into_iter()
-                .filter(|(k, _)| k.starts_with("h_"))
-                .collect();
+            if let Some(persisted_salt) = decode_day_salt(parsed.day_salt_hex.as_deref()) {
+                day_salt = persisted_salt;
+                // Only keep already-hashed bucket keys (`h_...`) matching the persisted day_salt.
+                ip_daily_jobs = parsed
+                    .ip_jobs
+                    .into_iter()
+                    .filter(|(k, _)| k.starts_with("h_"))
+                    .collect();
+                ip_daily_free_jobs = parsed
+                    .ip_free_jobs
+                    .into_iter()
+                    .filter(|(k, _)| k.starts_with("h_"))
+                    .collect();
+                ip_daily_dry_run_jobs = parsed
+                    .ip_dry_run_jobs
+                    .into_iter()
+                    .filter(|(k, _)| k.starts_with("h_"))
+                    .collect();
+                ip_chat_turns = parsed
+                    .ip_chat_turns
+                    .into_iter()
+                    .filter(|(k, _)| k.starts_with("h_"))
+                    .collect();
+            }
         }
         Self {
             state: Mutex::new(GuardState {
                 utc_day: today,
-                day_salt: fresh_day_salt(),
+                day_salt,
                 daily_spent_usd,
                 daily_reserved_usd: 0.0,
                 ip_daily_jobs,
                 ip_daily_free_jobs,
+                ip_daily_dry_run_jobs,
                 ip_chat_turns,
+                rule_write_timestamps: HashMap::new(),
                 session_chat_turns: HashMap::new(),
                 active_by_job: HashMap::new(),
-                active_by_ip: HashMap::new(),
+                active_slots_by_ip: HashMap::new(),
             }),
             budget_file,
             idle_notify: Notify::new(),
@@ -262,7 +329,9 @@ impl AdmissionGuard {
             st.daily_reserved_usd = 0.0;
             st.ip_daily_jobs.clear();
             st.ip_daily_free_jobs.clear();
+            st.ip_daily_dry_run_jobs.clear();
             st.ip_chat_turns.clear();
+            st.rule_write_timestamps.clear();
             st.session_chat_turns.clear();
             self.persist_locked(st);
         }
@@ -274,17 +343,52 @@ impl AdmissionGuard {
         }
         let payload = DailyBudgetFile {
             utc_day: st.utc_day.clone(),
+            day_salt_hex: Some(hex::encode(st.day_salt)),
             spent_usd: st.daily_spent_usd,
             ip_jobs: st.ip_daily_jobs.clone(),
             ip_free_jobs: st.ip_daily_free_jobs.clone(),
+            ip_dry_run_jobs: st.ip_daily_dry_run_jobs.clone(),
             ip_chat_turns: st.ip_chat_turns.clone(),
         };
         if let Ok(bytes) = serde_json::to_vec_pretty(&payload) {
             let tmp = self.budget_file.with_extension("json.tmp");
-            if std::fs::write(&tmp, bytes).is_ok() {
+            if write_budget_file_private(&tmp, &bytes).is_ok() {
                 let _ = std::fs::rename(&tmp, &self.budget_file);
             }
         }
+    }
+
+    /// Enforce per-IP sliding-window rule write rate limit (`max_per_hour` per 60 min)
+    /// and return the salted IP bucket key (`h_...`) for per-IP rule session bounding.
+    pub async fn check_rule_write_rate(
+        &self,
+        client_ip: &str,
+        max_per_hour: usize,
+    ) -> Result<String, AppError> {
+        let now = Utc::now().timestamp_millis();
+        let cutoff = now.saturating_sub(RULE_WRITE_WINDOW_MS);
+        let mut st = self.state.lock().await;
+        self.rollover_if_needed(&mut st);
+        let ip_key = hash_client_ip(&st.day_salt, client_ip);
+        if st.rule_write_timestamps.len() > MAX_RULE_WRITE_TRACKED_IPS {
+            st.rule_write_timestamps.retain(|_, ts| {
+                ts.retain(|&t| t > cutoff);
+                !ts.is_empty()
+            });
+        }
+        let entry = st.rule_write_timestamps.entry(ip_key.clone()).or_default();
+        entry.retain(|&t| t > cutoff);
+        if max_per_hour > 0 && entry.len() >= max_per_hour {
+            return Err(AppError::RateLimited {
+                status: 429,
+                retry_after_secs: Some(60),
+                message: format!(
+                    "rules_rate_limited: Too many rule updates (limit: {max_per_hour}/hour). Please retry later."
+                ),
+            });
+        }
+        entry.push(now);
+        Ok(ip_key)
     }
 
     fn check_admission_locked(
@@ -292,9 +396,10 @@ impl AdmissionGuard {
         cfg: &ServerConfig,
         ip_key: &str,
         requested_jobs: usize,
-        check_budget: bool,
+        quota_kind: JobQuotaKind,
+        requested_ip_slots: u32,
     ) -> Result<(), AppError> {
-        let is_free = !check_budget;
+        let check_budget = quota_kind == JobQuotaKind::Paid;
         if check_budget
             && cfg.daily_budget_usd > 0.0
             && st.daily_spent_usd + st.daily_reserved_usd >= cfg.daily_budget_usd
@@ -319,71 +424,100 @@ impl AdmissionGuard {
             });
         }
 
-        let ip_active = st
-            .active_by_ip
+        let ip_active_slots = st
+            .active_slots_by_ip
             .get(ip_key)
             .map(|s| s.len() as u32)
             .unwrap_or(0);
         if cfg.ip_max_concurrent_jobs > 0
-            && ip_active.saturating_add(requested_jobs as u32) > cfg.ip_max_concurrent_jobs
+            && ip_active_slots.saturating_add(requested_ip_slots) > cfg.ip_max_concurrent_jobs
         {
             return Err(AppError::RateLimited {
                 status: 429,
                 retry_after_secs: Some(15),
                 message: format!(
-                    "ip_concurrency_limit: You already have {ip_active} active conversion(s) (limit: {} at a time).",
+                    "ip_concurrency_limit: You already have {ip_active_slots} active conversion(s) (limit: {} at a time).",
                     cfg.ip_max_concurrent_jobs
                 ),
             });
         }
 
-        if is_free {
-            let ip_free_today = st.ip_daily_free_jobs.get(ip_key).copied().unwrap_or(0);
-            if cfg.ip_max_free_jobs_per_day > 0
-                && ip_free_today.saturating_add(requested_jobs as u32)
-                    > cfg.ip_max_free_jobs_per_day
-            {
-                return Err(AppError::RateLimited {
-                    status: 429,
-                    retry_after_secs: Some(60),
-                    message: format!(
-                        "ip_free_daily_limit: Daily sample/preview limit reached ({ip_free_today}/{} jobs today). Resets at 00:00 UTC.",
-                        cfg.ip_max_free_jobs_per_day
-                    ),
-                });
+        match quota_kind {
+            JobQuotaKind::DryRun => {
+                let ip_free_today = st.ip_daily_free_jobs.get(ip_key).copied().unwrap_or(0);
+                if cfg.ip_max_free_jobs_per_day > 0
+                    && ip_free_today.saturating_add(requested_jobs as u32)
+                        > cfg.ip_max_free_jobs_per_day
+                {
+                    return Err(AppError::RateLimited {
+                        status: 429,
+                        retry_after_secs: Some(60),
+                        message: format!(
+                            "ip_free_daily_limit: Daily sample/preview limit reached ({ip_free_today}/{} jobs today). Resets at 00:00 UTC.",
+                            cfg.ip_max_free_jobs_per_day
+                        ),
+                    });
+                }
+                let ip_dry_today = st.ip_daily_dry_run_jobs.get(ip_key).copied().unwrap_or(0);
+                if ip_dry_today.saturating_add(requested_jobs as u32) > PUBLIC_DRY_RUN_DAILY_LIMIT {
+                    return Err(AppError::RateLimited {
+                        status: 429,
+                        retry_after_secs: Some(60),
+                        message: format!(
+                            "ip_dry_run_daily_limit: Daily estimate limit reached ({ip_dry_today}/{PUBLIC_DRY_RUN_DAILY_LIMIT} today). Resets at 00:00 UTC."
+                        ),
+                    });
+                }
             }
-        } else {
-            let ip_today = st.ip_daily_jobs.get(ip_key).copied().unwrap_or(0);
-            if cfg.ip_max_jobs_per_day > 0
-                && ip_today.saturating_add(requested_jobs as u32) > cfg.ip_max_jobs_per_day
-            {
-                return Err(AppError::RateLimited {
-                    status: 429,
-                    retry_after_secs: Some(60),
-                    message: format!(
-                        "ip_daily_limit: Daily conversion limit reached ({ip_today}/{} jobs today). Resets at 00:00 UTC.",
-                        cfg.ip_max_jobs_per_day
-                    ),
-                });
+            JobQuotaKind::FreeSample => {
+                let ip_free_today = st.ip_daily_free_jobs.get(ip_key).copied().unwrap_or(0);
+                if cfg.ip_max_free_jobs_per_day > 0
+                    && ip_free_today.saturating_add(requested_jobs as u32)
+                        > cfg.ip_max_free_jobs_per_day
+                {
+                    return Err(AppError::RateLimited {
+                        status: 429,
+                        retry_after_secs: Some(60),
+                        message: format!(
+                            "ip_free_daily_limit: Daily sample/preview limit reached ({ip_free_today}/{} jobs today). Resets at 00:00 UTC.",
+                            cfg.ip_max_free_jobs_per_day
+                        ),
+                    });
+                }
+            }
+            JobQuotaKind::Paid => {
+                let ip_today = st.ip_daily_jobs.get(ip_key).copied().unwrap_or(0);
+                if cfg.ip_max_jobs_per_day > 0
+                    && ip_today.saturating_add(requested_jobs as u32) > cfg.ip_max_jobs_per_day
+                {
+                    return Err(AppError::RateLimited {
+                        status: 429,
+                        retry_after_secs: Some(60),
+                        message: format!(
+                            "ip_daily_limit: Daily conversion limit reached ({ip_today}/{} jobs today). Resets at 00:00 UTC.",
+                            cfg.ip_max_jobs_per_day
+                        ),
+                    });
+                }
             }
         }
 
         Ok(())
     }
 
-    /// Check daily budget (when `check_budget`), global concurrency, per-IP concurrency, and per-IP daily quota.
-    /// Does not reserve job IDs yet; prefer `try_admit_jobs_with_options` for race-free admission.
-    pub async fn check_admission_with_options(
+    /// Check daily budget (when `quota_kind == Paid`), global concurrency, per-IP concurrency
+    /// (treating a multi-file upload batch as 1 active slot), and per-IP daily quota.
+    pub async fn check_admission_with_kind(
         &self,
         cfg: &ServerConfig,
         client_ip: &str,
         requested_jobs: usize,
-        check_budget: bool,
+        quota_kind: JobQuotaKind,
     ) -> Result<(), AppError> {
         let mut st = self.state.lock().await;
         self.rollover_if_needed(&mut st);
         let ip_key = hash_client_ip(&st.day_salt, client_ip);
-        Self::check_admission_locked(&st, cfg, &ip_key, requested_jobs, check_budget)
+        Self::check_admission_locked(&st, cfg, &ip_key, requested_jobs, quota_kind, 1)
     }
 
     /// Check daily budget, global concurrency, per-IP concurrency, and per-IP daily quota.
@@ -395,13 +529,57 @@ impl AdmissionGuard {
         client_ip: &str,
         requested_jobs: usize,
     ) -> Result<(), AppError> {
-        self.check_admission_with_options(cfg, client_ip, requested_jobs, true)
+        self.check_admission_with_kind(cfg, client_ip, requested_jobs, JobQuotaKind::Paid)
             .await
     }
 
-    /// Atomically verify admission limits (using the separate free daily quota and skipping
-    /// monetary budget when `check_budget == false` for zero-cost dry-run/replay jobs while STILL
-    /// enforcing concurrency limits) and register all `job_ids` under one mutex lock.
+    /// Atomically verify admission limits and register all `job_ids` under one mutex lock,
+    /// sharing a single per-IP concurrency slot so a multi-file batch upload (`N <= max_files`)
+    /// succeeds when `ip_max_concurrent_jobs == 1`.
+    pub async fn try_admit_jobs_with_kind(
+        &self,
+        cfg: &ServerConfig,
+        client_ip: &str,
+        job_ids: &[String],
+        quota_kind: JobQuotaKind,
+    ) -> Result<(), AppError> {
+        if job_ids.is_empty() {
+            return Ok(());
+        }
+        let mut st = self.state.lock().await;
+        self.rollover_if_needed(&mut st);
+        let ip_key = hash_client_ip(&st.day_salt, client_ip);
+        Self::check_admission_locked(&st, cfg, &ip_key, job_ids.len(), quota_kind, 1)?;
+        let slot_key = job_ids[0].clone();
+        for job_id in job_ids {
+            st.active_by_job.insert(
+                job_id.clone(),
+                (ip_key.clone(), slot_key.clone(), quota_kind),
+            );
+            st.active_slots_by_ip
+                .entry(ip_key.clone())
+                .or_default()
+                .entry(slot_key.clone())
+                .or_default()
+                .insert(job_id.clone());
+            match quota_kind {
+                JobQuotaKind::DryRun => {
+                    *st.ip_daily_free_jobs.entry(ip_key.clone()).or_insert(0) += 1;
+                    *st.ip_daily_dry_run_jobs.entry(ip_key.clone()).or_insert(0) += 1;
+                }
+                JobQuotaKind::FreeSample => {
+                    *st.ip_daily_free_jobs.entry(ip_key.clone()).or_insert(0) += 1;
+                }
+                JobQuotaKind::Paid => {
+                    *st.ip_daily_jobs.entry(ip_key.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+        self.persist_locked(&st);
+        Ok(())
+    }
+
+    /// Back-compat wrapper for paid vs free-sample admission.
     pub async fn try_admit_jobs_with_options(
         &self,
         cfg: &ServerConfig,
@@ -409,26 +587,13 @@ impl AdmissionGuard {
         job_ids: &[String],
         check_budget: bool,
     ) -> Result<(), AppError> {
-        let is_free = !check_budget;
-        let mut st = self.state.lock().await;
-        self.rollover_if_needed(&mut st);
-        let ip_key = hash_client_ip(&st.day_salt, client_ip);
-        Self::check_admission_locked(&st, cfg, &ip_key, job_ids.len(), check_budget)?;
-        for job_id in job_ids {
-            st.active_by_job
-                .insert(job_id.clone(), (ip_key.clone(), is_free));
-            st.active_by_ip
-                .entry(ip_key.clone())
-                .or_default()
-                .insert(job_id.clone());
-            if is_free {
-                *st.ip_daily_free_jobs.entry(ip_key.clone()).or_insert(0) += 1;
-            } else {
-                *st.ip_daily_jobs.entry(ip_key.clone()).or_insert(0) += 1;
-            }
-        }
-        self.persist_locked(&st);
-        Ok(())
+        let kind = if check_budget {
+            JobQuotaKind::Paid
+        } else {
+            JobQuotaKind::FreeSample
+        };
+        self.try_admit_jobs_with_kind(cfg, client_ip, job_ids, kind)
+            .await
     }
 
     /// Atomically verify admission limits and register all `job_ids` under one mutex lock
@@ -440,7 +605,7 @@ impl AdmissionGuard {
         client_ip: &str,
         job_ids: &[String],
     ) -> Result<(), AppError> {
-        self.try_admit_jobs_with_options(cfg, client_ip, job_ids, true)
+        self.try_admit_jobs_with_kind(cfg, client_ip, job_ids, JobQuotaKind::Paid)
             .await
     }
 
@@ -449,20 +614,27 @@ impl AdmissionGuard {
         let mut st = self.state.lock().await;
         let mut changed = false;
         for job_id in job_ids {
-            if let Some((ip, is_free)) = st.active_by_job.remove(job_id) {
-                if let Some(set) = st.active_by_ip.get_mut(&ip) {
-                    set.remove(job_id);
-                    if set.is_empty() {
-                        st.active_by_ip.remove(&ip);
+            if let Some((ip, slot_key, quota_kind)) = st.active_by_job.remove(job_id) {
+                remove_job_from_ip_slots(&mut st.active_slots_by_ip, &ip, &slot_key, job_id);
+                match quota_kind {
+                    JobQuotaKind::Paid => {
+                        if let Some(cnt) = st.ip_daily_jobs.get_mut(&ip) {
+                            *cnt = cnt.saturating_sub(1);
+                        }
                     }
-                }
-                let counter_map = if is_free {
-                    &mut st.ip_daily_free_jobs
-                } else {
-                    &mut st.ip_daily_jobs
-                };
-                if let Some(cnt) = counter_map.get_mut(&ip) {
-                    *cnt = cnt.saturating_sub(1);
+                    JobQuotaKind::FreeSample => {
+                        if let Some(cnt) = st.ip_daily_free_jobs.get_mut(&ip) {
+                            *cnt = cnt.saturating_sub(1);
+                        }
+                    }
+                    JobQuotaKind::DryRun => {
+                        if let Some(cnt) = st.ip_daily_free_jobs.get_mut(&ip) {
+                            *cnt = cnt.saturating_sub(1);
+                        }
+                        if let Some(cnt) = st.ip_daily_dry_run_jobs.get_mut(&ip) {
+                            *cnt = cnt.saturating_sub(1);
+                        }
+                    }
                 }
                 changed = true;
             }
@@ -482,10 +654,15 @@ impl AdmissionGuard {
         let mut st = self.state.lock().await;
         self.rollover_if_needed(&mut st);
         let ip_key = hash_client_ip(&st.day_salt, client_ip);
-        st.active_by_job
-            .insert(job_id.to_string(), (ip_key.clone(), false));
-        st.active_by_ip
+        let slot_key = job_id.to_string();
+        st.active_by_job.insert(
+            job_id.to_string(),
+            (ip_key.clone(), slot_key.clone(), JobQuotaKind::Paid),
+        );
+        st.active_slots_by_ip
             .entry(ip_key.clone())
+            .or_default()
+            .entry(slot_key)
             .or_default()
             .insert(job_id.to_string());
         *st.ip_daily_jobs.entry(ip_key).or_insert(0) += 1;
@@ -494,13 +671,8 @@ impl AdmissionGuard {
 
     pub async fn finish_active_job(&self, job_id: &str) {
         let mut st = self.state.lock().await;
-        if let Some((ip, _)) = st.active_by_job.remove(job_id)
-            && let Some(set) = st.active_by_ip.get_mut(&ip)
-        {
-            set.remove(job_id);
-            if set.is_empty() {
-                st.active_by_ip.remove(&ip);
-            }
+        if let Some((ip, slot_key, _)) = st.active_by_job.remove(job_id) {
+            remove_job_from_ip_slots(&mut st.active_slots_by_ip, &ip, &slot_key, job_id);
         }
         let now_idle = st.active_by_job.is_empty();
         drop(st);
@@ -710,6 +882,40 @@ impl AdmissionGuard {
     }
 }
 
+fn remove_job_from_ip_slots(
+    active_slots_by_ip: &mut HashMap<String, HashMap<String, HashSet<String>>>,
+    ip: &str,
+    slot_key: &str,
+    job_id: &str,
+) {
+    if let Some(slots) = active_slots_by_ip.get_mut(ip) {
+        if let Some(set) = slots.get_mut(slot_key) {
+            set.remove(job_id);
+            if set.is_empty() {
+                slots.remove(slot_key);
+            }
+        }
+        if slots.is_empty() {
+            active_slots_by_ip.remove(ip);
+        }
+    }
+}
+
+fn write_budget_file_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    Ok(())
+}
+
 fn current_utc_day() -> String {
     Utc::now().format("%Y-%m-%d").to_string()
 }
@@ -913,7 +1119,10 @@ mod tests {
             .try_admit_jobs(&cfg, "203.0.113.42", &["job_c".to_string()])
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("ip_concurrency_limit") || err.to_string().contains("ip_daily_limit"));
+        assert!(
+            err.to_string().contains("ip_concurrency_limit")
+                || err.to_string().contains("ip_daily_limit")
+        );
 
         let persisted = std::fs::read_to_string(tmp.join("daily_budget.json"))
             .expect("daily_budget.json persisted");

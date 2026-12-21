@@ -1868,8 +1868,7 @@ fn is_hangul_cjk_space_injection_or_ws_only(
     }
 
     let v_has_ascii_space = v_slice.contains(&' ');
-    let d_inserts_cjk_space =
-        has_ascii_space_adjacent_to_hangul_or_cjk(d_slice, prev_ch, next_ch);
+    let d_inserts_cjk_space = has_ascii_space_adjacent_to_hangul_or_cjk(d_slice, prev_ch, next_ch);
     if d_inserts_cjk_space
         && !v_has_ascii_space
         && (strip_ascii_spaces(v_slice) == strip_ascii_spaces(d_slice) || !d_only_ws)

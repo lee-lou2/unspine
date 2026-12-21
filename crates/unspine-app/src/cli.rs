@@ -177,6 +177,13 @@ pub enum Commands {
         #[arg(long)]
         out_md: Option<PathBuf>,
     },
+
+    /// Internal isolated PDF preflight worker executed under `RLIMIT_AS`.
+    #[command(name = "__preflight-pdf", hide = true)]
+    PreflightPdf {
+        /// Path to the PDF file, or `-` to read from stdin.
+        path: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -263,6 +270,18 @@ impl From<HitlArg> for HitlMode {
 
 pub async fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    if let Commands::PreflightPdf { path } = cli.command {
+        match unspine_pdf::run_preflight_worker_stdin_or_path(&path) {
+            Ok(pages) => {
+                println!("{pages}");
+                return Ok(());
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
+    }
     let default_toml = Path::new("unspine.toml");
     let toml_path = cli
         .config
@@ -343,16 +362,20 @@ pub async fn run() -> anyhow::Result<()> {
                     .and_then(|s| s.to_str())
                     .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
                 {
-                    let txt = std::str::from_utf8(&raw)
-                        .map_err(|_| unspine_core::AppError::Config("--rules TOML must be UTF-8".into()))?;
-                    let parsed = toml::from_str::<unspine_core::RuleSet>(txt)
-                        .map_err(|e| unspine_core::AppError::Config(format!("invalid --rules TOML: {e}")))?;
+                    let txt = std::str::from_utf8(&raw).map_err(|_| {
+                        unspine_core::AppError::Config("--rules TOML must be UTF-8".into())
+                    })?;
+                    let parsed = toml::from_str::<unspine_core::RuleSet>(txt).map_err(|e| {
+                        unspine_core::AppError::Config(format!("invalid --rules TOML: {e}"))
+                    })?;
                     unspine_core::validate_rules(
                         &parsed.rules,
                         config.server.max_active_rules.max(1),
                         config.server.max_rule_chars.max(1),
                     )
-                    .map_err(|e| unspine_core::AppError::Config(format!("invalid --rules TOML: {e}")))?;
+                    .map_err(|e| {
+                        unspine_core::AppError::Config(format!("invalid --rules TOML: {e}"))
+                    })?;
                     parsed
                 } else {
                     crate::rules_store::parse_rules_json_strict(
@@ -619,6 +642,8 @@ pub async fn run() -> anyhow::Result<()> {
             split,
             out_md,
         } => run_eval_book(&corpus, &results, &split, out_md.as_deref()),
+
+        Commands::PreflightPdf { .. } => unreachable!("handled before config loading"),
     }
 }
 

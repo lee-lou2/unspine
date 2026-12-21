@@ -254,9 +254,9 @@ pub fn has_critical_tier0_mismatch(
         }
         match c.name.as_str() {
             "non_empty_content" if !visually_blank => return true,
-            "repetition_and_refusal"
-            | "unicode_nfc_and_mojibake"
-            | "slot_accounting_bijection" => return true,
+            "repetition_and_refusal" | "unicode_nfc_and_mojibake" | "slot_accounting_bijection" => {
+                return true;
+            }
             "crit_tok_f1" => {
                 let low_score = c.score.is_some_and(|s| s < 0.90);
                 let missing_digit_or_currency = c.detail.contains("missing=[")
@@ -297,9 +297,7 @@ pub fn select_tier2_escalation(input: &Tier2TriggerInput<'_>) -> Tier2Escalation
         };
     }
     // Archival mode: still-illegible aged scans jump directly to `wonder-1.0 @ 200 DPI` (skipping `spark-1.3`).
-    if input.mode == CascadeMode::Archival
-        && input.dpi300_attempted
-        && input.dpi300_still_illegible
+    if input.mode == CascadeMode::Archival && input.dpi300_attempted && input.dpi300_still_illegible
     {
         return Tier2EscalationTarget::Wonder200;
     }
@@ -323,7 +321,8 @@ pub fn select_tier2_escalation(input: &Tier2TriggerInput<'_>) -> Tier2Escalation
                 | DegradedReason::BoxFallbackMissing
         )
     );
-    let crit_t0 = has_critical_tier0_mismatch(input.tier0_checks, input.draft, input.visually_blank);
+    let crit_t0 =
+        has_critical_tier0_mismatch(input.tier0_checks, input.draft, input.visually_blank);
     let struct_flag = has_structural_escalation_flag(&input.draft.uncertainty_flags);
 
     if hit_recovery || is_degraded_fallback || crit_t0 || struct_flag {

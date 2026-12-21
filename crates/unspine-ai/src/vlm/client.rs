@@ -700,10 +700,8 @@ pub fn detect_repetition_loop(text: &str) -> bool {
     // Check 1a & 1b: exact O(n) sliding-run consecutive repeat scan per pattern length.
     let max_pat = (n / MIN_LONG_PROSE_REPEATS).min(MAX_LONG_PROSE_PAT);
     for pat_len in MIN_CONSEC_PAT..=max_pat {
-        let can_check_1a =
-            pat_len <= MAX_CONSEC_PAT && n >= pat_len * MIN_CONSEC_REPEATS;
-        let can_check_1b =
-            pat_len >= MIN_LONG_PROSE_PAT && n >= pat_len * MIN_LONG_PROSE_REPEATS;
+        let can_check_1a = pat_len <= MAX_CONSEC_PAT && n >= pat_len * MIN_CONSEC_REPEATS;
+        let can_check_1b = pat_len >= MIN_LONG_PROSE_PAT && n >= pat_len * MIN_LONG_PROSE_REPEATS;
         if !can_check_1a && !can_check_1b {
             continue;
         }
@@ -819,8 +817,7 @@ fn is_meaningful_consec_chunk(pat: &[char]) -> bool {
 }
 
 fn is_long_prose_chunk(pat: &[char]) -> bool {
-    !pat.iter()
-        .any(|c| matches!(c, '"' | '{' | '}' | '[' | ']'))
+    !pat.iter().any(|c| matches!(c, '"' | '{' | '}' | '[' | ']'))
         && pat.iter().filter(|c| c.is_alphanumeric()).count() >= 30
 }
 

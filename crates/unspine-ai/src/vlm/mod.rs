@@ -27,6 +27,13 @@ pub use context::{
     MAX_TOC_HINTS, PageContextHint, RollingState, build_book_context_seed,
     seed_chunk_rolling_state, truncate_head_chars, truncate_tail_chars,
 };
+pub use image_encode::{
+    CASCADE_DPI200_MAX_LONG_EDGE, CASCADE_DPI300_MAX_LONG_EDGE, DEFAULT_VLM_MAX_LONG_EDGE,
+    MAX_VLM_JPEG_BYTES, TileSplitMode, count_non_figure_text_bands, encode_clean_page_jpeg,
+    encode_image_for_vlm_with_cap, has_vertical_gutter, project_regions_to_tile,
+    project_regions_to_tile_for_mode, requires_slot_accounting, split_page_tiles,
+    split_page_tiles_for_mode,
+};
 pub use recovery::{
     RecoveryContext, RecoveryInput, RecoveryOutput, RecoveryRung, adaptive_attempt0_max_tokens,
     classify_error_message, classify_recovery_error, collect_visual_exclusion_boxes,
@@ -40,13 +47,6 @@ pub use schema::{
     lower_to_page_draft_with_origin_and_dir, parse_transcription_json,
     reconcile_special_cjk_from_anchor, stitch_tile_transcriptions, system_prompt_v1,
     system_prompt_vlm_first,
-};
-pub use image_encode::{
-    CASCADE_DPI200_MAX_LONG_EDGE, CASCADE_DPI300_MAX_LONG_EDGE, DEFAULT_VLM_MAX_LONG_EDGE,
-    MAX_VLM_JPEG_BYTES, TileSplitMode, count_non_figure_text_bands, encode_clean_page_jpeg,
-    encode_image_for_vlm_with_cap, has_vertical_gutter, project_regions_to_tile,
-    project_regions_to_tile_for_mode, requires_slot_accounting, split_page_tiles,
-    split_page_tiles_for_mode,
 };
 
 #[cfg(test)]
@@ -182,8 +182,7 @@ mod tests {
             }
         }
         let bi_dyn = DynamicImage::ImageRgb8(bi);
-        let (tile_a, tile_b) =
-            split_page_tiles_for_mode(&bi_dyn, TileSplitMode::VerticalRightLeft);
+        let (tile_a, tile_b) = split_page_tiles_for_mode(&bi_dyn, TileSplitMode::VerticalRightLeft);
         assert_eq!(tile_a.width(), 550);
         assert_eq!(tile_b.width(), 550);
         assert_eq!(tile_a.height(), 2000);
@@ -410,7 +409,9 @@ mod tests {
         assert!(detect_repetition_loop(&long_prose.repeat(3)));
         // Check 2: >= 8 occurrences of a >= 40-char pure-prose chunk within 600 chars triggers.
         let near_prose: String = (1..=8)
-            .map(|i| format!("This runaway near-consecutive sentence repeats endlessly in output {i}. "))
+            .map(|i| {
+                format!("This runaway near-consecutive sentence repeats endlessly in output {i}. ")
+            })
             .collect();
         assert!(detect_repetition_loop(&near_prose));
 
@@ -819,7 +820,8 @@ mod tests {
         };
         let short_stub = r#"{"blocks":[{"type":"heading","level":2,"content":["Discussion"]}]}"#;
         let full_text = "This is a fully recovered dense scanned document body paragraph that comfortably exceeds the one hundred fifty non-whitespace character threshold for verified extraction completion on page twelve.";
-        let recovered = format!(r#"{{"blocks":[{{"type":"paragraph","content":["{full_text}"]}}]}}"#);
+        let recovered =
+            format!(r#"{{"blocks":[{{"type":"paragraph","content":["{full_text}"]}}]}}"#);
 
         // (a) Dense scan (18 text bands) where attempt0 returns only <h2>Discussion</h2> MUST escalate.
         let dense_img = make_dense_text_scan(800, 1200, 18);
@@ -991,7 +993,9 @@ mod tests {
                     estimated_usd: 0.001,
                 },
                 ReplayVlmStep::Ok {
-                    raw_content: r#"{"blocks":[{"type":"paragraph","content":["右列の本文テキスト。"]}]}"#.into(),
+                    raw_content:
+                        r#"{"blocks":[{"type":"paragraph","content":["右列の本文テキスト。"]}]}"#
+                            .into(),
                     finish_reason: "stop".into(),
                     input_tokens: 50,
                     output_tokens: 20,
@@ -999,7 +1003,9 @@ mod tests {
                     cached_tokens: 0,
                 },
                 ReplayVlmStep::Ok {
-                    raw_content: r#"{"blocks":[{"type":"paragraph","content":["左列の本文テキスト。"]}]}"#.into(),
+                    raw_content:
+                        r#"{"blocks":[{"type":"paragraph","content":["左列の本文テキスト。"]}]}"#
+                            .into(),
                     finish_reason: "stop".into(),
                     input_tokens: 50,
                     output_tokens: 20,
@@ -1242,8 +1248,8 @@ mod tests {
                 RecoveryInput {
                     page_num: 1,
                     page_img: Some(&img),
-                preencoded_jpeg: None,
-                lazy_image_path: None,
+                    preencoded_jpeg: None,
+                    lazy_image_path: None,
                     plan: &plan,
                     signals: &signals,
                     asset_map: &HashMap::new(),

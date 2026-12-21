@@ -25,8 +25,9 @@ use unspine_core::{
 };
 
 use crate::preflight::{
-    MAX_FORM_XOBJECT_DEPTH, classify_lopdf_load_error, mark_pdf_preflight_safe,
-    preflight_document_safety,
+    MAX_FORM_XOBJECT_DEPTH, MAX_PREFLIGHT_RAW_SCAN_FILE_BYTES, MAX_TOTAL_OBJSTM_DECOMPRESS_BYTES,
+    PdfPreflightLimits, classify_lopdf_load_error, mark_pdf_preflight_safe,
+    preflight_document_safety, preflight_scan_raw_pdf_bytes,
 };
 use crate::render::{
     MAX_SUBPROCESS_STDOUT_BYTES, is_subprocess_hard_limit_error, is_subprocess_limit_error,
@@ -37,7 +38,7 @@ use crate::render::{
 const MAX_CONTENT_DECOMPRESS_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DOC_CONTENT_DECOMPRESS_BYTES: usize = 64 * 1024 * 1024;
 const MAX_FORM_DECOMPRESS_BYTES: usize = 4 * 1024 * 1024;
-const MAX_OBJSTM_DECOMPRESS_BYTES: usize = 16 * 1024 * 1024;
+const MAX_OBJSTM_DECOMPRESS_BYTES: usize = MAX_TOTAL_OBJSTM_DECOMPRESS_BYTES;
 const MAX_ANNOT_ARRAY_KEEP: usize = 256;
 const MAX_FORM_DEPTH: usize = MAX_FORM_XOBJECT_DEPTH;
 const MAX_PARENT_DEPTH: usize = 16;
@@ -307,6 +308,7 @@ fn filter_inspect_object(id: ObjectId, obj: &mut Object) -> Option<(ObjectId, Ob
 /// Fast in-memory PDF safety preflight + page count (with bounded `pdfinfo` fallback)
 /// for admission checks before queuing.
 pub fn count_pdf_pages_mem(bytes: &[u8]) -> Result<u32, AppError> {
+    preflight_scan_raw_pdf_bytes(bytes, &PdfPreflightLimits::default()).map_err(AppError::from)?;
     match Document::load_mem_with_options(bytes, inspect_load_options()) {
         Ok(doc) => {
             preflight_document_safety(&doc).map_err(AppError::from)?;
@@ -353,7 +355,16 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
     }
 
     // Layer B pre-Poppler structural safety gate: MUST run BEFORE spawning pdfinfo/pdftotext/pdfimages.
-    let lopdf_doc = match Document::load_with_options(pdf_path, inspect_load_options()) {
+    let meta = std::fs::metadata(pdf_path)?;
+    let lopdf_load = if meta.len() <= MAX_PREFLIGHT_RAW_SCAN_FILE_BYTES {
+        let bytes = std::fs::read(pdf_path)?;
+        preflight_scan_raw_pdf_bytes(&bytes, &PdfPreflightLimits::default())
+            .map_err(AppError::from)?;
+        Document::load_mem_with_options(&bytes, inspect_load_options())
+    } else {
+        Document::load_with_options(pdf_path, inspect_load_options())
+    };
+    let lopdf_doc = match lopdf_load {
         Ok(doc) => {
             preflight_document_safety(&doc).map_err(AppError::from)?;
             mark_pdf_preflight_safe(pdf_path);
@@ -2330,8 +2341,7 @@ fn walk_content_bytes(
                             })
                             .or(resources);
                         if let Some(fres) = form_res {
-                            let form_fonts =
-                                extract_fonts_from_resources(doc, fres, font_interner);
+                            let form_fonts = extract_fonts_from_resources(doc, fres, font_interner);
                             for (fk, fm) in form_fonts {
                                 font_map.entry(fk).or_insert(fm);
                             }

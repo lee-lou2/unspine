@@ -13,7 +13,9 @@ use image::{
     Limits, Luma, LumaA, Rgb, RgbImage, Rgba, RgbaImage,
 };
 use lopdf::{Document, Object, Stream, dictionary};
-use tiff::decoder::{Decoder as TiffDecoder, DecodingResult as TiffDecodingResult, Limits as TiffLimits};
+use tiff::decoder::{
+    Decoder as TiffDecoder, DecodingResult as TiffDecodingResult, Limits as TiffLimits,
+};
 use tiff::tags::Tag as TiffTag;
 use unspine_core::AppError;
 
@@ -26,9 +28,8 @@ const TARGET_EMBED_DPI: f32 = 150.0;
 const MIN_PAGE_LONG_EDGE_PT: f32 = 420.0;
 
 /// Supported raster image extensions (lowercase, without leading dot).
-pub const SUPPORTED_IMAGE_EXTENSIONS: &[&str] = &[
-    "png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff",
-];
+pub const SUPPORTED_IMAGE_EXTENSIONS: &[&str] =
+    &["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff"];
 
 /// Fast magic-byte check for PNG, JPEG, WebP, GIF, BMP, and TIFF images.
 pub fn is_supported_image_magic(bytes: &[u8]) -> bool {
@@ -53,9 +54,7 @@ pub fn is_supported_image_magic(bytes: &[u8]) -> bool {
         return true;
     }
     // TIFF: II*\0 (little-endian) or MM\0* (big-endian)
-    if bytes.len() >= 4
-        && (bytes.starts_with(b"II\x2a\x00") || bytes.starts_with(b"MM\x00\x2a"))
-    {
+    if bytes.len() >= 4 && (bytes.starts_with(b"II\x2a\x00") || bytes.starts_with(b"MM\x00\x2a")) {
         return true;
     }
     false
@@ -103,7 +102,11 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
                 }
                 let a_trim = trim_leading_zeros(&a_digits);
                 let b_trim = trim_leading_zeros(&b_digits);
-                match a_trim.len().cmp(&b_trim.len()).then_with(|| a_trim.cmp(b_trim)) {
+                match a_trim
+                    .len()
+                    .cmp(&b_trim.len())
+                    .then_with(|| a_trim.cmp(b_trim))
+                {
                     Ordering::Equal => match a_digits.len().cmp(&b_digits.len()) {
                         Ordering::Equal => continue,
                         other => return other,
@@ -124,7 +127,10 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
 }
 
 fn trim_leading_zeros(digits: &[u8]) -> &[u8] {
-    let first_nonzero = digits.iter().position(|&b| b != b'0').unwrap_or(digits.len());
+    let first_nonzero = digits
+        .iter()
+        .position(|&b| b != b'0')
+        .unwrap_or(digits.len());
     &digits[first_nonzero..]
 }
 
@@ -243,45 +249,56 @@ fn tiff_result_to_dynamic_image(
             }
             GrayImage::from_raw(w, h, out)
                 .map(DynamicImage::ImageLuma8)
-                .ok_or_else(|| AppError::InvalidPdf(format!("invalid 1-bit TIFF buffer in '{name}'")))
+                .ok_or_else(|| {
+                    AppError::InvalidPdf(format!("invalid 1-bit TIFF buffer in '{name}'"))
+                })
         }
         (tiff::ColorType::Gray(8), TiffDecodingResult::U8(buf)) => GrayImage::from_raw(w, h, buf)
             .map(DynamicImage::ImageLuma8)
             .ok_or_else(|| AppError::InvalidPdf(format!("invalid Gray8 TIFF buffer in '{name}'"))),
-        (tiff::ColorType::Gray(16), TiffDecodingResult::U16(buf)) => {
-            ImageBuffer::<Luma<u16>, Vec<u16>>::from_raw(w, h, buf)
-                .map(DynamicImage::ImageLuma16)
-                .ok_or_else(|| AppError::InvalidPdf(format!("invalid Gray16 TIFF buffer in '{name}'")))
-        }
+        (tiff::ColorType::Gray(16), TiffDecodingResult::U16(buf)) => ImageBuffer::<
+            Luma<u16>,
+            Vec<u16>,
+        >::from_raw(w, h, buf)
+        .map(DynamicImage::ImageLuma16)
+        .ok_or_else(|| AppError::InvalidPdf(format!("invalid Gray16 TIFF buffer in '{name}'"))),
         (tiff::ColorType::GrayA(8), TiffDecodingResult::U8(buf)) => {
             GrayAlphaImage::from_raw(w, h, buf)
                 .map(DynamicImage::ImageLumaA8)
-                .ok_or_else(|| AppError::InvalidPdf(format!("invalid GrayA8 TIFF buffer in '{name}'")))
+                .ok_or_else(|| {
+                    AppError::InvalidPdf(format!("invalid GrayA8 TIFF buffer in '{name}'"))
+                })
         }
-        (tiff::ColorType::GrayA(16), TiffDecodingResult::U16(buf)) => {
-            ImageBuffer::<LumaA<u16>, Vec<u16>>::from_raw(w, h, buf)
-                .map(DynamicImage::ImageLumaA16)
-                .ok_or_else(|| AppError::InvalidPdf(format!("invalid GrayA16 TIFF buffer in '{name}'")))
-        }
+        (tiff::ColorType::GrayA(16), TiffDecodingResult::U16(buf)) => ImageBuffer::<
+            LumaA<u16>,
+            Vec<u16>,
+        >::from_raw(w, h, buf)
+        .map(DynamicImage::ImageLumaA16)
+        .ok_or_else(|| AppError::InvalidPdf(format!("invalid GrayA16 TIFF buffer in '{name}'"))),
         (tiff::ColorType::RGB(8), TiffDecodingResult::U8(buf)) => RgbImage::from_raw(w, h, buf)
             .map(DynamicImage::ImageRgb8)
             .ok_or_else(|| AppError::InvalidPdf(format!("invalid RGB8 TIFF buffer in '{name}'"))),
         (tiff::ColorType::RGB(16), TiffDecodingResult::U16(buf)) => {
             ImageBuffer::<Rgb<u16>, Vec<u16>>::from_raw(w, h, buf)
                 .map(DynamicImage::ImageRgb16)
-                .ok_or_else(|| AppError::InvalidPdf(format!("invalid RGB16 TIFF buffer in '{name}'")))
+                .ok_or_else(|| {
+                    AppError::InvalidPdf(format!("invalid RGB16 TIFF buffer in '{name}'"))
+                })
         }
         (tiff::ColorType::RGBA(8), TiffDecodingResult::U8(buf)) => RgbaImage::from_raw(w, h, buf)
             .map(DynamicImage::ImageRgba8)
             .ok_or_else(|| AppError::InvalidPdf(format!("invalid RGBA8 TIFF buffer in '{name}'"))),
-        (tiff::ColorType::RGBA(16), TiffDecodingResult::U16(buf)) => {
-            ImageBuffer::<Rgba<u16>, Vec<u16>>::from_raw(w, h, buf)
-                .map(DynamicImage::ImageRgba16)
-                .ok_or_else(|| AppError::InvalidPdf(format!("invalid RGBA16 TIFF buffer in '{name}'")))
-        }
+        (tiff::ColorType::RGBA(16), TiffDecodingResult::U16(buf)) => ImageBuffer::<
+            Rgba<u16>,
+            Vec<u16>,
+        >::from_raw(w, h, buf)
+        .map(DynamicImage::ImageRgba16)
+        .ok_or_else(|| AppError::InvalidPdf(format!("invalid RGBA16 TIFF buffer in '{name}'"))),
         (tiff::ColorType::CMYK(8), TiffDecodingResult::U8(buf)) => {
             if buf.len() < px.saturating_mul(4) {
-                return Err(AppError::InvalidPdf(format!("truncated CMYK8 TIFF buffer in '{name}'")));
+                return Err(AppError::InvalidPdf(format!(
+                    "truncated CMYK8 TIFF buffer in '{name}'"
+                )));
             }
             let mut rgb = Vec::with_capacity(px.saturating_mul(3));
             for cmyk in buf.as_chunks::<4>().0.iter().take(px) {
@@ -295,11 +312,15 @@ fn tiff_result_to_dynamic_image(
             }
             RgbImage::from_raw(w, h, rgb)
                 .map(DynamicImage::ImageRgb8)
-                .ok_or_else(|| AppError::InvalidPdf(format!("invalid CMYK8 TIFF buffer in '{name}'")))
+                .ok_or_else(|| {
+                    AppError::InvalidPdf(format!("invalid CMYK8 TIFF buffer in '{name}'"))
+                })
         }
         (tiff::ColorType::CMYK(16), TiffDecodingResult::U16(buf)) => {
             if buf.len() < px.saturating_mul(4) {
-                return Err(AppError::InvalidPdf(format!("truncated CMYK16 TIFF buffer in '{name}'")));
+                return Err(AppError::InvalidPdf(format!(
+                    "truncated CMYK16 TIFF buffer in '{name}'"
+                )));
             }
             let mut rgb = Vec::with_capacity(px.saturating_mul(3));
             for cmyk in buf.as_chunks::<4>().0.iter().take(px) {
@@ -313,7 +334,9 @@ fn tiff_result_to_dynamic_image(
             }
             RgbImage::from_raw(w, h, rgb)
                 .map(DynamicImage::ImageRgb8)
-                .ok_or_else(|| AppError::InvalidPdf(format!("invalid CMYK16 TIFF buffer in '{name}'")))
+                .ok_or_else(|| {
+                    AppError::InvalidPdf(format!("invalid CMYK16 TIFF buffer in '{name}'"))
+                })
         }
         (other_ct, _) => Err(AppError::InvalidPdf(format!(
             "unsupported multi-page TIFF color format {other_ct:?} in '{name}'"
@@ -408,7 +431,10 @@ fn decode_tiff_pages(
     Ok(pages)
 }
 
-fn decode_and_prepare_single_page(name: &str, bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), AppError> {
+fn decode_and_prepare_single_page(
+    name: &str,
+    bytes: &[u8],
+) -> Result<(Vec<u8>, u32, u32), AppError> {
     if !is_supported_image_magic(bytes) {
         return Err(AppError::InvalidPdf(format!(
             "'{name}' is not a supported image format (PNG, JPEG, WebP, GIF, BMP, TIFF)"
@@ -571,7 +597,10 @@ mod tests {
     fn natural_cmp_orders_numeric_pages_naturally() {
         let mut names = vec!["page_10.png", "page_2.png", "page_1.png", "page_02.png"];
         names.sort_by(|a, b| natural_cmp(a, b));
-        assert_eq!(names, vec!["page_1.png", "page_2.png", "page_02.png", "page_10.png"]);
+        assert_eq!(
+            names,
+            vec!["page_1.png", "page_2.png", "page_02.png", "page_10.png"]
+        );
     }
 
     #[test]
@@ -590,7 +619,8 @@ mod tests {
     #[test]
     fn pack_multi_format_images_roundtrips_through_inspect_pdf() {
         let img1 = DynamicImage::ImageRgb8(RgbImage::from_pixel(600, 800, Rgb([245, 244, 240])));
-        let img2 = DynamicImage::ImageRgba8(RgbaImage::from_pixel(800, 600, Rgba([30, 80, 160, 128])));
+        let img2 =
+            DynamicImage::ImageRgba8(RgbaImage::from_pixel(800, 600, Rgba([30, 80, 160, 128])));
         let img3 = DynamicImage::ImageRgb8(RgbImage::from_pixel(500, 700, Rgb([250, 250, 250])));
 
         let png = encode_image(&img1, ImageFormat::Png);
@@ -669,11 +699,8 @@ mod tests {
         assert!(pages[2].transform.height_pt > pages[2].transform.width_pt);
 
         // 2. Enforces max_pages cap cleanly when multi-page TIFF exceeds limit.
-        let err = pack_images_to_pdf_with_max_pages(
-            &[("scan_bundle.tif".into(), tiff_bytes)],
-            2,
-        )
-        .expect_err("3-page tiff must be rejected when max_pages=2");
+        let err = pack_images_to_pdf_with_max_pages(&[("scan_bundle.tif".into(), tiff_bytes)], 2)
+            .expect_err("3-page tiff must be rejected when max_pages=2");
         assert!(matches!(err, AppError::InvalidPdf(_)));
         assert!(err.to_string().contains("exceeds the 2 page limit"));
     }
@@ -698,15 +725,38 @@ mod tests {
 
         // Minimal valid APP1 Exif segment (little-endian TIFF header + IFD0 Orientation tag 0x0112).
         let app1_payload: Vec<u8> = vec![
-            b'E', b'x', b'i', b'f', 0x00, 0x00, // Exif identifier
-            b'I', b'I', 0x2A, 0x00, // Little-endian TIFF magic
-            0x08, 0x00, 0x00, 0x00, // Offset to IFD0
-            0x01, 0x00, // 1 IFD entry
-            0x12, 0x01, // Tag: Orientation (0x0112)
-            0x03, 0x00, // Type: SHORT
-            0x01, 0x00, 0x00, 0x00, // Count: 1
-            orientation, 0x00, 0x00, 0x00, // Value
-            0x00, 0x00, 0x00, 0x00, // Next IFD offset: 0
+            b'E',
+            b'x',
+            b'i',
+            b'f',
+            0x00,
+            0x00, // Exif identifier
+            b'I',
+            b'I',
+            0x2A,
+            0x00, // Little-endian TIFF magic
+            0x08,
+            0x00,
+            0x00,
+            0x00, // Offset to IFD0
+            0x01,
+            0x00, // 1 IFD entry
+            0x12,
+            0x01, // Tag: Orientation (0x0112)
+            0x03,
+            0x00, // Type: SHORT
+            0x01,
+            0x00,
+            0x00,
+            0x00, // Count: 1
+            orientation,
+            0x00,
+            0x00,
+            0x00, // Value
+            0x00,
+            0x00,
+            0x00,
+            0x00, // Next IFD offset: 0
         ];
         let seg_len = (app1_payload.len() + 2) as u16;
         let mut out = Vec::with_capacity(raw_jpeg.len() + app1_payload.len() + 4);

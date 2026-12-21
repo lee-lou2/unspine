@@ -73,11 +73,7 @@ impl SyncSemaphore {
 
 impl Drop for SyncSemaphorePermit<'_> {
     fn drop(&mut self) {
-        let mut avail = self
-            .sem
-            .available
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut avail = self.sem.available.lock().unwrap_or_else(|e| e.into_inner());
         *avail += 1;
         self.sem.cvar.notify_one();
     }
@@ -289,8 +285,29 @@ pub(crate) fn run_command_with_timeout(
     max_stdout_bytes: usize,
     label: &str,
 ) -> Result<Output, AppError> {
-    let _permit = POPPLER_CONCURRENCY_SEMAPHORE.acquire();
-    if let Some(limit_bytes) = poppler_max_mem_bytes() {
+    run_bounded_command_with_mem(
+        cmd,
+        &POPPLER_CONCURRENCY_SEMAPHORE,
+        poppler_max_mem_bytes(),
+        timeout,
+        max_stdout_bytes,
+        label,
+    )
+}
+
+/// Execute a subprocess under a dedicated concurrency semaphore, optional Linux `RLIMIT_AS`
+/// memory cap, concurrent bounded stdout/stderr draining, and a hard wall timeout.
+/// Kills and reaps the child immediately on timeout or stdout overflow.
+pub(crate) fn run_bounded_command_with_mem(
+    cmd: &mut Command,
+    semaphore: &SyncSemaphore,
+    mem_limit_bytes: Option<u64>,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+    label: &str,
+) -> Result<Output, AppError> {
+    let _permit = semaphore.acquire();
+    if let Some(limit_bytes) = mem_limit_bytes {
         apply_poppler_mem_limit(cmd, limit_bytes);
     }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -340,7 +357,9 @@ pub(crate) fn run_command_with_timeout(
                 Ok(n) => {
                     let mut slice = &chunk[..n];
                     if head.len() < MAX_SUBPROCESS_STDERR_HEAD_BYTES {
-                        let keep = slice.len().min(MAX_SUBPROCESS_STDERR_HEAD_BYTES - head.len());
+                        let keep = slice
+                            .len()
+                            .min(MAX_SUBPROCESS_STDERR_HEAD_BYTES - head.len());
                         head.extend_from_slice(&slice[..keep]);
                         slice = &slice[keep..];
                     }
@@ -1206,7 +1225,8 @@ pub fn detect_aged_scan_low_contrast(img: &DynamicImage) -> AgedScanMetrics {
             let r = raw[p_off];
             let g = raw[p_off + 1];
             let b = raw[p_off + 2];
-            let luma = ((299u32 * r as u32 + 587u32 * g as u32 + 114u32 * b as u32) / 1000) as usize;
+            let luma =
+                ((299u32 * r as u32 + 587u32 * g as u32 + 114u32 * b as u32) / 1000) as usize;
             hist[luma] += 1;
             signed_rb_by_lum[luma] += i64::from(r) - i64::from(b);
         }

@@ -770,9 +770,8 @@ mod tests {
             .get("q_stack")
             .copied()
             .unwrap_or(0);
-        let ev = tracing::dispatcher::with_default(&dispatch, || {
-            record_preflight_rejection("q_stack")
-        });
+        let ev =
+            tracing::dispatcher::with_default(&dispatch, || record_preflight_rejection("q_stack"));
         assert_eq!(ev.schema, PREFLIGHT_REJECT_SCHEMA_V1);
         assert_eq!(ev.preflight_reject_reason, "q_stack");
         assert_eq!(ev.count_for_reason, before + 1);

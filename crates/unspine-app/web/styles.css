@@ -1044,6 +1044,20 @@ button, a, label { -webkit-tap-highlight-color: transparent; touch-action: manip
   color: var(--ink);
   border-bottom: 1px solid var(--border);
 }
+.status-banner-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+  flex-wrap: wrap;
+}
+.status-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
 .status-banner.is-info { background: var(--surface-soft); color: var(--ink); }
 .status-banner.is-warn { background: var(--surface-soft); color: var(--ink); border-bottom-color: var(--border-strong); }
 .status-banner.is-error { background: var(--danger-soft); color: var(--danger); }
@@ -1601,6 +1615,18 @@ button, a, label { -webkit-tap-highlight-color: transparent; touch-action: manip
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.chat-char-count {
+  font-size: 11px;
+  color: var(--ink-muted);
+  margin-left: auto;
+  padding-right: 4px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.chat-char-count.is-limit {
+  color: var(--danger);
+  font-weight: 600;
 }
 
 .chat-send-btn {
@@ -3036,6 +3062,47 @@ body.has-chat-fab .toast-root {
   flex-shrink: 0;
 }
 
+@media (max-width: 1360px) and (min-width: 901px) {
+  body.has-chat-open .chat-panel {
+    width: 340px;
+  }
+  body.has-chat-open .pane-epub .reader-head {
+    height: auto;
+    min-height: 44px;
+    flex-wrap: wrap;
+    padding: 6px 12px;
+    gap: 6px 8px;
+  }
+  body.has-chat-open .pane-epub .pane-eyebrow {
+    display: none;
+  }
+  body.has-chat-open .pane-epub .pane-title-group {
+    flex: 1 1 120px;
+    min-width: 0;
+  }
+  body.has-chat-open .pane-epub .select-compact {
+    max-width: 100%;
+    min-width: 90px;
+    flex: 1 1 auto;
+  }
+  body.has-chat-open .pane-epub .pane-controls {
+    flex-shrink: 0;
+    margin-left: auto;
+    gap: 4px;
+  }
+  body.has-chat-open .pane-epub .segmented-xs .seg-btn {
+    padding: 3px 6px;
+    font-size: 11px;
+  }
+  body.has-chat-open .pane-epub .font-controls .btn-xs {
+    padding: 0 6px;
+    font-size: 11px;
+  }
+  body.has-chat-open .toast-root {
+    right: 364px;
+  }
+}
+
 @media (max-width: 960px) {
   .sample-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
@@ -3114,9 +3181,22 @@ body.has-chat-fab .toast-root {
   .app-shell.view-studio .brand-word { display: none; }
   .app-shell.view-studio .topbar-sep { display: none; }
   .app-shell.view-studio .studio-file-bar { gap: 4px; }
-  .app-shell.view-studio .queue-pills { flex: 0 1 auto; min-width: 0; overflow: hidden; }
-  .app-shell.view-studio .queue-pill { flex-shrink: 1; min-width: 0; max-width: 100%; height: 28px; padding: 0 8px 0 6px; font-size: 11.5px; }
-  .app-shell.view-studio .queue-pill-name { min-width: 0; }
+  .app-shell.view-studio .queue-pills {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+  .app-shell.view-studio .queue-pills::-webkit-scrollbar { display: none; }
+  .app-shell.view-studio .queue-pill {
+    flex-shrink: 0;
+    max-width: 140px;
+    height: 28px;
+    padding: 0 8px 0 6px;
+    font-size: 11.5px;
+  }
+  .app-shell.view-studio .queue-pill-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .app-shell.view-studio .queue-pill .muted-text { display: none; }
   .app-shell.view-studio #addMoreBtn { width: 28px; padding: 0; flex-shrink: 0; }
   .app-shell.view-studio #addMoreBtn span { display: none; }

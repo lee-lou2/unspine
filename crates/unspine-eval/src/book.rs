@@ -10,9 +10,9 @@ use regex::Regex;
 use roxmltree::Document as XmlDoc;
 use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
+use unicode_segmentation::UnicodeSegmentation;
 use unspine_core::{AppError, EpubCheckStatus, LangTag, ReaderProfile};
 use unspine_epub::validate::validate_epub_bytes;
-use unicode_segmentation::UnicodeSegmentation;
 use zip::ZipArchive;
 
 use crate::adapter::{EvalBlockKind, TocEntry, parse_epub_to_eval_doc};
@@ -205,7 +205,9 @@ pub fn score_book_epub(
         notes.push("toc_fallback=headings".into());
         doc.blocks
             .iter()
-            .filter(|b| b.kind == EvalBlockKind::Heading && b.level.unwrap_or(1) <= max_gt_toc_level)
+            .filter(|b| {
+                b.kind == EvalBlockKind::Heading && b.level.unwrap_or(1) <= max_gt_toc_level
+            })
             .map(|b| TocEntry {
                 level: b.level.unwrap_or(1),
                 title: b.text.clone(),
@@ -417,8 +419,7 @@ fn toc_title_similarity(e_norm: &str, a_norm: &str) -> f64 {
         } else {
             (a_norm, a_len, e_norm, e_len)
         };
-        let is_cjk_short =
-            (2..=3).contains(&short_len) && short.chars().all(is_cjk_script_char);
+        let is_cjk_short = (2..=3).contains(&short_len) && short.chars().all(is_cjk_script_char);
         if (short_len >= 4 && long.contains(short))
             || (is_cjk_short
                 && (short == long
@@ -1689,7 +1690,11 @@ mod tests {
             head: "後文開頭處".into(),
         };
         assert_eq!(
-            compute_cross_page_stitch_rate(&[seam_cjk_25], &[para_cjk_25.as_str()], LangTag::ZhHant),
+            compute_cross_page_stitch_rate(
+                &[seam_cjk_25],
+                &[para_cjk_25.as_str()],
+                LangTag::ZhHant
+            ),
             Some(0.0)
         );
 
@@ -1776,7 +1781,10 @@ mod tests {
         // Empty expected_chapters returns None (never vacuous 1.0!).
         assert_eq!(compute_toc_f1(&[], &actual, LangTag::ZhHans), None);
         // Empty seams returns None (never vacuous 1.0!).
-        assert_eq!(compute_cross_page_stitch_rate(&[], &["body"], LangTag::En), None);
+        assert_eq!(
+            compute_cross_page_stitch_rate(&[], &["body"], LangTag::En),
+            None
+        );
     }
 
     #[test]
@@ -1828,10 +1836,15 @@ mod tests {
         assert!(md.contains(RULER_VERSION), "{md}");
         assert!(md.contains(&ruler_sha256()), "{md}");
         // Summary averages ONLY active books (b1): TOC=0.500 (not 0.750!), Stitch=40.0% (not 70.0%!).
-        assert!(md.contains("| 0.500 | 0.500 | N/A | 40.0% | N/A | 40.0% | N/A | 0.900 |"), "{md}");
+        assert!(
+            md.contains("| 0.500 | 0.500 | N/A | 40.0% | N/A | 40.0% | N/A | 0.900 |"),
+            "{md}"
+        );
         // b2 row displays N/A for missing optional dimensions.
         assert!(
-            md.contains("`b2` | 10 | **80.00** | N/A | N/A | N/A | N/A | N/A | N/A | N/A | 0.900 |"),
+            md.contains(
+                "`b2` | 10 | **80.00** | N/A | N/A | N/A | N/A | N/A | N/A | N/A | 0.900 |"
+            ),
             "{md}"
         );
     }
@@ -1845,18 +1858,54 @@ mod tests {
             load_book_truth(&truth_path).unwrap().toc_hierarchy
         } else {
             vec![
-                TocEntry { level: 1, title: "제1장 보도블록 위의 시간".into() },
-                TocEntry { level: 2, title: "1.1 시속 4킬로미터의 풍경".into() },
-                TocEntry { level: 2, title: "1.2 경사로와 계단의 기억".into() },
-                TocEntry { level: 1, title: "제2장 광장의 문법과 머무름의 기술".into() },
-                TocEntry { level: 2, title: "2.1 비어 있음의 역설".into() },
-                TocEntry { level: 2, title: "2.2 그늘과 물소리가 바꾸는 미기후".into() },
-                TocEntry { level: 1, title: "제3장 오래된 시장과 야간의 도시 조명".into() },
-                TocEntry { level: 2, title: "3.1 시장 통로의 리듬과 감각의 밀도".into() },
-                TocEntry { level: 2, title: "3.2 어둠을 존중하는 야간 가로등".into() },
-                TocEntry { level: 1, title: "제4장 도서관과 골목 공원의 공공성".into() },
-                TocEntry { level: 2, title: "4.1 소비 없이 머물 수 있는 실내 광장".into() },
-                TocEntry { level: 2, title: "4.2 300미터 생활권 쌈지공원의 힘".into() },
+                TocEntry {
+                    level: 1,
+                    title: "제1장 보도블록 위의 시간".into(),
+                },
+                TocEntry {
+                    level: 2,
+                    title: "1.1 시속 4킬로미터의 풍경".into(),
+                },
+                TocEntry {
+                    level: 2,
+                    title: "1.2 경사로와 계단의 기억".into(),
+                },
+                TocEntry {
+                    level: 1,
+                    title: "제2장 광장의 문법과 머무름의 기술".into(),
+                },
+                TocEntry {
+                    level: 2,
+                    title: "2.1 비어 있음의 역설".into(),
+                },
+                TocEntry {
+                    level: 2,
+                    title: "2.2 그늘과 물소리가 바꾸는 미기후".into(),
+                },
+                TocEntry {
+                    level: 1,
+                    title: "제3장 오래된 시장과 야간의 도시 조명".into(),
+                },
+                TocEntry {
+                    level: 2,
+                    title: "3.1 시장 통로의 리듬과 감각의 밀도".into(),
+                },
+                TocEntry {
+                    level: 2,
+                    title: "3.2 어둠을 존중하는 야간 가로등".into(),
+                },
+                TocEntry {
+                    level: 1,
+                    title: "제4장 도서관과 골목 공원의 공공성".into(),
+                },
+                TocEntry {
+                    level: 2,
+                    title: "4.1 소비 없이 머물 수 있는 실내 광장".into(),
+                },
+                TocEntry {
+                    level: 2,
+                    title: "4.2 300미터 생활권 쌈지공원의 힘".into(),
+                },
             ]
         };
         assert_eq!(gt_hierarchy.len(), 12);
@@ -1944,12 +1993,8 @@ mod tests {
         assert!((st_m.unwrap() - 0.65).abs() < 1e-9);
 
         // Zero positive seams, negative seams only: over-merge still caught!
-        let (pr_z, na_z, st_z) = compute_stitch_scores(
-            &[],
-            &neg,
-            &["para end. Next paragraph start."],
-            LangTag::En,
-        );
+        let (pr_z, na_z, st_z) =
+            compute_stitch_scores(&[], &neg, &["para end. Next paragraph start."], LangTag::En);
         assert_eq!(pr_z, None);
         assert!((na_z.unwrap() - 0.0).abs() < 1e-9);
         assert!((st_z.unwrap() - 0.0).abs() < 1e-9);

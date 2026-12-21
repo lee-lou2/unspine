@@ -112,6 +112,8 @@ pub enum JobEventKind {
     JobCompleted {
         epub_url: String,
         report: Box<VerifyReport>,
+        #[serde(default)]
+        dry_run: bool,
     },
     JobFailed {
         message: String,

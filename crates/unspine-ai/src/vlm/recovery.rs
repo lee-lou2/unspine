@@ -21,13 +21,13 @@ use unspine_core::{
 use super::cascade::{draft_effective_non_ws_chars, draft_non_ws_chars};
 use super::client::{VlmPageRequest, VlmProvider};
 use super::context::PageContextHint;
-use super::schema::{
-    lower_to_page_draft_with_options, reconcile_special_cjk_from_anchor, stitch_tile_transcriptions,
-};
 use super::image_encode::{
     DEFAULT_VLM_MAX_LONG_EDGE, TileSplitMode, count_non_figure_text_bands,
     encode_image_for_vlm_with_cap, has_vertical_gutter, project_regions_to_tile_for_mode,
     requires_slot_accounting, split_page_tiles_for_mode,
+};
+use super::schema::{
+    lower_to_page_draft_with_options, reconcile_special_cjk_from_anchor, stitch_tile_transcriptions,
 };
 
 const UNDER_EXTRACTION_MAX_CHARS: usize = 150;
@@ -373,8 +373,7 @@ pub async fn transcribe_with_recovery(
                         attempts.push(format!(
                             "attempt0:under_extracted(chars={chars},bands={bands})"
                         ));
-                        best_under_extracted =
-                            Some((draft, RecoveryRung::Attempt0Primary, chars));
+                        best_under_extracted = Some((draft, RecoveryRung::Attempt0Primary, chars));
                     } else {
                         if anchor_available {
                             reconcile_special_cjk_from_anchor(
@@ -560,7 +559,9 @@ pub async fn transcribe_with_recovery(
     if !budget_hit && !upstream_down {
         let is_vertical_rl = input.plan.writing_direction == WritingDirection::VerticalRl;
         let planned_two_col = matches!(input.plan.column_layout, ColumnLayout::TwoColumn);
-        let tile_jpegs: Option<(Vec<u8>, Vec<u8>, TileSplitMode)> = if let Some(img) = input.page_img {
+        let tile_jpegs: Option<(Vec<u8>, Vec<u8>, TileSplitMode)> = if let Some(img) =
+            input.page_img
+        {
             let split_mode = if is_vertical_rl {
                 TileSplitMode::VerticalRightLeft
             } else if planned_two_col && has_vertical_gutter(img) {
@@ -579,25 +580,27 @@ pub async fn transcribe_with_recovery(
             Some((jpeg_a, jpeg_b, split_mode))
         } else if let Some(ref path) = input.lazy_image_path {
             let p = path.clone();
-            match tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, Vec<u8>, TileSplitMode), AppError> {
-                let loaded = image::open(&p).map_err(|e| {
-                    AppError::InvalidPdf(format!("decode Rung 2 tile image failed: {e}"))
-                })?;
-                let split_mode = if is_vertical_rl {
-                    TileSplitMode::VerticalRightLeft
-                } else if planned_two_col && has_vertical_gutter(&loaded) {
-                    TileSplitMode::VerticalLeftRight
-                } else {
-                    TileSplitMode::HorizontalTopBottom
-                };
-                let (tile_a_img, tile_b_img) = split_page_tiles_for_mode(&loaded, split_mode);
-                drop(loaded);
-                let jpeg_a = encode_image_for_vlm_with_cap(&tile_a_img, max_long_edge)?;
-                drop(tile_a_img);
-                let jpeg_b = encode_image_for_vlm_with_cap(&tile_b_img, max_long_edge)?;
-                drop(tile_b_img);
-                Ok((jpeg_a, jpeg_b, split_mode))
-            })
+            match tokio::task::spawn_blocking(
+                move || -> Result<(Vec<u8>, Vec<u8>, TileSplitMode), AppError> {
+                    let loaded = image::open(&p).map_err(|e| {
+                        AppError::InvalidPdf(format!("decode Rung 2 tile image failed: {e}"))
+                    })?;
+                    let split_mode = if is_vertical_rl {
+                        TileSplitMode::VerticalRightLeft
+                    } else if planned_two_col && has_vertical_gutter(&loaded) {
+                        TileSplitMode::VerticalLeftRight
+                    } else {
+                        TileSplitMode::HorizontalTopBottom
+                    };
+                    let (tile_a_img, tile_b_img) = split_page_tiles_for_mode(&loaded, split_mode);
+                    drop(loaded);
+                    let jpeg_a = encode_image_for_vlm_with_cap(&tile_a_img, max_long_edge)?;
+                    drop(tile_a_img);
+                    let jpeg_b = encode_image_for_vlm_with_cap(&tile_b_img, max_long_edge)?;
+                    drop(tile_b_img);
+                    Ok((jpeg_a, jpeg_b, split_mode))
+                },
+            )
             .await
             {
                 Ok(Ok(triple)) => {
@@ -623,293 +626,297 @@ pub async fn transcribe_with_recovery(
         };
 
         if let Some((jpeg_a, jpeg_b, split_mode)) = tile_jpegs {
-        let slots_a = project_regions_to_tile_for_mode(&input.plan.regions, split_mode, false);
-        let slots_b = project_regions_to_tile_for_mode(&input.plan.regions, split_mode, true);
-        let (label_a, label_b) = match split_mode {
-            TileSplitMode::VerticalRightLeft => ("right_55pct", "left_55pct"),
-            TileSplitMode::VerticalLeftRight => ("left_column", "right_column"),
-            TileSplitMode::HorizontalTopBottom => ("top_55pct", "bottom_55pct"),
-        };
-        let two_col = matches!(
-            split_mode,
-            TileSplitMode::VerticalLeftRight | TileSplitMode::VerticalRightLeft
-        );
-        let ceiling = ctx
-            .primary_cfg
-            .max_tokens_ceiling
-            .max(ctx.primary_cfg.max_tokens)
-            .max(16_384);
-        let tile_max_tokens = ctx.primary_cfg.max_tokens.max(8192);
-        let tile_effort = ctx
-            .primary_cfg
-            .reasoning_effort
-            .as_ref()
-            .map(|_| "low".to_string());
+            let slots_a = project_regions_to_tile_for_mode(&input.plan.regions, split_mode, false);
+            let slots_b = project_regions_to_tile_for_mode(&input.plan.regions, split_mode, true);
+            let (label_a, label_b) = match split_mode {
+                TileSplitMode::VerticalRightLeft => ("right_55pct", "left_55pct"),
+                TileSplitMode::VerticalLeftRight => ("left_column", "right_column"),
+                TileSplitMode::HorizontalTopBottom => ("top_55pct", "bottom_55pct"),
+            };
+            let two_col = matches!(
+                split_mode,
+                TileSplitMode::VerticalLeftRight | TileSplitMode::VerticalRightLeft
+            );
+            let ceiling = ctx
+                .primary_cfg
+                .max_tokens_ceiling
+                .max(ctx.primary_cfg.max_tokens)
+                .max(16_384);
+            let tile_max_tokens = ctx.primary_cfg.max_tokens.max(8192);
+            let tile_effort = ctx
+                .primary_cfg
+                .reasoning_effort
+                .as_ref()
+                .map(|_| "low".to_string());
 
-        let tile_b_ctx = input.context_hint.clone().map(|mut c| {
-            c.prev_tail_excerpt = None;
-            c.open_table_headers = None;
-            c.prev_continues_next = false;
-            c
-        });
-        let req_a = VlmPageRequest {
-            page_num: input.page_num,
-            image_jpeg: jpeg_a,
-            anchor_text: None,
-            anchor_trust: AnchorTrust::None,
-            expected_slots: slots_a,
-            lang_hint: Some(input.signals.detected_lang),
-            writing_dir: input.plan.writing_direction,
-            prev_tail: input.prev_tail.clone(),
-            open_thead_hint: input.open_thead_hint.clone(),
-            context_hint: input.context_hint.clone(),
-            max_tokens: tile_max_tokens,
-            reasoning_effort: tile_effort.clone(),
-            temperature: 0.0,
-            tile_label: Some(label_a.into()),
-            is_supervisor: false,
-            rules_prompt: input.rules_prompt.clone(),
-            rules_digest: input.rules_digest.clone(),
-        };
-        let req_b = VlmPageRequest {
-            page_num: input.page_num,
-            image_jpeg: jpeg_b,
-            anchor_text: None,
-            anchor_trust: AnchorTrust::None,
-            expected_slots: slots_b,
-            lang_hint: Some(input.signals.detected_lang),
-            writing_dir: input.plan.writing_direction,
-            prev_tail: None,
-            open_thead_hint: None,
-            context_hint: tile_b_ctx,
-            max_tokens: tile_max_tokens,
-            reasoning_effort: tile_effort,
-            temperature: 0.0,
-            tile_label: Some(label_b.into()),
-            is_supervisor: false,
-            rules_prompt: input.rules_prompt.clone(),
-            rules_digest: input.rules_digest.clone(),
-        };
+            let tile_b_ctx = input.context_hint.clone().map(|mut c| {
+                c.prev_tail_excerpt = None;
+                c.open_table_headers = None;
+                c.prev_continues_next = false;
+                c
+            });
+            let req_a = VlmPageRequest {
+                page_num: input.page_num,
+                image_jpeg: jpeg_a,
+                anchor_text: None,
+                anchor_trust: AnchorTrust::None,
+                expected_slots: slots_a,
+                lang_hint: Some(input.signals.detected_lang),
+                writing_dir: input.plan.writing_direction,
+                prev_tail: input.prev_tail.clone(),
+                open_thead_hint: input.open_thead_hint.clone(),
+                context_hint: input.context_hint.clone(),
+                max_tokens: tile_max_tokens,
+                reasoning_effort: tile_effort.clone(),
+                temperature: 0.0,
+                tile_label: Some(label_a.into()),
+                is_supervisor: false,
+                rules_prompt: input.rules_prompt.clone(),
+                rules_digest: input.rules_digest.clone(),
+            };
+            let req_b = VlmPageRequest {
+                page_num: input.page_num,
+                image_jpeg: jpeg_b,
+                anchor_text: None,
+                anchor_trust: AnchorTrust::None,
+                expected_slots: slots_b,
+                lang_hint: Some(input.signals.detected_lang),
+                writing_dir: input.plan.writing_direction,
+                prev_tail: None,
+                open_thead_hint: None,
+                context_hint: tile_b_ctx,
+                max_tokens: tile_max_tokens,
+                reasoning_effort: tile_effort,
+                temperature: 0.0,
+                tile_label: Some(label_b.into()),
+                is_supervisor: false,
+                rules_prompt: input.rules_prompt.clone(),
+                rules_digest: input.rules_digest.clone(),
+            };
 
-        let req_a_retry = req_a.clone();
-        let req_b_retry = req_b.clone();
-        let (res_a, res_b) = tokio::join!(
-            ctx.primary.transcribe_page(req_a),
-            ctx.primary.transcribe_page(req_b),
-        );
+            let req_a_retry = req_a.clone();
+            let req_b_retry = req_b.clone();
+            let (res_a, res_b) = tokio::join!(
+                ctx.primary.transcribe_page(req_a),
+                ctx.primary.transcribe_page(req_b),
+            );
 
-        let mut pair_ok = None;
-        let mut retried_tag: Option<&'static str> = None;
-        match (res_a, res_b) {
-            (Ok(out_a), Ok(out_b)) => {
-                running_spent += out_a.cost.estimated_usd + out_b.cost.estimated_usd;
-                costs.push(out_a.cost);
-                costs.push(out_b.cost);
-                pair_ok = Some((out_a.transcription, out_b.transcription));
-            }
-            (Ok(out_a), Err(mut err_b)) => {
-                running_spent += out_a.cost.estimated_usd;
-                costs.push(out_a.cost);
-                if let Some(billed) = err_b.take_billed_cost() {
-                    running_spent += billed.estimated_usd;
-                    costs.push(billed);
+            let mut pair_ok = None;
+            let mut retried_tag: Option<&'static str> = None;
+            match (res_a, res_b) {
+                (Ok(out_a), Ok(out_b)) => {
+                    running_spent += out_a.cost.estimated_usd + out_b.cost.estimated_usd;
+                    costs.push(out_a.cost);
+                    costs.push(out_b.cost);
+                    pair_ok = Some((out_a.transcription, out_b.transcription));
                 }
-                let code = classify_recovery_error(&err_b);
-                tracing::warn!(page_num = input.page_num, tag = "rung2_b", code, error = %err_b, "rung2 tile failed");
-                record_failure_code(&mut failure_codes, code);
-                if matches!(err_b, AppError::NonRetryable { status: 402, .. }) {
-                    budget_hit = true;
-                    upstream_down = true;
-                    attempts.push(format!("rung2_b:err({code});short_circuit=quota"));
-                } else if is_fatal_auth_or_quota(&err_b) {
-                    upstream_down = true;
-                    attempts.push(format!("rung2_b:err({code});short_circuit=auth"));
-                } else if is_upstream_unavailable(&err_b) {
-                    upstream_down = true;
-                    attempts.push(format!("rung2_b:err({code})"));
-                } else if within_budget(running_spent) && is_retryable_tile_error(&err_b) {
-                    attempts.push(format!("rung2_b:err({code});retrying_single_tile"));
-                    let mut retry_req = req_b_retry;
-                    retry_req.temperature = 0.1;
-                    retry_req.max_tokens = tile_max_tokens.saturating_add(4096).min(ceiling);
-                    match ctx.primary.transcribe_page(retry_req).await {
-                        Ok(out_b2) => {
-                            running_spent += out_b2.cost.estimated_usd;
-                            costs.push(out_b2.cost);
-                            retried_tag = Some("rung2_b");
-                            pair_ok = Some((out_a.transcription, out_b2.transcription));
-                        }
-                        Err(mut e2) => {
-                            if let Some(billed) = e2.take_billed_cost() {
-                                running_spent += billed.estimated_usd;
-                                costs.push(billed);
-                            }
-                            let code2 = classify_recovery_error(&e2);
-                            record_failure_code(&mut failure_codes, code2);
-                            attempts.push(format!("rung2_b_retry:err({code2})"));
-                            if matches!(e2, AppError::NonRetryable { status: 402, .. }) {
-                                budget_hit = true;
-                                upstream_down = true;
-                            } else if is_fatal_auth_or_quota(&e2) || is_upstream_unavailable(&e2) {
-                                upstream_down = true;
-                            }
-                        }
-                    }
-                } else {
-                    attempts.push(format!("rung2_b:err({code})"));
-                }
-            }
-            (Err(mut err_a), Ok(out_b)) => {
-                running_spent += out_b.cost.estimated_usd;
-                costs.push(out_b.cost);
-                if let Some(billed) = err_a.take_billed_cost() {
-                    running_spent += billed.estimated_usd;
-                    costs.push(billed);
-                }
-                let code = classify_recovery_error(&err_a);
-                tracing::warn!(page_num = input.page_num, tag = "rung2_a", code, error = %err_a, "rung2 tile failed");
-                record_failure_code(&mut failure_codes, code);
-                if matches!(err_a, AppError::NonRetryable { status: 402, .. }) {
-                    budget_hit = true;
-                    upstream_down = true;
-                    attempts.push(format!("rung2_a:err({code});short_circuit=quota"));
-                } else if is_fatal_auth_or_quota(&err_a) {
-                    upstream_down = true;
-                    attempts.push(format!("rung2_a:err({code});short_circuit=auth"));
-                } else if is_upstream_unavailable(&err_a) {
-                    upstream_down = true;
-                    attempts.push(format!("rung2_a:err({code})"));
-                } else if within_budget(running_spent) && is_retryable_tile_error(&err_a) {
-                    attempts.push(format!("rung2_a:err({code});retrying_single_tile"));
-                    let mut retry_req = req_a_retry;
-                    retry_req.temperature = 0.1;
-                    retry_req.max_tokens = tile_max_tokens.saturating_add(4096).min(ceiling);
-                    match ctx.primary.transcribe_page(retry_req).await {
-                        Ok(out_a2) => {
-                            running_spent += out_a2.cost.estimated_usd;
-                            costs.push(out_a2.cost);
-                            retried_tag = Some("rung2_a");
-                            pair_ok = Some((out_a2.transcription, out_b.transcription));
-                        }
-                        Err(mut e2) => {
-                            if let Some(billed) = e2.take_billed_cost() {
-                                running_spent += billed.estimated_usd;
-                                costs.push(billed);
-                            }
-                            let code2 = classify_recovery_error(&e2);
-                            record_failure_code(&mut failure_codes, code2);
-                            attempts.push(format!("rung2_a_retry:err({code2})"));
-                            if matches!(e2, AppError::NonRetryable { status: 402, .. }) {
-                                budget_hit = true;
-                                upstream_down = true;
-                            } else if is_fatal_auth_or_quota(&e2) || is_upstream_unavailable(&e2) {
-                                upstream_down = true;
-                            }
-                        }
-                    }
-                } else {
-                    attempts.push(format!("rung2_a:err({code})"));
-                }
-            }
-            (Err(err_a), Err(err_b)) => {
-                let mut fatal_err: Option<AppError> = None;
-                for (tag, mut e) in [("rung2_a", err_a), ("rung2_b", err_b)] {
-                    if let Some(billed) = e.take_billed_cost() {
+                (Ok(out_a), Err(mut err_b)) => {
+                    running_spent += out_a.cost.estimated_usd;
+                    costs.push(out_a.cost);
+                    if let Some(billed) = err_b.take_billed_cost() {
                         running_spent += billed.estimated_usd;
                         costs.push(billed);
                     }
-                    let code = classify_recovery_error(&e);
-                    tracing::warn!(page_num = input.page_num, tag, code, error = %e, "rung2 tile failed");
+                    let code = classify_recovery_error(&err_b);
+                    tracing::warn!(page_num = input.page_num, tag = "rung2_b", code, error = %err_b, "rung2 tile failed");
                     record_failure_code(&mut failure_codes, code);
-                    if matches!(e, AppError::NonRetryable { status: 402, .. }) {
+                    if matches!(err_b, AppError::NonRetryable { status: 402, .. }) {
                         budget_hit = true;
                         upstream_down = true;
-                        attempts.push(format!("{tag}:err({code});short_circuit=quota"));
-                    } else if is_fatal_auth_or_quota(&e) {
+                        attempts.push(format!("rung2_b:err({code});short_circuit=quota"));
+                    } else if is_fatal_auth_or_quota(&err_b) {
                         upstream_down = true;
-                        attempts.push(format!("{tag}:err({code});short_circuit=auth"));
-                        if fatal_err.is_none() {
-                            fatal_err = Some(e);
+                        attempts.push(format!("rung2_b:err({code});short_circuit=auth"));
+                    } else if is_upstream_unavailable(&err_b) {
+                        upstream_down = true;
+                        attempts.push(format!("rung2_b:err({code})"));
+                    } else if within_budget(running_spent) && is_retryable_tile_error(&err_b) {
+                        attempts.push(format!("rung2_b:err({code});retrying_single_tile"));
+                        let mut retry_req = req_b_retry;
+                        retry_req.temperature = 0.1;
+                        retry_req.max_tokens = tile_max_tokens.saturating_add(4096).min(ceiling);
+                        match ctx.primary.transcribe_page(retry_req).await {
+                            Ok(out_b2) => {
+                                running_spent += out_b2.cost.estimated_usd;
+                                costs.push(out_b2.cost);
+                                retried_tag = Some("rung2_b");
+                                pair_ok = Some((out_a.transcription, out_b2.transcription));
+                            }
+                            Err(mut e2) => {
+                                if let Some(billed) = e2.take_billed_cost() {
+                                    running_spent += billed.estimated_usd;
+                                    costs.push(billed);
+                                }
+                                let code2 = classify_recovery_error(&e2);
+                                record_failure_code(&mut failure_codes, code2);
+                                attempts.push(format!("rung2_b_retry:err({code2})"));
+                                if matches!(e2, AppError::NonRetryable { status: 402, .. }) {
+                                    budget_hit = true;
+                                    upstream_down = true;
+                                } else if is_fatal_auth_or_quota(&e2)
+                                    || is_upstream_unavailable(&e2)
+                                {
+                                    upstream_down = true;
+                                }
+                            }
                         }
                     } else {
-                        if is_upstream_unavailable(&e) {
-                            upstream_down = true;
-                        }
-                        attempts.push(format!("{tag}:err({code})"));
+                        attempts.push(format!("rung2_b:err({code})"));
                     }
                 }
-                if let Some(err) = fatal_err
-                    && costs.is_empty()
-                {
-                    return Err(err);
-                }
-            }
-        }
-
-        if let Some((tx_a, tx_b)) = pair_ok {
-            let merged = stitch_tile_transcriptions(tx_a, tx_b);
-            match lower_to_page_draft_with_options(
-                merged,
-                input.page_num,
-                PageRoute::VlmImageOnly,
-                AnchorTrust::None,
-                OriginTier::VlmRepaired,
-                input.plan.writing_direction,
-                &input.plan.regions,
-                input.asset_map,
-                allow_deferred_figures,
-            ) {
-                Ok(mut draft) => {
-                    if let Some(bands) = detect_silent_under_extraction(
-                        &draft,
-                        input.plan,
-                        input.page_img,
-                        &page_jpeg,
-                    )
-                    .await
-                    {
-                        let chars = draft_non_ws_chars(&draft);
-                        record_failure_code(&mut failure_codes, "under_extraction");
-                        attempts.push(format!(
-                            "rung2:under_extracted(chars={chars},bands={bands})"
-                        ));
-                        if best_under_extracted
-                            .as_ref()
-                            .is_none_or(|(_, _, prev_chars)| chars > *prev_chars)
-                        {
-                            best_under_extracted =
-                                Some((draft, RecoveryRung::Rung2SplitStitch, chars));
-                        }
-                    } else {
-                        if anchor_available {
-                            reconcile_special_cjk_from_anchor(
-                                &mut draft,
-                                &input.signals.sanitized_text,
-                            );
-                        }
-                        match retried_tag {
-                            Some(tag) => attempts.push(format!(
-                                "rung2:ok(two_col={two_col};retried_tile={tag})"
-                            )),
-                            None => attempts.push(format!("rung2:ok(two_col={two_col})")),
-                        }
-                        return Ok(RecoveryOutput {
-                            draft,
-                            costs,
-                            rung_used: RecoveryRung::Rung2SplitStitch,
-                            attempts,
-                            failure_codes,
-                        });
+                (Err(mut err_a), Ok(out_b)) => {
+                    running_spent += out_b.cost.estimated_usd;
+                    costs.push(out_b.cost);
+                    if let Some(billed) = err_a.take_billed_cost() {
+                        running_spent += billed.estimated_usd;
+                        costs.push(billed);
                     }
-                }
-                Err(e) => {
-                    let code = classify_recovery_error(&e);
-                    tracing::warn!(page_num = input.page_num, code, error = %e, "rung2 lower failed");
+                    let code = classify_recovery_error(&err_a);
+                    tracing::warn!(page_num = input.page_num, tag = "rung2_a", code, error = %err_a, "rung2 tile failed");
                     record_failure_code(&mut failure_codes, code);
-                    attempts.push(format!("rung2:lower_err({code})"));
+                    if matches!(err_a, AppError::NonRetryable { status: 402, .. }) {
+                        budget_hit = true;
+                        upstream_down = true;
+                        attempts.push(format!("rung2_a:err({code});short_circuit=quota"));
+                    } else if is_fatal_auth_or_quota(&err_a) {
+                        upstream_down = true;
+                        attempts.push(format!("rung2_a:err({code});short_circuit=auth"));
+                    } else if is_upstream_unavailable(&err_a) {
+                        upstream_down = true;
+                        attempts.push(format!("rung2_a:err({code})"));
+                    } else if within_budget(running_spent) && is_retryable_tile_error(&err_a) {
+                        attempts.push(format!("rung2_a:err({code});retrying_single_tile"));
+                        let mut retry_req = req_a_retry;
+                        retry_req.temperature = 0.1;
+                        retry_req.max_tokens = tile_max_tokens.saturating_add(4096).min(ceiling);
+                        match ctx.primary.transcribe_page(retry_req).await {
+                            Ok(out_a2) => {
+                                running_spent += out_a2.cost.estimated_usd;
+                                costs.push(out_a2.cost);
+                                retried_tag = Some("rung2_a");
+                                pair_ok = Some((out_a2.transcription, out_b.transcription));
+                            }
+                            Err(mut e2) => {
+                                if let Some(billed) = e2.take_billed_cost() {
+                                    running_spent += billed.estimated_usd;
+                                    costs.push(billed);
+                                }
+                                let code2 = classify_recovery_error(&e2);
+                                record_failure_code(&mut failure_codes, code2);
+                                attempts.push(format!("rung2_a_retry:err({code2})"));
+                                if matches!(e2, AppError::NonRetryable { status: 402, .. }) {
+                                    budget_hit = true;
+                                    upstream_down = true;
+                                } else if is_fatal_auth_or_quota(&e2)
+                                    || is_upstream_unavailable(&e2)
+                                {
+                                    upstream_down = true;
+                                }
+                            }
+                        }
+                    } else {
+                        attempts.push(format!("rung2_a:err({code})"));
+                    }
+                }
+                (Err(err_a), Err(err_b)) => {
+                    let mut fatal_err: Option<AppError> = None;
+                    for (tag, mut e) in [("rung2_a", err_a), ("rung2_b", err_b)] {
+                        if let Some(billed) = e.take_billed_cost() {
+                            running_spent += billed.estimated_usd;
+                            costs.push(billed);
+                        }
+                        let code = classify_recovery_error(&e);
+                        tracing::warn!(page_num = input.page_num, tag, code, error = %e, "rung2 tile failed");
+                        record_failure_code(&mut failure_codes, code);
+                        if matches!(e, AppError::NonRetryable { status: 402, .. }) {
+                            budget_hit = true;
+                            upstream_down = true;
+                            attempts.push(format!("{tag}:err({code});short_circuit=quota"));
+                        } else if is_fatal_auth_or_quota(&e) {
+                            upstream_down = true;
+                            attempts.push(format!("{tag}:err({code});short_circuit=auth"));
+                            if fatal_err.is_none() {
+                                fatal_err = Some(e);
+                            }
+                        } else {
+                            if is_upstream_unavailable(&e) {
+                                upstream_down = true;
+                            }
+                            attempts.push(format!("{tag}:err({code})"));
+                        }
+                    }
+                    if let Some(err) = fatal_err
+                        && costs.is_empty()
+                    {
+                        return Err(err);
+                    }
                 }
             }
-        }
+
+            if let Some((tx_a, tx_b)) = pair_ok {
+                let merged = stitch_tile_transcriptions(tx_a, tx_b);
+                match lower_to_page_draft_with_options(
+                    merged,
+                    input.page_num,
+                    PageRoute::VlmImageOnly,
+                    AnchorTrust::None,
+                    OriginTier::VlmRepaired,
+                    input.plan.writing_direction,
+                    &input.plan.regions,
+                    input.asset_map,
+                    allow_deferred_figures,
+                ) {
+                    Ok(mut draft) => {
+                        if let Some(bands) = detect_silent_under_extraction(
+                            &draft,
+                            input.plan,
+                            input.page_img,
+                            &page_jpeg,
+                        )
+                        .await
+                        {
+                            let chars = draft_non_ws_chars(&draft);
+                            record_failure_code(&mut failure_codes, "under_extraction");
+                            attempts.push(format!(
+                                "rung2:under_extracted(chars={chars},bands={bands})"
+                            ));
+                            if best_under_extracted
+                                .as_ref()
+                                .is_none_or(|(_, _, prev_chars)| chars > *prev_chars)
+                            {
+                                best_under_extracted =
+                                    Some((draft, RecoveryRung::Rung2SplitStitch, chars));
+                            }
+                        } else {
+                            if anchor_available {
+                                reconcile_special_cjk_from_anchor(
+                                    &mut draft,
+                                    &input.signals.sanitized_text,
+                                );
+                            }
+                            match retried_tag {
+                                Some(tag) => attempts.push(format!(
+                                    "rung2:ok(two_col={two_col};retried_tile={tag})"
+                                )),
+                                None => attempts.push(format!("rung2:ok(two_col={two_col})")),
+                            }
+                            return Ok(RecoveryOutput {
+                                draft,
+                                costs,
+                                rung_used: RecoveryRung::Rung2SplitStitch,
+                                attempts,
+                                failure_codes,
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        let code = classify_recovery_error(&e);
+                        tracing::warn!(page_num = input.page_num, code, error = %e, "rung2 lower failed");
+                        record_failure_code(&mut failure_codes, code);
+                        attempts.push(format!("rung2:lower_err({code})"));
+                    }
+                }
+            }
         }
         budget_hit |= !within_budget(running_spent);
     }

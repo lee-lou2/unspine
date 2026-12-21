@@ -522,16 +522,12 @@ fn parse_list_item_value(value: serde_json::Value) -> Result<VlmListItem, String
         } else {
             vec![VlmInline::Text(s)]
         })),
-        serde_json::Value::Number(n) => {
-            Ok(VlmListItem::Runs(vec![VlmInline::Text(n.to_string())]))
-        }
-        serde_json::Value::Bool(b) => {
-            Ok(VlmListItem::Runs(vec![VlmInline::Text(b.to_string())]))
-        }
+        serde_json::Value::Number(n) => Ok(VlmListItem::Runs(vec![VlmInline::Text(n.to_string())])),
+        serde_json::Value::Bool(b) => Ok(VlmListItem::Runs(vec![VlmInline::Text(b.to_string())])),
         serde_json::Value::Array(arr) => {
-            if let Ok(runs) = serde_json::from_value::<Vec<VlmInline>>(serde_json::Value::Array(
-                arr.clone(),
-            )) {
+            if let Ok(runs) =
+                serde_json::from_value::<Vec<VlmInline>>(serde_json::Value::Array(arr.clone()))
+            {
                 return Ok(VlmListItem::Runs(runs));
             }
             let mut runs = Vec::with_capacity(arr.len());
@@ -549,8 +545,8 @@ fn parse_list_item_value(value: serde_json::Value) -> Result<VlmListItem, String
                     let runs = match payload {
                         serde_json::Value::Null => Vec::new(),
                         other => {
-                            let wire: VlmCellContentWire = serde_json::from_value(other)
-                                .map_err(|e| e.to_string())?;
+                            let wire: VlmCellContentWire =
+                                serde_json::from_value(other).map_err(|e| e.to_string())?;
                             wire.into_inlines()
                         }
                     };
@@ -567,8 +563,8 @@ fn parse_list_item_value(value: serde_json::Value) -> Result<VlmListItem, String
                 }
                 return Ok(VlmListItem::Object { runs });
             }
-            let inline: VlmInline =
-                serde_json::from_value(serde_json::Value::Object(map)).map_err(|e| e.to_string())?;
+            let inline: VlmInline = serde_json::from_value(serde_json::Value::Object(map))
+                .map_err(|e| e.to_string())?;
             Ok(VlmListItem::Runs(vec![inline]))
         }
     }
@@ -2715,8 +2711,10 @@ mod tests {
 
     #[test]
     fn parse_repairs_stray_closing_bracket_inside_inline_ruby_array() {
-        let raw = r#"{"blocks":[{"type":"paragraph","content":[{"ruby":"取","rt":"と"}], "を..."]}]}"#;
-        let tx = parse_transcription_json(raw).expect("stray ] inside ruby content array must repair");
+        let raw =
+            r#"{"blocks":[{"type":"paragraph","content":[{"ruby":"取","rt":"と"}], "を..."]}]}"#;
+        let tx =
+            parse_transcription_json(raw).expect("stray ] inside ruby content array must repair");
         match &tx.blocks[0] {
             VlmBlock::Paragraph { content, .. } => {
                 assert_eq!(content.len(), 2);
