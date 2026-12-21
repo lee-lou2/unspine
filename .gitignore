@@ -31,3 +31,6 @@ corpus/realworld/work/
 Thumbs.db
 __pycache__/
 *.pyc
+
+# Pre-analyzed embedded showcase sample EPUBs (CC0 1.0)
+!crates/unspine-app/samples/*/output.epub
