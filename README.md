@@ -129,6 +129,39 @@ Scored under `eval-ruler-v2.1` with W3C EPUBCheck `5.4.0` ON:
 
 ---
 
+## Cost & Capacity Estimates (`muse-ember-1.1`, With Prompt Caching)
+
+Measured across **`1,268` cold live pages** (`29`-book `v2/dev` 2× cold + `5` long-document books `31–322p`) on default `muse-ember-1.1` (`reasoning_effort=low`, `balanced` preset). Because `unspine` reuses a deterministic system prompt + `BookContextSeed` across pages, observed prompt-cache hit rates average **`~54%`** (`50–70%` by language).
+
+- **Actual Meta Model API rates (`muse-ember-1.1`)**: `$0.07 / 1M` uncached input · **`$0.002 / 1M` cached input** · `$0.35 / 1M` output (including reasoning tokens).
+- *Note on benchmark table cost (`$0.189/100p`)*: `unspine`'s built-in budget estimator intentionally uses a conservative upper-bound rate (`$0.15/1M` input, `$0.60/1M` output, ignoring cache discounts) so safety caps trigger early. Actual billed API cost with caching is **`~$0.07–$0.083 / 100 pages`** (~2.3× lower).
+
+### Per-Language Token Usage & API Cost (`1,268` Cold Live Pages)
+
+| Language | Sample Pages | Input tok/p (Cache Hit) | Output tok/p | **Actual API $/100p (w/ Cache)** | API $/100p (No Cache) | Pages per **$10** API | **200p Books / $10** |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Korean (`ko`)** | `490p` | `5,614` (`56.5%`) | `1,875` | **`$0.083`** | `$0.105` | `~12,000p` | `~60 books` |
+| **Japanese (`ja`)** | `386p` | `6,365` (`50.2%`) | `1,656` | **`$0.081`** | `$0.103` | `~12,400p` | `~62 books` |
+| **Chinese Simplified (`zh-Hans`)** | `144p` | `5,439` (`55.4%`) | `1,705` | **`$0.077`** | `$0.098` | `~12,900p` | `~65 books` |
+| **English (`en`)** | `192p` | `6,142` (`52.8%`) | `1,450` | **`$0.072`** | `$0.094` | `~13,900p` | `~70 books` |
+| **Chinese Traditional (`zh-Hant`)** | `56p` | `4,825` (`70.1%`) | `1,670` | **`$0.069`** | `$0.092` | `~14,400p` | `~72 books` |
+| **Overall Average** | **`1,268p`** | **`5,868` (`54.2%`)** | **`1,716`** | **`$0.080`** | **`$0.101`** | **`~12,600p`** | **`~63 books`** |
+
+### Estimated Monthly Capacity by Meta Muse Code Subscription Tier
+
+Meta Muse Code subscriptions enforce rolling **5-hour** and **weekly** allowances scaled by tier (`1× / 5× / 20× / 80×`). Observed weekly consumption on **Max Usage (`$200/mo`)** with prompt caching corresponds to **`~$820–$1,180/mo` (~4.1×–5.9×, ~5× conservative midpoint = `$1,000/mo`)** in direct `muse-ember-1.1` API value. The table below scales conservatively from that `5×` Max midpoint (`Everyday / High / Power` extrapolated via Meta's published tier multipliers):
+
+| Plan | Monthly Price | Quota Multiplier | Est. Monthly API Equiv. (w/ Cache) | Est. Pages / Month (Avg) | **Korean** (`200p` books) | **English** (`200p` books) | **Chinese (`zh-Hans`)** (`200p` books) | **Japanese** (`200p` books) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Everyday Usage** | `$5/mo` | `1×` | `~$12.5` *(~2.5×)* | `~15,700p` | `~75 books` | `~87 books` | `~80 books` | `~77 books` |
+| **High Usage** | `$15/mo` | `5×` | `~$62.5` *(~4.2×)* | `~78,600p` | `~375 books` | `~435 books` | `~405 books` | `~385 books` |
+| **Power Usage** | `$50/mo` | `20×` | `~$250` *(~5.0×)* | `~314,500p` | `~1,500 books` | `~1,740 books` | `~1,615 books` | `~1,545 books` |
+| **Max Usage** | `$200/mo` | `80×` | `~$1,000` *(~5.0×)* | `~1,258,000p` | `~6,000 books` | `~6,970 books` | `~6,470 books` | `~6,190 books` |
+
+*Caveats: Subscription quotas are gated by rolling 5-hour and weekly windows (unused allowance does not roll over), depend on whether Contributor Mode is enabled, and may change with provider policy. Dense scans that trigger 300-DPI retries or `--cascade auto`/`archival` (`muse-spark-1.3` / `muse-wonder-1.0`) consume proportionally more quota per page. Without prompt caching, multiply page/book counts by `~0.79`.*
+
+---
+
 ## Architecture Overview
 
 ```text
