@@ -3062,7 +3062,7 @@ body.has-chat-fab .toast-root {
   flex-shrink: 0;
 }
 
-@media (max-width: 1360px) and (min-width: 901px) {
+@media (max-width: 1460px) and (min-width: 901px) {
   body.has-chat-open .chat-panel {
     width: 340px;
   }

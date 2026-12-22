@@ -2389,8 +2389,9 @@ async fn hardening_rules_dos_caps_rate_limit_and_64k_body_limit() {
             .is_err()
     );
 
-    // 2. Max 5 rule sessions per IP bucket.
-    for idx in 0..5 {
+    // 2. Max MAX_PUBLIC_RULE_SESSIONS_PER_IP (20) rule sessions per IP bucket.
+    let cap = crate::rules_store::MAX_PUBLIC_RULE_SESSIONS_PER_IP;
+    for idx in 0..cap {
         store
             .create_with_ip(
                 Some(&format!("s_ip1_{idx}")),
@@ -2406,8 +2407,8 @@ async fn hardening_rules_dos_caps_rate_limit_and_64k_body_limit() {
             )
             .unwrap();
     }
-    let sixth = store.create_with_ip(
-        Some("s_ip1_5"),
+    let over_cap = store.create_with_ip(
+        Some(&format!("s_ip1_{cap}")),
         Some("h_ip1"),
         CreateRuleRequest {
             title: "T".into(),
@@ -2418,7 +2419,7 @@ async fn hardening_rules_dos_caps_rate_limit_and_64k_body_limit() {
             source: Some(RuleSource::User),
         },
     );
-    assert!(matches!(sixth, Err(AppError::RateLimited { .. })));
+    assert!(matches!(over_cap, Err(AppError::RateLimited { .. })));
 
     // 3. Per-IP rule write rate limit (60/hr).
     let guard = AdmissionGuard::new(dir.path());
@@ -2782,4 +2783,747 @@ async fn hardening_review_approve_preserves_chat_edits_and_blocks_destructive_re
     );
 
     srv.abort();
+}
+
+// ---------------------------------------------------------------------------
+// Round-2 Hardening Regression Tests (Lane B)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn r2_clause_aware_negation_rejects_all_negated_and_allows_all_positive() {
+    use crate::chat_edit::deterministic_fast_path;
+    use unspine_core::ChatScope;
+
+    let manifest = load_manifest("ko-annual-report").expect("showcase");
+    let ir = showcase_to_book_ir("job_r2_neg", &manifest, &BTreeMap::new());
+    let doc_scope = ChatScope::default();
+
+    // All negated variants from W1 P0-1 and W2 N4 MUST stay CustomPrompt and skip chat fast path.
+    let must_reject = [
+        "표는 이미지로 바꾸면 안돼",
+        "표는 이미지로 바꾸진 마",
+        "표는 이미지로 안바꿔도 돼",
+        "표 이미지 변환 취소해줘",
+        "표는 이미지로 만들면 안돼",
+        "표를 이미지로 하면 안됨",
+        "표 이미지 변환은 사양할게",
+        "표를 이미지로 바꿀 필요 없어",
+        "Don\u{2019}t convert tables to images",
+        "Tables shouldn't be converted to images",
+        "You can't convert tables to images",
+        "I cannot convert tables to images",
+        "수식은 그림으로 바꾸면 안돼",
+        "머리글은 삭제하면 안돼",
+        "꼬리말 빼면 안됨",
+        "Don\u{2019}t remove headers or footers",
+        "원어를 유지하지 말고",
+        "Do not preserve original terms",
+    ];
+    for text in must_reject {
+        let (_, act) = infer_rule_action_and_category(text, None, None);
+        assert_eq!(
+            act,
+            RuleAction::CustomPrompt,
+            "expected CustomPrompt for negated input: {text}"
+        );
+        assert!(
+            deterministic_fast_path(text, &doc_scope, &ir, false).is_none(),
+            "chat fast path must skip negated input: {text}"
+        );
+    }
+
+    // All positive instructions with protective qualifiers / separate contrast clauses from W1 P1-A.
+    let must_allow = [
+        (
+            "표가 깨지지 않게 이미지로 바꿔줘",
+            RuleAction::TablesAsImages,
+        ),
+        (
+            "원본 레이아웃을 살려서 표는 이미지로",
+            RuleAction::TablesAsImages,
+        ),
+        (
+            "표 모양 그대로 두고 이미지로 넣어줘",
+            RuleAction::TablesAsImages,
+        ),
+        (
+            "표는 글자가 잘리지 않고 보이게 이미지로",
+            RuleAction::TablesAsImages,
+        ),
+        (
+            "Convert tables to images without changing the text",
+            RuleAction::TablesAsImages,
+        ),
+        (
+            "Tables are not rendering well, convert them to images",
+            RuleAction::TablesAsImages,
+        ),
+        ("수식이 깨지지 않도록 이미지로", RuleAction::MathAsImages),
+        (
+            "머리글과 바닥글은 남기지 말고 제거해줘",
+            RuleAction::StripHeadersFooters,
+        ),
+        (
+            "Remove headers and footers, not the footnotes",
+            RuleAction::StripHeadersFooters,
+        ),
+    ];
+    for (text, expected_action) in must_allow {
+        let (_, act) = infer_rule_action_and_category(text, None, None);
+        assert_eq!(
+            act, expected_action,
+            "clause-aware negation wrongly rejected positive input: {text}"
+        );
+    }
+    // Short Korean positive prompts also pass the chat fast path.
+    for text in [
+        "표가 깨지지 않게 이미지로 바꿔줘",
+        "원본 레이아웃을 살려서 표는 이미지로",
+        "표 모양 그대로 두고 이미지로 넣어줘",
+        "표는 글자가 잘리지 않고 보이게 이미지로",
+        "수식이 깨지지 않도록 이미지로",
+        "머리글과 바닥글은 남기지 말고 제거해줘",
+    ] {
+        assert!(
+            deterministic_fast_path(text, &doc_scope, &ir, false).is_some(),
+            "chat fast path wrongly rejected positive input: {text}"
+        );
+    }
+}
+
+#[test]
+fn r2_convert_block_kind_and_heading_preserve_ruby_and_noteref() {
+    use unspine_core::{RubySegment, SimpleBlockKind};
+
+    let make_ir = || unspine_core::BookIr {
+        schema_version: 1,
+        metadata: unspine_core::BookMetadata {
+            identifier: "urn:uuid:00000000-0000-4000-8000-000000000002".into(),
+            title: "Ruby & NoteRef".into(),
+            subtitle: None,
+            authors: Vec::new(),
+            language: unspine_core::LangTag::Ja,
+            writing_direction: unspine_core::WritingDirection::LtrHorizontal,
+            cover_asset_id: None,
+            source_filename: "ruby.pdf".into(),
+            source_pages: 1,
+            modified_utc: "2026-01-01T00:00:00Z".into(),
+        },
+        chapters: vec![unspine_core::Chapter {
+            id: "ch-001".into(),
+            title: "Ch 1".into(),
+            language: Some("ja".into()),
+            writing_direction: None,
+            start_page: 1,
+            end_page: 1,
+            blocks: vec![Block::Paragraph {
+                id: "p0001_b001".into(),
+                content: vec![
+                    Inline::Ruby {
+                        segments: vec![RubySegment {
+                            base: "漢字".into(),
+                            rt: "かんじ".into(),
+                        }],
+                        emit_rp: true,
+                    },
+                    Inline::Text {
+                        text: "本文".into(),
+                    },
+                    Inline::NoteRef {
+                        note_id: "fn-1".into(),
+                        label: "1".into(),
+                        target_href: None,
+                    },
+                ],
+                source_page: 1,
+                origin: unspine_core::OriginTier::VlmPrimary,
+                human_locked: false,
+            }],
+            footnotes: Vec::new(),
+            is_titlepage: false,
+        }],
+        assets: Vec::new(),
+        style_overrides: None,
+    };
+
+    let assert_preserved = |inlines: &[Inline], label: &str| {
+        assert!(
+            inlines.iter().any(|i| matches!(i, Inline::Ruby { .. })),
+            "{label} stripped Ruby inline"
+        );
+        assert!(
+            inlines
+                .iter()
+                .any(|i| matches!(i, Inline::NoteRef { note_id, .. } if note_id == "fn-1")),
+            "{label} stripped NoteRef inline"
+        );
+    };
+
+    // ConvertBlockKind -> Blockquote -> Callout -> Paragraph
+    let mut ir = make_ir();
+    apply_structural_edit_op(
+        &mut ir,
+        &EditOp::ConvertBlockKind {
+            block_id: "p0001_b001".into(),
+            to_kind: SimpleBlockKind::Blockquote,
+        },
+    )
+    .unwrap();
+    match &ir.chapters[0].blocks[0] {
+        Block::Blockquote { blocks, .. } => match &blocks[0] {
+            Block::Paragraph { content, .. } => assert_preserved(content, "Blockquote"),
+            other => panic!("expected inner paragraph, got {other:?}"),
+        },
+        other => panic!("expected Blockquote, got {other:?}"),
+    }
+
+    apply_structural_edit_op(
+        &mut ir,
+        &EditOp::ConvertBlockKind {
+            block_id: "p0001_b001".into(),
+            to_kind: SimpleBlockKind::Callout,
+        },
+    )
+    .unwrap();
+    match &ir.chapters[0].blocks[0] {
+        Block::Callout { blocks, .. } => match &blocks[0] {
+            Block::Paragraph { content, .. } => assert_preserved(content, "Callout"),
+            other => panic!("expected inner paragraph, got {other:?}"),
+        },
+        other => panic!("expected Callout, got {other:?}"),
+    }
+
+    apply_structural_edit_op(
+        &mut ir,
+        &EditOp::ConvertBlockKind {
+            block_id: "p0001_b001".into(),
+            to_kind: SimpleBlockKind::Paragraph,
+        },
+    )
+    .unwrap();
+    match &ir.chapters[0].blocks[0] {
+        Block::Paragraph { content, .. } => assert_preserved(content, "Paragraph"),
+        other => panic!("expected Paragraph, got {other:?}"),
+    }
+
+    // SetHeadingLevel from Paragraph preserves Ruby & NoteRef.
+    let mut ir_h = make_ir();
+    apply_structural_edit_op(
+        &mut ir_h,
+        &EditOp::SetHeadingLevel {
+            block_id: "p0001_b001".into(),
+            level: 3,
+        },
+    )
+    .unwrap();
+    match &ir_h.chapters[0].blocks[0] {
+        Block::Heading { level, content, .. } => {
+            assert_eq!(*level, 3);
+            assert_preserved(content, "SetHeadingLevel");
+        }
+        other => panic!("expected Heading, got {other:?}"),
+    }
+
+    // Zero-hit ReplaceTextGlobal returns empty changes.
+    let (chgs, pgs) = apply_structural_edit_op(
+        &mut ir_h,
+        &EditOp::ReplaceTextGlobal {
+            find: "존재하지않는문자열".into(),
+            replace: "치환".into(),
+            case_sensitive: false,
+        },
+    )
+    .unwrap();
+    assert!(chgs.is_empty(), "0-hit global replace must emit no changes");
+    assert!(pgs.is_empty());
+}
+
+#[test]
+fn r2_reanalyze_dedup_chapter_split_footnote_and_pagebreak() {
+    use crate::pipeline::{should_drop_duplicate_leading_paragraph, splice_reanalyzed_page_blocks};
+
+    let prev_tail = "Previous page ends with this very long continuation paragraph explaining variational bounds and tighter empirical calibration results across languages.";
+    let dup_first = "this very long continuation paragraph explaining variational bounds and tighter empirical calibration results across languages.";
+    assert!(should_drop_duplicate_leading_paragraph(
+        prev_tail, dup_first
+    ));
+    assert!(!should_drop_duplicate_leading_paragraph(
+        prev_tail,
+        "A completely new section introduces fresh benchmark methodology for OCR evaluation."
+    ));
+
+    let mut ir = unspine_core::BookIr {
+        schema_version: 1,
+        metadata: unspine_core::BookMetadata {
+            identifier: "urn:uuid:00000000-0000-4000-8000-000000000003".into(),
+            title: "Multi Chapter".into(),
+            subtitle: None,
+            authors: Vec::new(),
+            language: unspine_core::LangTag::En,
+            writing_direction: unspine_core::WritingDirection::LtrHorizontal,
+            cover_asset_id: None,
+            source_filename: "multi.pdf".into(),
+            source_pages: 4,
+            modified_utc: "2026-01-01T00:00:00Z".into(),
+        },
+        chapters: vec![
+            unspine_core::Chapter {
+                id: "ch-001".into(),
+                title: "2 Related Work".into(),
+                language: Some("en".into()),
+                writing_direction: None,
+                start_page: 3,
+                end_page: 4,
+                blocks: vec![
+                    Block::Paragraph {
+                        id: "p0003_b001".into(),
+                        content: vec![Inline::Text {
+                            text: prev_tail.into(),
+                        }],
+                        source_page: 3,
+                        origin: unspine_core::OriginTier::VlmPrimary,
+                        human_locked: false,
+                    },
+                    Block::PageBreak {
+                        id: "pb-p0004".into(),
+                        original_page: 4,
+                        label: "4".into(),
+                    },
+                    Block::Paragraph {
+                        id: "p0004_b001".into(),
+                        content: vec![Inline::Text {
+                            text: "Old ch1 p4 body.".into(),
+                        }],
+                        source_page: 4,
+                        origin: unspine_core::OriginTier::VlmPrimary,
+                        human_locked: false,
+                    },
+                ],
+                footnotes: Vec::new(),
+                is_titlepage: false,
+            },
+            unspine_core::Chapter {
+                id: "ch-002".into(),
+                title: "3 Method".into(),
+                language: Some("en".into()),
+                writing_direction: None,
+                start_page: 4,
+                end_page: 4,
+                blocks: vec![
+                    Block::Heading {
+                        id: "p0004_h001".into(),
+                        level: 2,
+                        content: vec![Inline::Text {
+                            text: "3 Method".into(),
+                        }],
+                        source_page: 4,
+                        origin: unspine_core::OriginTier::VlmPrimary,
+                    },
+                    Block::Paragraph {
+                        id: "p0004_b002".into(),
+                        content: vec![Inline::Text {
+                            text: "Old method body.".into(),
+                        }],
+                        source_page: 4,
+                        origin: unspine_core::OriginTier::VlmPrimary,
+                        human_locked: false,
+                    },
+                ],
+                footnotes: Vec::new(),
+                is_titlepage: false,
+            },
+            unspine_core::Chapter {
+                id: "ch-003".into(),
+                title: "4 Empty After Reanalyze".into(),
+                language: Some("en".into()),
+                writing_direction: None,
+                start_page: 4,
+                end_page: 4,
+                blocks: vec![Block::Paragraph {
+                    id: "p0004_b003".into(),
+                    content: vec![Inline::Text {
+                        text: "Transient text removed on reanalyze.".into(),
+                    }],
+                    source_page: 4,
+                    origin: unspine_core::OriginTier::VlmPrimary,
+                    human_locked: false,
+                }],
+                footnotes: Vec::new(),
+                is_titlepage: false,
+            },
+        ],
+        assets: Vec::new(),
+        style_overrides: None,
+    };
+
+    let fresh_blocks = vec![
+        Block::Paragraph {
+            id: "r_dup".into(),
+            content: vec![Inline::Text {
+                text: dup_first.into(),
+            }],
+            source_page: 4,
+            origin: unspine_core::OriginTier::VlmRepaired,
+            human_locked: false,
+        },
+        Block::Paragraph {
+            id: "r_ch1".into(),
+            content: vec![Inline::Text {
+                text: "Fresh related work tail.".into(),
+            }],
+            source_page: 4,
+            origin: unspine_core::OriginTier::VlmRepaired,
+            human_locked: false,
+        },
+        Block::Heading {
+            id: "r_h3".into(),
+            level: 2,
+            content: vec![Inline::Text {
+                text: "3 Method".into(),
+            }],
+            source_page: 4,
+            origin: unspine_core::OriginTier::VlmRepaired,
+        },
+        Block::Paragraph {
+            id: "r_m1".into(),
+            content: vec![
+                Inline::Text {
+                    text: "Fresh method body".into(),
+                },
+                Inline::NoteRef {
+                    note_id: "fn-4-1".into(),
+                    label: "1".into(),
+                    target_href: None,
+                },
+            ],
+            source_page: 4,
+            origin: unspine_core::OriginTier::VlmRepaired,
+            human_locked: false,
+        },
+        Block::FootnoteDef {
+            id: "r_fn1".into(),
+            note_id: "fn-4-1".into(),
+            label: "1".into(),
+            note_kind: unspine_core::NoteKind::Footnote,
+            content: vec![Inline::Text {
+                text: "Method footnote.".into(),
+            }],
+            source_page: 4,
+        },
+    ];
+
+    splice_reanalyzed_page_blocks(&mut ir, 4, fresh_blocks, true, Some("4"));
+
+    // Empty chapter ch-003 is pruned.
+    assert_eq!(ir.chapters.len(), 2, "empty chapter must be removed");
+    assert_eq!(ir.chapters[0].id, "ch-001");
+    assert_eq!(ir.chapters[1].id, "ch-002");
+
+    // Duplicate continuation paragraph dropped (only original p0003_b001 remains) & PageBreak preserved.
+    assert!(
+        !ir.chapters[0].blocks.iter().any(|b| b.id() == "r_dup"),
+        "duplicated cross-page continuation block r_dup must be dropped"
+    );
+    assert_eq!(
+        ir.chapters[0]
+            .blocks
+            .iter()
+            .filter(|b| b.plain_text().contains(dup_first))
+            .count(),
+        1,
+        "continuation text must appear exactly once (in prior page block)"
+    );
+    assert!(
+        ir.chapters[0].blocks.iter().any(|b| matches!(
+            b,
+            Block::PageBreak {
+                original_page: 4,
+                ..
+            }
+        )),
+        "PageBreak marker for page 4 must be preserved"
+    );
+    assert!(
+        ir.chapters[0].blocks.iter().any(|b| b.id() == "r_ch1"),
+        "related work tail stays in ch-001"
+    );
+
+    // Heading "3 Method" stays in ch-002 instead of moving into ch-001.
+    assert!(
+        !ir.chapters[0]
+            .blocks
+            .iter()
+            .any(|b| b.plain_text().contains("3 Method")),
+        "chapter 2 heading must not be pulled into chapter 1"
+    );
+    assert!(
+        ir.chapters[1]
+            .blocks
+            .iter()
+            .any(|b| b.plain_text().contains("3 Method"))
+    );
+
+    // FootnoteDef lives ONLY in ch.footnotes (matching NoteRef in ch-002), never in ch.blocks.
+    assert!(
+        ir.chapters
+            .iter()
+            .flat_map(|c| c.blocks.iter())
+            .all(|b| !matches!(b, Block::FootnoteDef { .. })),
+        "FootnoteDef must not appear in ch.blocks"
+    );
+    assert_eq!(ir.chapters[1].footnotes.len(), 1);
+    assert_eq!(ir.chapters[1].footnotes[0].id(), "r_fn1");
+}
+
+#[tokio::test]
+async fn r2_noop_style_edit_skips_undo_snapshot() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = make_cfg(dir.path(), false);
+    let engine = PipelineEngine::new(cfg).expect("engine");
+    let job = engine
+        .submit_sample("ko-annual-report", "replay")
+        .await
+        .expect("submit sample");
+    let job_id = job.job_id;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let snap = engine.get_job(&job_id).await.unwrap();
+        if snap.status == JobStatus::Completed {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "sample timed out");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let first = engine
+        .post_chat_turn(
+            &job_id,
+            "줄간격 1.9".into(),
+            unspine_core::ChatScope::default(),
+            Vec::new(),
+            "127.0.0.1",
+            None,
+        )
+        .await
+        .expect("first style turn");
+    assert_eq!(first.undo_depth, 1);
+
+    // Identical second style edit must NOT add an undo snapshot.
+    let second = engine
+        .post_chat_turn(
+            &job_id,
+            "줄간격 1.9".into(),
+            unspine_core::ChatScope::default(),
+            Vec::new(),
+            "127.0.0.1",
+            None,
+        )
+        .await
+        .expect("repeat style turn");
+    assert_eq!(
+        second.undo_depth, 1,
+        "no-op IR edit must discard undo snapshot"
+    );
+    assert!(second.assistant_message.undo_seq.is_none());
+}
+
+#[tokio::test]
+async fn r2_three_file_batch_fits_max_concurrent_jobs_two_and_reanalyze_checks_budget() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let guard = AdmissionGuard::new(dir.path());
+    let cfg = unspine_core::ServerConfig {
+        max_concurrent_jobs: 2,
+        max_files_per_upload: 3,
+        ip_max_concurrent_jobs: 1,
+        ip_max_jobs_per_day: 10,
+        daily_budget_usd: 0.000001,
+        chat_max_cost_usd_per_job: 0.5,
+        ..Default::default()
+    };
+
+    // 3-file batch on an idle server with max_concurrent_jobs=2 counts as 1 global slot -> Ok!
+    let batch1 = vec!["j1".to_string(), "j2".to_string(), "j3".to_string()];
+    guard
+        .try_admit_jobs_with_kind(
+            &cfg,
+            "203.0.113.10",
+            &batch1,
+            crate::server::guard::JobQuotaKind::FreeSample,
+        )
+        .await
+        .expect("3-file batch must fit when max_concurrent_jobs=2");
+
+    // A second batch from another IP fits slot 2/2.
+    guard
+        .try_admit_jobs_with_kind(
+            &cfg,
+            "203.0.113.11",
+            &["j4".to_string()],
+            crate::server::guard::JobQuotaKind::FreeSample,
+        )
+        .await
+        .expect("second concurrent batch fills 2/2");
+
+    // A third concurrent batch hits 429 server_busy.
+    let err3 = guard
+        .try_admit_jobs_with_kind(
+            &cfg,
+            "203.0.113.12",
+            &["j5".to_string()],
+            crate::server::guard::JobQuotaKind::FreeSample,
+        )
+        .await
+        .unwrap_err();
+    assert!(err3.to_string().contains("server_busy"), "{err3}");
+
+    // ReanalyzePage reserve estimate (0.005) MUST be rejected by daily budget cap 0.000001 (402).
+    let budget_err = guard
+        .try_admit_chat_turn(&cfg, "203.0.113.20", None, 0, 0.0, 0.005)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(budget_err, AppError::BudgetCapHit { .. }),
+        "expected BudgetCapHit for ReanalyzePage est=0.005, got {budget_err:?}"
+    );
+}
+
+#[tokio::test]
+async fn r2_hsts_emitted_in_public_mode_and_cf_visitor_https() {
+    // public_mode = true sends HSTS even without X-Forwarded-Proto.
+    let dir_pub = tempfile::tempdir().expect("tempdir pub");
+    let engine_pub = PipelineEngine::new(make_cfg(dir_pub.path(), true)).expect("engine pub");
+    let (addr_pub, srv_pub) = spawn_engine_server(engine_pub).await;
+    let (st, head, _) = http_raw(addr_pub, "GET", "/api/health", &[], &[]).await;
+    assert_eq!(st, 200);
+    assert_eq!(
+        header_value(&head, "strict-transport-security"),
+        Some("max-age=31536000; includeSubDomains"),
+        "public_mode must always emit HSTS: {head}"
+    );
+    srv_pub.abort();
+
+    // Local mode without HTTPS headers omits HSTS, while CF-Visitor https enables it.
+    let dir_loc = tempfile::tempdir().expect("tempdir loc");
+    let engine_loc = PipelineEngine::new(make_cfg(dir_loc.path(), false)).expect("engine loc");
+    let (addr_loc, srv_loc) = spawn_engine_server(engine_loc).await;
+    let (_, head_plain, _) = http_raw(addr_loc, "GET", "/api/health", &[], &[]).await;
+    assert!(
+        header_value(&head_plain, "strict-transport-security").is_none(),
+        "local plain HTTP must omit HSTS"
+    );
+    let (_, head_cf, _) = http_raw(
+        addr_loc,
+        "GET",
+        "/api/health",
+        &[("CF-Visitor", "{\"scheme\":\"https\"}")],
+        &[],
+    )
+    .await;
+    assert_eq!(
+        header_value(&head_cf, "strict-transport-security"),
+        Some("max-age=31536000; includeSubDomains"),
+        "CF-Visitor https must emit HSTS: {head_cf}"
+    );
+    srv_loc.abort();
+}
+
+#[test]
+fn r2_table_span_bbox_requires_first_and_last_row() {
+    use crate::pipeline::resolve_table_bbox_from_spans;
+    use unspine_core::{
+        LangTag, NormBox, PageSignals, PageTextHealth, PageTransform, RawTextSpan, SpanTrust,
+        TableCell, TableRow, WritingDirection,
+    };
+
+    let cell = |t: &str, is_header: bool| TableCell {
+        content: vec![Inline::Text { text: t.into() }],
+        colspan: 1,
+        rowspan: 1,
+        is_header,
+    };
+    let span = |t: &str, top: f32, bottom: f32, left: f32, right: f32| RawTextSpan {
+        text: t.into(),
+        bbox: NormBox::try_new(top, bottom, left, right).unwrap(),
+        font_name: "NotoSansKR".into(),
+        size_pt: 10.0,
+        weight_est: 400,
+        is_italic: false,
+        is_mono: false,
+        angle_deg: 0.0,
+        tr_mode: 0,
+        fill_alpha: 1.0,
+        is_occluded: false,
+        trust: SpanTrust::Clean,
+    };
+    let make_sig = |spans: Vec<RawTextSpan>| PageSignals {
+        page_num: 1,
+        transform: PageTransform {
+            page_index: 0,
+            source_pdf_page: 1,
+            spread_half: None,
+            width_pt: 595.0,
+            height_pt: 842.0,
+            rotation_deg: 0,
+            deskew_deg: 0.0,
+        },
+        spans,
+        sanitized_text: String::new(),
+        text_health: PageTextHealth::default(),
+        images: Vec::new(),
+        vectors: Vec::new(),
+        image_coverage_pct: 0.0,
+        detected_lang: LangTag::Ko,
+        writing_direction: WritingDirection::LtrHorizontal,
+        likely_two_column: false,
+        is_blank: false,
+    };
+
+    let headers = vec![TableRow {
+        cells: vec![cell("구분", true), cell("실적", true)],
+    }];
+    let rows = vec![
+        TableRow {
+            cells: vec![cell("송전", false), cell("120억원", false)],
+        },
+        TableRow {
+            cells: vec![cell("발전", false), cell("240억원", false)],
+        },
+        TableRow {
+            cells: vec![cell("합계", false), cell("360억원", false)],
+        },
+    ];
+
+    // Gap of 0.065 (> 0.045, <= 0.085) between row 2 and final rows: MUST bridge & cover both header and last row.
+    let sig_bridged = make_sig(vec![
+        span("구분", 0.10, 0.12, 0.10, 0.30),
+        span("실적", 0.10, 0.12, 0.45, 0.65),
+        span("송전", 0.14, 0.16, 0.10, 0.30),
+        span("120억원", 0.14, 0.16, 0.45, 0.65),
+        span("발전", 0.225, 0.245, 0.10, 0.30),
+        span("240억원", 0.225, 0.245, 0.45, 0.65),
+        span("합계", 0.26, 0.28, 0.10, 0.30),
+        span("360억원", 0.26, 0.28, 0.45, 0.65),
+    ]);
+    let box_full = resolve_table_bbox_from_spans(&sig_bridged, &headers, &rows, None, &[])
+        .expect("bridged span cluster covering first & last rows");
+    assert!(
+        box_full.top <= 0.11 && box_full.bottom >= 0.27,
+        "expected full table box covering header..합계, got {box_full:?}"
+    );
+
+    // Huge gap (> 0.085) splitting header+row1 from 발전+합계: MUST return None rather than truncating rows!
+    let sig_split = make_sig(vec![
+        span("구분", 0.10, 0.12, 0.10, 0.30),
+        span("실적", 0.10, 0.12, 0.45, 0.65),
+        span("송전", 0.14, 0.16, 0.10, 0.30),
+        span("120억원", 0.14, 0.16, 0.45, 0.65),
+        span("발전", 0.40, 0.42, 0.10, 0.30),
+        span("240억원", 0.40, 0.42, 0.45, 0.65),
+        span("합계", 0.44, 0.46, 0.10, 0.30),
+        span("360억원", 0.44, 0.46, 0.45, 0.65),
+    ]);
+    assert!(
+        resolve_table_bbox_from_spans(&sig_split, &headers, &rows, None, &[]).is_none(),
+        "must reject half-table span cluster missing final row"
+    );
 }

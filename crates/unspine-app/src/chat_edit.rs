@@ -21,8 +21,11 @@ use unspine_core::{
 
 use crate::pipeline::atomic_write_bytes;
 use crate::rules_store::{
-    extract_quoted_terms, has_negation, infer_rule_action_and_category,
-    is_page_header_footer_mention, mentions_table_word, parse_style_overrides_from_text,
+    HEADER_FOOTER_STRIP_ACTION_KEYWORDS, MATH_IMAGE_ACTION_KEYWORDS,
+    PRESERVE_TERMS_ACTION_KEYWORDS, REANALYZE_ACTION_KEYWORDS, REVERT_HTML_ACTION_KEYWORDS,
+    STYLE_ACTION_KEYWORDS, TABLE_IMAGE_ACTION_KEYWORDS, extract_quoted_terms,
+    infer_rule_action_and_category, is_action_negated, is_page_header_footer_mention,
+    mentions_table_word, parse_style_overrides_from_text,
 };
 use crate::showcase::ShowcaseManifest;
 
@@ -1297,7 +1300,6 @@ pub fn deterministic_fast_path(
     let trimmed = message.trim();
     let lower = trimmed.to_lowercase();
 
-    let negated = has_negation(trimmed);
     let explicit_page = extract_explicit_page_number(&lower);
     let restricted = has_single_restriction_cue(&lower, scope, explicit_page);
     let generalizing = has_generalizing_cue(&lower);
@@ -1330,7 +1332,11 @@ pub fn deterministic_fast_path(
     let mentions_page_only =
         lower.contains("이 페이지") || lower.contains("현재 페이지") || lower.contains("this page");
 
-    if !negated && mentions_table && mentions_revert_html && scope.mode == ScopeMode::Block {
+    if mentions_table
+        && mentions_revert_html
+        && scope.mode == ScopeMode::Block
+        && !is_action_negated(trimmed, REVERT_HTML_ACTION_KEYWORDS)
+    {
         let mut seen = HashSet::new();
         let table_ids: Vec<String> = scope
             .block_ids
@@ -1364,7 +1370,11 @@ pub fn deterministic_fast_path(
         }
     }
 
-    if !negated && mentions_table && mentions_image && !mentions_revert_html {
+    if mentions_table
+        && mentions_image
+        && !mentions_revert_html
+        && !is_action_negated(trimmed, TABLE_IMAGE_ACTION_KEYWORDS)
+    {
         if scope.mode == ScopeMode::Block && !mentions_all {
             let mut seen = HashSet::new();
             let table_ids: Vec<String> = scope
@@ -1490,12 +1500,12 @@ pub fn deterministic_fast_path(
         || has_word_token(&lower, "equation")
         || has_word_token(&lower, "equations")
         || has_word_token(&lower, "math");
-    if !negated
-        && mentions_math
+    if mentions_math
         && mentions_image
         && !restricted
         && explicit_page.is_none()
         && (generalizing || trimmed.chars().count() <= 40)
+        && !is_action_negated(trimmed, MATH_IMAGE_ACTION_KEYWORDS)
     {
         let eq_total = ir
             .chapters
@@ -1536,12 +1546,12 @@ pub fn deterministic_fast_path(
         || has_word_token(&lower, "remove")
         || has_word_token(&lower, "omit")
         || has_word_token(&lower, "drop");
-    if !negated
-        && mentions_hf
+    if mentions_hf
         && mentions_strip
         && !restricted
         && explicit_page.is_none()
         && (generalizing || trimmed.chars().count() <= 40)
+        && !is_action_negated(trimmed, HEADER_FOOTER_STRIP_ACTION_KEYWORDS)
     {
         let hf_ids = find_repeated_edge_hf_block_ids(ir);
         let ops: Vec<EditOp> = hf_ids
@@ -1595,6 +1605,7 @@ pub fn deterministic_fast_path(
         && explicit_page.is_none()
         && generalizing
         && trimmed.chars().count() <= 80
+        && !is_action_negated(trimmed, PRESERVE_TERMS_ACTION_KEYWORDS)
     {
         let terms = extract_quoted_terms(trimmed);
         return Some(PlannedTurn {
@@ -1615,10 +1626,10 @@ pub fn deterministic_fast_path(
     }
 
     // Explicit short typography command (e.g. "줄간격 1.9", "본문 줄간격은 1.9로 넉넉하게 고정해줘").
-    if !negated
-        && trimmed.chars().count() <= 60
+    if trimmed.chars().count() <= 60
         && !restricted
         && explicit_page.is_none()
+        && !is_action_negated(trimmed, STYLE_ACTION_KEYWORDS)
         && let Some(overrides) = parse_style_overrides_from_text(trimmed)
         && !lower.contains("삭제")
         && !lower.contains("바꿔줘:")
@@ -1646,9 +1657,9 @@ pub fn deterministic_fast_path(
     }
 
     // Explicit "페이지 N 다시 분석" / "reanalyze page N".
-    if !negated
-        && allow_reanalyze
+    if allow_reanalyze
         && (lower.contains("다시 분석") || lower.contains("재분석") || lower.contains("reanalyze"))
+        && !is_action_negated(trimmed, REANALYZE_ACTION_KEYWORDS)
         && let Some(pn) = explicit_page
             .or(scope.page_number)
             .or_else(|| extract_first_page_number(&lower))
@@ -2819,14 +2830,16 @@ pub fn apply_structural_edit_op(
                     }
                 }
             }
-            changes.push(AppliedChange {
-                op: "replace_text_global".into(),
-                target_page: None,
-                target_block_id: None,
-                summary: format!("전역 치환 '{find}' → '{replace}' ({count}건)"),
-                before_preview: Some(truncate_chars(find, 60)),
-                after_preview: Some(truncate_chars(replace, 60)),
-            });
+            if count > 0 {
+                changes.push(AppliedChange {
+                    op: "replace_text_global".into(),
+                    target_page: None,
+                    target_block_id: None,
+                    summary: format!("전역 치환 '{find}' → '{replace}' ({count}건)"),
+                    before_preview: Some(truncate_chars(find, 60)),
+                    after_preview: Some(truncate_chars(replace, 60)),
+                });
+            }
         }
         EditOp::DeleteBlock { block_id } => {
             for ch in &mut ir.chapters {
@@ -2961,12 +2974,11 @@ pub fn apply_structural_edit_op(
                     Block::Heading { level: l, .. } => *l = clamped,
                     other => {
                         let id = other.id().to_string();
+                        let inlines = extract_block_inlines(other);
                         *other = Block::Heading {
                             id,
                             level: clamped,
-                            content: vec![Inline::Text {
-                                text: before_txt.clone(),
-                            }],
+                            content: inlines,
                             source_page: page,
                             origin: OriginTier::HumanEdited,
                         };
@@ -2988,10 +3000,17 @@ pub fn apply_structural_edit_op(
                 let page = block_source_page(blk);
                 let id = blk.id().to_string();
                 let txt = blk.plain_text();
+                let inlines = extract_block_inlines(blk);
+                let existing_container_blocks = match blk {
+                    Block::Blockquote { blocks, .. } | Block::Callout { blocks, .. } => {
+                        Some(blocks.clone())
+                    }
+                    _ => None,
+                };
                 let new_blk = match to_kind {
                     SimpleBlockKind::Paragraph => Block::Paragraph {
                         id,
-                        content: vec![Inline::Text { text: txt.clone() }],
+                        content: inlines,
                         source_page: page,
                         origin: OriginTier::HumanEdited,
                         human_locked: true,
@@ -2999,7 +3018,7 @@ pub fn apply_structural_edit_op(
                     SimpleBlockKind::Heading => Block::Heading {
                         id,
                         level: 2,
-                        content: vec![Inline::Text { text: txt.clone() }],
+                        content: inlines,
                         source_page: page,
                         origin: OriginTier::HumanEdited,
                     },
@@ -3007,24 +3026,28 @@ pub fn apply_structural_edit_op(
                         id: id.clone(),
                         callout_kind: CalloutKind::Note,
                         title: None,
-                        blocks: vec![Block::Paragraph {
-                            id: format!("{id}_p1"),
-                            content: vec![Inline::Text { text: txt.clone() }],
-                            source_page: page,
-                            origin: OriginTier::HumanEdited,
-                            human_locked: true,
-                        }],
+                        blocks: existing_container_blocks.unwrap_or_else(|| {
+                            vec![Block::Paragraph {
+                                id: format!("{id}_p1"),
+                                content: inlines,
+                                source_page: page,
+                                origin: OriginTier::HumanEdited,
+                                human_locked: true,
+                            }]
+                        }),
                         source_page: page,
                     },
                     SimpleBlockKind::Blockquote => Block::Blockquote {
                         id: id.clone(),
-                        blocks: vec![Block::Paragraph {
-                            id: format!("{id}_p1"),
-                            content: vec![Inline::Text { text: txt.clone() }],
-                            source_page: page,
-                            origin: OriginTier::HumanEdited,
-                            human_locked: true,
-                        }],
+                        blocks: existing_container_blocks.unwrap_or_else(|| {
+                            vec![Block::Paragraph {
+                                id: format!("{id}_p1"),
+                                content: inlines,
+                                source_page: page,
+                                origin: OriginTier::HumanEdited,
+                                human_locked: true,
+                            }]
+                        }),
                         source_page: page,
                     },
                 };

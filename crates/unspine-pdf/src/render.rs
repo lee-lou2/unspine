@@ -146,7 +146,7 @@ fn apply_poppler_mem_limit(cmd: &mut Command, limit_bytes: u64) {
                 rlim_cur: 0,
                 rlim_max: 0,
             };
-            if unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut cur) } != 0 {
+            if libc::getrlimit(libc::RLIMIT_AS, &mut cur) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
             let (next_cur, next_max) =
@@ -155,7 +155,7 @@ fn apply_poppler_mem_limit(cmd: &mut Command, limit_bytes: u64) {
                 rlim_cur: next_cur,
                 rlim_max: next_max,
             };
-            if unsafe { libc::setrlimit(libc::RLIMIT_AS, &next) } != 0 {
+            if libc::setrlimit(libc::RLIMIT_AS, &next) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -165,6 +165,56 @@ fn apply_poppler_mem_limit(cmd: &mut Command, limit_bytes: u64) {
 
 #[cfg(not(target_os = "linux"))]
 fn apply_poppler_mem_limit(_cmd: &mut Command, _limit_bytes: u64) {}
+
+const INVALID_PDF_PREFIX: &str = "invalid or unsupported PDF:";
+
+/// Repeatedly strip any leading `"invalid or unsupported PDF:"` prefix (case-insensitive)
+/// so wrapping a child error in `AppError::InvalidPdf` never duplicates the display prefix.
+pub(crate) fn strip_invalid_pdf_prefix(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim_start();
+        if let Some((head, tail)) = trimmed.split_at_checked(INVALID_PDF_PREFIX.len())
+            && head.eq_ignore_ascii_case(INVALID_PDF_PREFIX)
+        {
+            s = tail.trim_start();
+            continue;
+        }
+        return trimmed;
+    }
+}
+
+/// Sanitize child-process stderr for user-facing `AppError::InvalidPdf` messages:
+/// strips Rust runtime panic/OOM boilerplate (`note: run with RUST_BACKTRACE=1...`,
+/// `note: some details are omitted`, `stack backtrace:` and following frames),
+/// removes duplicate leading `"invalid or unsupported PDF:"` prefixes, collapses lines,
+/// and truncates cleanly to `max_chars` Unicode scalar values.
+pub(crate) fn sanitize_child_stderr(stderr: &[u8], max_chars: usize) -> String {
+    let raw = String::from_utf8_lossy(stderr);
+    let mut kept = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower == "stack backtrace:"
+            || lower.starts_with("stack backtrace:")
+            || lower == "backtrace:"
+        {
+            break;
+        }
+        if lower.contains("rust_backtrace")
+            || lower.starts_with("note: run with ")
+            || lower.starts_with("note: some details are omitted")
+        {
+            continue;
+        }
+        kept.push(trimmed);
+    }
+    let joined = kept.join("; ");
+    let stripped = strip_invalid_pdf_prefix(&joined);
+    stripped.chars().take(max_chars).collect()
+}
 
 /// Detect Poppler termination caused by memory/resource limits (`RLIMIT_AS`, OOM-kill, `SIGABRT`,
 /// `std::bad_alloc`, etc.) so callers fail cleanly instead of retrying or misclassifying as a scan.
@@ -182,8 +232,7 @@ pub(crate) fn classify_subprocess_resource_failure(
                 libc::SIGKILL | libc::SIGABRT | libc::SIGSEGV | libc::SIGBUS | libc::SIGXCPU
             )
         {
-            let tail = String::from_utf8_lossy(stderr).trim().to_string();
-            let lower_tail = tail.to_ascii_lowercase();
+            let lower_tail = String::from_utf8_lossy(stderr).to_ascii_lowercase();
             // Poppler's `-bbox-layout` can abort on certain CJK PDFs with `std::out_of_range`
             // (a string-indexing bug, not OOM) while plain `pdftotext` succeeds cleanly.
             if sig == libc::SIGABRT
@@ -193,10 +242,10 @@ pub(crate) fn classify_subprocess_resource_failure(
             {
                 return None;
             }
-            let detail = if tail.is_empty() {
+            let brief = sanitize_child_stderr(stderr, 180);
+            let detail = if brief.is_empty() {
                 format!("signal {sig}")
             } else {
-                let brief: String = tail.chars().take(180).collect();
                 format!("signal {sig}: {brief}")
             };
             return Some(AppError::InvalidPdf(format!(
@@ -205,19 +254,22 @@ pub(crate) fn classify_subprocess_resource_failure(
         }
     }
     if !status.success() {
-        let stderr_str = String::from_utf8_lossy(stderr);
-        let lower = stderr_str.to_ascii_lowercase();
+        let lower = String::from_utf8_lossy(stderr).to_ascii_lowercase();
         if lower.contains("bad_alloc")
             || lower.contains("out of memory")
             || lower.contains("cannot allocate memory")
             || lower.contains("memory exhausted")
             || lower.contains("memory allocation failed")
+            || (lower.contains("memory allocation of ") && lower.contains("bytes failed"))
             || lower.contains("not enough memory")
         {
-            let brief: String = stderr_str.trim().chars().take(180).collect();
-            return Some(AppError::InvalidPdf(format!(
-                "pdf_resource_limit: {label} exceeded memory limit ({brief})"
-            )));
+            let brief = sanitize_child_stderr(stderr, 180);
+            let msg = if brief.is_empty() {
+                format!("pdf_resource_limit: {label} exceeded memory limit")
+            } else {
+                format!("pdf_resource_limit: {label} exceeded memory limit ({brief})")
+            };
+            return Some(AppError::InvalidPdf(msg));
         }
     }
     None

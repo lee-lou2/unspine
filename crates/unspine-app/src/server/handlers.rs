@@ -676,7 +676,8 @@ pub(crate) async fn submit_jobs(
             .into_response())
     });
 
-    drop(_read_permit);
+    // Hold `_read_permit` through image decoding/packing AND `submit_files_for_client`
+    // so queued uploads cannot hold unbounded raw bytes in memory (<= 4 permits total).
     if let Err(resp) = read_res {
         return resp;
     }

@@ -634,7 +634,7 @@ const state = {
   jobs: new Map(), // jobId -> JobSnapshot
   dryRunJobs: new Set(),
   preflightByJob: new Map(), // jobId -> PreflightReady payload
-  dryRunSourceFiles: new Map(), // jobId -> File[]
+  dryRunSourceFiles: new Map(), // jobId -> { files: File[], capturedRules: { docRules, bypassGlobalRules, globalRules } }
   sampleJobById: new Map(), // sampleId -> jobId
   pages: new Map(), // pageNum -> pageState
   chapters: [],
@@ -1178,38 +1178,57 @@ async function uploadFiles(fileList, opts = {}) {
   const qs = params.toString();
 
   // Attach per-document rules, bypass flag, and public-mode enabled global rules
-  const docRules = [];
-  for (const chip of QUICK_RULE_CHIPS) {
-    if (state.docQuickChips.has(chip.id)) {
-      const loc = chip[state.lang] || chip.en;
+  // (reusing captured rules when converting directly from a dry-run estimate).
+  let docRules;
+  let bypassGlobalRules;
+  let globalRulesToSend;
+  if (opts.capturedRules) {
+    docRules = Array.isArray(opts.capturedRules.docRules) ? opts.capturedRules.docRules : [];
+    bypassGlobalRules = !!opts.capturedRules.bypassGlobalRules;
+    globalRulesToSend = Array.isArray(opts.capturedRules.globalRules)
+      ? opts.capturedRules.globalRules
+      : [];
+  } else {
+    docRules = [];
+    for (const chip of QUICK_RULE_CHIPS) {
+      if (state.docQuickChips.has(chip.id)) {
+        const loc = chip[state.lang] || chip.en;
+        docRules.push({
+          title: loc.title,
+          instruction: loc.instruction,
+          category: chip.category,
+          action: { type: chip.actionType },
+        });
+      }
+    }
+    const freeRuleText = String(state.docRuleText || "").trim();
+    if (freeRuleText) {
       docRules.push({
-        title: loc.title,
-        instruction: loc.instruction,
-        category: chip.category,
-        action: { type: chip.actionType },
+        title: freeRuleText.slice(0, 48),
+        instruction: freeRuleText,
+        category: "custom",
+        action: { type: "custom_prompt", prompt: freeRuleText },
       });
     }
+    bypassGlobalRules = !!state.bypassGlobalRules;
+    globalRulesToSend =
+      isPublicMode() && !bypassGlobalRules
+        ? state.globalRules.filter((r) => r && r.enabled !== false)
+        : [];
   }
-  const freeRuleText = String(state.docRuleText || "").trim();
-  if (freeRuleText) {
-    docRules.push({
-      title: freeRuleText.slice(0, 48),
-      instruction: freeRuleText,
-      category: "custom",
-      action: { type: "custom_prompt", prompt: freeRuleText },
-    });
-  }
+  const capturedRules = {
+    docRules: docRules.map((r) => ({ ...r })),
+    bypassGlobalRules,
+    globalRules: globalRulesToSend.map((r) => ({ ...r })),
+  };
   if (docRules.length > 0) {
     form.append("doc_rules", JSON.stringify(docRules));
   }
-  if (state.bypassGlobalRules) {
+  if (bypassGlobalRules) {
     form.append("bypass_global_rules", "true");
   }
-  if (isPublicMode() && !state.bypassGlobalRules) {
-    const enabledGlobal = state.globalRules.filter((r) => r && r.enabled !== false);
-    if (enabledGlobal.length > 0) {
-      form.append("global_rules", JSON.stringify(enabledGlobal));
-    }
+  if (isPublicMode() && !bypassGlobalRules && globalRulesToSend.length > 0) {
+    form.append("global_rules", JSON.stringify(globalRulesToSend));
   }
 
   try {
@@ -1217,14 +1236,19 @@ async function uploadFiles(fileList, opts = {}) {
       method: "POST",
       body: form,
     });
-    // Reset per-document rules & bypass flag right after successful upload POST (P1-8)
-    resetHeroDocRules();
+    // Reset per-document rules & bypass flag right after successful fresh upload POST (P1-8)
+    if (!opts.capturedRules) {
+      resetHeroDocRules();
+    }
     state.activeBatchId = batch.batch_id;
     for (const j of batch.jobs || []) {
       state.jobs.set(j.job_id, j);
       if (isDryRun) {
         state.dryRunJobs.add(j.job_id);
-        state.dryRunSourceFiles.set(j.job_id, picked);
+        state.dryRunSourceFiles.set(j.job_id, {
+          files: picked,
+          capturedRules,
+        });
       }
     }
     renderQueue();
@@ -1415,7 +1439,9 @@ function isDryRunFinalized(jobId) {
 
 function renderDryRunBanner(jobId) {
   const pl = state.preflightByJob.get(jobId);
-  const srcFiles = state.dryRunSourceFiles.get(jobId);
+  const srcEntry = state.dryRunSourceFiles.get(jobId);
+  const srcFiles = Array.isArray(srcEntry) ? srcEntry : srcEntry?.files;
+  const capturedRules = Array.isArray(srcEntry) ? null : srcEntry?.capturedRules || null;
   const msg = pl
     ? t("preflightDoneSummary")(
         pl.total_pages,
@@ -1430,7 +1456,7 @@ function renderDryRunBanner(jobId) {
       setRunMode(false);
       if (srcFiles?.length) {
         state.dryRunSourceFiles.delete(jobId);
-        uploadFiles(srcFiles, { forceConvert: true });
+        uploadFiles(srcFiles, { forceConvert: true, capturedRules });
       } else {
         switchView("hero");
         $("fileInput").click();
@@ -3217,6 +3243,7 @@ async function loadGlobalRules() {
     let serverRules = Array.isArray(res?.rules) ? res.rules : [];
 
     // Public/session mode reload fallback: if server session memory is empty while localStorage has saved rules, re-sync them cleanly.
+    let syncFailed = false;
     if (isSessionRulesMode() && serverRules.length === 0) {
       const cached = readLocalGlobalRules();
       if (cached.length > 0) {
@@ -3240,11 +3267,19 @@ async function loadGlobalRules() {
             } else if (created?.rule) {
               synced.push(created.rule);
             }
-          } catch {
-            /* keep only server-confirmed rules */
+          } catch (err) {
+            syncFailed = true;
+            toast(formatApiError(err), "error");
+            break;
           }
         }
         if (serverRules.length === 0 && synced.length > 0) serverRules = synced;
+        if (syncFailed) {
+          // Keep cached localStorage rules intact when any re-sync POST fails.
+          state.globalRules = cached;
+          renderRulesUi();
+          return;
+        }
       }
     }
 
@@ -3288,7 +3323,7 @@ async function createGlobalRule(payload) {
     renderRulesUi();
     return res?.rule || true;
   } catch (err) {
-    toast(err.message, "error");
+    toast(formatApiError(err), "error");
     return null;
   }
 }
@@ -3308,7 +3343,7 @@ async function updateGlobalRule(id, patch) {
     renderRulesUi();
     return res?.rule || true;
   } catch (err) {
-    toast(err.message, "error");
+    toast(formatApiError(err), "error");
     return null;
   }
 }
@@ -3326,7 +3361,7 @@ async function deleteGlobalRule(id) {
     toast(t("rulesDeletedToast"));
     return true;
   } catch (err) {
-    toast(err.message, "error");
+    toast(formatApiError(err), "error");
     return false;
   }
 }
@@ -3804,13 +3839,27 @@ async function loadChatSession(jobId, opts = {}) {
     const sess = res?.session || {};
     if (!(cs.revertedMsgIds instanceof Set)) cs.revertedMsgIds = new Set();
     const serverMsgs = Array.isArray(sess.messages) ? sess.messages : [];
+    const pendingOptimistic = cs.sending
+      ? cs.messages.filter((m) => m && m._optimistic === true)
+      : [];
     // Preserve any client-side reverted flag if server hasn't persisted it yet,
     // while trusting server-persisted `msg.reverted === true`.
-    cs.messages = serverMsgs.map((m, idx) => {
+    const nextMsgs = serverMsgs.map((m, idx) => {
       const mKey = getChatMsgKey(m, idx);
       if (m?.reverted === true) cs.revertedMsgIds.add(mKey);
       return cs.revertedMsgIds.has(mKey) ? { ...m, reverted: true } : m;
     });
+    for (const pending of pendingOptimistic) {
+      const pendingText = String(pending.content ?? pending.text ?? "");
+      const alreadyOnServer = serverMsgs.some(
+        (m, i) =>
+          i >= Math.max(0, serverMsgs.length - 2) &&
+          m?.role === "user" &&
+          String(m.content ?? m.text ?? "") === pendingText,
+      );
+      if (!alreadyOnServer) nextMsgs.push(pending);
+    }
+    cs.messages = nextMsgs;
     cs.undoDepth = Number(sess.undo_depth ?? res?.undo_depth ?? 0);
     cs.canUndo = Boolean(res?.can_undo ?? cs.undoDepth > 0);
     cs.editable = res?.editable !== false;
@@ -4729,7 +4778,13 @@ async function sendChatMessage() {
   updateChatCharCount();
   cs.errorText = "";
   cs.sending = true;
-  const optimisticUser = { role: "user", content: message, scope: { mode: "document" }, tags: usedTags };
+  const optimisticUser = {
+    role: "user",
+    content: message,
+    scope: { mode: "document" },
+    tags: usedTags,
+    _optimistic: true,
+  };
   cs.messages.push(optimisticUser);
   renderChatPanel();
 
@@ -4758,6 +4813,7 @@ async function sendChatMessage() {
           changes: Array.isArray(res?.changes) ? res.changes : [],
           cost_usd: Number(res?.cost_usd || 0),
         };
+    optimisticUser._optimistic = false;
     cs.messages.push(assistantMsg);
     cs.undoDepth = Number(res?.undo_depth ?? cs.undoDepth + 1);
     cs.canUndo = Boolean(res?.can_undo ?? cs.undoDepth > 0);

@@ -3026,15 +3026,11 @@ fn is_attached_table_note_text(text: &str) -> bool {
     }
     // Footnote-keyed legend lines like `a) ...` / `b) ...`.
     let bytes = t.as_bytes();
-    if char_len <= 100
+    char_len <= 100
         && bytes.len() >= 3
         && bytes[0].is_ascii_lowercase()
         && matches!(bytes[1], b')' | b'.')
         && bytes[2] == b' '
-    {
-        return true;
-    }
-    false
 }
 
 /// Classify every block in `blocks` as floating/non-prose (`true`) vs main body content (`false`)

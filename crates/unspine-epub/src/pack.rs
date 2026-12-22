@@ -868,10 +868,7 @@ fn is_valid_toc_subheading(raw: &str) -> bool {
         return false;
     }
     let cjk_letters = s.chars().filter(|&c| is_cjk_hangul_or_kana(c)).count();
-    if char_len <= 3 && !has_leading_numbering(s) && cjk_letters < 2 {
-        return false;
-    }
-    true
+    !(char_len <= 3 && !has_leading_numbering(s) && cjk_letters < 2)
 }
 
 fn norm_toc_title(s: &str) -> String {

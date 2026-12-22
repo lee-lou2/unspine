@@ -1717,16 +1717,12 @@ fn continues_broken_word_or_sentence(prev_trim: &str, next_trim: &str) -> bool {
             return true;
         }
     }
-    if is_cjk_han_or_kana(prev_last)
+    is_cjk_han_or_kana(prev_last)
         && is_cjk_han_or_kana(next_first)
         && !matches!(
             next_first,
             '「' | '『' | '（' | '【' | '《' | '※' | '○' | '●'
         )
-    {
-        return true;
-    }
-    false
 }
 
 /// Deterministic zero-cost detector for mid-word / mid-sentence non-prose splices on a page:

@@ -1952,27 +1952,45 @@ impl PipelineEngine {
         };
 
         let mut extra_cost_usd = 0.0f64;
+        let has_verifiable_rows = sig_opt
+            .as_ref()
+            .is_some_and(|sig| sig_has_first_and_last_row_spans(sig, &table_headers, &table_rows));
+        let bbox_covers_rows = |b: NormBox| -> bool {
+            sig_opt.as_ref().is_none_or(|sig| {
+                !has_verifiable_rows
+                    || span_bbox_covers_first_and_last_rows(sig, b, &table_headers, &table_rows)
+            })
+        };
+        let is_valid_layout_bbox =
+            |b: NormBox| -> bool { b.area() >= 0.005 && b.area() <= 0.92 && bbox_covers_rows(b) };
+        let is_valid_span_bbox =
+            |b: NormBox| -> bool { b.area() >= 0.005 && b.area() <= 0.58 && bbox_covers_rows(b) };
+
+        let span_union_tight = span_union_tight.filter(|b| is_valid_span_bbox(*b));
         let mut resolved_bbox = bbox_override
             .filter(|b| b.area() >= 0.0005)
-            .or(own_bbox)
+            .or_else(|| own_bbox.filter(|b| is_valid_layout_bbox(*b)))
             .or_else(|| {
-                region_map.get(&source_page).and_then(|regs| {
-                    if let Some(r) = regs.iter().find(|r| r.id == block_id) {
-                        return Some(r.snapped_bbox);
-                    }
-                    let mut tables: Vec<&RegionBox> = regs
-                        .iter()
-                        .filter(|r| r.kind == RegionKind::Table)
-                        .collect();
-                    tables.sort_by(|a, b| a.snapped_bbox.top.total_cmp(&b.snapped_bbox.top));
-                    if tables.len() == 1 && tables_on_source_page == 1 {
-                        Some(tables[0].snapped_bbox)
-                    } else if tables.len() == tables_on_source_page {
-                        tables.get(table_idx_on_page).map(|r| r.snapped_bbox)
-                    } else {
-                        None
-                    }
-                })
+                region_map
+                    .get(&source_page)
+                    .and_then(|regs| {
+                        if let Some(r) = regs.iter().find(|r| r.id == block_id) {
+                            return Some(r.snapped_bbox);
+                        }
+                        let mut tables: Vec<&RegionBox> = regs
+                            .iter()
+                            .filter(|r| r.kind == RegionKind::Table)
+                            .collect();
+                        tables.sort_by(|a, b| a.snapped_bbox.top.total_cmp(&b.snapped_bbox.top));
+                        if tables.len() == 1 && tables_on_source_page == 1 {
+                            Some(tables[0].snapped_bbox)
+                        } else if tables.len() == tables_on_source_page {
+                            tables.get(table_idx_on_page).map(|r| r.snapped_bbox)
+                        } else {
+                            None
+                        }
+                    })
+                    .filter(|b| is_valid_layout_bbox(*b))
             })
             // Fallback 1 ($0): vector table grids on `inner.signals[source_page]`.
             .or_else(|| {
@@ -2000,13 +2018,16 @@ impl PipelineEngine {
                     None
                 };
                 // Guard against mistaking a chart vector box for a table when text spans locate the table elsewhere.
-                match (candidate, span_union_tight) {
+                match (
+                    candidate.filter(|g| is_valid_layout_bbox(*g)),
+                    span_union_tight,
+                ) {
                     (Some(g), Some(su)) if g.iou(&su) < 0.15 => Some(su),
                     (Some(g), _) => Some(g),
                     (None, _) => None,
                 }
             })
-            // Fallback 2 ($0): tight vertically-clustered span union (`area <= 0.58` without grid support).
+            // Fallback 2 ($0): tight vertically-clustered span union (`area <= 0.58`, covers first & last rows).
             .or(span_union_tight);
 
         // Fallback 3: for pure scanned PDFs lacking vector grids and text spans, ask live VLM once.
@@ -2078,10 +2099,26 @@ impl PipelineEngine {
                             })
                             .collect();
                         vlm_table_boxes.sort_by(|a, b| a.top.total_cmp(&b.top));
-                        resolved_bbox = if vlm_table_boxes.len() == 1 {
-                            Some(vlm_table_boxes[0])
+                        let complete_vlm: Vec<NormBox> = vlm_table_boxes
+                            .iter()
+                            .copied()
+                            .filter(|b| bbox_covers_rows(*b))
+                            .collect();
+                        resolved_bbox = if complete_vlm.len() == 1 {
+                            Some(complete_vlm[0])
+                        } else if !complete_vlm.is_empty() {
+                            complete_vlm
+                                .get(table_idx_on_page)
+                                .copied()
+                                .or_else(|| complete_vlm.first().copied())
+                        } else if !has_verifiable_rows {
+                            if vlm_table_boxes.len() == 1 {
+                                Some(vlm_table_boxes[0])
+                            } else {
+                                vlm_table_boxes.get(table_idx_on_page).copied()
+                            }
                         } else {
-                            vlm_table_boxes.get(table_idx_on_page).copied()
+                            None
                         };
                     }
                     Err(err) => {
@@ -2180,32 +2217,87 @@ impl PipelineEngine {
         ir: &mut BookIr,
         page_number: u32,
         extra_instruction: Option<&str>,
-    ) -> Result<(unspine_core::AppliedChange, f64), AppError> {
+        incurred_cost_usd: &mut f64,
+    ) -> Result<unspine_core::AppliedChange, AppError> {
         if job.cancelled.load(Ordering::SeqCst) {
             return Err(AppError::Other("cancelled".into()));
         }
         let client = OpenAiVlmClient::new(job.config.vision.clone())?;
         let (plan_opt, sig_opt, assets_map) = {
             let inner = job.inner.lock().await;
-            (
-                inner.plans.get(&page_number).cloned(),
-                inner
-                    .signals
-                    .iter()
-                    .find(|s| s.page_num == page_number)
-                    .cloned(),
-                inner
+            let plan = inner.plans.get(&page_number).cloned();
+            let sig = inner
+                .signals
+                .iter()
+                .find(|s| s.page_num == page_number)
+                .cloned();
+            let mut amap: HashMap<String, String> = HashMap::new();
+            // 1. Collect exact `slot_id -> asset_id` mappings from existing IR blocks on `page_number`.
+            for ch in &ir.chapters {
+                for blk in ch.blocks.iter().chain(ch.footnotes.iter()) {
+                    collect_page_slot_assets(blk, page_number, &mut amap);
+                }
+            }
+            // 2. Also inspect the original page draft if retained in memory.
+            if let Some(draft) = inner.drafts.get(&page_number) {
+                for blk in &draft.blocks {
+                    collect_page_slot_assets(blk, page_number, &mut amap);
+                }
+            }
+            // 3. Fill any remaining `plan.regions` slots by matching `a_{slot_id}_` prefix or bbox IoU.
+            if let Some(ref p) = plan {
+                let page_assets: Vec<&AssetEntry> = inner
                     .assets
                     .values()
-                    .map(|a| (a.id.clone(), a.id.clone()))
-                    .collect::<HashMap<String, String>>(),
-            )
+                    .filter(|a| a.source_page == page_number)
+                    .collect();
+                for r in &p.regions {
+                    if amap.contains_key(&r.id) {
+                        continue;
+                    }
+                    let id_prefix = sanitize_asset_id(&format!("a_{}_", r.id));
+                    let matched = page_assets
+                        .iter()
+                        .find(|a| a.id.starts_with(&id_prefix))
+                        .or_else(|| {
+                            page_assets
+                                .iter()
+                                .filter_map(|a| {
+                                    let ab = a.original_bbox?;
+                                    let iou = ab.iou(&r.snapped_bbox);
+                                    (iou >= 0.45).then_some((a, iou))
+                                })
+                                .max_by(|x, y| x.1.total_cmp(&y.1))
+                                .map(|(a, _)| a)
+                        });
+                    if let Some(asset) = matched {
+                        amap.insert(r.id.clone(), asset.id.clone());
+                    }
+                }
+            }
+            // 4. Keep `asset_id -> asset_id` fallback without shadowing any `slot_id` entry.
+            for a in inner.assets.values() {
+                amap.entry(a.id.clone()).or_insert_with(|| a.id.clone());
+            }
+            (plan, sig, amap)
         };
         let (Some(plan), Some(sig)) = (plan_opt, sig_opt) else {
             return Err(AppError::Other(format!(
                 "not_available_for_sample: missing page plan for page {page_number}"
             )));
         };
+        let expected_slots: Vec<RegionBox> = plan
+            .regions
+            .iter()
+            .filter(|r| {
+                assets_map.contains_key(&r.id)
+                    || !matches!(
+                        r.kind,
+                        RegionKind::Figure | RegionKind::Chart | RegionKind::Diagram
+                    )
+            })
+            .cloned()
+            .collect();
         let (img_bytes, _mime) = self.ensure_page_image_bytes(job, page_number, true).await?;
         let max_edge = DEFAULT_VLM_MAX_LONG_EDGE;
         let jpeg_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, AppError> {
@@ -2236,7 +2328,7 @@ impl PipelineEngine {
             anchor_text: (plan.anchor_trust != AnchorTrust::None)
                 .then(|| sig.sanitized_text.clone()),
             anchor_trust: plan.anchor_trust,
-            expected_slots: plan.regions.clone(),
+            expected_slots: expected_slots.clone(),
             lang_hint: Some(sig.detected_lang),
             writing_dir: plan.writing_direction,
             prev_tail: None,
@@ -2250,8 +2342,20 @@ impl PipelineEngine {
             rules_prompt: combined_prompt,
             rules_digest: job.options.rules.cache_digest(),
         };
-        let outcome = client.transcribe_page(req).await?;
+        let outcome = match client.transcribe_page(req).await {
+            Ok(o) => o,
+            Err(mut err) => {
+                if let Some(billed) = err.take_billed_cost() {
+                    let billed_usd = billed.estimated_usd.max(0.0);
+                    *incurred_cost_usd += billed_usd;
+                    let mut inner = job.inner.lock().await;
+                    inner.ledger.record(billed);
+                }
+                return Err(err);
+            }
+        };
         let extra_cost = outcome.cost.estimated_usd.max(0.0);
+        *incurred_cost_usd += extra_cost;
         {
             let mut inner = job.inner.lock().await;
             inner.ledger.record(outcome.cost.clone());
@@ -2263,90 +2367,27 @@ impl PipelineEngine {
             plan.anchor_trust,
             OriginTier::VlmRepaired,
             plan.writing_direction,
-            &plan.regions,
+            &expected_slots,
             &assets_map,
             false,
         )?;
 
-        // Collect `human_locked` paragraphs on `page_number` across ALL chapters,
-        // remove old blocks for `page_number` from ALL chapters (preventing cross-chapter
-        // duplication), then insert fresh blocks into the primary chapter while replacing
-        // best-matching blocks in place with locked edits.
-        let mut locked_paragraphs: Vec<Block> = Vec::new();
-        let mut primary_target: Option<(usize, usize)> = None;
-        for (ci, ch) in ir.chapters.iter_mut().enumerate() {
-            if primary_target.is_none()
-                && let Some(pos) = ch
-                    .blocks
-                    .iter()
-                    .position(|b| crate::chat_edit::block_source_page(b) == page_number)
-            {
-                primary_target = Some((ci, pos));
-            }
-            for b in &ch.blocks {
-                if crate::chat_edit::block_source_page(b) == page_number
-                    && matches!(
-                        b,
-                        Block::Paragraph {
-                            human_locked: true,
-                            ..
-                        }
-                    )
-                {
-                    locked_paragraphs.push(b.clone());
-                }
-            }
-            ch.blocks
-                .retain(|b| crate::chat_edit::block_source_page(b) != page_number);
-        }
+        splice_reanalyzed_page_blocks(
+            ir,
+            page_number,
+            new_draft.blocks,
+            job.config.epub.emit_page_list,
+            new_draft.printed_folio.as_deref(),
+        );
 
-        let mut replacements: Vec<Block> = new_draft
-            .blocks
-            .iter()
-            .filter(|b| !matches!(b, Block::PageBreak { .. }))
-            .cloned()
-            .collect();
-        let mut replaced_indices: HashSet<usize> = HashSet::new();
-        let mut unmatched_locked: Vec<Block> = Vec::new();
-        for locked_blk in locked_paragraphs {
-            let locked_txt = locked_blk.plain_text();
-            let best_match = replacements
-                .iter()
-                .enumerate()
-                .filter(|(idx, cand)| {
-                    !replaced_indices.contains(idx) && matches!(cand, Block::Paragraph { .. })
-                })
-                .map(|(idx, cand)| (idx, text_overlap_score(&locked_txt, &cand.plain_text())))
-                .filter(|(_, score)| *score >= 0.40)
-                .max_by(|a, b| a.1.total_cmp(&b.1));
-            if let Some((match_idx, _)) = best_match {
-                replacements[match_idx] = locked_blk;
-                replaced_indices.insert(match_idx);
-            } else {
-                unmatched_locked.push(locked_blk);
-            }
-        }
-        replacements.extend(unmatched_locked);
-
-        if let Some((primary_ci, pos)) = primary_target {
-            let ch = &mut ir.chapters[primary_ci];
-            let insert_at = pos.min(ch.blocks.len());
-            ch.blocks.splice(insert_at..insert_at, replacements);
-        } else if let Some(first_ch) = ir.chapters.first_mut() {
-            first_ch.blocks.extend(replacements);
-        }
-
-        Ok((
-            unspine_core::AppliedChange {
-                op: "reanalyze_page".into(),
-                target_page: Some(page_number),
-                target_block_id: None,
-                summary: format!("{page_number}페이지 재분석 완료"),
-                before_preview: None,
-                after_preview: None,
-            },
-            extra_cost,
-        ))
+        Ok(unspine_core::AppliedChange {
+            op: "reanalyze_page".into(),
+            target_page: Some(page_number),
+            target_block_id: None,
+            summary: format!("{page_number}페이지 재분석 완료"),
+            before_preview: None,
+            after_preview: None,
+        })
     }
 
     #[cfg(test)]
@@ -2367,6 +2408,430 @@ impl PipelineEngine {
         inner.reviews.insert(item.review_id.clone(), item);
         inner.snapshot.pending_reviews = count_pending_reviews(&inner.reviews);
     }
+}
+
+fn collect_page_slot_assets(blk: &Block, page_number: u32, out: &mut HashMap<String, String>) {
+    match blk {
+        Block::Figure {
+            slot_id,
+            asset_id,
+            source_page,
+            ..
+        } if *source_page == page_number && !slot_id.is_empty() && !asset_id.is_empty() => {
+            out.entry(slot_id.clone())
+                .or_insert_with(|| asset_id.clone());
+        }
+        Block::Blockquote { blocks, .. } | Block::Callout { blocks, .. } => {
+            for b in blocks {
+                collect_page_slot_assets(b, page_number, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_note_ref_ids(blk: &Block, page_number: u32, out: &mut HashSet<String>) {
+    if crate::chat_edit::block_source_page(blk) != page_number {
+        return;
+    }
+    match blk {
+        Block::Paragraph { content, .. }
+        | Block::Heading { content, .. }
+        | Block::FootnoteDef { content, .. } => {
+            for inl in content {
+                if let Inline::NoteRef { note_id, .. } = inl {
+                    out.insert(note_id.clone());
+                }
+            }
+        }
+        Block::List { items, .. } => {
+            for item in items {
+                for inl in item {
+                    if let Inline::NoteRef { note_id, .. } = inl {
+                        out.insert(note_id.clone());
+                    }
+                }
+            }
+        }
+        Block::Blockquote { blocks, .. } | Block::Callout { blocks, .. } => {
+            for b in blocks {
+                collect_note_ref_ids(b, page_number, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn should_drop_duplicate_leading_paragraph(
+    prev_page_tail: &str,
+    first_new_text: &str,
+) -> bool {
+    let prev_norm = normalize_table_match_text(prev_page_tail);
+    let first_norm = normalize_table_match_text(first_new_text);
+    if prev_norm.is_empty() || first_norm.is_empty() {
+        return false;
+    }
+    let first_chars: Vec<char> = first_norm.chars().collect();
+    let prev_chars: Vec<char> = prev_norm.chars().collect();
+    let first_len = first_chars.len();
+    if first_len >= 40 && prev_norm.contains(&first_norm) {
+        return true;
+    }
+    if first_len < 20 {
+        return false;
+    }
+    let tail_len = (first_len + first_len / 4).min(prev_chars.len());
+    let tail_slice: String = prev_chars[prev_chars.len() - tail_len..].iter().collect();
+    if text_overlap_score(&tail_slice, &first_norm) >= 0.70 {
+        return true;
+    }
+    let first_words: Vec<&str> = first_norm.split_whitespace().collect();
+    let tail_words: HashSet<&str> = tail_slice.split_whitespace().collect();
+    if first_words.len() >= 4 {
+        let matched = first_words
+            .iter()
+            .filter(|w| tail_words.contains(**w))
+            .count();
+        if (matched as f32) / (first_words.len() as f32) >= 0.70 {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn splice_reanalyzed_page_blocks(
+    ir: &mut BookIr,
+    page_number: u32,
+    new_draft_blocks: Vec<Block>,
+    emit_page_list: bool,
+    printed_folio: Option<&str>,
+) {
+    struct AffectedChapter {
+        ci: usize,
+        first_pos: usize,
+        norm_title: String,
+        raw_title: String,
+    }
+
+    let prev_page_tail = if page_number > 1 {
+        ir.chapters
+            .iter()
+            .flat_map(|ch| ch.blocks.iter())
+            .rfind(|b| {
+                crate::chat_edit::block_source_page(b) == page_number - 1
+                    && !matches!(b, Block::PageBreak { .. } | Block::FootnoteDef { .. })
+            })
+            .map(Block::plain_text)
+    } else {
+        None
+    };
+
+    let mut locked_paragraphs: Vec<Block> = Vec::new();
+    let mut affected: Vec<AffectedChapter> = Vec::new();
+    let mut has_existing_page_break = false;
+
+    for (ci, ch) in ir.chapters.iter_mut().enumerate() {
+        let mut first_pos: Option<usize> = None;
+        for (bi, b) in ch.blocks.iter().enumerate() {
+            if matches!(b, Block::PageBreak { original_page, .. } if *original_page == page_number)
+            {
+                has_existing_page_break = true;
+                continue;
+            }
+            if crate::chat_edit::block_source_page(b) == page_number {
+                if first_pos.is_none() {
+                    first_pos = Some(bi);
+                }
+                if matches!(
+                    b,
+                    Block::Paragraph {
+                        human_locked: true,
+                        ..
+                    }
+                ) {
+                    locked_paragraphs.push(b.clone());
+                }
+            }
+        }
+        let had_fn = ch
+            .footnotes
+            .iter()
+            .any(|b| crate::chat_edit::block_source_page(b) == page_number);
+        if first_pos.is_some() || had_fn {
+            affected.push(AffectedChapter {
+                ci,
+                first_pos: first_pos.unwrap_or(ch.blocks.len()),
+                norm_title: norm_toc_heading_key(&ch.title),
+                raw_title: ch.title.clone(),
+            });
+        }
+        // Keep `Block::PageBreak` markers intact so the EPUB page-list entry is preserved.
+        ch.blocks.retain(|b| {
+            matches!(b, Block::PageBreak { .. })
+                || crate::chat_edit::block_source_page(b) != page_number
+        });
+        ch.footnotes
+            .retain(|b| crate::chat_edit::block_source_page(b) != page_number);
+    }
+
+    let mut new_footnotes: Vec<Block> = Vec::new();
+    let mut replacements: Vec<Block> = Vec::new();
+    for blk in new_draft_blocks {
+        match blk {
+            Block::PageBreak { .. } => {}
+            Block::FootnoteDef { .. } => new_footnotes.push(blk),
+            other => replacements.push(other),
+        }
+    }
+
+    // N2: Drop leading paragraph if it duplicates the tail of the previous page's final block.
+    if let Some(ref prev_tail) = prev_page_tail
+        && let Some(first_blk) = replacements.first()
+        && matches!(first_blk, Block::Paragraph { .. })
+        && should_drop_duplicate_leading_paragraph(prev_tail, &first_blk.plain_text())
+    {
+        replacements.remove(0);
+    }
+
+    let mut replaced_indices: HashSet<usize> = HashSet::new();
+    let mut unmatched_locked: Vec<Block> = Vec::new();
+    for locked_blk in locked_paragraphs {
+        let locked_txt = locked_blk.plain_text();
+        let best_match = replacements
+            .iter()
+            .enumerate()
+            .filter(|(idx, cand)| {
+                !replaced_indices.contains(idx) && matches!(cand, Block::Paragraph { .. })
+            })
+            .map(|(idx, cand)| (idx, text_overlap_score(&locked_txt, &cand.plain_text())))
+            .filter(|(_, score)| *score >= 0.40)
+            .max_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((match_idx, _)) = best_match {
+            replacements[match_idx] = locked_blk;
+            replaced_indices.insert(match_idx);
+        } else {
+            unmatched_locked.push(locked_blk);
+        }
+    }
+    replacements.extend(unmatched_locked);
+
+    if affected.is_empty() {
+        if let Some(first_ch) = ir.chapters.first_mut() {
+            if emit_page_list && page_number > 1 && !has_existing_page_break {
+                first_ch.blocks.push(Block::PageBreak {
+                    id: format!("pb-p{page_number:04}"),
+                    original_page: page_number,
+                    label: printed_folio
+                        .map(str::to_string)
+                        .unwrap_or_else(|| page_number.to_string()),
+                });
+            }
+            first_ch.blocks.extend(replacements);
+            for fn_blk in new_footnotes {
+                if !first_ch.footnotes.iter().any(|f| f.id() == fn_blk.id()) {
+                    first_ch.footnotes.push(fn_blk);
+                }
+            }
+        }
+    } else {
+        // N6: Preserve chapter split points by routing matching section headings into their
+        // original chapter instead of pulling subsequent chapters into the earlier chapter.
+        let mut insert_cursors: Vec<usize> = affected
+            .iter()
+            .map(|a| a.first_pos.min(ir.chapters[a.ci].blocks.len()))
+            .collect();
+        if emit_page_list && page_number > 1 && !has_existing_page_break {
+            let primary_ci = affected[0].ci;
+            let pos = insert_cursors[0].min(ir.chapters[primary_ci].blocks.len());
+            ir.chapters[primary_ci].blocks.insert(
+                pos,
+                Block::PageBreak {
+                    id: format!("pb-p{page_number:04}"),
+                    original_page: page_number,
+                    label: printed_folio
+                        .map(str::to_string)
+                        .unwrap_or_else(|| page_number.to_string()),
+                },
+            );
+            insert_cursors[0] = pos + 1;
+        }
+        let mut cur_aff_idx = 0usize;
+        let mut next_aff_idx = 1usize;
+        for blk in replacements {
+            if next_aff_idx < affected.len()
+                && let Block::Heading { content, .. } = &blk
+            {
+                let h_raw: String = content.iter().map(Inline::plain_text).collect();
+                let h_norm = norm_toc_heading_key(&h_raw);
+                if let Some(matched_rel) = affected[next_aff_idx..].iter().position(|target| {
+                    (!h_norm.is_empty()
+                        && !target.norm_title.is_empty()
+                        && h_norm == target.norm_title)
+                        || text_overlap_score(&h_raw, &target.raw_title) >= 0.70
+                }) {
+                    cur_aff_idx = next_aff_idx + matched_rel;
+                    next_aff_idx = cur_aff_idx + 1;
+                }
+            }
+            let target_ci = affected[cur_aff_idx].ci;
+            let pos = insert_cursors[cur_aff_idx].min(ir.chapters[target_ci].blocks.len());
+            ir.chapters[target_ci].blocks.insert(pos, blk);
+            insert_cursors[cur_aff_idx] = pos + 1;
+        }
+
+        // Route each `Block::FootnoteDef` exclusively into `ch.footnotes` (no body duplication).
+        let default_fn_ci = affected[0].ci;
+        for fn_blk in new_footnotes {
+            let fn_id = match &fn_blk {
+                Block::FootnoteDef { note_id, .. } => Some(note_id.as_str()),
+                _ => None,
+            };
+            let dest_ci = fn_id
+                .and_then(|nid| {
+                    affected.iter().find_map(|a| {
+                        let mut refs = HashSet::new();
+                        for b in &ir.chapters[a.ci].blocks {
+                            collect_note_ref_ids(b, page_number, &mut refs);
+                        }
+                        refs.contains(nid).then_some(a.ci)
+                    })
+                })
+                .unwrap_or(default_fn_ci);
+            let ch = &mut ir.chapters[dest_ci];
+            if !ch.footnotes.iter().any(|f| f.id() == fn_blk.id()) {
+                ch.footnotes.push(fn_blk);
+            }
+        }
+    }
+
+    // N6: Remove chapters that became completely empty (only optional PageBreak markers, no footnotes).
+    if ir.chapters.len() > 1 {
+        let mut idx = 0usize;
+        while idx < ir.chapters.len() && ir.chapters.len() > 1 {
+            let ch = &ir.chapters[idx];
+            let is_empty = !ch.is_titlepage
+                && ch.footnotes.is_empty()
+                && ch
+                    .blocks
+                    .iter()
+                    .all(|b| matches!(b, Block::PageBreak { .. }));
+            if is_empty {
+                ir.chapters.remove(idx);
+            } else {
+                idx += 1;
+            }
+        }
+    }
+}
+
+fn row_match_norms(row: &unspine_core::TableRow) -> Vec<String> {
+    let mut norms = Vec::new();
+    let mut seen = HashSet::new();
+    for cell in &row.cells {
+        let raw = cell
+            .content
+            .iter()
+            .map(Inline::plain_text)
+            .collect::<String>();
+        let norm = normalize_table_match_text(&raw);
+        if norm.chars().count() >= 2 && !is_bare_year_token(&norm) && seen.insert(norm.clone()) {
+            norms.push(norm.clone());
+        }
+        for tok in norm
+            .split(|c: char| !c.is_alphanumeric() && c != '.' && c != '%' && c != '-' && c != '+')
+        {
+            let t = tok.trim();
+            if t.chars().count() >= 2 && !is_bare_year_token(t) && seen.insert(t.to_string()) {
+                norms.push(t.to_string());
+            }
+        }
+    }
+    norms
+}
+
+fn span_matches_row_norms(span_text: &str, norms: &[String]) -> bool {
+    let s_norm = normalize_table_match_text(span_text);
+    if s_norm.chars().count() < 2 || is_bare_year_token(&s_norm) {
+        return false;
+    }
+    norms.iter().any(|n| {
+        s_norm == *n
+            || (n.chars().count() >= 2 && s_norm.contains(n.as_str()))
+            || (s_norm.chars().count() >= 3 && n.contains(s_norm.as_str()))
+    })
+}
+
+fn table_first_and_last_row_norms(
+    headers: &[unspine_core::TableRow],
+    rows: &[unspine_core::TableRow],
+) -> (Vec<String>, Vec<String>) {
+    let first = headers
+        .first()
+        .or_else(|| rows.first())
+        .map(row_match_norms)
+        .unwrap_or_default();
+    let last = rows
+        .last()
+        .or_else(|| headers.last())
+        .map(row_match_norms)
+        .unwrap_or_default();
+    (first, last)
+}
+
+fn sig_has_first_and_last_row_spans(
+    sig: &PageSignals,
+    headers: &[unspine_core::TableRow],
+    rows: &[unspine_core::TableRow],
+) -> bool {
+    let (first_norms, last_norms) = table_first_and_last_row_norms(headers, rows);
+    if first_norms.is_empty() || last_norms.is_empty() {
+        return false;
+    }
+    let has_first = sig
+        .spans
+        .iter()
+        .any(|s| span_matches_row_norms(&s.text, &first_norms));
+    let has_last = sig
+        .spans
+        .iter()
+        .any(|s| span_matches_row_norms(&s.text, &last_norms));
+    has_first && has_last
+}
+
+fn span_bbox_covers_first_and_last_rows(
+    sig: &PageSignals,
+    bbox: NormBox,
+    headers: &[unspine_core::TableRow],
+    rows: &[unspine_core::TableRow],
+) -> bool {
+    let (first_norms, last_norms) = table_first_and_last_row_norms(headers, rows);
+    let tol = 0.015f32;
+    let Ok(expanded) = NormBox::try_new(
+        (bbox.top - tol).clamp(0.0, 1.0),
+        (bbox.bottom + tol).clamp(0.0, 1.0),
+        (bbox.left - tol).clamp(0.0, 1.0),
+        (bbox.right + tol).clamp(0.0, 1.0),
+    ) else {
+        return false;
+    };
+    let inside = |s: &&unspine_core::RawTextSpan| -> bool {
+        let cx = (s.bbox.left + s.bbox.right) * 0.5;
+        let cy = (s.bbox.top + s.bbox.bottom) * 0.5;
+        cx >= expanded.left && cx <= expanded.right && cy >= expanded.top && cy <= expanded.bottom
+    };
+    let first_ok = first_norms.is_empty()
+        || sig
+            .spans
+            .iter()
+            .filter(inside)
+            .any(|s| span_matches_row_norms(&s.text, &first_norms));
+    let last_ok = last_norms.is_empty()
+        || sig
+            .spans
+            .iter()
+            .filter(inside)
+            .any(|s| span_matches_row_norms(&s.text, &last_norms));
+    first_ok && last_ok
 }
 
 fn normalize_table_match_text(s: &str) -> String {
@@ -2423,7 +2888,7 @@ fn text_overlap_score(a: &str, b: &str) -> f32 {
 
 /// Deterministic $0 bounding box union of PDF text spans on `sig` matching `Block::Table` cells,
 /// using vertically contiguous Y-clustering and capping area at `<= 0.58` without vector grid support.
-fn resolve_table_bbox_from_spans(
+pub(crate) fn resolve_table_bbox_from_spans(
     sig: &PageSignals,
     headers: &[unspine_core::TableRow],
     rows: &[unspine_core::TableRow],
@@ -2559,7 +3024,9 @@ fn resolve_table_bbox_from_spans_with_max_area(
         return None;
     }
 
-    let pick_best_cluster = |items: &[MatchedSpan]| -> Option<NormBox> {
+    let require_full_row_coverage = sig_has_first_and_last_row_spans(sig, headers, rows);
+
+    let pick_best_cluster = |items: &[MatchedSpan], max_gap: f32| -> Option<NormBox> {
         if items.len() < 2 {
             return None;
         }
@@ -2570,7 +3037,7 @@ fn resolve_table_bbox_from_spans_with_max_area(
         let mut cur: Vec<MatchedSpan> = vec![sorted[0]];
         let mut cur_bottom = sorted[0].bbox.bottom;
         for m in sorted.into_iter().skip(1) {
-            if m.bbox.top <= cur_bottom + 0.045 {
+            if m.bbox.top <= cur_bottom + max_gap {
                 cur_bottom = cur_bottom.max(m.bbox.bottom);
                 cur.push(m);
             } else {
@@ -2609,6 +3076,11 @@ fn resolve_table_bbox_from_spans_with_max_area(
             if !(0.005..=max_area).contains(&area) {
                 continue;
             }
+            if require_full_row_coverage
+                && !span_bbox_covers_first_and_last_rows(sig, padded, headers, rows)
+            {
+                continue;
+            }
             let score = (strong_count * 4 + tok_sum) as f32 / area.max(0.04);
             let better = match best {
                 None => true,
@@ -2625,7 +3097,10 @@ fn resolve_table_bbox_from_spans_with_max_area(
     };
 
     let strong_only: Vec<MatchedSpan> = matched.iter().copied().filter(|m| m.is_strong).collect();
-    pick_best_cluster(&strong_only).or_else(|| pick_best_cluster(&matched))
+    pick_best_cluster(&strong_only, 0.045)
+        .or_else(|| pick_best_cluster(&matched, 0.045))
+        .or_else(|| pick_best_cluster(&strong_only, 0.085))
+        .or_else(|| pick_best_cluster(&matched, 0.085))
 }
 
 /// Deterministic post-page rule hooks (`TablesAsImages`, `MathAsImages`, `PreserveOriginalTerms`).
@@ -4374,7 +4849,16 @@ impl EngineHandle for PipelineEngine {
 
         let fast_plan =
             crate::chat_edit::deterministic_fast_path(&message, &scope, &base_ir, allow_reanalyze);
-        let est_cost_usd = if fast_plan.is_some() { 0.0 } else { 0.02 };
+        let fast_has_reanalyze = fast_plan.as_ref().is_some_and(|p| {
+            p.ops
+                .iter()
+                .any(|op| matches!(op, EditOp::ReanalyzePage { .. }))
+        });
+        let est_cost_usd = match &fast_plan {
+            Some(_) if fast_has_reanalyze => 0.005,
+            Some(_) => 0.0,
+            None => 0.02,
+        };
 
         let srv_cfg = self.config.read().await.server.clone();
         let reservation = self
@@ -4555,6 +5039,10 @@ impl EngineHandle for PipelineEngine {
                 EditOp::ConvertTableToImage { .. } | EditOp::ConvertAllTablesToImages { .. }
             )
         });
+        let all_ops_are_global_replace = planned
+            .ops
+            .iter()
+            .all(|op| matches!(op, EditOp::ReplaceTextGlobal { .. }));
 
         let exec_res: Result<(Option<String>, usize, bool), AppError> = async {
             for op in &planned.ops {
@@ -4633,15 +5121,15 @@ impl EngineHandle for PipelineEngine {
                         page_number,
                         extra_instruction,
                     } => {
-                        let (chg, extra_cost) = self
+                        let chg = self
                             .reanalyze_single_page(
                                 &job,
                                 &mut edited_ir,
                                 *page_number,
                                 extra_instruction.as_deref(),
+                                &mut turn_cost_usd,
                             )
                             .await?;
-                        turn_cost_usd += extra_cost;
                         applied_changes.push(chg);
                         changed_pages.push(*page_number);
                     }
@@ -4654,7 +5142,10 @@ impl EngineHandle for PipelineEngine {
                 }
             }
 
-            let is_noop_exec = applied_changes.is_empty()
+            let ir_unchanged =
+                serde_json::to_vec(&edited_ir).ok() == serde_json::to_vec(&base_ir).ok();
+            let is_noop_exec = ir_unchanged
+                || applied_changes.is_empty()
                 || (all_ops_are_table_converts && converted_table_count == 0)
                 || applied_changes
                     .iter()
@@ -4708,7 +5199,9 @@ impl EngineHandle for PipelineEngine {
             }
         };
 
-        let is_noop_turn = applied_changes.is_empty()
+        let ir_unchanged = serde_json::to_vec(&edited_ir).ok() == serde_json::to_vec(&base_ir).ok();
+        let is_noop_turn = ir_unchanged
+            || applied_changes.is_empty()
             || (all_ops_are_table_converts && converted_table_count == 0)
             || applied_changes
                 .iter()
@@ -4719,7 +5212,10 @@ impl EngineHandle for PipelineEngine {
 
         let mut reply_text = planned.reply;
         let mut suppress_suggested_rule = false;
-        if all_ops_are_table_converts && converted_table_count == 0 {
+        if all_ops_are_global_replace && (applied_changes.is_empty() || ir_unchanged) {
+            reply_text = "일치하는 텍스트를 찾지 못했습니다.".into();
+            suppress_suggested_rule = true;
+        } else if all_ops_are_table_converts && converted_table_count == 0 {
             if skipped_table_count > 0 {
                 reply_text = "표의 원본 위치(좌표)를 찾지 못해 이미지로 변환하지 못했고 HTML 표를 그대로 유지했습니다.".into();
                 suppress_suggested_rule = true;
@@ -4730,6 +5226,8 @@ impl EngineHandle for PipelineEngine {
             reply_text.push_str(&format!(
                 " (표 {converted_table_count}개 변환 완료, 좌표 미확인 표 {skipped_table_count}개는 HTML 유지)"
             ));
+        } else if ir_unchanged {
+            reply_text.push_str(" (기존과 동일하여 되돌리기 단계를 추가하지 않았습니다.)");
         }
 
         let suggested_rule = if suppress_suggested_rule {
@@ -12592,13 +13090,9 @@ fn is_junk_heading(cleaned: &str, source_stem: &str) -> bool {
     }
     // Reject raw source filename slugs leaked as headings (e.g. "c_zht_bureaucracy_scan").
     let stem = source_stem.trim();
-    if stem.len() >= 6
+    stem.len() >= 6
         && (stem.contains('_') || stem.contains(".pdf") || stem.contains(".png"))
         && cleaned.eq_ignore_ascii_case(stem)
-    {
-        return true;
-    }
-    false
 }
 
 fn starts_with_chapter_or_section_marker(title: &str) -> bool {

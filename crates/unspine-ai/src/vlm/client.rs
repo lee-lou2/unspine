@@ -478,8 +478,105 @@ fn classify_unsupported_param(body: &str, compat: &mut CompatFlags) -> Option<&'
     None
 }
 
+const UPSTREAM_ERROR_SUMMARY: &str = "upstream error";
+const MAX_UPSTREAM_ERROR_CHARS: usize = 200;
+
+fn looks_like_html(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower.contains("<!doctype")
+        || lower.contains("<html")
+        || lower.contains("<head")
+        || lower.contains("<body")
+        || lower.contains("<title")
+        || lower.contains("</title>")
+        || lower.contains("<script")
+        || lower.contains("<style")
+}
+
+fn is_ipv4_addr(token: &str) -> bool {
+    let mut count = 0usize;
+    for part in token.split('.') {
+        if part.is_empty()
+            || part.len() > 3
+            || !part.bytes().all(|b| b.is_ascii_digit())
+            || part.parse::<u8>().is_err()
+        {
+            return false;
+        }
+        count += 1;
+    }
+    count == 4
+}
+
+fn is_domain_like(token: &str) -> bool {
+    if !token.contains('.') {
+        return false;
+    }
+    let labels: Vec<&str> = token.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    let all_valid_ldh = labels.iter().all(|lbl| {
+        !lbl.is_empty()
+            && !lbl.starts_with('-')
+            && !lbl.ends_with('-')
+            && lbl.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    });
+    if !all_valid_ldh {
+        return false;
+    }
+    let tld = labels[labels.len() - 1];
+    (2..=24).contains(&tld.len()) && tld.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+fn contains_url_or_hostname(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    if lower.contains("://") {
+        return true;
+    }
+    for raw_tok in lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-') {
+        let tok = raw_tok.trim_matches('.');
+        if tok.is_empty() {
+            continue;
+        }
+        if tok == "localhost" || is_ipv4_addr(tok) || is_domain_like(tok) {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_json_error_message(val: &Value) -> Option<&str> {
+    val.get("error")
+        .and_then(|e| {
+            e.get("message")
+                .and_then(Value::as_str)
+                .or_else(|| e.as_str())
+        })
+        .or_else(|| val.get("message").and_then(Value::as_str))
+        .or_else(|| val.get("detail").and_then(Value::as_str))
+}
+
+fn sanitize_upstream_error_body(body: &str) -> String {
+    let trimmed = body.trim();
+    if trimmed.is_empty() || looks_like_html(trimmed) {
+        return UPSTREAM_ERROR_SUMMARY.into();
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return UPSTREAM_ERROR_SUMMARY.into();
+    };
+    let Some(raw_msg) = extract_json_error_message(&val) else {
+        return UPSTREAM_ERROR_SUMMARY.into();
+    };
+    let collapsed = raw_msg.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() || looks_like_html(&collapsed) || contains_url_or_hostname(&collapsed) {
+        return UPSTREAM_ERROR_SUMMARY.into();
+    }
+    collapsed.chars().take(MAX_UPSTREAM_ERROR_CHARS).collect()
+}
+
 fn classify_http_error(status: u16, retry_after_secs: Option<u64>, body: &str) -> AppError {
-    let msg: String = body.chars().take(320).collect();
+    let msg = sanitize_upstream_error_body(body);
     match status {
         429 | 503 => AppError::RateLimited {
             status,
@@ -826,4 +923,64 @@ fn is_long_prose_chunk(pat: &[char]) -> bool {
 pub struct ProbeSummary {
     pub model: String,
     pub reachable: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_http_error_sanitizes_html_530_and_hostnames() {
+        let html_530 = "<!DOCTYPE html><html><head><title>origin-proxy.example.com | 530: Origin DNS error</title></head><body>Cloudflare could not resolve origin-proxy.example.com</body></html>";
+        let err = classify_http_error(530, None, html_530);
+        let displayed = err.to_string();
+        assert!(matches!(err, AppError::Transient(_)));
+        assert!(
+            displayed.contains("HTTP 530: upstream error"),
+            "got: {displayed}"
+        );
+        assert!(!displayed.to_ascii_lowercase().contains("<!doctype"));
+        assert!(!displayed.to_ascii_lowercase().contains("<html"));
+        assert!(!displayed.to_ascii_lowercase().contains("<title"));
+        assert!(!displayed.contains("origin-proxy.example.com"));
+
+        // Plain-text 502 with hostname is replaced.
+        let plain = classify_http_error(502, None, "bad gateway from gateway.secret.test:8443");
+        assert!(plain.to_string().contains("HTTP 502: upstream error"));
+        assert!(!plain.to_string().contains("gateway.secret.test"));
+
+        // JSON error containing URL, hostname, IPv4, localhost, or HTML is replaced.
+        for leaked in [
+            r#"{"error":{"message":"connection refused to https://api.secret.test/v1"}}"#,
+            r#"{"error":{"message":"DNS lookup failed for gateway.example.org"}}"#,
+            r#"{"error":{"message":"dial tcp 10.20.30.40:8080: i/o timeout"}}"#,
+            r#"{"error":{"message":"connect failed on localhost:11434"}}"#,
+            r#"{"error":{"message":"<html><title>upstream.example.net</title></html>"}}"#,
+        ] {
+            let err = classify_http_error(500, None, leaked);
+            assert!(
+                err.to_string().contains("HTTP 500: upstream error"),
+                "leaked detail for {leaked}: {err}"
+            );
+        }
+
+        // 4xx JSON message without hostnames/URLs/HTML is preserved cleanly and bounded.
+        let clean_400 = classify_http_error(
+            400,
+            None,
+            r#"{"error":{"message":"The model does not support image input."}}"#,
+        );
+        assert!(matches!(
+            clean_400,
+            AppError::NonRetryable { status: 400, ref message }
+                if message == "The model does not support image input."
+        ));
+
+        let clean_429 = classify_http_error(429, Some(30), r#"{"detail":"Rate limit exceeded."}"#);
+        assert!(matches!(
+            clean_429,
+            AppError::RateLimited { status: 429, retry_after_secs: Some(30), ref message }
+                if message == "Rate limit exceeded."
+        ));
+    }
 }

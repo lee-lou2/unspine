@@ -22,7 +22,9 @@ use unspine_core::AppError;
 use crate::inspect::{
     MAX_GSTATE_DEPTH, MAX_OPS_PER_PAGE, count_pdf_pages_mem, inspect_load_options,
 };
-use crate::render::{SyncSemaphore, run_bounded_command_with_mem};
+use crate::render::{
+    SyncSemaphore, run_bounded_command_with_mem, sanitize_child_stderr, strip_invalid_pdf_prefix,
+};
 
 /// Per-page decompressed content stream cap (4 MiB).
 /// Empirically audited across 2,919 corpus PDFs / 34,114 pages (v1, v2 dev/test,
@@ -428,17 +430,23 @@ pub fn preflight_and_count_pdf_isolated(
             err
         } else {
             let inner = match err {
-                AppError::InvalidPdf(s) => s,
+                AppError::InvalidPdf(s) => strip_invalid_pdf_prefix(&s).to_string(),
                 other => other.to_string(),
             };
             AppError::InvalidPdf(format!("pdf_safety_rejected: {inner}"))
         }
     })?;
     if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let brief: String = stderr.trim().chars().take(240).collect();
-        if brief.contains("pdf_safety_rejected:") || brief.contains("pdf_resource_limit:") {
-            return Err(AppError::InvalidPdf(brief));
+        let brief = sanitize_child_stderr(&out.stderr, 240);
+        if let Some(idx) = [
+            brief.find("pdf_safety_rejected:"),
+            brief.find("pdf_resource_limit:"),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        {
+            return Err(AppError::InvalidPdf(brief[idx..].to_string()));
         }
         let detail = if brief.is_empty() {
             format!("exit status {}", out.status)
@@ -2542,6 +2550,71 @@ mod tests {
         assert!(
             kill_err.to_string().contains("pdf_resource_limit:"),
             "unexpected kill err: {kill_err}"
+        );
+
+        let wrapped_exe = write_script(
+            "wrapped.sh",
+            "printf 'invalid or unsupported PDF: pdf_safety_rejected: bomb\\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\\nstack backtrace:\\n   0: secret::frame\\n' >&2\nexit 1",
+        );
+        let wrapped_err =
+            preflight_and_count_pdf_isolated(&pdf_path, &limits, Some(&wrapped_exe)).unwrap_err();
+        let AppError::InvalidPdf(ref inner) = wrapped_err else {
+            panic!("expected InvalidPdf, got {wrapped_err:?}");
+        };
+        assert_eq!(inner, "pdf_safety_rejected: bomb");
+        let displayed = wrapped_err.to_string();
+        assert_eq!(
+            displayed.matches("invalid or unsupported PDF:").count(),
+            1,
+            "duplicate prefix in {displayed}"
+        );
+        assert!(
+            !displayed.contains("RUST_BACKTRACE"),
+            "leaked backtrace note: {displayed}"
+        );
+        assert!(
+            !displayed.contains("secret::frame"),
+            "leaked backtrace frame: {displayed}"
+        );
+
+        let oom_exe = write_script(
+            "oom.sh",
+            "printf 'memory allocation of 1048576 bytes failed\\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\\n' >&2\nexit 101",
+        );
+        let oom_err =
+            preflight_and_count_pdf_isolated(&pdf_path, &limits, Some(&oom_exe)).unwrap_err();
+        let oom_displayed = oom_err.to_string();
+        assert!(
+            oom_displayed.contains("pdf_resource_limit:"),
+            "unexpected oom err: {oom_displayed}"
+        );
+        assert!(
+            !oom_displayed.contains("RUST_BACKTRACE"),
+            "leaked backtrace note: {oom_displayed}"
+        );
+        assert!(
+            !oom_displayed.contains("note: run with"),
+            "leaked rust note: {oom_displayed}"
+        );
+
+        let dup_generic_exe = write_script(
+            "dup_generic.sh",
+            "printf 'invalid or unsupported PDF: could not determine PDF page count\\nnote: some details are omitted\\n' >&2\nexit 1",
+        );
+        let dup_generic_err =
+            preflight_and_count_pdf_isolated(&pdf_path, &limits, Some(&dup_generic_exe))
+                .unwrap_err();
+        let dup_generic_displayed = dup_generic_err.to_string();
+        assert_eq!(
+            dup_generic_displayed
+                .matches("invalid or unsupported PDF:")
+                .count(),
+            1,
+            "duplicate prefix in {dup_generic_displayed}"
+        );
+        assert!(
+            !dup_generic_displayed.contains("note: some details are omitted"),
+            "leaked rust note: {dup_generic_displayed}"
         );
     }
 }

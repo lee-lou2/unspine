@@ -410,15 +410,22 @@ impl AdmissionGuard {
             });
         }
 
-        let active_total = st.active_by_job.len() as u32;
+        let active_global_slots: u32 = st.active_slots_by_ip.values().map(|m| m.len() as u32).sum();
+        let requested_global_slots = if requested_jobs == 0 {
+            0
+        } else if cfg.max_files_per_upload == 0 || requested_jobs <= cfg.max_files_per_upload {
+            1
+        } else {
+            requested_jobs as u32
+        };
         if cfg.max_concurrent_jobs > 0
-            && active_total.saturating_add(requested_jobs as u32) > cfg.max_concurrent_jobs
+            && active_global_slots.saturating_add(requested_global_slots) > cfg.max_concurrent_jobs
         {
             return Err(AppError::RateLimited {
                 status: 429,
                 retry_after_secs: Some(15),
                 message: format!(
-                    "server_busy: Server is currently processing {active_total}/{} concurrent conversion job(s). Please retry shortly.",
+                    "server_busy: Server is currently processing {active_global_slots}/{} concurrent conversion job(s). Please retry shortly.",
                     cfg.max_concurrent_jobs
                 ),
             });

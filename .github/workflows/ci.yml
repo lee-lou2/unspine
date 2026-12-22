@@ -82,10 +82,38 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install runtime tools (Poppler + CJK fonts)
+      - name: Install runtime tools (Poppler + CJK fonts + JRE)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends poppler-utils fonts-noto-cjk
+          pkgs="poppler-utils fonts-noto-cjk"
+          if ! command -v java >/dev/null 2>&1; then
+            pkgs="${pkgs} default-jre-headless"
+          fi
+          sudo apt-get install -y --no-install-recommends ${pkgs}
+
+      - name: Cache W3C EPUBCheck 5.4.0
+        id: cache-epubcheck
+        uses: actions/cache@v4
+        with:
+          path: bench/.tools/epubcheck
+          key: epubcheck-5.4.0-33350c61038e71df
+
+      - name: Install W3C EPUBCheck 5.4.0
+        if: steps.cache-epubcheck.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          EPUBCHECK_VER="5.4.0"
+          EPUBCHECK_URL="https://github.com/w3c/epubcheck/releases/download/v${EPUBCHECK_VER}/epubcheck-${EPUBCHECK_VER}.zip"
+          EPUBCHECK_SHA256="33350c61038e71dfb3d45a76aed04bf5481e6d5500cb780f6e98db8bbd15a28c"
+          tmp_zip="$(mktemp -t epubcheck.XXXXXX.zip)"
+          trap 'rm -f "${tmp_zip}"' EXIT
+          curl -fsSL -o "${tmp_zip}" "${EPUBCHECK_URL}"
+          echo "${EPUBCHECK_SHA256}  ${tmp_zip}" | sha256sum -c -
+          mkdir -p bench/.tools/epubcheck
+          unzip -q -o "${tmp_zip}" -d bench/.tools/epubcheck
+          mv "bench/.tools/epubcheck/epubcheck-${EPUBCHECK_VER}"/* bench/.tools/epubcheck/
+          rmdir "bench/.tools/epubcheck/epubcheck-${EPUBCHECK_VER}"
+          java -jar bench/.tools/epubcheck/epubcheck.jar --version
 
       - uses: dtolnay/rust-toolchain@stable
         with:

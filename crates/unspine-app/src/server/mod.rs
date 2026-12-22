@@ -159,7 +159,10 @@ pub fn build_router_with_body_limit_and_shutdown(
         ))
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .layer(cors)
-        .layer(middleware::from_fn(apply_security_headers));
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&engine),
+            apply_security_headers,
+        ));
 
     if let Some(rx) = shutdown_rx {
         router = router.layer(axum::Extension(rx));
@@ -339,13 +342,24 @@ async fn trace_http_privacy_safe(req: Request<Body>, next: Next) -> Response {
     resp
 }
 
-async fn apply_security_headers(req: Request<Body>, next: Next) -> Response {
-    let is_https = req
+async fn apply_security_headers(
+    State(engine): State<Arc<dyn EngineHandle>>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let public_mode = engine.get_raw_config().await.server.public_mode;
+    let forwarded_https = req
         .headers()
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.split(',').next())
         .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"));
+    let cf_visitor_https = req
+        .headers()
+        .get("cf-visitor")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.to_ascii_lowercase().contains("\"https\""));
+    let is_https = public_mode || forwarded_https || cf_visitor_https;
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
     headers
