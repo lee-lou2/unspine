@@ -193,6 +193,7 @@
               id="docRuleInput"
               class="hero-rule-input"
               type="text"
+              maxlength="300"
               autocomplete="off"
               placeholder="Any rules for this document? e.g., keep tables as images, move footnotes to chapter end"
             />
@@ -713,7 +714,7 @@
             <form id="ruleAddForm" class="rule-editor-form" hidden>
               <label class="field">
                 <span data-i18n="ruleFieldTitle">Title</span>
-                <input id="ruleNewTitle" class="input" type="text" required maxlength="80" placeholder="e.g. Keep tables as images" />
+                <input id="ruleNewTitle" class="input" type="text" required maxlength="300" placeholder="e.g. Keep tables as images" />
               </label>
               <label class="field">
                 <span data-i18n="ruleFieldCategory">Category</span>
@@ -721,7 +722,7 @@
               </label>
               <label class="field">
                 <span data-i18n="ruleFieldInstruction">Instruction</span>
-                <textarea id="ruleNewInstruction" class="input rule-textarea" rows="3" required maxlength="600" placeholder="Describe how unspine should convert matching content…"></textarea>
+                <textarea id="ruleNewInstruction" class="input rule-textarea" rows="3" required maxlength="300" placeholder="Describe how unspine should convert matching content…"></textarea>
               </label>
               <div class="rule-editor-actions">
                 <button id="ruleNewCancelBtn" class="btn btn-ghost btn-xs" type="button" data-i18n="cancelChange">Cancel</button>
@@ -764,11 +765,11 @@
         <div class="promote-body">
           <label class="field">
             <span data-i18n="ruleFieldTitle">Title</span>
-            <input id="promoteTitleInput" class="input" type="text" maxlength="80" />
+            <input id="promoteTitleInput" class="input" type="text" maxlength="300" />
           </label>
           <label class="field">
             <span data-i18n="ruleFieldInstruction">Instruction</span>
-            <textarea id="promoteInstructionInput" class="input rule-textarea" rows="3" maxlength="600"></textarea>
+            <textarea id="promoteInstructionInput" class="input rule-textarea" rows="3" maxlength="300"></textarea>
           </label>
         </div>
 

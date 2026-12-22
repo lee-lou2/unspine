@@ -12,7 +12,7 @@ use axum::http::HeaderMap;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex, Notify, Semaphore};
+use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore};
 use unspine_core::{AppError, ServerConfig};
 use uuid::Uuid;
 
@@ -20,7 +20,57 @@ use uuid::Uuid;
 /// and PDF page counting) so simultaneous large uploads cannot OOM the container.
 pub(crate) static UPLOAD_DECODE_SEMAPHORE: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(2)));
+/// Stricter single-slot decode limiter used in `public_mode` to bound peak RGBA decode RAM.
+pub(crate) static PUBLIC_UPLOAD_DECODE_SEMAPHORE: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(1)));
 pub(crate) const UPLOAD_DECODE_PERMIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Per-IP concurrent upload read/decode limiter (`1` in-flight upload per IP bucket)
+/// used in `public_mode` before acquiring the global upload read semaphore so a single
+/// IP cannot starve unrelated visitors' uploads.
+pub(crate) struct PerIpUploadLimiter {
+    map: std::sync::Mutex<HashMap<String, Arc<Semaphore>>>,
+}
+
+impl PerIpUploadLimiter {
+    pub(crate) fn new() -> Self {
+        Self {
+            map: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn try_acquire_owned(
+        &self,
+        client_ip: &str,
+    ) -> Result<OwnedSemaphorePermit, AppError> {
+        let key = normalize_ip_for_bucket(client_ip);
+        let sem = {
+            let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            map.retain(|k, s| {
+                k == &key || !(Arc::strong_count(s) == 1 && s.available_permits() == 1)
+            });
+            Arc::clone(
+                map.entry(key)
+                    .or_insert_with(|| Arc::new(Semaphore::new(1))),
+            )
+        };
+        sem.try_acquire_owned().map_err(|_| AppError::RateLimited {
+            status: 429,
+            retry_after_secs: Some(5),
+            message:
+                "ip_concurrency_limit: Another upload from your connection is already in progress. Please retry shortly."
+                    .into(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_ip_count(&self) -> usize {
+        self.map.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+pub(crate) static PUBLIC_IP_UPLOAD_LIMITER: LazyLock<PerIpUploadLimiter> =
+    LazyLock::new(PerIpUploadLimiter::new);
 
 /// Acquire an owned permit from `semaphore` and move it INSIDE `tokio::task::spawn_blocking`
 /// so aborting or dropping the caller's async future (e.g. HTTP client disconnect) cannot
@@ -1320,5 +1370,127 @@ mod tests {
             .expect("semaphore open");
         drop(permit);
         assert_eq!(sem.available_permits(), 1);
+    }
+
+    #[test]
+    fn r3_per_ip_upload_limiter_isolates_ips_and_prunes_unused_entries() {
+        let limiter = PerIpUploadLimiter::new();
+
+        // IP A acquires its single upload read permit.
+        let p_a = limiter
+            .try_acquire_owned("203.0.113.10")
+            .expect("first upload for IP A admitted");
+
+        // Second concurrent upload from IP A (or IPv4-mapped IPv6 of same IP) gets 429 ip_concurrency_limit.
+        let err_a2 = limiter
+            .try_acquire_owned("203.0.113.10")
+            .expect_err("second concurrent upload from same IP must fail");
+        assert!(matches!(err_a2, AppError::RateLimited { status: 429, .. }));
+        assert!(err_a2.to_string().contains("ip_concurrency_limit"));
+        let err_a_mapped = limiter
+            .try_acquire_owned("::ffff:203.0.113.10")
+            .expect_err("IPv4-mapped IPv6 shares same bucket");
+        assert!(err_a_mapped.to_string().contains("ip_concurrency_limit"));
+
+        // Unrelated IP B is completely unaffected and succeeds immediately!
+        let p_b = limiter
+            .try_acquire_owned("198.51.100.77")
+            .expect("unrelated IP B must not be starved by IP A");
+
+        // IPv6 /64 bucketing shares 1 concurrent upload permit.
+        let p_v6 = limiter
+            .try_acquire_owned("2001:db8:abcd:1::1")
+            .expect("first IPv6 /64 upload admitted");
+        assert!(limiter.try_acquire_owned("2001:db8:abcd:1::9999").is_err());
+
+        // Dropping permits and acquiring from a fresh IP prunes unused entries so map stays bounded.
+        drop(p_a);
+        drop(p_b);
+        drop(p_v6);
+        let p_c = limiter
+            .try_acquire_owned("192.0.2.55")
+            .expect("fresh IP C admitted");
+        assert_eq!(
+            limiter.tracked_ip_count(),
+            1,
+            "idle per-IP semaphore entries must be pruned"
+        );
+        drop(p_c);
+
+        // Public decode semaphore strictly caps concurrent public decodes at 1.
+        assert_eq!(PUBLIC_UPLOAD_DECODE_SEMAPHORE.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn r3_client_abort_retains_moved_read_and_ip_permits_until_decode_finishes() {
+        let decode_sem = Arc::new(Semaphore::new(1));
+        let read_sem = Arc::new(Semaphore::new(4));
+        let ip_limiter = Arc::new(PerIpUploadLimiter::new());
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let decode_sem_task = Arc::clone(&decode_sem);
+        let read_sem_task = Arc::clone(&read_sem);
+        let ip_limiter_task = Arc::clone(&ip_limiter);
+        let handler_task = tokio::spawn(async move {
+            let ip_permit = ip_limiter_task.try_acquire_owned("203.0.113.42").unwrap();
+            let read_permit = Arc::clone(&read_sem_task).acquire_owned().await.unwrap();
+            let _ = run_blocking_with_decode_permit(
+                &decode_sem_task,
+                Duration::from_secs(5),
+                "busy",
+                move || {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    let _ = done_tx.send(());
+                    ((), read_permit, Some(ip_permit))
+                },
+            )
+            .await;
+        });
+
+        entered_rx.await.expect("blocking decode entered");
+        assert_eq!(decode_sem.available_permits(), 0);
+        assert_eq!(read_sem.available_permits(), 3);
+        assert!(ip_limiter.try_acquire_owned("203.0.113.42").is_err());
+
+        // Simulate client disconnect mid-decode!
+        handler_task.abort();
+        let _ = handler_task.await;
+
+        // Decode, global read, AND per-IP permits must ALL remain held until blocking thread exits!
+        assert_eq!(decode_sem.available_permits(), 0);
+        assert_eq!(read_sem.available_permits(), 3);
+        assert!(
+            ip_limiter.try_acquire_owned("203.0.113.42").is_err(),
+            "per-IP permit must remain held after disconnect while blocking decode runs"
+        );
+
+        release_tx.send(()).expect("release blocking decode");
+        done_rx.await.expect("blocking decode completed");
+
+        // All permits release once the blocking thread finishes and drops the return tuple.
+        let p_dec = tokio::time::timeout(
+            Duration::from_secs(5),
+            Arc::clone(&decode_sem).acquire_owned(),
+        )
+        .await
+        .expect("decode permit released")
+        .unwrap();
+        drop(p_dec);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if read_sem.available_permits() == 4
+                    && ip_limiter.try_acquire_owned("203.0.113.42").is_ok()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("read and per-IP permits released after blocking decode completes");
     }
 }

@@ -40,8 +40,9 @@ use crate::rules_store::{
     infer_rule_action_and_category, parse_rule_category_alias, parse_rules_json_strict,
 };
 use crate::server::guard::{
-    REQUEST_CLIENT_IP, UPLOAD_DECODE_PERMIT_TIMEOUT, UPLOAD_DECODE_SEMAPHORE, extract_client_ip,
-    format_usd, run_blocking_with_decode_permit,
+    PUBLIC_IP_UPLOAD_LIMITER, PUBLIC_UPLOAD_DECODE_SEMAPHORE, REQUEST_CLIENT_IP,
+    UPLOAD_DECODE_PERMIT_TIMEOUT, UPLOAD_DECODE_SEMAPHORE, extract_client_ip, format_usd,
+    run_blocking_with_decode_permit,
 };
 use crate::server::telemetry::{classify_preflight_reject_reason, record_preflight_rejection};
 
@@ -444,8 +445,19 @@ pub(crate) async fn submit_jobs(
         return ApiError(err).into_response();
     }
 
+    // Per-IP concurrent upload cap in public_mode BEFORE touching the global read semaphore,
+    // so one client sending multiple slow uploads cannot starve unrelated visitors' uploads.
+    let ip_read_permit = if raw_cfg.server.public_mode {
+        match PUBLIC_IP_UPLOAD_LIMITER.try_acquire_owned(&client_ip) {
+            Ok(permit) => Some(permit),
+            Err(err) => return ApiError(err).into_response(),
+        }
+    } else {
+        None
+    };
+
     // Bound simultaneous upload body readers globally so slow/large uploads cannot exhaust RAM.
-    let _read_permit = match tokio::time::timeout(
+    let read_permit = match tokio::time::timeout(
         UPLOAD_READ_PERMIT_TIMEOUT,
         Arc::clone(&*UPLOAD_READ_SEMAPHORE).acquire_owned(),
     )
@@ -676,14 +688,15 @@ pub(crate) async fn submit_jobs(
             .into_response())
     });
 
-    // Hold `_read_permit` through image decoding/packing AND `submit_files_for_client`
-    // so queued uploads cannot hold unbounded raw bytes in memory (<= 4 permits total).
+    // Hold `read_permit` and `ip_read_permit` INSIDE the blocking decode closure (so a mid-decode
+    // client disconnect cannot free permits while ~80 MB raw bytes + decoded buffers are live)
+    // and keep them held through `submit_files_for_client`.
     if let Err(resp) = read_res {
         return resp;
     }
 
     let mut files = pdf_files;
-    if !image_files.is_empty() {
+    let (_read_permit, _ip_read_permit) = if !image_files.is_empty() {
         let projected_jobs = files.len() + 1;
         // Enforce IP/concurrency/budget pre-check BEFORE running CPU/RAM-heavy image decoding.
         if let Err(err) = engine
@@ -694,23 +707,38 @@ pub(crate) async fn submit_jobs(
         }
         image_files.sort_by(|a, b| natural_cmp(&a.0, &b.0));
         let combined_filename = build_image_bundle_filename(&image_files);
+        let decode_sem = if raw_cfg.server.public_mode {
+            &PUBLIC_UPLOAD_DECODE_SEMAPHORE
+        } else {
+            &UPLOAD_DECODE_SEMAPHORE
+        };
         let packed = run_blocking_with_decode_permit(
-            &UPLOAD_DECODE_SEMAPHORE,
+            decode_sem,
             UPLOAD_DECODE_PERMIT_TIMEOUT,
             "server_busy: Server is currently decoding uploaded images. Please retry shortly.",
-            move || pack_images_to_pdf_with_max_pages(&image_files, max_pages),
+            move || {
+                let res = pack_images_to_pdf_with_max_pages(&image_files, max_pages);
+                drop(image_files);
+                (res, read_permit, ip_read_permit)
+            },
         )
         .await;
-        let pdf_bytes = match packed {
-            Ok(Ok(bytes)) => bytes,
-            Ok(Err(AppError::InvalidPdf(msg))) => return bad_request("invalid_file", msg),
-            Ok(Err(err)) | Err(err) => return ApiError(err).into_response(),
+        let (pdf_bytes, rp, ip_p) = match packed {
+            Ok((Ok(bytes), rp, ip_p)) => (bytes, rp, ip_p),
+            Ok((Err(AppError::InvalidPdf(msg)), _rp, _ip_p)) => {
+                return bad_request("invalid_file", msg);
+            }
+            Ok((Err(err), _rp, _ip_p)) => return ApiError(err).into_response(),
+            Err(err) => return ApiError(err).into_response(),
         };
         files.push(UploadedPdf {
             filename: combined_filename,
             bytes: pdf_bytes,
         });
-    }
+        (rp, ip_p)
+    } else {
+        (read_permit, ip_read_permit)
+    };
 
     if files.is_empty() {
         return bad_request(

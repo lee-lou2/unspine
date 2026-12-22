@@ -23,9 +23,10 @@ use crate::pipeline::atomic_write_bytes;
 use crate::rules_store::{
     HEADER_FOOTER_STRIP_ACTION_KEYWORDS, MATH_IMAGE_ACTION_KEYWORDS,
     PRESERVE_TERMS_ACTION_KEYWORDS, REANALYZE_ACTION_KEYWORDS, REVERT_HTML_ACTION_KEYWORDS,
-    STYLE_ACTION_KEYWORDS, TABLE_IMAGE_ACTION_KEYWORDS, extract_quoted_terms,
-    infer_rule_action_and_category, is_action_negated, is_page_header_footer_mention,
-    mentions_table_word, parse_style_overrides_from_text,
+    STYLE_ACTION_KEYWORDS, TABLE_IMAGE_ACTION_KEYWORDS, clause_has_negation_cue,
+    extract_quoted_terms, has_image_cue, has_positive_header_footer_strip_clause,
+    infer_rule_action_and_category, is_action_negated, mentions_table_word,
+    parse_polarized_clauses, parse_style_overrides_from_text,
 };
 use crate::showcase::ShowcaseManifest;
 
@@ -1306,23 +1307,25 @@ pub fn deterministic_fast_path(
     let table_num_mention = extract_table_number_mention(&lower);
 
     let mentions_table = mentions_table_word(&lower);
-    let mentions_image = lower.contains("사진")
-        || lower.contains("이미지")
-        || lower.contains("그림")
-        || lower.contains("캡처")
-        || has_word_token(&lower, "image")
-        || has_word_token(&lower, "images")
-        || has_word_token(&lower, "photo")
-        || has_word_token(&lower, "photos")
-        || has_word_token(&lower, "picture")
-        || has_word_token(&lower, "pictures");
-    let mentions_revert_html = lower.contains("다시 표")
-        || lower.contains("html 표")
-        || lower.contains("html로")
-        || lower.contains("표로 되돌")
-        || lower.contains("표로 복원")
-        || has_word_token(&lower, "revert")
-        || lower.contains("back to html");
+    let clauses = parse_polarized_clauses(trimmed);
+    let positive_clauses: Vec<&str> = clauses
+        .iter()
+        .filter(|c| !c.contrastively_negated)
+        .map(|c| c.text.as_str())
+        .collect();
+    let mentions_image = positive_clauses
+        .iter()
+        .any(|c| has_image_cue(c) && !clause_has_negation_cue(c, TABLE_IMAGE_ACTION_KEYWORDS));
+    let mentions_revert_html = positive_clauses.iter().any(|c| {
+        (c.contains("다시 표")
+            || c.contains("html 표")
+            || c.contains("html로")
+            || c.contains("표로 되돌")
+            || c.contains("표로 복원")
+            || has_word_token(c, "revert")
+            || c.contains("back to html"))
+            && !clause_has_negation_cue(c, REVERT_HTML_ACTION_KEYWORDS)
+    });
     let mentions_all = lower.contains("모든")
         || lower.contains("전체")
         || lower.contains("전부")
@@ -1474,7 +1477,24 @@ pub fn deterministic_fast_path(
             return None;
         }
 
-        if mentions_all || generalizing || trimmed.chars().count() <= 40 {
+        let explicit_plural_tables_as_images = has_word_token(&lower, "tables")
+            && positive_clauses.iter().any(|c| {
+                (has_word_token(c, "image") || has_word_token(c, "images"))
+                    && (has_word_token(c, "convert")
+                        || has_word_token(c, "keep")
+                        || has_word_token(c, "render")
+                        || has_word_token(c, "turn")
+                        || has_word_token(c, "save"))
+            })
+            && !positive_clauses
+                .iter()
+                .any(|c| has_conflicting_chat_action(c));
+
+        if mentions_all
+            || generalizing
+            || trimmed.chars().count() <= 40
+            || (explicit_plural_tables_as_images && trimmed.chars().count() <= 90)
+        {
             return Some(PlannedTurn {
                 reply: "문서의 모든 표를 고해상도 이미지(대체 텍스트 포함)로 변환했습니다.".into(),
                 ops: vec![EditOp::ConvertAllTablesToImages { page_number: None }],
@@ -1538,16 +1558,8 @@ pub fn deterministic_fast_path(
     }
 
     // Generalizable StripHeadersFooters rule intent (e.g. "페이지 머리글과 바닥글은 항상 제거해줘").
-    let mentions_hf = is_page_header_footer_mention(&lower);
-    let mentions_strip = lower.contains("제거")
-        || lower.contains("삭제")
-        || lower.contains("빼")
-        || has_word_token(&lower, "strip")
-        || has_word_token(&lower, "remove")
-        || has_word_token(&lower, "omit")
-        || has_word_token(&lower, "drop");
-    if mentions_hf
-        && mentions_strip
+    // Requires BOTH a header/footer mention AND a remove/strip verb in the SAME positive clause.
+    if has_positive_header_footer_strip_clause(trimmed)
         && !restricted
         && explicit_page.is_none()
         && (generalizing || trimmed.chars().count() <= 40)
@@ -1677,6 +1689,34 @@ pub fn deterministic_fast_path(
     }
 
     None
+}
+
+fn has_conflicting_chat_action(clause: &str) -> bool {
+    [
+        "rename",
+        "delete",
+        "remove",
+        "merge",
+        "split",
+        "heading",
+        "footnote",
+        "footnotes",
+        "reanalyze",
+        "margin",
+    ]
+    .iter()
+    .any(|w| has_word_token(clause, w))
+        || clause.contains("line height")
+        || clause.contains("line-height")
+        || clause.contains("font size")
+        || clause.contains("font-size")
+        || clause.contains("삭제")
+        || clause.contains("병합")
+        || clause.contains("제목")
+        || clause.contains("각주")
+        || clause.contains("줄간격")
+        || clause.contains("다시 분석")
+        || clause.contains("재분석")
 }
 
 fn has_word_token(lower: &str, word: &str) -> bool {
@@ -2820,6 +2860,9 @@ pub fn apply_structural_edit_op(
             replace,
             case_sensitive,
         } => {
+            if find == replace {
+                return Ok((changes, pages));
+            }
             let mut count = 0usize;
             for ch in &mut ir.chapters {
                 for blk in ch.blocks.iter_mut().chain(ch.footnotes.iter_mut()) {
@@ -4711,6 +4754,113 @@ mod tests {
                     .footnotes
                     .iter()
                     .any(|f| f.id() == "p0002_b002")
+        );
+    }
+
+    #[test]
+    fn r3_chat_fast_path_contrastive_positive_and_noop_replace() {
+        let manifest = load_manifest("ko-annual-report").unwrap();
+        let mut ir = showcase_to_book_ir("smp_r3_chat", &manifest, &BTreeMap::new());
+        let doc_scope = ChatScope::default();
+
+        // All P0 contrastive, parenthetical, locality & R2 negated inputs MUST skip fast path.
+        let must_skip = [
+            "표는 이미지 말고 텍스트로 넣어줘",
+            "표는 사진 말고 글자 표로 해줘",
+            "표는 이미지 변환 말고 그대로 둬",
+            "표 이미지 말고 텍스트",
+            "표는 이미지 말고 텍스트로 해줘",
+            "표는 이미지 말고 그대로 둬",
+            "Keep tables as text instead of images",
+            "Instead of images, keep tables as text",
+            "머리글은 삭제 말고 유지해줘",
+            "머리글 제거 말고 그대로 둬",
+            "머리글은 남겨두고 각주만 삭제해줘",
+            "Keep headers, remove footnotes",
+            "수식은 이미지 말고 LaTeX로 해줘",
+            "원어 유지 말고 번역해줘",
+            "Don't, under any circumstances, convert tables to images",
+            "표를 이미지로 만드는 대신 텍스트로 유지해줘",
+            "표를 이미지로 바꾸는 대신 텍스트로 둬",
+            "표는 이미지가 아니라 텍스트로 넣어줘",
+            "표는 이미지가 아니라 텍스트로 해줘",
+            "Use text rather than images for tables",
+            "Tables as text rather than images",
+            "표는 이미지로 바꾸면 안돼",
+            "표는 이미지로 바꾸진 마",
+            "표는 이미지로 안바꿔도 돼",
+            "표 이미지 변환 취소해줘",
+            "표는 이미지로 만들면 안돼",
+            "표를 이미지로 하면 안됨",
+            "표 이미지 변환은 사양할게",
+            "표를 이미지로 바꿀 필요 없어",
+            "Don\u{2019}t convert tables to images",
+            "Tables shouldn't be converted to images",
+            "You can't convert tables to images",
+            "I cannot convert tables to images",
+        ];
+        for text in must_skip {
+            assert!(
+                deterministic_fast_path(text, &doc_scope, &ir, false).is_none(),
+                "chat fast path wrongly triggered on negated/contrastive input: {text}"
+            );
+        }
+
+        // All positive table-to-image phrases (incl. long English & 6 extra Korean positives)
+        // MUST trigger ConvertAllTablesToImages via $0 fast path.
+        let must_convert_tables = [
+            "표가 깨지지 않게 이미지로 바꿔줘",
+            "표가 망가지지 않게 사진으로 변환해줘",
+            "원본 레이아웃을 살려서 표는 이미지로",
+            "표 모양 그대로 두고 이미지로 넣어줘",
+            "표는 글자가 잘리지 않고 보이게 이미지로",
+            "Convert tables to images without changing the text",
+            "Convert tables to images without losing layout",
+            "Instead of raw text, keep tables as images",
+            "Don't leave tables as broken HTML; convert tables to images",
+            "Tables are not rendering well, convert them to images",
+            "표가 안 보여서 이미지로 바꿔줘",
+            "표가 복잡하지만 이미지로 바꿔줘",
+            "제품 사양 표는 이미지로 바꿔줘",
+            "표가 흐트러지지 않게 이미지로 바꿔줘",
+            "표가 이상하지 않게 이미지로 바꿔줘",
+            "표 이미지 마지막 페이지까지 넣어줘",
+        ];
+        for text in must_convert_tables {
+            let plan = deterministic_fast_path(text, &doc_scope, &ir, false)
+                .unwrap_or_else(|| panic!("chat fast path wrongly skipped positive input: {text}"));
+            assert_eq!(
+                plan.ops,
+                vec![EditOp::ConvertAllTablesToImages { page_number: None }],
+                "unexpected fast-path ops for: {text}"
+            );
+        }
+
+        // ReplaceTextGlobal with find == replace MUST short-circuit as a pure no-op (zero changes,
+        // zero pages, zero IR mutation such as origin/human_locked).
+        let before_bytes = serde_json::to_vec(&ir).unwrap();
+        let existing_word = ir.chapters[0].blocks[1]
+            .plain_text()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(!existing_word.is_empty());
+        let (chgs, pgs) = apply_structural_edit_op(
+            &mut ir,
+            &EditOp::ReplaceTextGlobal {
+                find: existing_word.clone(),
+                replace: existing_word,
+                case_sensitive: false,
+            },
+        )
+        .unwrap();
+        assert!(chgs.is_empty(), "find == replace must emit no changes");
+        assert!(pgs.is_empty(), "find == replace must touch no pages");
+        assert_eq!(
+            serde_json::to_vec(&ir).unwrap(),
+            before_bytes,
+            "find == replace must not mutate BookIr origin or human_locked"
         );
     }
 }

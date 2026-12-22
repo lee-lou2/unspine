@@ -20,7 +20,7 @@ use tiff::tags::Tag as TiffTag;
 use unspine_core::AppError;
 
 const MAX_DECODE_DIM: u32 = 16_384;
-const MAX_DECODE_PIXELS: u64 = 64_000_000;
+const MAX_DECODE_PIXELS: u64 = 36_000_000;
 const MAX_DECODE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_EMBED_LONG_EDGE_PX: u32 = 3_000;
 const EMBED_JPEG_QUALITY: u8 = 93;
@@ -874,5 +874,30 @@ mod tests {
             pack_images_to_pdf(&[]),
             Err(AppError::InvalidPdf(_))
         ));
+    }
+
+    #[test]
+    fn decode_pixel_cap_allows_600dpi_a4_and_rejects_over_36mp() {
+        // 600 DPI A4 (4960x7016 = 34.8 MP) and exact 36 MP (6000x6000) fit within limit.
+        assert!(
+            validate_decode_dimensions("a4_600dpi.png", 4_960, 7_016, 4_960 * 7_016 * 4).is_ok()
+        );
+        assert!(
+            validate_decode_dimensions("exact_36mp.png", 6_000, 6_000, 6_000 * 6_000 * 4).is_ok()
+        );
+
+        // Over 36 MP (e.g. 6001x6000 or 8000x8000 RGBA bomb) is rejected before pixel decode.
+        let err_edge = validate_decode_dimensions("over_36mp.png", 6_001, 6_000, 6_001 * 6_000 * 4)
+            .expect_err("6001x6000 must exceed 36 MP cap");
+        assert!(
+            err_edge.to_string().contains("36 megapixel"),
+            "unexpected error: {err_edge}"
+        );
+        let err_64mp = validate_decode_dimensions("bomb_64mp.png", 8_000, 8_000, 8_000 * 8_000 * 4)
+            .expect_err("8000x8000 must exceed 36 MP cap");
+        assert!(
+            err_64mp.to_string().contains("36 megapixel"),
+            "unexpected error: {err_64mp}"
+        );
     }
 }

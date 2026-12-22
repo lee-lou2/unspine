@@ -1173,42 +1173,151 @@ fn normalize_apostrophes(s: &str) -> String {
     s.replace(['\u{2019}', '\u{2018}', '\u{02bc}', '\u{02b9}'], "'")
 }
 
-fn split_clauses(lower_norm: &str) -> Vec<String> {
-    let mut parts: Vec<String> = lower_norm
-        .split([',', '.', ';', '\n', '!', '?'])
-        .map(str::to_string)
-        .collect();
-    for sep in ["말고", "대신", "그리고"] {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PolarizedClause {
+    pub text: String,
+    pub contrastively_negated: bool,
+}
+
+fn find_ascii_phrase_word_boundary(haystack: &str, needle: &str) -> Option<usize> {
+    let mut from = 0usize;
+    while let Some(rel) = haystack[from..].find(needle) {
+        let start = from + rel;
+        let end = start + needle.len();
+        let left_ok = haystack[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let right_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if left_ok && right_ok {
+            return Some(start);
+        }
+        from = end;
+    }
+    None
+}
+
+/// Re-join parenthetical English negations such as
+/// `"don't, under any circumstances, convert tables to images"`
+/// so the commas around the parenthetical do not detach the negation opener from the action.
+fn rejoin_parenthetical_negations(sentence: &str) -> String {
+    const OPENERS: &[&str] = &[
+        "please don't",
+        "please dont",
+        "please do not",
+        "please never",
+        "don't",
+        "dont",
+        "do not",
+        "does not",
+        "did not",
+        "never",
+        "cannot",
+        "can't",
+        "cant",
+        "shouldn't",
+        "should not",
+        "mustn't",
+        "must not",
+        "won't",
+        "will not",
+        "wouldn't",
+        "would not",
+        "couldn't",
+        "could not",
+    ];
+    let trimmed = sentence.trim();
+    if let Some(first_comma) = trimmed.find(',') {
+        let prefix = trimmed[..first_comma].trim();
+        if OPENERS.contains(&prefix) {
+            let after_first = &trimmed[first_comma + 1..];
+            if let Some(second_comma) = after_first.find(',') {
+                let paren = after_first[..second_comma].trim();
+                let rest = after_first[second_comma + 1..].trim();
+                if !paren.is_empty() && !rest.is_empty() {
+                    return format!("{prefix} {paren} {rest}");
+                }
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+fn has_korean_strip_verb(s: &str) -> bool {
+    s.contains("제거")
+        || s.contains("삭제")
+        || s.contains("빼")
+        || s.contains("없애")
+        || s.contains("지워")
+        || s.contains("지우")
+}
+
+fn find_korean_contrastive_marker(segment: &str) -> Option<(usize, usize, &'static str)> {
+    let mut best: Option<(usize, usize, &'static str)> = None;
+    for marker in ["대신에", "대신", "말고", "아니라"] {
+        let mut from = 0usize;
+        while let Some(rel) = segment[from..].find(marker) {
+            let start = from + rel;
+            let end = start + marker.len();
+            let next_char = segment[end..].chars().next();
+            let right_ok = match marker {
+                "말고" => next_char
+                    .is_none_or(|c| !is_hangul_char(c) && !c.is_alphanumeric() || c == '도'),
+                "대신에" => next_char.is_none_or(|c| !is_hangul_char(c) && !c.is_alphanumeric()),
+                "대신" => next_char
+                    .is_none_or(|c| !is_hangul_char(c) && !c.is_alphanumeric() || c == '에'),
+                // Avoid conditional "아니라면"
+                "아니라" => next_char.is_none_or(|c| !is_hangul_char(c) && !c.is_alphanumeric()),
+                _ => false,
+            };
+            if right_ok {
+                if best.is_none_or(|(b_start, _, _)| start < b_start) {
+                    best = Some((start, end, marker));
+                }
+                break;
+            }
+            from = end;
+        }
+    }
+    best
+}
+
+fn split_neutral_clauses(segment: &str) -> Vec<String> {
+    let mut parts: Vec<String> = vec![segment.to_string()];
+    for ko_sep in [
+        "그리고",
+        "하지만",
+        "그러나",
+        "남겨두고",
+        "남겨 두고",
+        "유지하고",
+        "유지하며",
+        "놔두고",
+        "놔 두고",
+        "내버려두고",
+        "내버려 두고",
+    ] {
         let mut next = Vec::new();
         for p in parts {
-            for sub in p.split(sep) {
+            for sub in p.split(ko_sep) {
                 next.push(sub.to_string());
             }
         }
         parts = next;
     }
-    for word_sep in ["rather than", "however", "instead", "but", "and"] {
+    for word_sep in ["however", "but", "and"] {
         let mut next = Vec::new();
         for p in parts {
             let mut rest = p.as_str();
             let mut pushed_any = false;
-            while let Some(rel) = rest.find(word_sep) {
+            while let Some(rel) = find_ascii_phrase_word_boundary(rest, word_sep) {
                 let end = rel + word_sep.len();
-                let left_ok = rest[..rel]
-                    .chars()
-                    .next_back()
-                    .is_none_or(|c| !c.is_alphanumeric());
-                let right_ok = rest[end..]
-                    .chars()
-                    .next()
-                    .is_none_or(|c| !c.is_alphanumeric());
-                if left_ok && right_ok {
-                    next.push(rest[..rel].to_string());
-                    rest = &rest[end..];
-                    pushed_any = true;
-                } else {
-                    break;
-                }
+                next.push(rest[..rel].to_string());
+                rest = &rest[end..];
+                pushed_any = true;
             }
             if pushed_any || !rest.is_empty() {
                 next.push(rest.to_string());
@@ -1221,6 +1330,114 @@ fn split_clauses(lower_norm: &str) -> Vec<String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect()
+}
+
+fn split_korean_contrastive(segment: &str, out: &mut Vec<PolarizedClause>) {
+    let trimmed = segment.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Some((pos, end, marker)) = find_korean_contrastive_marker(trimmed) {
+        let left = trimmed[..pos].trim();
+        let right = trimmed[end..].trim();
+        // Protective discarding phrasing: "머리글과 바닥글은 남기지 말고 제거해줘"
+        // ("don't leave headers/footers, remove them") keeps subject + remove verb together.
+        if marker == "말고"
+            && left.ends_with("남기지")
+            && has_korean_strip_verb(right)
+            && !has_korean_strip_verb(left)
+            && !left.contains("이미지")
+            && !left.contains("사진")
+            && !left.contains("그림")
+            && !left.contains("캡처")
+            && !left.contains("원어")
+            && !left.contains("원문")
+        {
+            let stem = left.trim_end_matches("남기지").trim();
+            let combined = format!("{stem} {right}");
+            split_korean_contrastive(&combined, out);
+            return;
+        }
+        if !left.is_empty() {
+            out.push(PolarizedClause {
+                text: left.to_string(),
+                contrastively_negated: true,
+            });
+        }
+        if !right.is_empty() {
+            split_korean_contrastive(right, out);
+        }
+        return;
+    }
+    for leaf in split_neutral_clauses(trimmed) {
+        out.push(PolarizedClause {
+            text: leaf,
+            contrastively_negated: false,
+        });
+    }
+}
+
+fn split_sentence_polarized(sentence: &str, out: &mut Vec<PolarizedClause>) {
+    let rejoined = rejoin_parenthetical_negations(sentence);
+    let trimmed = rejoined.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+
+    // Handle English contrastive "instead of X" / "rather than X" BEFORE comma splitting so
+    // sentence-initial "Instead of images, keep tables as text" marks ONLY "images" negated
+    // and "keep tables as text" positive.
+    let mut en_best: Option<(usize, usize)> = None;
+    for marker in ["instead of", "rather than"] {
+        if let Some(pos) = find_ascii_phrase_word_boundary(trimmed, marker)
+            && en_best.is_none_or(|(b_pos, _)| pos < b_pos)
+        {
+            en_best = Some((pos, pos + marker.len()));
+        }
+    }
+    if let Some((pos, end)) = en_best {
+        let left = trimmed[..pos].trim();
+        let rest = trimmed[end..].trim();
+        if !left.is_empty() {
+            split_sentence_polarized(left, out);
+        }
+        if let Some(comma_idx) = rest.find(',') {
+            let neg_part = rest[..comma_idx].trim();
+            let pos_after = rest[comma_idx + 1..].trim();
+            if !neg_part.is_empty() {
+                out.push(PolarizedClause {
+                    text: neg_part.to_string(),
+                    contrastively_negated: true,
+                });
+            }
+            if !pos_after.is_empty() {
+                split_sentence_polarized(pos_after, out);
+            }
+        } else if !rest.is_empty() {
+            out.push(PolarizedClause {
+                text: rest.to_string(),
+                contrastively_negated: true,
+            });
+        }
+        return;
+    }
+
+    // Split remaining commas, then process Korean contrastive markers inside each comma segment.
+    for comma_part in trimmed.split(',') {
+        split_korean_contrastive(comma_part, out);
+    }
+}
+
+/// Parse an instruction into polarity-tagged clauses, preserving which side of contrastive
+/// constructions (`X 말고 Y`, `X 대신 Y`, `X 아니라 Y`, `instead of X`, `rather than X`) is
+/// negated vs positive, and re-joining parenthetical English negations.
+pub(crate) fn parse_polarized_clauses(text: &str) -> Vec<PolarizedClause> {
+    let lower_norm = normalize_apostrophes(&text.to_lowercase());
+    let mut out = Vec::new();
+    for sentence in lower_norm.split(['.', ';', '\n', '!', '?']) {
+        split_sentence_polarized(sentence, &mut out);
+    }
+    out
 }
 
 fn clause_mentions_keyword(clause: &str, keyword: &str) -> bool {
@@ -1237,68 +1454,138 @@ fn clause_mentions_keyword(clause: &str, keyword: &str) -> bool {
 
 fn mask_protective_qualifiers(clause: &str) -> String {
     let mut cleaned = clause.to_string();
+    const DAMAGE_STEMS: &[&str] = &[
+        "망가지지",
+        "흐트러지지",
+        "이상하지",
+        "깨지지",
+        "잘리지",
+        "끊기지",
+        "틀어지지",
+        "무너지지",
+        "뭉개지지",
+        "흐려지지",
+        "누락되지",
+        "사라지지",
+        "훼손되지",
+        "바뀌지",
+        "변하지",
+    ];
+    for stem in DAMAGE_STEMS {
+        for tail in [" 않게", " 않도록", " 않고", " 않", "않게", "않도록", "않고"] {
+            let pat = format!("{stem}{tail}");
+            if cleaned.contains(&pat) {
+                cleaned = cleaned.replace(&pat, " ");
+            }
+        }
+    }
     for benign in [
-        "깨지지 않게",
-        "깨지지 않도록",
-        "깨지지 않고",
-        "깨지지 않",
-        "잘리지 않게",
-        "잘리지 않도록",
-        "잘리지 않고",
-        "잘리지 않",
-        "틀어지지 않게",
-        "틀어지지 않도록",
-        "틀어지지 않고",
-        "무너지지 않게",
-        "무너지지 않도록",
-        "무너지지 않고",
-        "뭉개지지 않게",
-        "뭉개지지 않도록",
-        "뭉개지지 않고",
-        "흐려지지 않게",
-        "흐려지지 않도록",
-        "흐려지지 않고",
-        "누락되지 않게",
-        "누락되지 않도록",
-        "누락되지 않고",
-        "바뀌지 않게",
-        "바뀌지 않도록",
-        "바뀌지 않고",
-        "변하지 않게",
-        "변하지 않도록",
-        "변하지 않고",
+        "안 보여",
+        "안 보이",
+        "안보여",
+        "안보이",
         "남기지 말고",
         "남기지 않고",
         "남기지 않게",
+        "남기지 않도록",
+        "번역하지 않고",
+        "번역하지 않게",
+        "번역하지 않도록",
     ] {
-        cleaned = cleaned.replace(benign, " ");
+        if cleaned.contains(benign) {
+            cleaned = cleaned.replace(benign, " ");
+        }
     }
     cleaned
 }
 
-fn clause_has_negation_cue(clause: &str, action_keywords: &[&str]) -> bool {
+/// Detect genuine Korean verb-negation patterns `~지 마` / `~진 마` / `~지 말` while rejecting
+/// cross-word false matches like `"표 이미[지 마]지막 페이지까지"`, `"페이지 마"`, `"까지 마"`.
+fn has_korean_ji_ma_negation(clause: &str) -> bool {
+    const NON_VERB_JI_PREFIXES: &[&str] = &["이미", "페이", "까", "표", "용", "잡", "편", "단"];
+    for pat in ["지 마", "지마", "진 마", "진마"] {
+        let mut from = 0usize;
+        while let Some(rel) = clause[from..].find(pat) {
+            let start = from + rel;
+            let end = start + pat.len();
+            let before = &clause[..start];
+            let after = &clause[end..];
+            let is_noun_ji = NON_VERB_JI_PREFIXES
+                .iter()
+                .any(|pref| before.ends_with(pref));
+            let next_char = after.chars().next();
+            // Reject "마지..." (e.g. "마지막") and require a valid verb ending / boundary after "마".
+            let valid_after_ma = next_char.is_none_or(|c| {
+                !is_hangul_char(c) && !c.is_alphanumeric()
+                    || matches!(c, '세' | '십' | '시' | '라' | '요' | '아' | '고')
+            });
+            if !is_noun_ji && valid_after_ma {
+                return true;
+            }
+            from = end;
+        }
+    }
+    for pat in ["지 말", "지말", "진 말", "진말"] {
+        let mut from = 0usize;
+        while let Some(rel) = clause[from..].find(pat) {
+            let start = from + rel;
+            let end = start + pat.len();
+            let before = &clause[..start];
+            let after = &clause[end..];
+            let is_noun_ji = NON_VERB_JI_PREFIXES
+                .iter()
+                .any(|pref| before.ends_with(pref));
+            let next_char = after.chars().next();
+            let valid_after_mal = next_char.is_none_or(|c| {
+                !is_hangul_char(c) && !c.is_alphanumeric()
+                    || matches!(c, '고' | '아' | '라' | '기' | '자' | '것' | '게')
+            });
+            if !is_noun_ji && valid_after_mal {
+                return true;
+            }
+            from = end;
+        }
+    }
+    false
+}
+
+fn has_korean_an_negation_compound(clause: &str) -> bool {
+    const AN_COMPOUNDS: &[&str] = &[
+        "안 돼", "안돼", "안 됨", "안됨", "안 바", "안바", "안 만", "안만", "안 넣", "안넣",
+        "안 하", "안하", "안 해", "안해", "안 할", "안할", "안 쓰", "안쓰", "안 변", "안변",
+        "안 제", "안제", "안 삭", "안삭", "안 지", "안지", "안 건", "안건", "안 유", "안유",
+        "안 남", "안남", "안 빼", "안빼", "안 없", "안없",
+    ];
+    for pat in AN_COMPOUNDS {
+        let mut from = 0usize;
+        while let Some(rel) = clause[from..].find(pat) {
+            let start = from + rel;
+            let left_ok = clause[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !is_hangul_char(c) && !c.is_alphanumeric());
+            if left_ok {
+                return true;
+            }
+            from = start + pat.len();
+        }
+    }
+    false
+}
+
+pub(crate) fn clause_has_negation_cue(clause: &str, action_keywords: &[&str]) -> bool {
     // Handle English "without <tail>": only negate when `<tail>` mentions the action itself
     // (so "Convert tables to images without changing the text" stays positive).
     let mut target = clause.to_string();
-    if let Some(idx) = target.find("without") {
-        let left_ok = target[..idx]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !c.is_alphanumeric());
-        let right_ok = target[idx + "without".len()..]
-            .chars()
-            .next()
-            .is_none_or(|c| !c.is_alphanumeric());
-        if left_ok && right_ok {
-            let tail = &target[idx + "without".len()..];
-            if action_keywords
-                .iter()
-                .any(|kw| clause_mentions_keyword(tail, kw))
-            {
-                return true;
-            }
-            target.truncate(idx);
+    if let Some(idx) = find_ascii_phrase_word_boundary(&target, "without") {
+        let tail = &target[idx + "without".len()..];
+        if action_keywords
+            .iter()
+            .any(|kw| clause_mentions_keyword(tail, kw))
+        {
+            return true;
         }
+        target.truncate(idx);
     }
 
     if !action_keywords
@@ -1310,29 +1597,21 @@ fn clause_has_negation_cue(clause: &str, action_keywords: &[&str]) -> bool {
 
     let cleaned = mask_protective_qualifiers(&target);
 
+    if has_korean_ji_ma_negation(&cleaned) || has_korean_an_negation_compound(&cleaned) {
+        return true;
+    }
+
     for ko in [
-        "안돼",
-        "안됨",
-        "안 돼",
-        "안 됨",
-        "안바꿔",
-        "안 바꿔",
-        "안만들",
-        "안 만들",
-        "안빼",
-        "안 빼",
-        "안지워",
-        "안 지워",
-        "안없애",
-        "안 없애",
-        "진 마",
-        "진마",
-        "지 마",
-        "지마",
+        "하지 않",
+        "하지않",
         "하지 마",
         "하지마",
         "하지 말",
         "하지말",
+        "하지 못",
+        "하지못",
+        "하지는",
+        "하진",
         "말아",
         "말 것",
         "말것",
@@ -1365,7 +1644,10 @@ fn clause_has_negation_cue(clause: &str, action_keywords: &[&str]) -> bool {
         "없애지",
         "지우지",
         "건드리지",
-        "사양",
+        "사양할",
+        "사양합",
+        "사양하",
+        "사양해",
         "필요 없",
         "필요없",
         "취소",
@@ -1375,23 +1657,6 @@ fn clause_has_negation_cue(clause: &str, action_keywords: &[&str]) -> bool {
         if cleaned.contains(ko) {
             return true;
         }
-    }
-    // In a clause that specifically says "하지" (e.g. "이미지로 하지 말고"), flag it.
-    if cleaned.contains("하지") && !cleaned.contains("번역하지") {
-        return true;
-    }
-    // Word-boundary Korean "안 " (avoid matching inside words like "보안 " / "제안 ").
-    let mut from = 0usize;
-    while let Some(rel) = cleaned[from..].find("안 ") {
-        let start = from + rel;
-        let left_ok = cleaned[..start]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !is_hangul_char(c) && !c.is_alphanumeric());
-        if left_ok {
-            return true;
-        }
-        from = start + "안 ".len();
     }
     // English contractions (`don't`, `shouldn't`, `can't`, `won't`, etc.) and negation words.
     if cleaned.contains("n't") {
@@ -1447,17 +1712,58 @@ fn clause_has_negation_cue(clause: &str, action_keywords: &[&str]) -> bool {
     false
 }
 
-/// Clause-aware negation guard: returns `true` only when a negation cue applies inside a clause
-/// containing one of `action_keywords`, preventing protective phrases or separate contrast clauses
-/// from falsely rejecting positive instructions.
+/// Clause-aware & contrastive negation guard: returns `true` when any contrastive-negated clause
+/// mentions one of `action_keywords` OR any positive clause contains a negation cue targeting
+/// `action_keywords`.
 pub fn is_action_negated(text: &str, action_keywords: &[&str]) -> bool {
-    let lower_norm = normalize_apostrophes(&text.to_lowercase());
-    for clause in split_clauses(&lower_norm) {
-        if clause_has_negation_cue(&clause, action_keywords) {
+    for clause in parse_polarized_clauses(text) {
+        if clause.contrastively_negated {
+            if action_keywords
+                .iter()
+                .any(|kw| clause_mentions_keyword(&clause.text, kw))
+            {
+                return true;
+            }
+        } else if clause_has_negation_cue(&clause.text, action_keywords) {
             return true;
         }
     }
     false
+}
+
+pub(crate) fn has_image_cue(lower: &str) -> bool {
+    lower.contains("사진")
+        || lower.contains("이미지")
+        || lower.contains("그림")
+        || lower.contains("캡처")
+        || has_ascii_word(lower, "image")
+        || has_ascii_word(lower, "images")
+        || has_ascii_word(lower, "photo")
+        || has_ascii_word(lower, "photos")
+        || has_ascii_word(lower, "picture")
+        || has_ascii_word(lower, "pictures")
+}
+
+pub(crate) fn has_strip_cue(lower: &str) -> bool {
+    lower.contains("제거")
+        || lower.contains("삭제")
+        || lower.contains("빼")
+        || has_ascii_word(lower, "strip")
+        || has_ascii_word(lower, "remove")
+        || has_ascii_word(lower, "omit")
+        || has_ascii_word(lower, "drop")
+}
+
+/// Returns `true` when `text` has at least one positive (non-negated) clause containing BOTH
+/// a page header/footer mention AND a remove/strip verb (preventing cross-clause false matches
+/// like `"머리글은 남겨두고 각주만 삭제해줘"` or `"Keep headers, remove footnotes"`).
+pub(crate) fn has_positive_header_footer_strip_clause(text: &str) -> bool {
+    parse_polarized_clauses(text).iter().any(|c| {
+        !c.contrastively_negated
+            && is_page_header_footer_mention(&c.text)
+            && has_strip_cue(&c.text)
+            && !clause_has_negation_cue(&c.text, HEADER_FOOTER_STRIP_ACTION_KEYWORDS)
+    })
 }
 
 /// Infer a canonical `RuleCategory` and `RuleAction` from a Korean or English natural-language
@@ -1482,18 +1788,18 @@ pub fn infer_rule_action_and_category(
     }
 
     let lower = instruction.to_lowercase();
+    let clauses = parse_polarized_clauses(instruction);
     let has_table = mentions_table_word(&lower);
-    let has_image_cue = lower.contains("사진")
-        || lower.contains("이미지")
-        || lower.contains("그림")
-        || lower.contains("캡처")
-        || has_ascii_word(&lower, "image")
-        || has_ascii_word(&lower, "images")
-        || has_ascii_word(&lower, "photo")
-        || has_ascii_word(&lower, "photos")
-        || has_ascii_word(&lower, "picture")
-        || has_ascii_word(&lower, "pictures");
-    let wants_html_revert = lower.contains("html") || lower.contains("텍스트 표");
+    let has_positive_image_cue = clauses.iter().any(|c| {
+        !c.contrastively_negated
+            && has_image_cue(&c.text)
+            && !clause_has_negation_cue(&c.text, TABLE_IMAGE_ACTION_KEYWORDS)
+    });
+    let wants_html_revert = clauses.iter().any(|c| {
+        !c.contrastively_negated
+            && (c.text.contains("html") || c.text.contains("텍스트 표"))
+            && !clause_has_negation_cue(&c.text, REVERT_HTML_ACTION_KEYWORDS)
+    });
     let has_math = lower.contains("수식")
         || has_ascii_word(&lower, "formula")
         || has_ascii_word(&lower, "formulas")
@@ -1501,42 +1807,45 @@ pub fn infer_rule_action_and_category(
         || has_ascii_word(&lower, "equations")
         || has_ascii_word(&lower, "math");
     let has_hf = is_page_header_footer_mention(&lower);
-    let has_strip = lower.contains("제거")
-        || lower.contains("삭제")
-        || lower.contains("빼")
-        || has_ascii_word(&lower, "strip")
-        || has_ascii_word(&lower, "remove")
-        || has_ascii_word(&lower, "omit")
-        || has_ascii_word(&lower, "drop");
 
     if has_table
-        && has_image_cue
+        && has_positive_image_cue
         && !wants_html_revert
         && !is_action_negated(instruction, TABLE_IMAGE_ACTION_KEYWORDS)
     {
         return (RuleCategory::Table, RuleAction::TablesAsImages);
     }
 
-    if has_math && has_image_cue && !is_action_negated(instruction, MATH_IMAGE_ACTION_KEYWORDS) {
+    if has_math
+        && has_positive_image_cue
+        && !is_action_negated(instruction, MATH_IMAGE_ACTION_KEYWORDS)
+    {
         return (RuleCategory::Math, RuleAction::MathAsImages);
     }
 
-    if has_hf && has_strip && !is_action_negated(instruction, HEADER_FOOTER_STRIP_ACTION_KEYWORDS) {
+    if has_positive_header_footer_strip_clause(instruction)
+        && !is_action_negated(instruction, HEADER_FOOTER_STRIP_ACTION_KEYWORDS)
+    {
         return (RuleCategory::HeaderFooter, RuleAction::StripHeadersFooters);
     }
 
-    let has_preserve_term = lower.contains("원어")
-        || lower.contains("원문 유지")
-        || lower.contains("원문 표기")
-        || lower.contains("원문 그대로")
-        || lower.contains("번역하지")
-        || lower.contains("고유명사")
-        || lower.contains("전문용어")
-        || lower.contains("original term")
-        || lower.contains("preserve")
-        || lower.contains("verbatim")
-        || lower.contains("keep terms");
-    if has_preserve_term && !is_action_negated(instruction, PRESERVE_TERMS_ACTION_KEYWORDS) {
+    let has_positive_preserve_term = clauses.iter().any(|c| {
+        !c.contrastively_negated
+            && (c.text.contains("원어")
+                || c.text.contains("원문 유지")
+                || c.text.contains("원문 표기")
+                || c.text.contains("원문 그대로")
+                || c.text.contains("번역하지")
+                || c.text.contains("고유명사")
+                || c.text.contains("전문용어")
+                || c.text.contains("original term")
+                || c.text.contains("preserve")
+                || c.text.contains("verbatim")
+                || c.text.contains("keep terms"))
+            && !clause_has_negation_cue(&c.text, PRESERVE_TERMS_ACTION_KEYWORDS)
+    });
+    if has_positive_preserve_term && !is_action_negated(instruction, PRESERVE_TERMS_ACTION_KEYWORDS)
+    {
         let terms = extract_quoted_terms(instruction);
         return (
             RuleCategory::Terminology,
@@ -1795,5 +2104,143 @@ mod tests {
             .collect();
         let bytes = serde_json::to_vec(&too_many).unwrap();
         assert!(parse_rules_json_strict(&bytes, 20, 300).is_err());
+    }
+
+    #[test]
+    fn r3_contrastive_parenthetical_locality_and_positive_intent_matrix() {
+        // All P0 contrastive, parenthetical, and object-action locality phrases MUST stay CustomPrompt.
+        let p0_must_not_trigger = [
+            "표는 이미지 말고 텍스트로 넣어줘",
+            "표는 사진 말고 글자 표로 해줘",
+            "표는 이미지 변환 말고 그대로 둬",
+            "표 이미지 말고 텍스트",
+            "표는 이미지 말고 텍스트로 해줘",
+            "표는 이미지 말고 그대로 둬",
+            "Keep tables as text instead of images",
+            "Instead of images, keep tables as text",
+            "머리글은 삭제 말고 유지해줘",
+            "머리글 제거 말고 그대로 둬",
+            "머리글은 남겨두고 각주만 삭제해줘",
+            "Keep headers, remove footnotes",
+            "수식은 이미지 말고 LaTeX로 해줘",
+            "원어 유지 말고 번역해줘",
+            "Don't, under any circumstances, convert tables to images",
+            "표를 이미지로 만드는 대신 텍스트로 유지해줘",
+            "표를 이미지로 바꾸는 대신 텍스트로 둬",
+            "표는 이미지가 아니라 텍스트로 넣어줘",
+            "표는 이미지가 아니라 텍스트로 해줘",
+            "Use text rather than images for tables",
+            "Tables as text rather than images",
+        ];
+        for text in p0_must_not_trigger {
+            let (_, act) = infer_rule_action_and_category(text, None, None);
+            assert_eq!(
+                act,
+                RuleAction::CustomPrompt,
+                "P0 contrastive/locality phrase must NOT trigger structured action: {text}"
+            );
+        }
+
+        // All 12 R2 negated variants remain CustomPrompt.
+        let r2_negated = [
+            "표는 이미지로 바꾸면 안돼",
+            "표는 이미지로 바꾸진 마",
+            "표는 이미지로 안바꿔도 돼",
+            "표 이미지 변환 취소해줘",
+            "표는 이미지로 만들면 안돼",
+            "표를 이미지로 하면 안됨",
+            "표 이미지 변환은 사양할게",
+            "표를 이미지로 바꿀 필요 없어",
+            "Don\u{2019}t convert tables to images",
+            "Tables shouldn't be converted to images",
+            "You can't convert tables to images",
+            "I cannot convert tables to images",
+        ];
+        for text in r2_negated {
+            let (_, act) = infer_rule_action_and_category(text, None, None);
+            assert_eq!(
+                act,
+                RuleAction::CustomPrompt,
+                "R2 negated phrase must remain CustomPrompt: {text}"
+            );
+        }
+
+        // Required positive phrases (including P1-1 fixes) + 6 extra positive phrases.
+        let positive_cases = [
+            (
+                "표가 깨지지 않게 이미지로 바꿔줘",
+                RuleAction::TablesAsImages,
+            ),
+            (
+                "표가 망가지지 않게 사진으로 변환해줘",
+                RuleAction::TablesAsImages,
+            ),
+            (
+                "원본 레이아웃을 살려서 표는 이미지로",
+                RuleAction::TablesAsImages,
+            ),
+            (
+                "표 모양 그대로 두고 이미지로 넣어줘",
+                RuleAction::TablesAsImages,
+            ),
+            (
+                "표는 글자가 잘리지 않고 보이게 이미지로",
+                RuleAction::TablesAsImages,
+            ),
+            (
+                "Convert tables to images without changing the text",
+                RuleAction::TablesAsImages,
+            ),
+            (
+                "Convert tables to images without losing layout",
+                RuleAction::TablesAsImages,
+            ),
+            (
+                "Instead of raw text, keep tables as images",
+                RuleAction::TablesAsImages,
+            ),
+            (
+                "Don't leave tables as broken HTML; convert tables to images",
+                RuleAction::TablesAsImages,
+            ),
+            (
+                "Tables are not rendering well, convert them to images",
+                RuleAction::TablesAsImages,
+            ),
+            ("표가 안 보여서 이미지로 바꿔줘", RuleAction::TablesAsImages),
+            (
+                "표가 복잡하지만 이미지로 바꿔줘",
+                RuleAction::TablesAsImages,
+            ),
+            ("제품 사양 표는 이미지로 바꿔줘", RuleAction::TablesAsImages),
+            (
+                "표가 흐트러지지 않게 이미지로 바꿔줘",
+                RuleAction::TablesAsImages,
+            ),
+            (
+                "표가 이상하지 않게 이미지로 바꿔줘",
+                RuleAction::TablesAsImages,
+            ),
+            (
+                "표 이미지 마지막 페이지까지 넣어줘",
+                RuleAction::TablesAsImages,
+            ),
+            ("수식이 깨지지 않도록 이미지로", RuleAction::MathAsImages),
+            (
+                "머리글과 바닥글은 남기지 말고 제거해줘",
+                RuleAction::StripHeadersFooters,
+            ),
+            (
+                "Remove headers and footers, not the footnotes",
+                RuleAction::StripHeadersFooters,
+            ),
+        ];
+        for (text, expected) in positive_cases {
+            let (_, act) = infer_rule_action_and_category(text, None, None);
+            assert_eq!(
+                act, expected,
+                "positive phrase wrongly blocked or misclassified: {text}"
+            );
+        }
     }
 }

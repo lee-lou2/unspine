@@ -3212,7 +3212,7 @@ fn r2_reanalyze_dedup_chapter_split_footnote_and_pagebreak() {
         },
     ];
 
-    splice_reanalyzed_page_blocks(&mut ir, 4, fresh_blocks, true, Some("4"));
+    splice_reanalyzed_page_blocks(&mut ir, 4, fresh_blocks, true, Some("4"), None, None);
 
     // Empty chapter ch-003 is pruned.
     assert_eq!(ir.chapters.len(), 2, "empty chapter must be removed");
@@ -3504,7 +3504,7 @@ fn r2_table_span_bbox_requires_first_and_last_row() {
         span("합계", 0.26, 0.28, 0.10, 0.30),
         span("360억원", 0.26, 0.28, 0.45, 0.65),
     ]);
-    let box_full = resolve_table_bbox_from_spans(&sig_bridged, &headers, &rows, None, &[])
+    let box_full = resolve_table_bbox_from_spans(&sig_bridged, &headers, &rows, None, &[], &[])
         .expect("bridged span cluster covering first & last rows");
     assert!(
         box_full.top <= 0.11 && box_full.bottom >= 0.27,
@@ -3523,7 +3523,1303 @@ fn r2_table_span_bbox_requires_first_and_last_row() {
         span("360억원", 0.44, 0.46, 0.45, 0.65),
     ]);
     assert!(
-        resolve_table_bbox_from_spans(&sig_split, &headers, &rows, None, &[]).is_none(),
+        resolve_table_bbox_from_spans(&sig_split, &headers, &rows, None, &[], &[]).is_none(),
         "must reject half-table span cluster missing final row"
     );
+}
+
+#[test]
+fn r3_reanalyze_page1_preserves_absorbed_paragraph_and_split_table_continuations() {
+    use crate::pipeline::splice_reanalyzed_page_blocks;
+    use unspine_core::{
+        AnchorTrust, BookIr, BookMetadata, Chapter, LangTag, OriginTier, PageDraft, PageRoute,
+        PageVerifyState, RubySegment, TableCell, TableRenderMode, TableRow, WritingDirection,
+    };
+
+    let make_cell = |t: &str, is_header: bool| TableCell {
+        content: vec![Inline::Text { text: t.into() }],
+        colspan: 1,
+        rowspan: 1,
+        is_header,
+    };
+    let make_row = |cols: &[&str], is_header: bool| TableRow {
+        cells: cols.iter().map(|c| make_cell(c, is_header)).collect(),
+    };
+    let make_draft = |page_num: u32, blocks: Vec<Block>| PageDraft {
+        page_num,
+        revision: 1,
+        route: PageRoute::VlmAnchored,
+        anchor_trust: AnchorTrust::High,
+        verify_state: PageVerifyState::Verified,
+        human_locked: false,
+        writing_direction: WritingDirection::LtrHorizontal,
+        printed_folio: Some(page_num.to_string()),
+        is_chapter_break: false,
+        continues_prev_page: page_num > 1,
+        continues_next_page: page_num == 1,
+        blocks,
+        slot_accounting: Vec::new(),
+        dropped_elements: Vec::new(),
+        anchor_discrepancies: Vec::new(),
+        uncertainty_flags: Vec::new(),
+        degraded: None,
+    };
+
+    // --- Part A: Cross-page paragraph continuation (with Ruby + NoteRef preserved) ---
+    let p1_pre = "In the spring of that year the harbour board issued new instructions, and from then on the keeper wrote that every vessel which passed the northern reef was entered into the book together with the";
+    let p2_cont_inlines = vec![
+        Inline::Text {
+            text: "weather it carried, the hour of its passing, and the ".into(),
+        },
+        Inline::Ruby {
+            segments: vec![RubySegment {
+                base: "旗".into(),
+                rt: "はた".into(),
+            }],
+            emit_rp: true,
+        },
+        Inline::Text {
+            text: " colour of its signal flags, so that nobody could later claim the reef had gone unwatched.".into(),
+        },
+        Inline::NoteRef {
+            note_id: "fn-2-1".into(),
+            label: "2".into(),
+            target_href: None,
+        },
+    ];
+    let mut stitched_p1 = vec![Inline::Text {
+        text: format!("{p1_pre} "),
+    }];
+    stitched_p1.extend(p2_cont_inlines.clone());
+
+    let old_p1_draft = make_draft(
+        1,
+        vec![Block::Paragraph {
+            id: "p0001_b001".into(),
+            content: vec![Inline::Text {
+                text: p1_pre.into(),
+            }],
+            source_page: 1,
+            origin: OriginTier::VlmPrimary,
+            human_locked: false,
+        }],
+    );
+    let next_p2_draft = make_draft(
+        2,
+        vec![
+            Block::Paragraph {
+                id: "p0002_b001".into(),
+                content: p2_cont_inlines.clone(),
+                source_page: 2,
+                origin: OriginTier::VlmPrimary,
+                human_locked: false,
+            },
+            Block::Paragraph {
+                id: "p0002_b002".into(),
+                content: vec![Inline::Text {
+                    text: "This rule survived three reorganisations of the lighthouse service."
+                        .into(),
+                }],
+                source_page: 2,
+                origin: OriginTier::VlmPrimary,
+                human_locked: false,
+            },
+        ],
+    );
+
+    let mut ir = BookIr {
+        schema_version: 1,
+        metadata: BookMetadata {
+            identifier: "urn:uuid:00000000-0000-4000-8000-000000000010".into(),
+            title: "Harbor Notes".into(),
+            subtitle: None,
+            authors: Vec::new(),
+            language: LangTag::En,
+            writing_direction: WritingDirection::LtrHorizontal,
+            cover_asset_id: None,
+            source_filename: "crosspage.pdf".into(),
+            source_pages: 2,
+            modified_utc: "2026-01-01T00:00:00Z".into(),
+        },
+        chapters: vec![Chapter {
+            id: "ch-001".into(),
+            title: "Chapter One".into(),
+            language: Some("en".into()),
+            writing_direction: None,
+            start_page: 1,
+            end_page: 2,
+            blocks: vec![
+                Block::Paragraph {
+                    id: "p0001_b001".into(),
+                    content: stitched_p1,
+                    source_page: 1,
+                    origin: OriginTier::VlmPrimary,
+                    human_locked: false,
+                },
+                Block::PageBreak {
+                    id: "pb-p0002".into(),
+                    original_page: 2,
+                    label: "2".into(),
+                },
+                Block::Paragraph {
+                    id: "p0002_b002".into(),
+                    content: vec![Inline::Text {
+                        text: "This rule survived three reorganisations of the lighthouse service."
+                            .into(),
+                    }],
+                    source_page: 2,
+                    origin: OriginTier::VlmPrimary,
+                    human_locked: false,
+                },
+            ],
+            footnotes: Vec::new(),
+            is_titlepage: false,
+        }],
+        assets: Vec::new(),
+        style_overrides: None,
+    };
+
+    // Reanalyze page 1 (returns only page 1's own text ending at "...together with the").
+    let fresh_p1 = vec![Block::Paragraph {
+        id: "r_p0001_b001".into(),
+        content: vec![Inline::Text {
+            text: p1_pre.into(),
+        }],
+        source_page: 1,
+        origin: OriginTier::VlmRepaired,
+        human_locked: false,
+    }];
+    splice_reanalyzed_page_blocks(
+        &mut ir,
+        1,
+        fresh_p1,
+        true,
+        Some("1"),
+        Some(&old_p1_draft),
+        Some(&next_p2_draft),
+    );
+
+    let first_blk = &ir.chapters[0].blocks[0];
+    let first_txt = first_blk.plain_text();
+    assert!(
+        first_txt.contains("together with the weather it carried"),
+        "reanalyzing page 1 must preserve absorbed page-2 continuation with clean space join, got: {first_txt}"
+    );
+    assert!(
+        first_txt.contains("gone unwatched."),
+        "absorbed page-2 tail must not be truncated: {first_txt}"
+    );
+    let Block::Paragraph { content, .. } = first_blk else {
+        panic!("expected Paragraph");
+    };
+    assert!(
+        content.iter().any(|i| matches!(
+            i,
+            Inline::Ruby { segments, .. }
+                if segments.iter().any(|s| s.base == "旗" && s.rt == "はた")
+        )),
+        "Ruby inline in absorbed continuation must be preserved"
+    );
+    assert!(
+        content
+            .iter()
+            .any(|i| matches!(i, Inline::NoteRef { note_id, .. } if note_id == "fn-2-1")),
+        "NoteRef inline in absorbed continuation must be preserved"
+    );
+
+    // Part A2: If reanalyzed page 1 does NOT end with a Paragraph, preserved continuation is
+    // emitted as a standalone Paragraph right after replacements.
+    let mut ir_non_para = ir.clone();
+    splice_reanalyzed_page_blocks(
+        &mut ir_non_para,
+        1,
+        vec![Block::Heading {
+            id: "r_p0001_h001".into(),
+            level: 2,
+            content: vec![Inline::Text {
+                text: "Section Summary".into(),
+            }],
+            source_page: 1,
+            origin: OriginTier::VlmRepaired,
+        }],
+        true,
+        Some("1"),
+        Some(&old_p1_draft),
+        Some(&next_p2_draft),
+    );
+    assert!(
+        ir_non_para.chapters[0]
+            .blocks
+            .iter()
+            .any(|b| matches!(b, Block::Paragraph { .. })
+                && b.plain_text().contains("weather it carried")),
+        "absorbed continuation must be emitted as a standalone Paragraph when page 1 no longer ends with a Paragraph"
+    );
+
+    // --- Part B: Split-table continuation preserved when reanalyzing page 1 ---
+    let hdr = vec![make_row(
+        &["Harbour", "Vessels logged", "Fog signals"],
+        true,
+    )];
+    let p1_rows: Vec<TableRow> = (0..22)
+        .map(|i| {
+            make_row(
+                &[
+                    &format!("Harbour {i} Point"),
+                    &format!("{}", 1200 + 37 * i),
+                    &format!("{}", 40 + 3 * i),
+                ],
+                false,
+            )
+        })
+        .collect();
+    let p2_rows: Vec<TableRow> = (22..28)
+        .map(|i| {
+            make_row(
+                &[
+                    &format!("Harbour {i} Point"),
+                    &format!("{}", 1200 + 37 * i),
+                    &format!("{}", 40 + 3 * i),
+                ],
+                false,
+            )
+        })
+        .collect();
+    let mut merged_rows = p1_rows.clone();
+    merged_rows.extend(p2_rows.clone());
+
+    let old_tbl_draft = make_draft(
+        1,
+        vec![Block::Table {
+            id: "p0001_t001".into(),
+            caption: None,
+            headers: hdr.clone(),
+            rows: p1_rows.clone(),
+            source_page: 1,
+            render_mode: TableRenderMode::NativeHtml,
+            fallback_asset_id: None,
+            original_bbox: None,
+        }],
+    );
+    let next_tbl_draft = make_draft(
+        2,
+        vec![
+            Block::Table {
+                id: "p0002_t001".into(),
+                caption: None,
+                headers: hdr.clone(),
+                rows: p2_rows.clone(),
+                source_page: 2,
+                render_mode: TableRenderMode::NativeHtml,
+                fallback_asset_id: None,
+                original_bbox: None,
+            },
+            Block::Paragraph {
+                id: "p0002_b002".into(),
+                content: vec![Inline::Text {
+                    text: "The register is closed each December.".into(),
+                }],
+                source_page: 2,
+                origin: OriginTier::VlmPrimary,
+                human_locked: false,
+            },
+        ],
+    );
+
+    let mut tbl_ir = BookIr {
+        schema_version: 1,
+        metadata: ir.metadata.clone(),
+        chapters: vec![Chapter {
+            id: "ch-001".into(),
+            title: "Annual Harbour Register".into(),
+            language: Some("en".into()),
+            writing_direction: None,
+            start_page: 1,
+            end_page: 2,
+            blocks: vec![
+                Block::Table {
+                    id: "p0001_t001".into(),
+                    caption: None,
+                    headers: hdr.clone(),
+                    rows: merged_rows,
+                    source_page: 1,
+                    render_mode: TableRenderMode::NativeHtml,
+                    fallback_asset_id: None,
+                    original_bbox: None,
+                },
+                Block::PageBreak {
+                    id: "pb-p0002".into(),
+                    original_page: 2,
+                    label: "2".into(),
+                },
+                Block::Paragraph {
+                    id: "p0002_b002".into(),
+                    content: vec![Inline::Text {
+                        text: "The register is closed each December.".into(),
+                    }],
+                    source_page: 2,
+                    origin: OriginTier::VlmPrimary,
+                    human_locked: false,
+                },
+            ],
+            footnotes: Vec::new(),
+            is_titlepage: false,
+        }],
+        assets: Vec::new(),
+        style_overrides: None,
+    };
+
+    // Reanalyze page 1 with fresh 22-row table -> all 28 rows must survive!
+    let fresh_p1_tbl = vec![Block::Table {
+        id: "r_p0001_t001".into(),
+        caption: None,
+        headers: hdr.clone(),
+        rows: p1_rows.clone(),
+        source_page: 1,
+        render_mode: TableRenderMode::NativeHtml,
+        fallback_asset_id: None,
+        original_bbox: None,
+    }];
+    splice_reanalyzed_page_blocks(
+        &mut tbl_ir,
+        1,
+        fresh_p1_tbl,
+        true,
+        Some("1"),
+        Some(&old_tbl_draft),
+        Some(&next_tbl_draft),
+    );
+
+    let Block::Table {
+        rows: after_rows, ..
+    } = &tbl_ir.chapters[0].blocks[0]
+    else {
+        panic!("expected Table on page 1");
+    };
+    assert_eq!(
+        after_rows.len(),
+        28,
+        "reanalyzing page 1 must preserve all 6 absorbed split-table rows from page 2"
+    );
+    assert!(
+        after_rows.last().unwrap().cells[0].content[0]
+            .plain_text()
+            .contains("Harbour 27 Point")
+    );
+
+    // --- Part C (Direction 2): Reanalyzing page 2 drops duplicate leading split-table ---
+    let fresh_p2_dup_tbl = vec![
+        Block::Table {
+            id: "r_p0002_t001".into(),
+            caption: None,
+            headers: hdr.clone(),
+            rows: p2_rows.clone(),
+            source_page: 2,
+            render_mode: TableRenderMode::NativeHtml,
+            fallback_asset_id: None,
+            original_bbox: None,
+        },
+        Block::Paragraph {
+            id: "r_p0002_b002".into(),
+            content: vec![Inline::Text {
+                text: "The register is closed each December and countersigned.".into(),
+            }],
+            source_page: 2,
+            origin: OriginTier::VlmRepaired,
+            human_locked: false,
+        },
+    ];
+    splice_reanalyzed_page_blocks(
+        &mut tbl_ir,
+        2,
+        fresh_p2_dup_tbl,
+        true,
+        Some("2"),
+        Some(&next_tbl_draft),
+        None,
+    );
+    let table_count = tbl_ir.chapters[0]
+        .blocks
+        .iter()
+        .filter(|b| matches!(b, Block::Table { .. }))
+        .count();
+    assert_eq!(
+        table_count, 1,
+        "reanalyzing page 2 must drop fully-duplicated leading split-table"
+    );
+    assert!(
+        tbl_ir.chapters[0]
+            .blocks
+            .iter()
+            .any(|b| b.plain_text().contains("countersigned")),
+        "page 2 prose after duplicate table must be kept"
+    );
+
+    // --- Part D (Direction 2 partial): Repeated header + absorbed rows stripped, 1 new row kept ---
+    let mut partial_rows = vec![hdr[0].clone()];
+    partial_rows.extend(p2_rows.clone());
+    partial_rows.push(make_row(&["New Cove Point", "9999", "199"], false));
+    let fresh_p2_partial = vec![Block::Table {
+        id: "r_p0002_t002".into(),
+        caption: None,
+        headers: hdr,
+        rows: partial_rows,
+        source_page: 2,
+        render_mode: TableRenderMode::NativeHtml,
+        fallback_asset_id: None,
+        original_bbox: None,
+    }];
+    splice_reanalyzed_page_blocks(
+        &mut tbl_ir,
+        2,
+        fresh_p2_partial,
+        true,
+        Some("2"),
+        None,
+        None,
+    );
+    let p2_tables: Vec<&Block> = tbl_ir.chapters[0]
+        .blocks
+        .iter()
+        .filter(|b| matches!(b, Block::Table { source_page: 2, .. }))
+        .collect();
+    assert_eq!(p2_tables.len(), 1);
+    let Block::Table { rows: rem_rows, .. } = p2_tables[0] else {
+        unreachable!();
+    };
+    assert_eq!(
+        rem_rows.len(),
+        1,
+        "only the non-duplicate new row should remain"
+    );
+    assert!(
+        rem_rows[0].cells[0].content[0]
+            .plain_text()
+            .contains("New Cove Point")
+    );
+
+    // --- Part E: Unrelated table sharing header names on page 2 is NOT stripped ---
+    let unrelated_hdr = vec![make_row(
+        &["Harbour", "Vessels logged", "Fog signals"],
+        true,
+    )];
+    let unrelated_rows = vec![
+        make_row(&["Harbour", "Vessels logged", "Fog signals"], false),
+        make_row(&["South Bay", "55", "3"], false),
+    ];
+    let fresh_p2_unrelated = vec![Block::Table {
+        id: "r_p0002_t003".into(),
+        caption: Some(vec![Inline::Text {
+            text: "Table 2. Unrelated Harbour Summary".into(),
+        }]),
+        headers: Vec::new(),
+        rows: unrelated_rows,
+        source_page: 2,
+        render_mode: TableRenderMode::NativeHtml,
+        fallback_asset_id: None,
+        original_bbox: None,
+    }];
+    let _ = unrelated_hdr;
+    splice_reanalyzed_page_blocks(
+        &mut tbl_ir,
+        2,
+        fresh_p2_unrelated,
+        true,
+        Some("2"),
+        None,
+        None,
+    );
+    let p2_unrelated: Vec<&Block> = tbl_ir.chapters[0]
+        .blocks
+        .iter()
+        .filter(|b| matches!(b, Block::Table { source_page: 2, .. }))
+        .collect();
+    assert_eq!(p2_unrelated.len(), 1);
+    let Block::Table { rows: u_rows, .. } = p2_unrelated[0] else {
+        unreachable!();
+    };
+    assert_eq!(
+        u_rows.len(),
+        2,
+        "unrelated table sharing header labels with distinct body rows must not lose its header row"
+    );
+}
+
+#[test]
+fn r3_reanalyze_preserves_manual_chapter_split() {
+    use crate::pipeline::splice_reanalyzed_page_blocks;
+    use unspine_core::{
+        BookIr, BookMetadata, Chapter, LangTag, OriginTier, TableCell, TableRenderMode, TableRow,
+        WritingDirection,
+    };
+
+    let cell = |t: &str| TableCell {
+        content: vec![Inline::Text { text: t.into() }],
+        colspan: 1,
+        rowspan: 1,
+        is_header: false,
+    };
+    let make_tbl = |id: &str| Block::Table {
+        id: id.into(),
+        caption: None,
+        headers: vec![TableRow {
+            cells: vec![cell("구분"), cell("합계")],
+        }],
+        rows: vec![TableRow {
+            cells: vec![cell("전사"), cell("161.5")],
+        }],
+        source_page: 2,
+        render_mode: TableRenderMode::NativeHtml,
+        fallback_asset_id: None,
+        original_bbox: None,
+    };
+
+    // Simulate manual `SplitChapterBeforeBlock` ("부록") before `p0002_b002` on page 2.
+    let mut ir = BookIr {
+        schema_version: 1,
+        metadata: BookMetadata {
+            identifier: "urn:uuid:00000000-0000-4000-8000-000000000011".into(),
+            title: "2026 보고서".into(),
+            subtitle: None,
+            authors: Vec::new(),
+            language: LangTag::Ko,
+            writing_direction: WritingDirection::LtrHorizontal,
+            cover_asset_id: None,
+            source_filename: "report.pdf".into(),
+            source_pages: 2,
+            modified_utc: "2026-01-01T00:00:00Z".into(),
+        },
+        chapters: vec![
+            Chapter {
+                id: "ch-001".into(),
+                title: "Start".into(),
+                language: Some("ko".into()),
+                writing_direction: None,
+                start_page: 1,
+                end_page: 2,
+                blocks: vec![
+                    Block::Paragraph {
+                        id: "p0001_b001".into(),
+                        content: vec![Inline::Text {
+                            text: "1페이지 본문".into(),
+                        }],
+                        source_page: 1,
+                        origin: OriginTier::VlmPrimary,
+                        human_locked: false,
+                    },
+                    Block::PageBreak {
+                        id: "pb-p0002".into(),
+                        original_page: 2,
+                        label: "2".into(),
+                    },
+                    make_tbl("p0002_b001"),
+                ],
+                footnotes: Vec::new(),
+                is_titlepage: false,
+            },
+            Chapter {
+                id: "ch-002".into(),
+                title: "부록".into(),
+                language: Some("ko".into()),
+                writing_direction: None,
+                start_page: 2,
+                end_page: 2,
+                blocks: vec![
+                    Block::Paragraph {
+                        id: "p0002_b002".into(),
+                        content: vec![Inline::Text {
+                            text: "주: 온실가스 배출량은 환경부 검증 지침(ISO 14064-1)에 따라 외부 제3자 검증을 완료함.".into(),
+                        }],
+                        source_page: 2,
+                        origin: OriginTier::VlmPrimary,
+                        human_locked: false,
+                    },
+                    Block::Heading {
+                        id: "p0002_b003".into(),
+                        level: 2,
+                        content: vec![Inline::Text {
+                            text: "2. 향후 중장기 투자 계획 (2027-2029)".into(),
+                        }],
+                        source_page: 2,
+                        origin: OriginTier::VlmPrimary,
+                    },
+                ],
+                footnotes: Vec::new(),
+                is_titlepage: false,
+            },
+        ],
+        assets: Vec::new(),
+        style_overrides: None,
+    };
+
+    let fresh_p2 = vec![
+        make_tbl("r_p0002_b001"),
+        Block::Paragraph {
+            id: "r_p0002_b002".into(),
+            content: vec![Inline::Text {
+                text: "주: 온실가스 배출량은 환경부 검증 지침(ISO 14064-1)에 따라 외부 제3자 검증을 완료함.".into(),
+            }],
+            source_page: 2,
+            origin: OriginTier::VlmRepaired,
+            human_locked: false,
+        },
+        Block::Heading {
+            id: "r_p0002_b003".into(),
+            level: 2,
+            content: vec![Inline::Text {
+                text: "2. 향후 중장기 투자 계획 (2027–2029)".into(),
+            }],
+            source_page: 2,
+            origin: OriginTier::VlmRepaired,
+        },
+    ];
+
+    splice_reanalyzed_page_blocks(&mut ir, 2, fresh_p2, true, Some("2"), None, None);
+
+    assert_eq!(
+        ir.chapters.len(),
+        2,
+        "manual chapter split '부록' must survive page reanalysis"
+    );
+    assert_eq!(ir.chapters[1].title, "부록");
+    assert!(
+        ir.chapters[0]
+            .blocks
+            .iter()
+            .any(|b| b.id() == "r_p0002_b001"),
+        "table before manual split stays in ch-001"
+    );
+    assert!(
+        !ir.chapters[0]
+            .blocks
+            .iter()
+            .any(|b| b.id() == "r_p0002_b002"),
+        "note at split point must stay in '부록', not ch-001"
+    );
+    assert_eq!(ir.chapters[1].blocks.len(), 2);
+    assert_eq!(ir.chapters[1].blocks[0].id(), "r_p0002_b002");
+    assert_eq!(ir.chapters[1].blocks[1].id(), "r_p0002_b003");
+}
+
+#[test]
+fn r3_table_span_bbox_rejects_scope3_bullet_and_isolates_kpi_table() {
+    use crate::pipeline::{resolve_table_bbox_from_spans, span_bbox_covers_first_and_last_rows};
+    use unspine_core::{
+        LangTag, NormBox, OriginTier, PageSignals, PageTextHealth, PageTransform, RawTextSpan,
+        SpanTrust, TableCell, TableRow, WritingDirection,
+    };
+
+    let cell = |t: &str, is_header: bool| TableCell {
+        content: vec![Inline::Text { text: t.into() }],
+        colspan: 1,
+        rowspan: 1,
+        is_header,
+    };
+    let span = |t: &str, top: f32, bottom: f32, left: f32, right: f32| RawTextSpan {
+        text: t.into(),
+        bbox: NormBox::try_new(top, bottom, left, right).unwrap(),
+        font_name: "NotoSansKR".into(),
+        size_pt: 10.0,
+        weight_est: 400,
+        is_italic: false,
+        is_mono: false,
+        angle_deg: 0.0,
+        tr_mode: 0,
+        fill_alpha: 1.0,
+        is_occluded: false,
+        trust: SpanTrust::Clean,
+    };
+    let make_sig = |page_num: u32, spans: Vec<RawTextSpan>| PageSignals {
+        page_num,
+        transform: PageTransform {
+            page_index: page_num - 1,
+            source_pdf_page: page_num,
+            spread_half: None,
+            width_pt: 595.0,
+            height_pt: 842.0,
+            rotation_deg: 0,
+            deskew_deg: 0.0,
+        },
+        spans,
+        sanitized_text: String::new(),
+        text_health: PageTextHealth::default(),
+        images: Vec::new(),
+        vectors: Vec::new(),
+        image_coverage_pct: 0.0,
+        detected_lang: LangTag::Ko,
+        writing_direction: WritingDirection::LtrHorizontal,
+        likely_two_column: false,
+        is_blank: false,
+    };
+
+    // --- Repro 1: Annual Report Page 2 Table 1 + note + section 2 heading + Scope 3 bullet ---
+    let t1_headers = vec![
+        TableRow {
+            cells: vec![
+                cell("구분", true),
+                cell("사업장", true),
+                cell("전력 사용량 (GWh)", true),
+                cell("Scope 1+2 (ktCO2e)", true),
+            ],
+        },
+        TableRow {
+            cells: vec![
+                cell("2025", true),
+                cell("2026", true),
+                cell("2025", true),
+                cell("2026", true),
+            ],
+        },
+    ];
+    let t1_rows = vec![
+        TableRow {
+            cells: vec![
+                cell("제조", false),
+                cell("울산 1공장", false),
+                cell("184.2", false),
+                cell("171.6", false),
+                cell("98.4", false),
+                cell("86.1", false),
+            ],
+        },
+        TableRow {
+            cells: vec![
+                cell("군산 2공장", false),
+                cell("142.8", false),
+                cell("139.0", false),
+                cell("81.2", false),
+                cell("74.3", false),
+            ],
+        },
+        TableRow {
+            cells: vec![
+                cell("발전", false),
+                cell("영광 태양광", false),
+                cell("68.5", false),
+                cell("92.4", false),
+                cell("1.4", false),
+                cell("1.1", false),
+            ],
+        },
+        TableRow {
+            cells: vec![
+                cell("합계", false),
+                cell("전사 합계", false),
+                cell("395.5", false),
+                cell("403.0", false),
+                cell("181.0", false),
+                cell("161.5", false),
+            ],
+        },
+    ];
+
+    let p2_other_owned = [
+        Block::Paragraph {
+            id: "p0002_b002".into(),
+            content: vec![Inline::Text {
+                text: "주: 온실가스 배출량은 환경부 검증 지침(ISO 14064-1)에 따라 외부 제3자 검증을 완료함.".into(),
+            }],
+            source_page: 2,
+            origin: OriginTier::VlmPrimary,
+            human_locked: false,
+        },
+        Block::Heading {
+            id: "p0002_b003".into(),
+            level: 2,
+            content: vec![Inline::Text {
+                text: "2. 향후 중장기 투자 계획 (2027-2029)".into(),
+            }],
+            source_page: 2,
+            origin: OriginTier::VlmPrimary,
+        },
+        Block::List {
+            id: "p0002_b004".into(),
+            ordered: false,
+            items: vec![
+                vec![Inline::Text {
+                    text: "해상풍력 연계 에너지저장장치(ESS) 증설: 총 1,240억 원 투자 예정".into(),
+                }],
+                vec![Inline::Text {
+                    text: "폐배터리 재활용 파일럿 라인 가동: 군산 2공장 내 연간 8,000톤 처리 규모".into(),
+                }],
+                vec![Inline::Text {
+                    text: "협력사 탄소배출 공시 지원: 1차 협력사 120개사 대상 Scope 3 측정 도구 무상 보급".into(),
+                }],
+            ],
+            source_page: 2,
+            origin: OriginTier::VlmPrimary,
+        },
+    ];
+    let p2_others: Vec<&Block> = p2_other_owned.iter().collect();
+    let p2_headings = vec!["2. 향후 중장기 투자 계획 (2027-2029)".to_string()];
+
+    let sig_p2 = make_sig(
+        2,
+        vec![
+            span(
+                "표 1. 사업장별 에너지 사용 및 배출 현황 (2025–2026)",
+                0.084,
+                0.106,
+                0.095,
+                0.745,
+            ),
+            // Header row 1 (rowspanned 구분/사업장 slightly lower than top header cells)
+            span("구분", 0.175, 0.195, 0.11, 0.18),
+            span("사업장", 0.175, 0.195, 0.24, 0.34),
+            span("전력", 0.160, 0.178, 0.42, 0.47),
+            span("사용량", 0.160, 0.178, 0.48, 0.54),
+            span("(GWh)", 0.160, 0.178, 0.55, 0.61),
+            span("Scope", 0.160, 0.178, 0.68, 0.74),
+            span("1+2", 0.160, 0.178, 0.75, 0.79),
+            span("(ktCO2e)", 0.160, 0.178, 0.80, 0.88),
+            // Header row 2
+            span("2025", 0.198, 0.214, 0.41, 0.46),
+            span("2026", 0.198, 0.214, 0.54, 0.59),
+            span("2025", 0.198, 0.214, 0.69, 0.74),
+            span("2026", 0.198, 0.214, 0.82, 0.87),
+            // Data row 1 (울산 1공장)
+            span("제조", 0.242, 0.260, 0.11, 0.18),
+            span("울산", 0.226, 0.244, 0.24, 0.29),
+            span("1공장", 0.226, 0.244, 0.30, 0.35),
+            span("184.2", 0.226, 0.244, 0.41, 0.47),
+            span("171.6", 0.226, 0.244, 0.54, 0.60),
+            span("98.4", 0.226, 0.244, 0.69, 0.75),
+            span("86.1", 0.226, 0.244, 0.82, 0.88),
+            // Data row 2 (군산 2공장)
+            span("군산", 0.258, 0.276, 0.24, 0.29),
+            span("2공장", 0.258, 0.276, 0.30, 0.35),
+            span("142.8", 0.258, 0.276, 0.41, 0.47),
+            span("139.0", 0.258, 0.276, 0.54, 0.60),
+            span("81.2", 0.258, 0.276, 0.69, 0.75),
+            span("74.3", 0.258, 0.276, 0.82, 0.88),
+            // Data row 3 (발전 / 영광 태양광)
+            span("발전", 0.290, 0.308, 0.11, 0.18),
+            span("영광", 0.290, 0.308, 0.24, 0.29),
+            span("태양광", 0.290, 0.308, 0.30, 0.36),
+            span("68.5", 0.290, 0.308, 0.41, 0.47),
+            span("92.4", 0.290, 0.308, 0.54, 0.60),
+            span("1.4", 0.290, 0.308, 0.69, 0.75),
+            span("1.1", 0.290, 0.308, 0.82, 0.88),
+            // Data row 4 (합계)
+            span("합계", 0.322, 0.340, 0.11, 0.18),
+            span("전사", 0.322, 0.340, 0.24, 0.29),
+            span("합계", 0.322, 0.340, 0.30, 0.36),
+            span("395.5", 0.322, 0.340, 0.41, 0.47),
+            span("403.0", 0.322, 0.340, 0.54, 0.60),
+            span("181.0", 0.322, 0.340, 0.69, 0.75),
+            span("161.5", 0.322, 0.340, 0.82, 0.88),
+            // Sibling note, section 2 heading, and bullets (including "군산 2공장" and "Scope 3")
+            span(
+                "주: 온실가스 배출량은 환경부 검증 지침(ISO 14064-1)에 따라 외부 제3자 검증을 완료함.",
+                0.358,
+                0.376,
+                0.095,
+                0.66,
+            ),
+            span(
+                "2. 향후 중장기 투자 계획 (2027–2029)",
+                0.415,
+                0.438,
+                0.095,
+                0.56,
+            ),
+            span(
+                "• 해상풍력 연계 에너지저장장치(ESS) 증설: 총 1,240억 원 투자 예정",
+                0.468,
+                0.486,
+                0.105,
+                0.70,
+            ),
+            span(
+                "• 폐배터리 재활용 파일럿 라인 가동: 군산 2공장 내 연간 8,000톤 처리 규모",
+                0.498,
+                0.516,
+                0.105,
+                0.76,
+            ),
+            span(
+                "• 협력사 탄소배출 공시 지원: 1차 협력사 120개사 대상 Scope 3 측정 도구 무상 보급",
+                0.530,
+                0.548,
+                0.105,
+                0.84,
+            ),
+        ],
+    );
+
+    // The R2-broken box (y=0.254..0.549: cuts off header & 울산 1공장, includes Scope 3 bullet) MUST fail coverage!
+    let broken_r2_box = NormBox::try_new(0.254, 0.549, 0.095, 0.905).unwrap();
+    assert!(
+        !span_bbox_covers_first_and_last_rows(
+            &sig_p2,
+            broken_r2_box,
+            &t1_headers,
+            &t1_rows,
+            &p2_headings,
+            &p2_others,
+        ),
+        "broken box cutting off header and relying on 'Scope 3' bullet must be rejected"
+    );
+
+    let resolved_t1 = resolve_table_bbox_from_spans(
+        &sig_p2,
+        &t1_headers,
+        &t1_rows,
+        None,
+        &p2_headings,
+        &p2_others,
+    )
+    .expect("must resolve tight Table 1 bbox");
+    assert!(
+        resolved_t1.top <= 0.160 && resolved_t1.top >= 0.140,
+        "Table 1 top must include full header row without caption, got {resolved_t1:?}"
+    );
+    assert!(
+        resolved_t1.bottom >= 0.340 && resolved_t1.bottom < 0.358,
+        "Table 1 bottom must include 합계 row and exclude note/section2/bullets, got {resolved_t1:?}"
+    );
+
+    // --- Repro 2: Annual Report Page 1 KPI table + title + intro + bar chart ---
+    let kpi_headers = vec![TableRow {
+        cells: vec![
+            cell("온실가스 절감률", true),
+            cell("재생에너지 전환율", true),
+            cell("매출액 (연결)", true),
+            cell("안전사고율 (LTIR)", true),
+        ],
+    }];
+    let kpi_rows = vec![
+        TableRow {
+            cells: vec![
+                cell("-28.4%", false),
+                cell("64.2%", false),
+                cell("₩4,812억", false),
+                cell("0.14", false),
+            ],
+        },
+        TableRow {
+            cells: vec![
+                cell("2021년 기준 대비", false),
+                cell("전년 대비 +11.8%p", false),
+                cell("친환경 부문 58%", false),
+                cell("업계 평균 0.42", false),
+            ],
+        },
+    ];
+    let p1_other_owned = [
+        Block::Heading {
+            id: "p0001_b001".into(),
+            level: 1,
+            content: vec![Inline::Text {
+                text: "2026 지속가능경영 요약 보고서".into(),
+            }],
+            source_page: 1,
+            origin: OriginTier::VlmPrimary,
+        },
+        Block::Paragraph {
+            id: "p0001_b002".into(),
+            content: vec![Inline::Text {
+                text: "청람에너지는 2026년 한 해 동안 재생에너지 비중 확대, 사업장 탄소배출 절감, 공급망 ESG 실사 강화를 통해 중장기 탄소중립 로드맵을 차질 없이 이행했습니다.".into(),
+            }],
+            source_page: 1,
+            origin: OriginTier::VlmPrimary,
+            human_locked: false,
+        },
+        Block::Figure {
+            id: "p0001_b004".into(),
+            slot_id: "fig_1".into(),
+            asset_id: "a_fig_1".into(),
+            caption: Some(vec![Inline::Text {
+                text: "그림 1. 연도별 온실가스 배출량 추이 (단위: ktCO2e)".into(),
+            }]),
+            alt: "chart".into(),
+            placement: unspine_core::FigurePlacement::Block,
+            source_page: 1,
+            original_bbox: Some(NormBox::try_new(0.41, 0.66, 0.09, 0.87).unwrap()),
+        },
+    ];
+    let p1_others: Vec<&Block> = p1_other_owned.iter().collect();
+    let p1_headings = vec!["2026 지속가능경영 요약 보고서".to_string()];
+
+    let sig_p1 = make_sig(
+        1,
+        vec![
+            span("2026 지속가능경영 요약 보고서", 0.088, 0.125, 0.095, 0.66),
+            span(
+                "청람에너지는 2026년 한 해 동안 재생에너지 비중 확대, 사업장 탄소배출 절감, 공급망 ESG 실사",
+                0.152,
+                0.172,
+                0.095,
+                0.89,
+            ),
+            span(
+                "강화를 통해 중장기 탄소중립 로드맵을 차질 없이 이행했습니다.",
+                0.178,
+                0.198,
+                0.095,
+                0.62,
+            ),
+            // KPI Row 0
+            span("온실가스 절감률", 0.240, 0.254, 0.11, 0.25),
+            span("재생에너지 전환율", 0.240, 0.254, 0.31, 0.46),
+            span("매출액 (연결)", 0.240, 0.254, 0.52, 0.64),
+            span("안전사고율 (LTIR)", 0.240, 0.254, 0.72, 0.87),
+            // KPI Row 1
+            span("-28.4%", 0.270, 0.292, 0.11, 0.23),
+            span("64.2%", 0.270, 0.292, 0.31, 0.42),
+            span("₩4,812억", 0.270, 0.292, 0.52, 0.65),
+            span("0.14", 0.270, 0.292, 0.72, 0.80),
+            // KPI Row 2
+            span("2021년 기준 대비", 0.304, 0.320, 0.11, 0.24),
+            span("전년 대비 +11.8%p", 0.304, 0.320, 0.31, 0.46),
+            span("친환경 부문 58%", 0.304, 0.320, 0.52, 0.65),
+            span("업계 평균 0.42", 0.304, 0.320, 0.72, 0.85),
+            // Figure caption & bar chart labels
+            span(
+                "그림 1. 연도별 온실가스 배출량 추이 (단위: ktCO2e)",
+                0.372,
+                0.392,
+                0.095,
+                0.60,
+            ),
+            span("412", 0.43, 0.45, 0.18, 0.23),
+            span("386", 0.46, 0.48, 0.32, 0.37),
+            span("2022", 0.63, 0.65, 0.18, 0.23),
+            span("2026", 0.63, 0.65, 0.72, 0.77),
+        ],
+    );
+
+    let resolved_kpi = resolve_table_bbox_from_spans(
+        &sig_p1,
+        &kpi_headers,
+        &kpi_rows,
+        None,
+        &p1_headings,
+        &p1_others,
+    )
+    .expect("must resolve tight KPI table bbox");
+    assert!(
+        resolved_kpi.top > 0.198 && resolved_kpi.top <= 0.242,
+        "KPI top must exclude title & intro paragraph, got {resolved_kpi:?}"
+    );
+    assert!(
+        resolved_kpi.bottom >= 0.320 && resolved_kpi.bottom < 0.372,
+        "KPI bottom must exclude chart caption & bar chart, got {resolved_kpi:?}"
+    );
+
+    // --- Repro 3: Real corpus annual report PDF signals check ---
+    let real_pdf = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../corpus/realworld/assets/rw_ko_annual_report_pdf/report.pdf");
+    if real_pdf.exists() {
+        let (_, real_sigs) =
+            unspine_pdf::inspect::inspect_pdf(&real_pdf).expect("inspect annual report pdf");
+        assert_eq!(real_sigs.len(), 2);
+        let real_p1 = &real_sigs[0];
+        let real_p2 = &real_sigs[1];
+        if real_p2.text_health.used_plain_fallback {
+            // Plain fallback spans have fabricated linear Y positions and MUST NOT be used to crop.
+            assert!(
+                resolve_table_bbox_from_spans(
+                    real_p2,
+                    &t1_headers,
+                    &t1_rows,
+                    None,
+                    &p2_headings,
+                    &p2_others
+                )
+                .is_none(),
+                "plain-fallback fake span coords must never produce a bogus table crop"
+            );
+            assert!(
+                resolve_table_bbox_from_spans(
+                    real_p1,
+                    &kpi_headers,
+                    &kpi_rows,
+                    None,
+                    &p1_headings,
+                    &p1_others
+                )
+                .is_none(),
+                "plain-fallback fake span coords must never produce a bogus KPI crop"
+            );
+        } else {
+            let b2 = resolve_table_bbox_from_spans(
+                real_p2,
+                &t1_headers,
+                &t1_rows,
+                None,
+                &p2_headings,
+                &p2_others,
+            )
+            .expect("real PDF page 2 table bbox");
+            assert!(
+                b2.top < 0.20 && b2.bottom > 0.32 && b2.bottom < 0.38,
+                "{b2:?}"
+            );
+            let b1 = resolve_table_bbox_from_spans(
+                real_p1,
+                &kpi_headers,
+                &kpi_rows,
+                None,
+                &p1_headings,
+                &p1_others,
+            )
+            .expect("real PDF page 1 KPI bbox");
+            assert!(b1.top > 0.19 && b1.bottom < 0.38, "{b1:?}");
+        }
+    }
+
+    // --- Repro 4: Real digital Korean table report PDF (`pdftotext -bbox-layout` real spans) ---
+    let real_tbl_pdf = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../corpus/v2/dev/v2d_ko_tables_report.pdf");
+    if real_tbl_pdf.exists() {
+        let (_, sigs) =
+            unspine_pdf::inspect::inspect_pdf(&real_tbl_pdf).expect("inspect v2d_ko_tables_report");
+        let p2_sig = &sigs[1];
+        if !p2_sig.text_health.used_plain_fallback {
+            let v2_headers = vec![
+                TableRow {
+                    cells: vec![
+                        cell("권역 구분", true),
+                        cell("영업연장(km)", true),
+                        cell("일평균 수송인원(천 명)", true),
+                        cell("전년 대비", true),
+                        cell("수송분담률", true),
+                    ],
+                },
+                TableRow {
+                    cells: vec![
+                        cell("2023년", true),
+                        cell("2024년", true),
+                        cell("2025년", true),
+                    ],
+                },
+            ];
+            let v2_rows = vec![
+                TableRow {
+                    cells: vec![
+                        cell("수도권 광역망", false),
+                        cell("1,284.6", false),
+                        cell("6,842.1", false),
+                        cell("7,104.5", false),
+                        cell("7,412.8", false),
+                        cell("+4.34%", false),
+                        cell("41.2%", false),
+                    ],
+                },
+                TableRow {
+                    cells: vec![
+                        cell("부산·울산권", false),
+                        cell("218.4", false),
+                        cell("742.6", false),
+                        cell("768.2", false),
+                        cell("794.5", false),
+                        cell("+3.42%", false),
+                        cell("22.8%", false),
+                    ],
+                },
+                TableRow {
+                    cells: vec![
+                        cell("전국 합계/평균", false),
+                        cell("1,749.4", false),
+                        cell("8,110.1", false),
+                        cell("8,419.1", false),
+                        cell("8,783.9", false),
+                        cell("+4.33%", false),
+                        cell("31.5%", false),
+                    ],
+                },
+            ];
+            let v2_other_owned = [
+                Block::Heading {
+                    id: "v2_h1".into(),
+                    level: 1,
+                    content: vec![Inline::Text {
+                        text: "제1장 전국 광역철도 총괄 수송 실적".into(),
+                    }],
+                    source_page: 2,
+                    origin: OriginTier::VlmPrimary,
+                },
+                Block::Heading {
+                    id: "v2_h2".into(),
+                    level: 2,
+                    content: vec![Inline::Text {
+                        text: "1.1 권역별 일평균 수송인원 및 증감 추이".into(),
+                    }],
+                    source_page: 2,
+                    origin: OriginTier::VlmPrimary,
+                },
+                Block::Paragraph {
+                    id: "v2_intro".into(),
+                    content: vec![Inline::Text {
+                        text: "2025년 한 해 동안 전국 5대 광역권(수도권·부산울산권·대구경북권·대전세종권·광주전남권)에서 운행된 광역·도시철도 총 수송인원은 연인원 31억 4,820만 명으로 전년(30억 2,190만 명) 대비 4.18퍼센트 증가하였다.".into(),
+                    }],
+                    source_page: 2,
+                    origin: OriginTier::VlmPrimary,
+                    human_locked: false,
+                },
+                Block::Paragraph {
+                    id: "v2_after".into(),
+                    content: vec![Inline::Text {
+                        text: "권역별 영업연장 1킬로미터당 일평균 수송 밀도를 산출하면 수도권이 5,770명/km로 가장 높고, 부산·울산권 3,638명/km, 대구·경북권 2,684명/km 순으로 나타났다.".into(),
+                    }],
+                    source_page: 2,
+                    origin: OriginTier::VlmPrimary,
+                    human_locked: false,
+                },
+                Block::Heading {
+                    id: "v2_h3".into(),
+                    level: 2,
+                    content: vec![Inline::Text {
+                        text: "1.2 주요 혼잡 노선 구간별 정시율 및 혼잡도".into(),
+                    }],
+                    source_page: 2,
+                    origin: OriginTier::VlmPrimary,
+                },
+            ];
+            let v2_others: Vec<&Block> = v2_other_owned.iter().collect();
+            let v2_headings = vec![
+                "제1장 전국 광역철도 총괄 수송 실적".to_string(),
+                "1.1 권역별 일평균 수송인원 및 증감 추이".to_string(),
+                "1.2 주요 혼잡 노선 구간별 정시율 및 혼잡도".to_string(),
+            ];
+            let v2_box = resolve_table_bbox_from_spans(
+                p2_sig,
+                &v2_headers,
+                &v2_rows,
+                None,
+                &v2_headings,
+                &v2_others,
+            )
+            .expect("must resolve real digital Korean table bbox");
+            assert!(
+                span_bbox_covers_first_and_last_rows(
+                    p2_sig,
+                    v2_box,
+                    &v2_headers,
+                    &v2_rows,
+                    &v2_headings,
+                    &v2_others,
+                ),
+                "resolved real PDF bbox must pass row-aligned first/last coverage: {v2_box:?}"
+            );
+            // Locate actual y of section 1.2 heading and intro to prove tight exclusion.
+            let sec12_top = p2_sig
+                .spans
+                .iter()
+                .find(|s| s.text.contains("혼잡"))
+                .map(|s| s.bbox.top)
+                .unwrap_or(0.95);
+            let intro_bot = p2_sig
+                .spans
+                .iter()
+                .find(|s| s.text.contains("운행된"))
+                .map(|s| s.bbox.bottom)
+                .unwrap_or(0.15);
+            assert!(
+                v2_box.top > intro_bot && v2_box.bottom < sec12_top,
+                "real PDF table box must exclude intro ({intro_bot:.3}) and section 1.2 ({sec12_top:.3}), got {v2_box:?}"
+            );
+        }
+    }
 }

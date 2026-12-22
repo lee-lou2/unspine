@@ -81,6 +81,7 @@ const I18N = {
     errInvalidFile: "This file is not supported or could not be validated. Upload a valid PDF or image.",
     errStorageFull: "Server storage is temporarily full. Please try again shortly.",
     errMsgTooLong: "Messages are limited to 2,000 characters.",
+    errRuleTooLong: "Rule title and instruction must be 300 characters or fewer.",
     errGeneric: "Something went wrong. Please try again.",
     promoteTitle: "Apply this rule to all future documents?",
     promoteDefaultRationale: "Saving this as a global rule applies it automatically to your future conversions.",
@@ -321,6 +322,7 @@ const I18N = {
     errInvalidFile: "지원하지 않거나 손상된 파일입니다. 정상적인 PDF 또는 이미지를 올려 주세요.",
     errStorageFull: "서버 저장 공간이 부족합니다. 잠시 후 다시 시도해 주세요.",
     errMsgTooLong: "메시지는 최대 2,000자까지 입력할 수 있습니다.",
+    errRuleTooLong: "규칙 제목과 지시문은 300자 이하로 입력해 주세요.",
     errGeneric: "요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.",
     promoteTitle: "이 규칙을 앞으로 모든 문서 분석에 적용할까요?",
     promoteDefaultRationale: "방금 요청하신 수정 기준을 전역 규칙으로 저장하면 다음 변환부터 자동 적용됩니다.",
@@ -840,6 +842,13 @@ function formatApiError(err) {
   }
   if (lower.includes("2000") && lower.includes("character")) {
     return t("errMsgTooLong");
+  }
+  if (
+    (code === "invalid_rules" || lower.includes("invalid_rules")) &&
+    (lower.includes("300") ||
+      (lower.includes("character") && (lower.includes("<=") || lower.includes("exceeds"))))
+  ) {
+    return t("errRuleTooLong");
   }
   if (!raw) return t("errGeneric");
   // Strip raw Rust Debug wrappers or snake_case slug prefixes
@@ -3232,6 +3241,41 @@ function isPresetAlreadyAdded(preset, existingRules) {
   });
 }
 
+function ruleIdentityKey(rule) {
+  const title = String(rule?.title || "").trim().toLowerCase();
+  const instruction = String(rule?.instruction || "").trim().toLowerCase();
+  return `${title}\u0000${instruction}`;
+}
+
+function isRulePresentInList(rule, list) {
+  if (!rule || !Array.isArray(list)) return false;
+  const rid = String(rule.id || "").trim();
+  const rkey = ruleIdentityKey(rule);
+  return list.some((item) => {
+    if (!item) return false;
+    if (rid && String(item.id || "").trim() === rid) return true;
+    return ruleIdentityKey(item) === rkey;
+  });
+}
+
+function mergeRulesDedup(primaryRules, fallbackRules) {
+  const merged = [];
+  const seenIds = new Set();
+  const seenKeys = new Set();
+  const addRule = (r) => {
+    if (!r || typeof r !== "object") return;
+    const rid = String(r.id || "").trim();
+    const rkey = ruleIdentityKey(r);
+    if ((rid && seenIds.has(rid)) || seenKeys.has(rkey)) return;
+    if (rid) seenIds.add(rid);
+    seenKeys.add(rkey);
+    merged.push(r);
+  };
+  for (const r of Array.isArray(primaryRules) ? primaryRules : []) addRule(r);
+  for (const r of Array.isArray(fallbackRules) ? fallbackRules : []) addRule(r);
+  return merged;
+}
+
 async function loadGlobalRules() {
   try {
     const res = await apiFetch("/api/rules");
@@ -3242,13 +3286,16 @@ async function loadGlobalRules() {
 
     let serverRules = Array.isArray(res?.rules) ? res.rules : [];
 
-    // Public/session mode reload fallback: if server session memory is empty while localStorage has saved rules, re-sync them cleanly.
+    // Public/session mode reload fallback: sync any cached localStorage rules missing from
+    // the server (even when serverRules is non-empty after a partial sync or later write).
     let syncFailed = false;
-    if (isSessionRulesMode() && serverRules.length === 0) {
+    if (isSessionRulesMode()) {
       const cached = readLocalGlobalRules();
-      if (cached.length > 0) {
+      const missing = cached.filter((r) => r && !isRulePresentInList(r, serverRules));
+      if (missing.length > 0) {
         const synced = [];
-        for (const r of cached.slice(0, state.maxRules)) {
+        for (const r of missing) {
+          if (serverRules.length >= state.maxRules) break;
           try {
             const created = await apiFetch("/api/rules", {
               method: "POST",
@@ -3266,6 +3313,7 @@ async function loadGlobalRules() {
               serverRules = created.rules;
             } else if (created?.rule) {
               synced.push(created.rule);
+              serverRules = mergeRulesDedup(serverRules, [created.rule]);
             }
           } catch (err) {
             syncFailed = true;
@@ -3274,12 +3322,15 @@ async function loadGlobalRules() {
           }
         }
         if (serverRules.length === 0 && synced.length > 0) serverRules = synced;
-        if (syncFailed) {
-          // Keep cached localStorage rules intact when any re-sync POST fails.
-          state.globalRules = cached;
-          renderRulesUi();
-          return;
-        }
+      }
+      const remainingMissing = cached.filter((r) => r && !isRulePresentInList(r, serverRules));
+      if (syncFailed || remainingMissing.length > 0) {
+        // Never drop unsynced cached rules; merge serverRules + remaining unsynced into both state & cache.
+        const merged = mergeRulesDedup(serverRules, remainingMissing);
+        state.globalRules = merged;
+        writeLocalGlobalRules(merged);
+        renderRulesUi();
+        return;
       }
     }
 
@@ -3317,9 +3368,16 @@ async function createGlobalRule(payload) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
-    if (Array.isArray(res?.rules)) state.globalRules = res.rules;
-    else if (res?.rule) state.globalRules = [...state.globalRules, res.rule];
-    if (isSessionRulesMode()) writeLocalGlobalRules(state.globalRules);
+    let nextRules = Array.isArray(res?.rules)
+      ? res.rules
+      : (res?.rule ? [...state.globalRules, res.rule] : state.globalRules);
+    if (isSessionRulesMode()) {
+      // Preserve any still-unsynced cached rules so a write after a failed sync never wipes them.
+      const cached = readLocalGlobalRules();
+      nextRules = mergeRulesDedup(nextRules, cached);
+      writeLocalGlobalRules(nextRules);
+    }
+    state.globalRules = nextRules;
     renderRulesUi();
     return res?.rule || true;
   } catch (err) {
@@ -3329,17 +3387,25 @@ async function createGlobalRule(payload) {
 }
 
 async function updateGlobalRule(id, patch) {
+  const targetRule = state.globalRules.find((r) => r && r.id === id);
   try {
     const res = await apiFetch(`/api/rules/${encodeURIComponent(id)}`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(patch),
     });
-    if (Array.isArray(res?.rules)) state.globalRules = res.rules;
-    else if (res?.rule) {
-      state.globalRules = state.globalRules.map((r) => (r.id === id ? res.rule : r));
+    let nextRules = Array.isArray(res?.rules)
+      ? res.rules
+      : (res?.rule ? state.globalRules.map((r) => (r.id === id ? res.rule : r)) : state.globalRules);
+    if (isSessionRulesMode()) {
+      const targetKey = targetRule ? ruleIdentityKey(targetRule) : null;
+      const remainingCached = readLocalGlobalRules().filter(
+        (r) => r && r.id !== id && (!targetKey || ruleIdentityKey(r) !== targetKey),
+      );
+      nextRules = mergeRulesDedup(nextRules, remainingCached);
+      writeLocalGlobalRules(nextRules);
     }
-    if (isSessionRulesMode()) writeLocalGlobalRules(state.globalRules);
+    state.globalRules = nextRules;
     renderRulesUi();
     return res?.rule || true;
   } catch (err) {
@@ -3349,13 +3415,25 @@ async function updateGlobalRule(id, patch) {
 }
 
 async function deleteGlobalRule(id) {
+  const targetRule = state.globalRules.find((r) => r && r.id === id);
   try {
     const res = await apiFetch(`/api/rules/${encodeURIComponent(id)}`, {
       method: "DELETE",
     });
-    if (Array.isArray(res?.rules)) state.globalRules = res.rules;
-    else state.globalRules = state.globalRules.filter((r) => r.id !== id);
-    if (isSessionRulesMode()) writeLocalGlobalRules(state.globalRules);
+    let nextRules = Array.isArray(res?.rules)
+      ? res.rules
+      : state.globalRules.filter((r) => r.id !== id);
+    if (isSessionRulesMode()) {
+      // Explicitly remove the deleted rule from localStorage immediately so it is never resurrected,
+      // while preserving any unrelated still-unsynced cached rules.
+      const targetKey = targetRule ? ruleIdentityKey(targetRule) : null;
+      const remainingCached = readLocalGlobalRules().filter(
+        (r) => r && r.id !== id && (!targetKey || ruleIdentityKey(r) !== targetKey),
+      );
+      nextRules = mergeRulesDedup(nextRules, remainingCached);
+      writeLocalGlobalRules(nextRules);
+    }
+    state.globalRules = nextRules;
     if (state.editingRuleId === id) state.editingRuleId = null;
     renderRulesUi();
     toast(t("rulesDeletedToast"));
@@ -3466,7 +3544,7 @@ function renderRulesList() {
       form.innerHTML = `
         <label class="field">
           <span>${escapeHtml(t("ruleFieldTitle"))}</span>
-          <input class="input" name="title" type="text" required maxlength="80" value="${escapeHtml(rule.title)}" />
+          <input class="input" name="title" type="text" required maxlength="300" value="${escapeHtml(rule.title)}" />
         </label>
         <label class="field">
           <span>${escapeHtml(t("ruleFieldCategory"))}</span>
@@ -3474,7 +3552,7 @@ function renderRulesList() {
         </label>
         <label class="field">
           <span>${escapeHtml(t("ruleFieldInstruction"))}</span>
-          <textarea class="input rule-textarea" name="instruction" rows="3" required maxlength="600">${escapeHtml(rule.instruction)}</textarea>
+          <textarea class="input rule-textarea" name="instruction" rows="3" required maxlength="300">${escapeHtml(rule.instruction)}</textarea>
         </label>
         <div class="rule-editor-actions">
           <button type="button" class="btn btn-ghost btn-xs" data-act="cancel">${escapeHtml(t("cancelChange"))}</button>
@@ -4814,7 +4892,42 @@ async function sendChatMessage() {
           cost_usd: Number(res?.cost_usd || 0),
         };
     optimisticUser._optimistic = false;
-    cs.messages.push(assistantMsg);
+    // P2-1: Dedupe assistant reply when switching A -> B -> A while POST response is in transit
+    // and loadChatSession already fetched the persisted assistant message from the server.
+    const existingIdx = (() => {
+      if (assistantMsg.id) {
+        const byId = cs.messages.findIndex(
+          (m) => m && m.id && String(m.id) === String(assistantMsg.id),
+        );
+        if (byId >= 0) return byId;
+      }
+      if (assistantMsg.turn_id) {
+        const byTurn = cs.messages.findIndex(
+          (m) =>
+            m &&
+            m.role === "assistant" &&
+            m.turn_id &&
+            String(m.turn_id) === String(assistantMsg.turn_id),
+        );
+        if (byTurn >= 0) return byTurn;
+      }
+      const last = cs.messages[cs.messages.length - 1];
+      if (
+        last &&
+        last.role === "assistant" &&
+        String(last.content ?? last.text ?? "") ===
+          String(assistantMsg.content ?? assistantMsg.text ?? "") &&
+        (last.undo_seq ?? null) === (assistantMsg.undo_seq ?? null)
+      ) {
+        return cs.messages.length - 1;
+      }
+      return -1;
+    })();
+    if (existingIdx >= 0) {
+      cs.messages[existingIdx] = { ...cs.messages[existingIdx], ...assistantMsg };
+    } else {
+      cs.messages.push(assistantMsg);
+    }
     cs.undoDepth = Number(res?.undo_depth ?? cs.undoDepth + 1);
     cs.canUndo = Boolean(res?.can_undo ?? cs.undoDepth > 0);
     if (res?.total_cost_usd != null) cs.totalCostUsd = Number(res.total_cost_usd);

@@ -1845,6 +1845,7 @@ impl PipelineEngine {
         bbox_override: Option<NormBox>,
         region_map: &HashMap<u32, Vec<RegionBox>>,
         hard_walls_map: &HashMap<u32, Vec<NormBox>>,
+        session_spent_usd: f64,
     ) -> Result<(unspine_core::AppliedChange, Option<u32>, f64), AppError> {
         // Locate target Block::Table and gather its page, bbox, cells, index, and sibling headings.
         let mut found = None;
@@ -1889,8 +1890,9 @@ impl PipelineEngine {
         };
 
         let mut heading_texts_on_page: Vec<String> = Vec::new();
+        let mut other_blocks_owned: Vec<Block> = Vec::new();
         for ch in &ir.chapters {
-            for blk in &ch.blocks {
+            for blk in ch.blocks.iter().chain(ch.footnotes.iter()) {
                 match blk {
                     Block::Table {
                         id,
@@ -1912,11 +1914,20 @@ impl PipelineEngine {
                         if norm.chars().count() >= 4 {
                             heading_texts_on_page.push(norm);
                         }
+                        other_blocks_owned.push(blk.clone());
+                    }
+                    Block::PageBreak { .. } => {}
+                    other
+                        if crate::chat_edit::block_source_page(other) == source_page
+                            && other.id() != block_id =>
+                    {
+                        other_blocks_owned.push(other.clone());
                     }
                     _ => {}
                 }
             }
         }
+        let other_block_refs: Vec<&Block> = other_blocks_owned.iter().collect();
 
         let sig_opt = {
             let inner = job.inner.lock().await;
@@ -1934,6 +1945,7 @@ impl PipelineEngine {
                 &table_rows,
                 table_caption.as_deref(),
                 &heading_texts_on_page,
+                &other_block_refs,
             )
         });
         let span_union_loose = if span_union_tight.is_none() {
@@ -1944,6 +1956,7 @@ impl PipelineEngine {
                     &table_rows,
                     table_caption.as_deref(),
                     &heading_texts_on_page,
+                    &other_block_refs,
                     0.92,
                 )
             })
@@ -1952,13 +1965,33 @@ impl PipelineEngine {
         };
 
         let mut extra_cost_usd = 0.0f64;
-        let has_verifiable_rows = sig_opt
-            .as_ref()
-            .is_some_and(|sig| sig_has_first_and_last_row_spans(sig, &table_headers, &table_rows));
+        let has_verifiable_rows = sig_opt.as_ref().is_some_and(|sig| {
+            sig_has_first_and_last_row_spans(
+                sig,
+                &table_headers,
+                &table_rows,
+                &heading_texts_on_page,
+                &other_block_refs,
+            )
+        });
         let bbox_covers_rows = |b: NormBox| -> bool {
             sig_opt.as_ref().is_none_or(|sig| {
                 !has_verifiable_rows
-                    || span_bbox_covers_first_and_last_rows(sig, b, &table_headers, &table_rows)
+                    || (span_bbox_covers_first_and_last_rows(
+                        sig,
+                        b,
+                        &table_headers,
+                        &table_rows,
+                        &heading_texts_on_page,
+                        &other_block_refs,
+                    ) && !span_bbox_swallows_sibling_blocks(
+                        sig,
+                        b,
+                        &table_headers,
+                        &table_rows,
+                        &heading_texts_on_page,
+                        &other_block_refs,
+                    ))
             })
         };
         let is_valid_layout_bbox =
@@ -2041,96 +2074,140 @@ impl PipelineEngine {
                 .api_key
                 .as_deref()
                 .is_some_and(|k| !k.trim().is_empty())
-            && let Ok(client) = OpenAiVlmClient::new(job.config.vision.clone())
-            && let Ok((page_img_bytes, _)) =
-                self.ensure_page_image_bytes(job, source_page, true).await
         {
-            let max_edge = DEFAULT_VLM_MAX_LONG_EDGE;
-            let jpeg_res = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, AppError> {
-                let img = image::load_from_memory(&page_img_bytes)
-                    .map_err(|e| AppError::InvalidPdf(format!("decode page image failed: {e}")))?;
-                encode_clean_page_jpeg(&img, max_edge, MAX_VLM_JPEG_BYTES)
-            })
-            .await;
-            if let Ok(Ok(jpeg_bytes)) = jpeg_res {
-                let req = VlmPageRequest {
-                    page_num: source_page,
-                    image_jpeg: jpeg_bytes,
-                    anchor_text: None,
-                    anchor_trust: AnchorTrust::None,
-                    expected_slots: Vec::new(),
-                    lang_hint: sig_opt.as_ref().map(|s| s.detected_lang),
-                    writing_dir: sig_opt
-                        .as_ref()
-                        .map(|s| s.writing_direction)
-                        .unwrap_or(WritingDirection::LtrHorizontal),
-                    prev_tail: None,
-                    open_thead_hint: None,
-                    context_hint: None,
-                    max_tokens: 4096,
-                    reasoning_effort: job.config.vision.reasoning_effort.clone(),
-                    temperature: 0.0,
-                    tile_label: None,
-                    is_supervisor: false,
-                    rules_prompt: Some(
-                        "Return accurate source_bbox_hint [top, bottom, left, right] (normalized 0.0..1.0) on every table block.".into(),
-                    ),
-                    rules_digest: None,
-                };
-                match client.transcribe_page(req).await {
-                    Ok(outcome) => {
-                        extra_cost_usd += outcome.cost.estimated_usd.max(0.0);
-                        {
-                            let mut inner = job.inner.lock().await;
-                            inner.ledger.record(outcome.cost.clone());
-                        }
-                        let mut vlm_table_boxes: Vec<NormBox> = outcome
-                            .transcription
-                            .blocks
-                            .iter()
-                            .filter_map(|b| match b {
-                                unspine_ai::vlm::schema::VlmBlock::Table {
-                                    source_bbox_hint: Some(arr),
-                                    ..
-                                } => NormBox::try_new(arr[0], arr[1], arr[2], arr[3])
-                                    .ok()
-                                    .filter(|nb| nb.area() >= 0.005 && nb.area() <= 0.95),
-                                _ => None,
-                            })
-                            .collect();
-                        vlm_table_boxes.sort_by(|a, b| a.top.total_cmp(&b.top));
-                        let complete_vlm: Vec<NormBox> = vlm_table_boxes
-                            .iter()
-                            .copied()
-                            .filter(|b| bbox_covers_rows(*b))
-                            .collect();
-                        resolved_bbox = if complete_vlm.len() == 1 {
-                            Some(complete_vlm[0])
-                        } else if !complete_vlm.is_empty() {
-                            complete_vlm
-                                .get(table_idx_on_page)
-                                .copied()
-                                .or_else(|| complete_vlm.first().copied())
-                        } else if !has_verifiable_rows {
-                            if vlm_table_boxes.len() == 1 {
-                                Some(vlm_table_boxes[0])
-                            } else {
-                                vlm_table_boxes.get(table_idx_on_page).copied()
+            const TABLE_CROP_VLM_EST_USD: f64 = 0.005;
+            let srv_cfg = self.config.read().await.server.clone();
+            if srv_cfg.chat_max_cost_usd_per_job > 0.0
+                && session_spent_usd + TABLE_CROP_VLM_EST_USD > srv_cfg.chat_max_cost_usd_per_job
+            {
+                return Err(AppError::BudgetCapHit {
+                    spent_usd: session_spent_usd,
+                    cap_usd: srv_cfg.chat_max_cost_usd_per_job,
+                });
+            }
+            let (daily_spent, _) = self.guard.status_snapshot().await;
+            if srv_cfg.daily_budget_usd > 0.0
+                && (daily_spent >= srv_cfg.daily_budget_usd
+                    || daily_spent + TABLE_CROP_VLM_EST_USD > srv_cfg.daily_budget_usd)
+            {
+                return Err(AppError::BudgetCapHit {
+                    spent_usd: daily_spent,
+                    cap_usd: srv_cfg.daily_budget_usd,
+                });
+            }
+            if !self
+                .guard
+                .try_reserve_budget(srv_cfg.daily_budget_usd, TABLE_CROP_VLM_EST_USD)
+                .await
+            {
+                let (spent_now, _) = self.guard.status_snapshot().await;
+                return Err(AppError::BudgetCapHit {
+                    spent_usd: spent_now,
+                    cap_usd: srv_cfg.daily_budget_usd,
+                });
+            }
+
+            if let Ok(client) = OpenAiVlmClient::new(job.config.vision.clone())
+                && let Ok((page_img_bytes, _)) =
+                    self.ensure_page_image_bytes(job, source_page, true).await
+            {
+                let max_edge = DEFAULT_VLM_MAX_LONG_EDGE;
+                let jpeg_res = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, AppError> {
+                    let img = image::load_from_memory(&page_img_bytes).map_err(|e| {
+                        AppError::InvalidPdf(format!("decode page image failed: {e}"))
+                    })?;
+                    encode_clean_page_jpeg(&img, max_edge, MAX_VLM_JPEG_BYTES)
+                })
+                .await;
+                if let Ok(Ok(jpeg_bytes)) = jpeg_res {
+                    let req = VlmPageRequest {
+                        page_num: source_page,
+                        image_jpeg: jpeg_bytes,
+                        anchor_text: None,
+                        anchor_trust: AnchorTrust::None,
+                        expected_slots: Vec::new(),
+                        lang_hint: sig_opt.as_ref().map(|s| s.detected_lang),
+                        writing_dir: sig_opt
+                            .as_ref()
+                            .map(|s| s.writing_direction)
+                            .unwrap_or(WritingDirection::LtrHorizontal),
+                        prev_tail: None,
+                        open_thead_hint: None,
+                        context_hint: None,
+                        max_tokens: 4096,
+                        reasoning_effort: job.config.vision.reasoning_effort.clone(),
+                        temperature: 0.0,
+                        tile_label: None,
+                        is_supervisor: false,
+                        rules_prompt: Some(
+                            "Return accurate source_bbox_hint [top, bottom, left, right] (normalized 0.0..1.0) on every table block.".into(),
+                        ),
+                        rules_digest: None,
+                    };
+                    match client.transcribe_page(req).await {
+                        Ok(outcome) => {
+                            extra_cost_usd += outcome.cost.estimated_usd.max(0.0);
+                            {
+                                let mut inner = job.inner.lock().await;
+                                inner.ledger.record(outcome.cost.clone());
                             }
-                        } else {
-                            None
-                        };
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            job_id = %job.job_id,
-                            page = source_page,
-                            error_code = classify_app_error(&err).as_str(),
-                            "VLM table bbox fallback failed; skipping table image crop"
-                        );
+                            let mut vlm_table_boxes: Vec<NormBox> = outcome
+                                .transcription
+                                .blocks
+                                .iter()
+                                .filter_map(|b| match b {
+                                    unspine_ai::vlm::schema::VlmBlock::Table {
+                                        source_bbox_hint: Some(arr),
+                                        ..
+                                    } => NormBox::try_new(arr[0], arr[1], arr[2], arr[3])
+                                        .ok()
+                                        .filter(|nb| nb.area() >= 0.005 && nb.area() <= 0.95),
+                                    _ => None,
+                                })
+                                .collect();
+                            vlm_table_boxes.sort_by(|a, b| a.top.total_cmp(&b.top));
+                            let complete_vlm: Vec<NormBox> = vlm_table_boxes
+                                .iter()
+                                .copied()
+                                .filter(|b| bbox_covers_rows(*b))
+                                .collect();
+                            resolved_bbox = if complete_vlm.len() == 1 {
+                                Some(complete_vlm[0])
+                            } else if !complete_vlm.is_empty() {
+                                complete_vlm
+                                    .get(table_idx_on_page)
+                                    .copied()
+                                    .or_else(|| complete_vlm.first().copied())
+                            } else if !has_verifiable_rows {
+                                if vlm_table_boxes.len() == 1 {
+                                    Some(vlm_table_boxes[0])
+                                } else {
+                                    vlm_table_boxes.get(table_idx_on_page).copied()
+                                }
+                            } else {
+                                None
+                            };
+                        }
+                        Err(mut err) => {
+                            if let Some(billed) = err.take_billed_cost() {
+                                extra_cost_usd += billed.estimated_usd.max(0.0);
+                                let mut inner = job.inner.lock().await;
+                                inner.ledger.record(billed);
+                            }
+                            tracing::warn!(
+                                job_id = %job.job_id,
+                                page = source_page,
+                                error_code = classify_app_error(&err).as_str(),
+                                "VLM table bbox fallback failed; skipping table image crop"
+                            );
+                        }
                     }
                 }
             }
+            // Release reservation; actual `extra_cost_usd` is reconciled by `post_chat_turn`.
+            self.guard
+                .reconcile_budget(TABLE_CROP_VLM_EST_USD, 0.0)
+                .await;
         }
 
         let Some(bbox) = resolved_bbox else {
@@ -2223,7 +2300,7 @@ impl PipelineEngine {
             return Err(AppError::Other("cancelled".into()));
         }
         let client = OpenAiVlmClient::new(job.config.vision.clone())?;
-        let (plan_opt, sig_opt, assets_map) = {
+        let (plan_opt, sig_opt, assets_map, old_page_draft, next_page_draft) = {
             let inner = job.inner.lock().await;
             let plan = inner.plans.get(&page_number).cloned();
             let sig = inner
@@ -2231,6 +2308,8 @@ impl PipelineEngine {
                 .iter()
                 .find(|s| s.page_num == page_number)
                 .cloned();
+            let old_draft = inner.drafts.get(&page_number).cloned();
+            let next_draft = inner.drafts.get(&(page_number + 1)).cloned();
             let mut amap: HashMap<String, String> = HashMap::new();
             // 1. Collect exact `slot_id -> asset_id` mappings from existing IR blocks on `page_number`.
             for ch in &ir.chapters {
@@ -2239,7 +2318,7 @@ impl PipelineEngine {
                 }
             }
             // 2. Also inspect the original page draft if retained in memory.
-            if let Some(draft) = inner.drafts.get(&page_number) {
+            if let Some(ref draft) = old_draft {
                 for blk in &draft.blocks {
                     collect_page_slot_assets(blk, page_number, &mut amap);
                 }
@@ -2279,7 +2358,7 @@ impl PipelineEngine {
             for a in inner.assets.values() {
                 amap.entry(a.id.clone()).or_insert_with(|| a.id.clone());
             }
-            (plan, sig, amap)
+            (plan, sig, amap, old_draft, next_draft)
         };
         let (Some(plan), Some(sig)) = (plan_opt, sig_opt) else {
             return Err(AppError::Other(format!(
@@ -2378,6 +2457,8 @@ impl PipelineEngine {
             new_draft.blocks,
             job.config.epub.emit_page_list,
             new_draft.printed_folio.as_deref(),
+            old_page_draft.as_ref(),
+            next_page_draft.as_ref(),
         );
 
         Ok(unspine_core::AppliedChange {
@@ -2499,21 +2580,361 @@ pub(crate) fn should_drop_duplicate_leading_paragraph(
     false
 }
 
+fn trim_leading_inline_whitespace(inlines: &mut Vec<Inline>) {
+    while let Some(first) = inlines.first_mut() {
+        if let Inline::Text { text } = first {
+            let trimmed = text.trim_start().to_string();
+            if trimmed.is_empty() {
+                inlines.remove(0);
+            } else {
+                *text = trimmed;
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+fn find_tail_char_offset(old_plain: &str, next_plain: &str) -> Option<usize> {
+    let next_trim = next_plain.trim();
+    if next_trim.is_empty() {
+        return None;
+    }
+    if let Some(byte_off) = old_plain.rfind(next_trim) {
+        return Some(old_plain[..byte_off].chars().count());
+    }
+    // Try matching the leading prefix of `next_trim` (handles minor edits near the end of tail).
+    let prefix: String = next_trim.chars().take(24).collect();
+    if prefix.chars().count() >= 8
+        && let Some(byte_off) = old_plain.rfind(&prefix)
+    {
+        let tail = &old_plain[byte_off..];
+        if text_overlap_score(tail, next_trim) >= 0.65 {
+            return Some(old_plain[..byte_off].chars().count());
+        }
+    }
+    None
+}
+
+fn row_flat_norm_text(row: &unspine_core::TableRow) -> String {
+    normalize_table_match_text(
+        &row.cells
+            .iter()
+            .map(|c| c.content.iter().map(Inline::plain_text).collect::<String>())
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+fn first_prose_paragraph_in_draft(draft: &PageDraft) -> Option<&Vec<Inline>> {
+    for blk in &draft.blocks {
+        match blk {
+            Block::PageBreak { .. }
+            | Block::FootnoteDef { .. }
+            | Block::Figure { .. }
+            | Block::Table { .. } => continue,
+            Block::Paragraph { content, .. } => return Some(content),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn last_paragraph_in_draft(draft: &PageDraft) -> Option<&Vec<Inline>> {
+    draft.blocks.iter().rev().find_map(|blk| match blk {
+        Block::PageBreak { .. } | Block::FootnoteDef { .. } => None,
+        Block::Paragraph { content, .. } => Some(content),
+        _ => None,
+    })
+}
+
+fn first_table_in_draft(
+    draft: &PageDraft,
+) -> Option<(&[unspine_core::TableRow], &[unspine_core::TableRow])> {
+    for blk in &draft.blocks {
+        match blk {
+            Block::PageBreak { .. } | Block::FootnoteDef { .. } => continue,
+            Block::Table { headers, rows, .. } => return Some((headers, rows)),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn last_table_in_draft(draft: &PageDraft) -> Option<&[unspine_core::TableRow]> {
+    for blk in draft.blocks.iter().rev() {
+        match blk {
+            Block::PageBreak { .. } | Block::FootnoteDef { .. } => continue,
+            Block::Table { rows, .. } => return Some(rows),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn extract_absorbed_next_page_paragraph_inlines(
+    old_inlines: &[Inline],
+    old_page_draft: Option<&PageDraft>,
+    next_page_draft: Option<&PageDraft>,
+    next_page_ir_blocks: &[&Block],
+) -> Option<Vec<Inline>> {
+    let old_plain: String = old_inlines.iter().map(Inline::plain_text).collect();
+    let old_norm = normalize_table_match_text(&old_plain);
+    if old_norm.is_empty() {
+        return None;
+    }
+
+    let next_ir_has_para = |needle_plain: &str, needle_norm: &str| -> bool {
+        next_page_ir_blocks
+            .iter()
+            .filter(|b| matches!(b, Block::Paragraph { .. }))
+            .take(2)
+            .any(|b| {
+                let bt = b.plain_text();
+                let bn = normalize_table_match_text(&bt);
+                text_overlap_score(&bt, needle_plain) >= 0.65
+                    || (needle_norm.chars().count() >= 15 && bn.contains(needle_norm))
+                    || (bn.chars().count() >= 15 && needle_norm.contains(&bn))
+            })
+    };
+
+    if let Some(nd) = next_page_draft
+        && let Some(next_inlines) = first_prose_paragraph_in_draft(nd)
+    {
+        let next_plain: String = next_inlines.iter().map(Inline::plain_text).collect();
+        let next_norm = normalize_table_match_text(&next_plain);
+        if next_norm.chars().count() >= 8 && !next_ir_has_para(&next_plain, &next_norm) {
+            // 1. Exact split using pre-stitch `old_page_draft` last paragraph prefix.
+            if let Some(od) = old_page_draft
+                && let Some(od_inlines) = last_paragraph_in_draft(od)
+            {
+                let od_plain: String = od_inlines.iter().map(Inline::plain_text).collect();
+                let od_base = od_plain
+                    .trim_end()
+                    .trim_end_matches(['-', '\u{00AD}', '\u{2010}']);
+                if !od_base.is_empty() && old_plain.starts_with(od_base) {
+                    let mut tail = old_inlines.to_vec();
+                    trim_leading_inline_chars(&mut tail, od_base.chars().count());
+                    trim_leading_inline_whitespace(&mut tail);
+                    let tail_plain: String = tail.iter().map(Inline::plain_text).collect();
+                    let tail_norm = normalize_table_match_text(&tail_plain);
+                    if !tail_norm.is_empty()
+                        && (text_overlap_score(&tail_plain, &next_plain) >= 0.65
+                            || tail_norm.contains(&next_norm)
+                            || (tail_norm.chars().count() >= 10 && next_norm.contains(&tail_norm)))
+                    {
+                        return Some(tail);
+                    }
+                }
+            }
+            // 2. Direct substring offset in `old_plain` (preserves any inlines & user edits).
+            if let Some(char_off) = find_tail_char_offset(&old_plain, &next_plain)
+                && char_off > 0
+            {
+                let mut tail = old_inlines.to_vec();
+                trim_leading_inline_chars(&mut tail, char_off);
+                trim_leading_inline_whitespace(&mut tail);
+                if !tail.is_empty() {
+                    return Some(tail);
+                }
+            }
+            // 3. Normalized tail-window overlap fallback: preserve `next_inlines` from draft.
+            let old_chars: Vec<char> = old_norm.chars().collect();
+            let next_chars_len = next_norm.chars().count();
+            if old_chars.len() > next_chars_len {
+                let win_len = (next_chars_len + next_chars_len / 5).min(old_chars.len());
+                let tail_window: String = old_chars[old_chars.len() - win_len..].iter().collect();
+                let next_words: Vec<&str> = next_norm.split_whitespace().collect();
+                let tail_words: HashSet<&str> = tail_window.split_whitespace().collect();
+                let word_ratio = if next_words.len() >= 4 {
+                    next_words
+                        .iter()
+                        .filter(|w| tail_words.contains(**w))
+                        .count() as f32
+                        / next_words.len() as f32
+                } else {
+                    0.0
+                };
+                if old_norm.contains(&next_norm)
+                    || text_overlap_score(&tail_window, &next_norm) >= 0.65
+                    || word_ratio >= 0.65
+                {
+                    return Some(next_inlines.clone());
+                }
+            }
+        }
+    }
+
+    // 4. Fallback when `next_page_draft` is absent but `old_page_draft` shows an appended suffix.
+    if next_page_draft.is_none()
+        && let Some(od) = old_page_draft
+        && let Some(od_inlines) = last_paragraph_in_draft(od)
+    {
+        let od_plain: String = od_inlines.iter().map(Inline::plain_text).collect();
+        let od_base = od_plain
+            .trim_end()
+            .trim_end_matches(['-', '\u{00AD}', '\u{2010}']);
+        if !od_base.is_empty() && old_plain.starts_with(od_base) {
+            let mut tail = old_inlines.to_vec();
+            trim_leading_inline_chars(&mut tail, od_base.chars().count());
+            trim_leading_inline_whitespace(&mut tail);
+            let tail_plain: String = tail.iter().map(Inline::plain_text).collect();
+            let tail_norm = normalize_table_match_text(&tail_plain);
+            if tail_norm.chars().count() >= 15 && !next_ir_has_para(&tail_plain, &tail_norm) {
+                return Some(tail);
+            }
+        }
+    }
+
+    None
+}
+
+fn extract_absorbed_next_page_table_rows(
+    old_headers: &[unspine_core::TableRow],
+    old_rows: &[unspine_core::TableRow],
+    old_page_draft: Option<&PageDraft>,
+    next_page_draft: Option<&PageDraft>,
+    next_page_ir_blocks: &[&Block],
+) -> Vec<unspine_core::TableRow> {
+    if old_rows.is_empty() {
+        return Vec::new();
+    }
+
+    let next_ir_table_sigs: HashSet<Vec<String>> = next_page_ir_blocks
+        .first()
+        .and_then(|b| match b {
+            Block::Table { rows, .. } => Some(rows),
+            _ => None,
+        })
+        .map(|rows| rows.iter().map(row_text_signature).collect())
+        .unwrap_or_default();
+
+    // 1. Match trailing rows of `old_rows` against `next_page_draft`'s leading table.
+    if let Some(nd) = next_page_draft
+        && let Some((_, nd_rows)) = first_table_in_draft(nd)
+        && !nd_rows.is_empty()
+    {
+        let old_hdr_sig = old_headers.first().map(row_text_signature);
+        let old_first_sig = old_rows.first().map(row_text_signature);
+        let mut nd_body: Vec<&unspine_core::TableRow> = nd_rows.iter().collect();
+        if let Some(first_nd) = nd_body.first() {
+            let sig = row_text_signature(first_nd);
+            if !sig.is_empty()
+                && (old_hdr_sig.as_ref() == Some(&sig) || old_first_sig.as_ref() == Some(&sig))
+            {
+                nd_body.remove(0);
+            }
+        }
+        let nd_sigs: Vec<Vec<String>> = nd_body
+            .iter()
+            .map(|r| row_text_signature(r))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !nd_sigs.is_empty() {
+            let already_on_next_ir = !next_ir_table_sigs.is_empty()
+                && nd_sigs
+                    .iter()
+                    .filter(|s| next_ir_table_sigs.contains(*s))
+                    .count()
+                    * 2
+                    >= nd_sigs.len();
+            if !already_on_next_ir {
+                // Exact suffix match against `old_rows`.
+                if old_rows.len() >= nd_sigs.len() {
+                    let start = old_rows.len() - nd_sigs.len();
+                    let all_match = nd_sigs
+                        .iter()
+                        .enumerate()
+                        .all(|(i, s)| row_text_signature(&old_rows[start + i]) == *s);
+                    if all_match {
+                        return old_rows[start..].to_vec();
+                    }
+                }
+                // Trailing contiguous membership fallback.
+                let nd_sig_set: HashSet<Vec<String>> = nd_sigs.iter().cloned().collect();
+                let nd_flat_set: HashSet<String> = nd_body
+                    .iter()
+                    .map(|r| row_flat_norm_text(r))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let mut rev_absorbed: Vec<unspine_core::TableRow> = Vec::new();
+                for r in old_rows.iter().rev() {
+                    let sig = row_text_signature(r);
+                    let flat = row_flat_norm_text(r);
+                    if (!sig.is_empty() && nd_sig_set.contains(&sig))
+                        || (!flat.is_empty() && nd_flat_set.contains(&flat))
+                    {
+                        rev_absorbed.push(r.clone());
+                    } else {
+                        break;
+                    }
+                }
+                if !rev_absorbed.is_empty() {
+                    rev_absorbed.reverse();
+                    return rev_absorbed;
+                }
+            }
+        }
+    }
+
+    // 2. Fallback using `old_page_draft` last table row count.
+    if let Some(od) = old_page_draft
+        && let Some(od_rows) = last_table_in_draft(od)
+        && old_rows.len() > od_rows.len()
+        && !od_rows.is_empty()
+    {
+        let od_sig_set: HashSet<Vec<String>> = od_rows
+            .iter()
+            .map(row_text_signature)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let prefix_matches = old_rows[..od_rows.len()]
+            .iter()
+            .filter(|r| od_sig_set.contains(&row_text_signature(r)))
+            .count();
+        if prefix_matches * 5 >= od_rows.len() * 3 {
+            let extra: Vec<unspine_core::TableRow> = old_rows[od_rows.len()..]
+                .iter()
+                .filter(|r| !next_ir_table_sigs.contains(&row_text_signature(r)))
+                .cloned()
+                .collect();
+            if !extra.is_empty() {
+                return extra;
+            }
+        }
+    }
+
+    Vec::new()
+}
+
 pub(crate) fn splice_reanalyzed_page_blocks(
     ir: &mut BookIr,
     page_number: u32,
     new_draft_blocks: Vec<Block>,
     emit_page_list: bool,
     printed_folio: Option<&str>,
+    old_page_draft: Option<&PageDraft>,
+    next_page_draft: Option<&PageDraft>,
 ) {
     struct AffectedChapter {
         ci: usize,
         first_pos: usize,
         norm_title: String,
         raw_title: String,
+        starts_at_beginning: bool,
+        first_block_id: Option<String>,
+        anchor_texts: Vec<String>,
     }
 
-    let prev_page_tail = if page_number > 1 {
+    struct PrevPageTableSigs {
+        hdr_tuples: HashSet<Vec<String>>,
+        hdr_flats: HashSet<String>,
+        body_tuples: HashSet<Vec<String>>,
+        body_flats: HashSet<String>,
+    }
+
+    let prev_page_last_blk = if page_number > 1 {
         ir.chapters
             .iter()
             .flat_map(|ch| ch.blocks.iter())
@@ -2521,9 +2942,91 @@ pub(crate) fn splice_reanalyzed_page_blocks(
                 crate::chat_edit::block_source_page(b) == page_number - 1
                     && !matches!(b, Block::PageBreak { .. } | Block::FootnoteDef { .. })
             })
-            .map(Block::plain_text)
     } else {
         None
+    };
+
+    let prev_page_tail = prev_page_last_blk.map(Block::plain_text);
+    let prev_page_table_sigs = match prev_page_last_blk {
+        Some(Block::Table { headers, rows, .. }) => Some(PrevPageTableSigs {
+            hdr_tuples: headers
+                .iter()
+                .map(row_text_signature)
+                .filter(|s| !s.is_empty())
+                .collect(),
+            hdr_flats: headers
+                .iter()
+                .map(row_flat_norm_text)
+                .filter(|s| !s.is_empty())
+                .collect(),
+            body_tuples: rows
+                .iter()
+                .map(row_text_signature)
+                .filter(|s| !s.is_empty())
+                .collect(),
+            body_flats: rows
+                .iter()
+                .map(row_flat_norm_text)
+                .filter(|s| !s.is_empty())
+                .collect(),
+        }),
+        _ => None,
+    };
+
+    // Direction 1 (N2): Detect absorbed page N+1 continuation (paragraph tail or split-table rows)
+    // stored inside the last block on `page_number` BEFORE deleting `source_page == page_number`.
+    let next_page_ir_blocks: Vec<&Block> = ir
+        .chapters
+        .iter()
+        .flat_map(|ch| ch.blocks.iter())
+        .filter(|b| {
+            crate::chat_edit::block_source_page(b) == page_number + 1
+                && !matches!(b, Block::PageBreak { .. } | Block::FootnoteDef { .. })
+        })
+        .collect();
+    let old_last_page_block = ir
+        .chapters
+        .iter()
+        .flat_map(|ch| ch.blocks.iter())
+        .rfind(|b| {
+            crate::chat_edit::block_source_page(b) == page_number
+                && !matches!(b, Block::PageBreak { .. } | Block::FootnoteDef { .. })
+        });
+    let absorbed_para_inlines: Option<Vec<Inline>> = match old_last_page_block {
+        Some(Block::Paragraph { content, .. }) => extract_absorbed_next_page_paragraph_inlines(
+            content,
+            old_page_draft,
+            next_page_draft,
+            &next_page_ir_blocks,
+        ),
+        _ => None,
+    };
+    struct AbsorbedTableCont {
+        headers: Vec<unspine_core::TableRow>,
+        rows: Vec<unspine_core::TableRow>,
+        caption: Option<Vec<Inline>>,
+    }
+    let absorbed_table_cont: Option<AbsorbedTableCont> = match old_last_page_block {
+        Some(Block::Table {
+            headers,
+            rows,
+            caption,
+            ..
+        }) => {
+            let extra_rows = extract_absorbed_next_page_table_rows(
+                headers,
+                rows,
+                old_page_draft,
+                next_page_draft,
+                &next_page_ir_blocks,
+            );
+            (!extra_rows.is_empty()).then(|| AbsorbedTableCont {
+                headers: headers.clone(),
+                rows: extra_rows,
+                caption: caption.clone(),
+            })
+        }
+        _ => None,
     };
 
     let mut locked_paragraphs: Vec<Block> = Vec::new();
@@ -2532,6 +3035,8 @@ pub(crate) fn splice_reanalyzed_page_blocks(
 
     for (ci, ch) in ir.chapters.iter_mut().enumerate() {
         let mut first_pos: Option<usize> = None;
+        let mut first_block_id: Option<String> = None;
+        let mut anchor_texts: Vec<String> = Vec::new();
         for (bi, b) in ch.blocks.iter().enumerate() {
             if matches!(b, Block::PageBreak { original_page, .. } if *original_page == page_number)
             {
@@ -2541,6 +3046,11 @@ pub(crate) fn splice_reanalyzed_page_blocks(
             if crate::chat_edit::block_source_page(b) == page_number {
                 if first_pos.is_none() {
                     first_pos = Some(bi);
+                    first_block_id = Some(b.id().to_string());
+                }
+                let pt = b.plain_text();
+                if !pt.trim().is_empty() {
+                    anchor_texts.push(pt);
                 }
                 if matches!(
                     b,
@@ -2558,11 +3068,15 @@ pub(crate) fn splice_reanalyzed_page_blocks(
             .iter()
             .any(|b| crate::chat_edit::block_source_page(b) == page_number);
         if first_pos.is_some() || had_fn {
+            let starts_at_beginning = first_pos == Some(0);
             affected.push(AffectedChapter {
                 ci,
                 first_pos: first_pos.unwrap_or(ch.blocks.len()),
                 norm_title: norm_toc_heading_key(&ch.title),
                 raw_title: ch.title.clone(),
+                starts_at_beginning,
+                first_block_id,
+                anchor_texts,
             });
         }
         // Keep `Block::PageBreak` markers intact so the EPUB page-list entry is preserved.
@@ -2584,13 +3098,50 @@ pub(crate) fn splice_reanalyzed_page_blocks(
         }
     }
 
-    // N2: Drop leading paragraph if it duplicates the tail of the previous page's final block.
+    // N2 Direction 2a: Drop leading paragraph if it duplicates the tail of the previous page's final block.
     if let Some(ref prev_tail) = prev_page_tail
         && let Some(first_blk) = replacements.first()
         && matches!(first_blk, Block::Paragraph { .. })
         && should_drop_duplicate_leading_paragraph(prev_tail, &first_blk.plain_text())
     {
         replacements.remove(0);
+    }
+
+    // N2 Direction 2b: Deduplicate absorbed split-table rows when reanalyzing page N+1.
+    if let Some(ref prev_tbl) = prev_page_table_sigs
+        && let Some(Block::Table { headers, rows, .. }) = replacements.first_mut()
+    {
+        let row_matches_body = |r: &unspine_core::TableRow| -> bool {
+            let tuple = row_text_signature(r);
+            let flat = row_flat_norm_text(r);
+            (!tuple.is_empty() && prev_tbl.body_tuples.contains(&tuple))
+                || (!flat.is_empty() && prev_tbl.body_flats.contains(&flat))
+        };
+        let row_matches_hdr = |r: &unspine_core::TableRow| -> bool {
+            let tuple = row_text_signature(r);
+            let flat = row_flat_norm_text(r);
+            (!tuple.is_empty() && prev_tbl.hdr_tuples.contains(&tuple))
+                || (!flat.is_empty() && prev_tbl.hdr_flats.contains(&flat))
+        };
+
+        let mut stripped_any = false;
+        while let Some(first_row) = rows.first() {
+            let drop_row = row_matches_body(first_row)
+                || (row_matches_hdr(first_row)
+                    && (!headers.is_empty()
+                        || rows.len() == 1
+                        || rows.get(1).is_some_and(row_matches_body)));
+            if drop_row {
+                rows.remove(0);
+                stripped_any = true;
+            } else {
+                break;
+            }
+        }
+        let all_headers_dup = !headers.is_empty() && headers.iter().all(row_matches_hdr);
+        if rows.is_empty() && (stripped_any || all_headers_dup) {
+            replacements.remove(0);
+        }
     }
 
     let mut replaced_indices: HashSet<usize> = HashSet::new();
@@ -2615,6 +3166,93 @@ pub(crate) fn splice_reanalyzed_page_blocks(
     }
     replacements.extend(unmatched_locked);
 
+    // N2 Direction 1a: Re-attach absorbed page N+1 paragraph continuation.
+    if let Some(cont_inlines) = absorbed_para_inlines {
+        let cont_plain: String = cont_inlines.iter().map(Inline::plain_text).collect();
+        let cont_norm = normalize_table_match_text(&cont_plain);
+        if !cont_norm.is_empty() {
+            let already_at_tail = replacements.last().is_some_and(|last_blk| {
+                let last_plain = last_blk.plain_text();
+                let last_norm = normalize_table_match_text(&last_plain);
+                last_norm.ends_with(&cont_norm)
+                    || should_drop_duplicate_leading_paragraph(&last_plain, &cont_plain)
+            });
+            if !already_at_tail {
+                if let Some(Block::Paragraph { content, .. }) = replacements.last_mut() {
+                    let prev_txt: String = content.iter().map(Inline::plain_text).collect();
+                    let prev_trim = prev_txt.trim_end();
+                    let next_trim = cont_plain.trim_start();
+                    if prev_trim.ends_with(['-', '\u{00AD}', '\u{2010}'])
+                        && let Some(Inline::Text { text }) = content.last_mut()
+                    {
+                        *text = text
+                            .trim_end_matches(['-', '\u{00AD}', '\u{2010}'])
+                            .to_string();
+                    } else if !prev_txt.ends_with(char::is_whitespace)
+                        && !cont_plain.starts_with(char::is_whitespace)
+                        && should_insert_stitch_space(prev_trim, next_trim, ir.metadata.language)
+                    {
+                        content.push(Inline::Text {
+                            text: " ".to_string(),
+                        });
+                    }
+                    content.extend(cont_inlines);
+                } else {
+                    replacements.push(Block::Paragraph {
+                        id: format!("p{:04}_cont", page_number + 1),
+                        content: cont_inlines,
+                        source_page: page_number + 1,
+                        origin: OriginTier::VlmRepaired,
+                        human_locked: false,
+                    });
+                }
+            }
+        }
+    }
+
+    // N2 Direction 1b: Re-attach absorbed page N+1 split-table continuation rows.
+    if let Some(AbsorbedTableCont {
+        headers: old_headers,
+        rows: cont_rows,
+        caption: old_caption,
+    }) = absorbed_table_cont
+    {
+        if let Some(Block::Table { headers, rows, .. }) = replacements.last_mut() {
+            let existing_tuples: HashSet<Vec<String>> = headers
+                .iter()
+                .chain(rows.iter())
+                .map(row_text_signature)
+                .filter(|s| !s.is_empty())
+                .collect();
+            let existing_flats: HashSet<String> = headers
+                .iter()
+                .chain(rows.iter())
+                .map(row_flat_norm_text)
+                .filter(|s| !s.is_empty())
+                .collect();
+            for r in cont_rows {
+                let tuple = row_text_signature(&r);
+                let flat = row_flat_norm_text(&r);
+                let dup = (!tuple.is_empty() && existing_tuples.contains(&tuple))
+                    || (!flat.is_empty() && existing_flats.contains(&flat));
+                if !dup {
+                    rows.push(r);
+                }
+            }
+        } else {
+            replacements.push(Block::Table {
+                id: format!("p{:04}_tbl_cont", page_number + 1),
+                caption: old_caption,
+                headers: old_headers,
+                rows: cont_rows,
+                source_page: page_number + 1,
+                render_mode: TableRenderMode::NativeHtml,
+                fallback_asset_id: None,
+                original_bbox: None,
+            });
+        }
+    }
+
     if affected.is_empty() {
         if let Some(first_ch) = ir.chapters.first_mut() {
             if emit_page_list && page_number > 1 && !has_existing_page_break {
@@ -2634,8 +3272,59 @@ pub(crate) fn splice_reanalyzed_page_blocks(
             }
         }
     } else {
-        // N6: Preserve chapter split points by routing matching section headings into their
-        // original chapter instead of pulling subsequent chapters into the earlier chapter.
+        // Precompute which affected chapters have a heading title match in `replacements`.
+        let replacement_headings: Vec<(String, String)> = replacements
+            .iter()
+            .filter_map(|b| match b {
+                Block::Heading { content, .. } => {
+                    let raw: String = content.iter().map(Inline::plain_text).collect();
+                    let norm = norm_toc_heading_key(&raw);
+                    Some((raw, norm))
+                }
+                _ => None,
+            })
+            .collect();
+        let target_has_heading_in_replacements = |target: &AffectedChapter| -> bool {
+            replacement_headings.iter().any(|(h_raw, h_norm)| {
+                (!h_norm.is_empty()
+                    && !target.norm_title.is_empty()
+                    && h_norm == &target.norm_title)
+                    || text_overlap_score(h_raw, &target.raw_title) >= 0.70
+            })
+        };
+        let block_matches_manual_split_anchor = |blk: &Block, target: &AffectedChapter| -> bool {
+            if target.ci == 0
+                || !target.starts_at_beginning
+                || target_has_heading_in_replacements(target)
+            {
+                return false;
+            }
+            if target
+                .first_block_id
+                .as_deref()
+                .is_some_and(|fid| fid == blk.id())
+            {
+                return true;
+            }
+            let blk_plain = blk.plain_text();
+            let blk_norm = normalize_table_match_text(&blk_plain);
+            if blk_norm.is_empty() {
+                return false;
+            }
+            target.anchor_texts.iter().any(|anchor| {
+                let a_norm = normalize_table_match_text(anchor);
+                if a_norm.is_empty() {
+                    return false;
+                }
+                blk_norm == a_norm
+                    || text_overlap_score(&blk_plain, anchor) >= 0.45
+                    || (a_norm.chars().count() >= 10 && blk_norm.contains(&a_norm))
+                    || (blk_norm.chars().count() >= 10 && a_norm.contains(&blk_norm))
+            })
+        };
+
+        // N6: Preserve chapter split points (both heading-driven and manual chapter splits) by
+        // routing matching blocks into their original chapter instead of collapsing into ch 0.
         let mut insert_cursors: Vec<usize> = affected
             .iter()
             .map(|a| a.first_pos.min(ir.chapters[a.ci].blocks.len()))
@@ -2658,17 +3347,25 @@ pub(crate) fn splice_reanalyzed_page_blocks(
         let mut cur_aff_idx = 0usize;
         let mut next_aff_idx = 1usize;
         for blk in replacements {
-            if next_aff_idx < affected.len()
-                && let Block::Heading { content, .. } = &blk
-            {
-                let h_raw: String = content.iter().map(Inline::plain_text).collect();
-                let h_norm = norm_toc_heading_key(&h_raw);
-                if let Some(matched_rel) = affected[next_aff_idx..].iter().position(|target| {
-                    (!h_norm.is_empty()
-                        && !target.norm_title.is_empty()
-                        && h_norm == target.norm_title)
-                        || text_overlap_score(&h_raw, &target.raw_title) >= 0.70
-                }) {
+            if next_aff_idx < affected.len() {
+                if let Block::Heading { content, .. } = &blk {
+                    let h_raw: String = content.iter().map(Inline::plain_text).collect();
+                    let h_norm = norm_toc_heading_key(&h_raw);
+                    if let Some(matched_rel) = affected[next_aff_idx..].iter().position(|target| {
+                        (!h_norm.is_empty()
+                            && !target.norm_title.is_empty()
+                            && h_norm == target.norm_title)
+                            || text_overlap_score(&h_raw, &target.raw_title) >= 0.70
+                    }) {
+                        cur_aff_idx = next_aff_idx + matched_rel;
+                        next_aff_idx = cur_aff_idx + 1;
+                    }
+                }
+                if next_aff_idx < affected.len()
+                    && let Some(matched_rel) = affected[next_aff_idx..]
+                        .iter()
+                        .position(|target| block_matches_manual_split_anchor(&blk, target))
+                {
                     cur_aff_idx = next_aff_idx + matched_rel;
                     next_aff_idx = cur_aff_idx + 1;
                 }
@@ -2724,127 +3421,649 @@ pub(crate) fn splice_reanalyzed_page_blocks(
     }
 }
 
-fn row_match_norms(row: &unspine_core::TableRow) -> Vec<String> {
-    let mut norms = Vec::new();
-    let mut seen = HashSet::new();
-    for cell in &row.cells {
-        let raw = cell
-            .content
-            .iter()
-            .map(Inline::plain_text)
-            .collect::<String>();
-        let norm = normalize_table_match_text(&raw);
-        if norm.chars().count() >= 2 && !is_bare_year_token(&norm) && seen.insert(norm.clone()) {
-            norms.push(norm.clone());
-        }
-        for tok in norm
-            .split(|c: char| !c.is_alphanumeric() && c != '.' && c != '%' && c != '-' && c != '+')
-        {
-            let t = tok.trim();
-            if t.chars().count() >= 2 && !is_bare_year_token(t) && seen.insert(t.to_string()) {
-                norms.push(t.to_string());
-            }
-        }
-    }
-    norms
+struct TableVisualLine<'a> {
+    cy: f32,
+    top: f32,
+    bottom: f32,
+    left: f32,
+    right: f32,
+    span_indices: Vec<usize>,
+    spans: Vec<&'a unspine_core::RawTextSpan>,
+    joined_norm: String,
+    joined_nospace: String,
+    tokens: HashSet<String>,
 }
 
-fn span_matches_row_norms(span_text: &str, norms: &[String]) -> bool {
-    let s_norm = normalize_table_match_text(span_text);
-    if s_norm.chars().count() < 2 || is_bare_year_token(&s_norm) {
+fn split_table_cell_tokens(norm: &str) -> Vec<String> {
+    norm.split(|c: char| !c.is_alphanumeric() && c != '.' && c != '%' && c != '-' && c != '+')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn row_distinct_cell_norms(row: &unspine_core::TableRow) -> Vec<String> {
+    let mut cells = Vec::new();
+    let mut seen = HashSet::new();
+    for cell in &row.cells {
+        let raw: String = cell.content.iter().map(Inline::plain_text).collect();
+        let norm = normalize_table_match_text(&raw);
+        if !norm.is_empty() && seen.insert(norm.clone()) {
+            cells.push(norm);
+        }
+    }
+    cells
+}
+
+fn group_indexed_spans_into_visual_lines<'a>(
+    indexed: Vec<(usize, &'a unspine_core::RawTextSpan)>,
+) -> Vec<TableVisualLine<'a>> {
+    if indexed.is_empty() {
+        return Vec::new();
+    }
+    let mut sorted = indexed;
+    sorted.sort_by(|a, b| {
+        let cya = (a.1.bbox.top + a.1.bbox.bottom) * 0.5;
+        let cyb = (b.1.bbox.top + b.1.bbox.bottom) * 0.5;
+        cya.total_cmp(&cyb)
+            .then_with(|| a.1.bbox.left.total_cmp(&b.1.bbox.left))
+    });
+
+    let horiz_overlap_ratio = |a: NormBox, b: NormBox| -> f32 {
+        let inter = (a.right.min(b.right) - a.left.max(b.left)).max(0.0);
+        let min_w = (a.right - a.left).min(b.right - b.left).max(1e-4);
+        inter / min_w
+    };
+
+    let mut groups: Vec<Vec<(usize, &'a unspine_core::RawTextSpan)>> = Vec::new();
+    for item in sorted {
+        let cy = (item.1.bbox.top + item.1.bbox.bottom) * 0.5;
+        let mut placed = false;
+        if let Some(last_group) = groups.last_mut() {
+            let anchor_cy = last_group
+                .iter()
+                .map(|(_, s)| (s.bbox.top + s.bbox.bottom) * 0.5)
+                .sum::<f32>()
+                / (last_group.len() as f32);
+            let dy = (cy - anchor_cy).abs();
+            if dy <= 0.022 {
+                // Keep closely stacked same-column rows distinct while grouping rowspanned
+                // sibling columns within 0.022 into one visual line.
+                let collides_same_col_other_row = dy > 0.008
+                    && last_group.iter().any(|(_, existing)| {
+                        let ecy = (existing.bbox.top + existing.bbox.bottom) * 0.5;
+                        (cy - ecy).abs() > 0.008
+                            && horiz_overlap_ratio(item.1.bbox, existing.bbox) > 0.40
+                    });
+                if !collides_same_col_other_row {
+                    last_group.push(item);
+                    placed = true;
+                }
+            }
+        }
+        if !placed {
+            groups.push(vec![item]);
+        }
+    }
+
+    let mut lines = Vec::with_capacity(groups.len());
+    for mut g in groups {
+        g.sort_by(|a, b| a.1.bbox.left.total_cmp(&b.1.bbox.left));
+        let mut top = f32::MAX;
+        let mut bottom = f32::MIN;
+        let mut left = f32::MAX;
+        let mut right = f32::MIN;
+        let mut cy_sum = 0.0f32;
+        let mut span_indices = Vec::with_capacity(g.len());
+        let mut spans = Vec::with_capacity(g.len());
+        let mut joined_parts = Vec::with_capacity(g.len());
+        for (idx, sp) in g {
+            top = top.min(sp.bbox.top);
+            bottom = bottom.max(sp.bbox.bottom);
+            left = left.min(sp.bbox.left);
+            right = right.max(sp.bbox.right);
+            cy_sum += (sp.bbox.top + sp.bbox.bottom) * 0.5;
+            span_indices.push(idx);
+            spans.push(sp);
+            let t = sp.text.trim();
+            if !t.is_empty() {
+                joined_parts.push(t);
+            }
+        }
+        let cy = cy_sum / (spans.len().max(1) as f32);
+        let joined_norm = normalize_table_match_text(&joined_parts.join(" "));
+        let joined_nospace: String = joined_norm.chars().filter(|c| !c.is_whitespace()).collect();
+        let tokens: HashSet<String> = split_table_cell_tokens(&joined_norm).into_iter().collect();
+        lines.push(TableVisualLine {
+            cy,
+            top,
+            bottom,
+            left,
+            right,
+            span_indices,
+            spans,
+            joined_norm,
+            joined_nospace,
+            tokens,
+        });
+    }
+    lines
+}
+
+fn cell_matches_band(
+    cell_norm: &str,
+    band_norm: &str,
+    band_nospace: &str,
+    band_tokens: &HashSet<String>,
+) -> bool {
+    if cell_norm.is_empty() || band_norm.is_empty() {
         return false;
     }
-    norms.iter().any(|n| {
-        s_norm == *n
-            || (n.chars().count() >= 2 && s_norm.contains(n.as_str()))
-            || (s_norm.chars().count() >= 3 && n.contains(s_norm.as_str()))
+    let cell_tokens = split_table_cell_tokens(cell_norm);
+    if cell_tokens.is_empty() {
+        return false;
+    }
+    // Single-token cell: require whole-token match (or exact non-ASCII cell match for CJK phrases)
+    // so "1" never matches "184.2" and "Scope 3" never matches "Scope 1+2".
+    if cell_tokens.len() == 1 {
+        let tok = &cell_tokens[0];
+        if band_tokens.contains(tok) {
+            return true;
+        }
+        let cell_nospace: String = cell_norm.chars().filter(|c| !c.is_whitespace()).collect();
+        let is_ascii_only = cell_nospace.is_ascii();
+        if !is_ascii_only
+            && cell_nospace.chars().count() >= 2
+            && band_nospace.contains(&cell_nospace)
+        {
+            return true;
+        }
+        return false;
+    }
+    // Multi-token cell (e.g. "Scope 1+2 (ktCO2e)", "전력 사용량 (GWh)", "울산 1공장"):
+    // match ONLY if the full cell appears (exact/no-space substring) OR EVERY token of the cell
+    // appears as a whole token in the band (handles 2-line wrapped column headers while NEVER
+    // letting "Scope 3" match "Scope 1+2").
+    let cell_nospace: String = cell_norm.chars().filter(|c| !c.is_whitespace()).collect();
+    if band_norm.contains(cell_norm)
+        || (cell_nospace.chars().count() >= 3 && band_nospace.contains(&cell_nospace))
+    {
+        return true;
+    }
+    cell_tokens.iter().all(|tok| band_tokens.contains(tok))
+}
+
+fn count_matched_cells_on_line(line: &TableVisualLine<'_>, cells: &[String]) -> usize {
+    cells
+        .iter()
+        .filter(|c| cell_matches_band(c, &line.joined_norm, &line.joined_nospace, &line.tokens))
+        .count()
+}
+
+fn count_matched_cells_on_pair(
+    a: &TableVisualLine<'_>,
+    b: &TableVisualLine<'_>,
+    cells: &[String],
+) -> usize {
+    let pair_norm = format!("{} {}", a.joined_norm, b.joined_norm);
+    let pair_nospace = format!("{}{}", a.joined_nospace, b.joined_nospace);
+    let mut pair_tokens = a.tokens.clone();
+    pair_tokens.extend(b.tokens.iter().cloned());
+    cells
+        .iter()
+        .filter(|c| cell_matches_band(c, &pair_norm, &pair_nospace, &pair_tokens))
+        .count()
+}
+
+fn min_required_cells_for_row(distinct_cell_count: usize) -> usize {
+    if distinct_cell_count >= 2 {
+        distinct_cell_count.div_ceil(2).max(2)
+    } else {
+        distinct_cell_count
+    }
+}
+
+fn line_contributes_any_cell_token(line: &TableVisualLine<'_>, cells: &[String]) -> bool {
+    cells.iter().any(|c| {
+        split_table_cell_tokens(c)
+            .iter()
+            .any(|t| !is_bare_year_token(t) && line.tokens.contains(t))
     })
 }
 
-fn table_first_and_last_row_norms(
+fn line_matches_any_table_row(line: &TableVisualLine<'_>, all_row_cells: &[Vec<String>]) -> bool {
+    all_row_cells.iter().any(|cells| {
+        if cells.is_empty() {
+            return false;
+        }
+        let min_req = min_required_cells_for_row(cells.len());
+        count_matched_cells_on_line(line, cells) >= min_req
+    })
+}
+
+fn collect_non_table_block_texts(
+    other_blocks: &[&Block],
+    heading_texts_on_page: &[String],
+) -> Vec<String> {
+    fn push_block_texts(blk: &Block, out: &mut Vec<String>) {
+        match blk {
+            Block::Heading { content, .. }
+            | Block::Paragraph { content, .. }
+            | Block::FootnoteDef { content, .. } => {
+                let raw: String = content.iter().map(Inline::plain_text).collect();
+                let norm = normalize_table_match_text(&raw);
+                if norm.chars().count() >= 4 {
+                    out.push(norm);
+                }
+            }
+            Block::List { items, .. } => {
+                for item in items {
+                    let raw: String = item.iter().map(Inline::plain_text).collect();
+                    let norm = normalize_table_match_text(&raw);
+                    if norm.chars().count() >= 4 {
+                        out.push(norm);
+                    }
+                }
+            }
+            Block::Figure {
+                caption: Some(cap), ..
+            } => {
+                let raw: String = cap.iter().map(Inline::plain_text).collect();
+                let norm = normalize_table_match_text(&raw);
+                if norm.chars().count() >= 4 {
+                    out.push(norm);
+                }
+            }
+            Block::Blockquote { blocks, .. } => {
+                for b in blocks {
+                    push_block_texts(b, out);
+                }
+            }
+            Block::Callout { title, blocks, .. } => {
+                if let Some(t) = title {
+                    let norm = normalize_table_match_text(t);
+                    if norm.chars().count() >= 4 {
+                        out.push(norm);
+                    }
+                }
+                for b in blocks {
+                    push_block_texts(b, out);
+                }
+            }
+            Block::CodeBlock { code, .. } => {
+                for line in code.lines() {
+                    let norm = normalize_table_match_text(line);
+                    if norm.chars().count() >= 4 {
+                        out.push(norm);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut texts = Vec::new();
+    for h in heading_texts_on_page {
+        let norm = normalize_table_match_text(h);
+        if norm.chars().count() >= 4 {
+            texts.push(norm);
+        }
+    }
+    for blk in other_blocks {
+        push_block_texts(blk, &mut texts);
+    }
+    texts
+}
+
+fn strip_leading_bullet_marker(norm: &str) -> &str {
+    norm.trim_start_matches(|c: char| {
+        matches!(c, '•' | '·' | '▪' | '▸' | '◦' | '-' | '*' | '○' | '●') || c.is_whitespace()
+    })
+}
+
+struct SiblingNonTableInfo {
+    sibling_span_indices: HashSet<usize>,
+    sibling_line_boxes: Vec<NormBox>,
+    sibling_figure_boxes: Vec<NormBox>,
+}
+
+fn collect_sibling_non_table_info(
+    sig: &PageSignals,
     headers: &[unspine_core::TableRow],
     rows: &[unspine_core::TableRow],
-) -> (Vec<String>, Vec<String>) {
-    let first = headers
+    heading_texts_on_page: &[String],
+    other_blocks: &[&Block],
+) -> SiblingNonTableInfo {
+    let sib_texts = collect_non_table_block_texts(other_blocks, heading_texts_on_page);
+    let sibling_figure_boxes: Vec<NormBox> = other_blocks
+        .iter()
+        .filter_map(|b| match b {
+            Block::Figure {
+                original_bbox: Some(nb),
+                ..
+            } => Some(*nb),
+            _ => None,
+        })
+        .collect();
+
+    if sib_texts.is_empty() && sibling_figure_boxes.is_empty() {
+        return SiblingNonTableInfo {
+            sibling_span_indices: HashSet::new(),
+            sibling_line_boxes: Vec::new(),
+            sibling_figure_boxes,
+        };
+    }
+
+    let all_row_cells: Vec<Vec<String>> = headers
+        .iter()
+        .chain(rows.iter())
+        .map(row_distinct_cell_norms)
+        .filter(|v| !v.is_empty())
+        .collect();
+    let all_exact_cells: HashSet<String> = all_row_cells.iter().flatten().cloned().collect();
+
+    let indexed: Vec<(usize, &unspine_core::RawTextSpan)> = sig
+        .spans
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| !s.text.trim().is_empty())
+        .collect();
+    let visual_lines = group_indexed_spans_into_visual_lines(indexed);
+
+    let matches_sibling_text = |text_norm: &str| -> bool {
+        let clean = strip_leading_bullet_marker(text_norm);
+        if clean.chars().count() < 4 {
+            return false;
+        }
+        let clean_nospace: String = clean.chars().filter(|c| !c.is_whitespace()).collect();
+        sib_texts.iter().any(|sib| {
+            let sib_nospace: String = sib.chars().filter(|c| !c.is_whitespace()).collect();
+            sib == clean
+                || sib.contains(clean)
+                || (sib.chars().count() >= 6 && clean.contains(sib.as_str()))
+                || (clean_nospace.chars().count() >= 5 && sib_nospace.contains(&clean_nospace))
+                || (sib_nospace.chars().count() >= 6 && clean_nospace.contains(&sib_nospace))
+                || text_overlap_score(clean, sib) >= 0.60
+        })
+    };
+
+    let mut sibling_span_indices = HashSet::new();
+    let mut sibling_line_boxes = Vec::new();
+
+    for line in &visual_lines {
+        if line_matches_any_table_row(line, &all_row_cells) {
+            continue;
+        }
+        let line_is_sibling = matches_sibling_text(&line.joined_norm);
+        let line_inside_figure = !sibling_figure_boxes.is_empty()
+            && sibling_figure_boxes.iter().any(|fb| {
+                let cx = (line.left + line.right) * 0.5;
+                cx >= fb.left && cx <= fb.right && line.cy >= fb.top && line.cy <= fb.bottom
+            });
+        if line_is_sibling || line_inside_figure {
+            for &idx in &line.span_indices {
+                sibling_span_indices.insert(idx);
+            }
+            if let Ok(nb) = NormBox::try_new(
+                line.top.clamp(0.0, 1.0),
+                line.bottom.clamp(0.0, 1.0),
+                line.left.clamp(0.0, 1.0),
+                line.right.clamp(0.0, 1.0),
+            ) {
+                sibling_line_boxes.push(nb);
+            }
+        } else {
+            // Also catch individual long spans belonging strictly to a sibling non-table block
+            // (e.g. when a heading shares a Y-band on a two-column layout).
+            for (&idx, sp) in line.span_indices.iter().zip(line.spans.iter()) {
+                let s_norm = normalize_table_match_text(&sp.text);
+                if s_norm.chars().count() >= 6
+                    && !all_exact_cells.contains(&s_norm)
+                    && matches_sibling_text(&s_norm)
+                {
+                    sibling_span_indices.insert(idx);
+                }
+            }
+        }
+    }
+
+    SiblingNonTableInfo {
+        sibling_span_indices,
+        sibling_line_boxes,
+        sibling_figure_boxes,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MatchedRowSpanBounds {
+    first_top: f32,
+    last_bottom: f32,
+}
+
+fn locate_first_and_last_rows_in_lines(
+    lines: &[TableVisualLine<'_>],
+    headers: &[unspine_core::TableRow],
+    rows: &[unspine_core::TableRow],
+) -> Option<MatchedRowSpanBounds> {
+    let first_cells = headers
         .first()
         .or_else(|| rows.first())
-        .map(row_match_norms)
+        .map(row_distinct_cell_norms)
         .unwrap_or_default();
-    let last = rows
+    let last_cells = rows
         .last()
         .or_else(|| headers.last())
-        .map(row_match_norms)
+        .map(row_distinct_cell_norms)
         .unwrap_or_default();
-    (first, last)
+    if first_cells.is_empty() || last_cells.is_empty() || lines.is_empty() {
+        return None;
+    }
+
+    let min_first = min_required_cells_for_row(first_cells.len());
+    let min_last = min_required_cells_for_row(last_cells.len());
+    let is_multi_row = headers.len() + rows.len() >= 2 && first_cells != last_cells;
+
+    // Locate topmost visual line (or adjacent 2-line wrapped band <= 0.045) matching `first_cells`.
+    let mut first_match: Option<(usize, f32, f32)> = None; // (end_line_idx, top, cy)
+    for i in 0..lines.len() {
+        let m1 = count_matched_cells_on_line(&lines[i], &first_cells);
+        if m1 >= min_first {
+            let mut top = lines[i].top;
+            let mut end_idx = i;
+            if i + 1 < lines.len() && lines[i + 1].cy - lines[i].cy <= 0.045 {
+                let m2 = count_matched_cells_on_pair(&lines[i], &lines[i + 1], &first_cells);
+                let next_is_last = is_multi_row
+                    && count_matched_cells_on_line(&lines[i + 1], &last_cells) >= min_last;
+                if m2 > m1
+                    && !next_is_last
+                    && line_contributes_any_cell_token(&lines[i + 1], &first_cells)
+                {
+                    top = top.min(lines[i + 1].top);
+                    end_idx = i + 1;
+                }
+            }
+            first_match = Some((end_idx, top, lines[i].cy));
+            break;
+        } else if i + 1 < lines.len() && lines[i + 1].cy - lines[i].cy <= 0.045 {
+            let m2 = count_matched_cells_on_pair(&lines[i], &lines[i + 1], &first_cells);
+            if m2 >= min_first
+                && line_contributes_any_cell_token(&lines[i], &first_cells)
+                && line_contributes_any_cell_token(&lines[i + 1], &first_cells)
+            {
+                let top = lines[i].top.min(lines[i + 1].top);
+                first_match = Some((i + 1, top, lines[i].cy));
+                break;
+            }
+        }
+    }
+
+    // Locate bottommost visual line (or adjacent 2-line wrapped band <= 0.045) matching `last_cells`.
+    let mut last_match: Option<(usize, f32, f32)> = None; // (start_line_idx, bottom, cy)
+    for i in (0..lines.len()).rev() {
+        let m1 = count_matched_cells_on_line(&lines[i], &last_cells);
+        if m1 >= min_last {
+            last_match = Some((i, lines[i].bottom, lines[i].cy));
+            break;
+        } else if i > 0 && lines[i].cy - lines[i - 1].cy <= 0.045 {
+            let m2 = count_matched_cells_on_pair(&lines[i - 1], &lines[i], &last_cells);
+            if m2 >= min_last
+                && line_contributes_any_cell_token(&lines[i - 1], &last_cells)
+                && line_contributes_any_cell_token(&lines[i], &last_cells)
+            {
+                let bottom = lines[i].bottom.max(lines[i - 1].bottom);
+                last_match = Some((i - 1, bottom, lines[i].cy));
+                break;
+            }
+        }
+    }
+
+    let (_, first_top, first_cy) = first_match?;
+    let (_, last_bottom, last_cy) = last_match?;
+
+    if first_cy > last_cy {
+        return None;
+    }
+    if is_multi_row && last_cy <= first_cy + 0.004 {
+        return None;
+    }
+
+    Some(MatchedRowSpanBounds {
+        first_top,
+        last_bottom,
+    })
 }
 
 fn sig_has_first_and_last_row_spans(
     sig: &PageSignals,
     headers: &[unspine_core::TableRow],
     rows: &[unspine_core::TableRow],
+    heading_texts_on_page: &[String],
+    other_blocks: &[&Block],
 ) -> bool {
-    let (first_norms, last_norms) = table_first_and_last_row_norms(headers, rows);
-    if first_norms.is_empty() || last_norms.is_empty() {
+    if sig.spans.is_empty() || sig.text_health.used_plain_fallback {
         return false;
     }
-    let has_first = sig
+    let sib_info =
+        collect_sibling_non_table_info(sig, headers, rows, heading_texts_on_page, other_blocks);
+    let non_sib: Vec<(usize, &unspine_core::RawTextSpan)> = sig
         .spans
         .iter()
-        .any(|s| span_matches_row_norms(&s.text, &first_norms));
-    let has_last = sig
-        .spans
-        .iter()
-        .any(|s| span_matches_row_norms(&s.text, &last_norms));
-    has_first && has_last
+        .enumerate()
+        .filter(|(idx, s)| {
+            !s.text.trim().is_empty() && !sib_info.sibling_span_indices.contains(idx)
+        })
+        .collect();
+    let lines = group_indexed_spans_into_visual_lines(non_sib);
+    locate_first_and_last_rows_in_lines(&lines, headers, rows).is_some()
 }
 
-fn span_bbox_covers_first_and_last_rows(
+fn locate_first_and_last_rows_in_bbox(
     sig: &PageSignals,
     bbox: NormBox,
     headers: &[unspine_core::TableRow],
     rows: &[unspine_core::TableRow],
-) -> bool {
-    let (first_norms, last_norms) = table_first_and_last_row_norms(headers, rows);
+    sibling_span_indices: &HashSet<usize>,
+) -> Option<MatchedRowSpanBounds> {
+    if sig.text_health.used_plain_fallback {
+        return None;
+    }
     let tol = 0.015f32;
-    let Ok(expanded) = NormBox::try_new(
+    let expanded = NormBox::try_new(
         (bbox.top - tol).clamp(0.0, 1.0),
         (bbox.bottom + tol).clamp(0.0, 1.0),
         (bbox.left - tol).clamp(0.0, 1.0),
         (bbox.right + tol).clamp(0.0, 1.0),
-    ) else {
+    )
+    .ok()?;
+    let inside: Vec<(usize, &unspine_core::RawTextSpan)> = sig
+        .spans
+        .iter()
+        .enumerate()
+        .filter(|(idx, s)| {
+            if s.text.trim().is_empty() || sibling_span_indices.contains(idx) {
+                return false;
+            }
+            let cx = (s.bbox.left + s.bbox.right) * 0.5;
+            let cy = (s.bbox.top + s.bbox.bottom) * 0.5;
+            cx >= expanded.left
+                && cx <= expanded.right
+                && cy >= expanded.top
+                && cy <= expanded.bottom
+        })
+        .collect();
+    let lines = group_indexed_spans_into_visual_lines(inside);
+    locate_first_and_last_rows_in_lines(&lines, headers, rows)
+}
+
+pub(crate) fn span_bbox_covers_first_and_last_rows(
+    sig: &PageSignals,
+    bbox: NormBox,
+    headers: &[unspine_core::TableRow],
+    rows: &[unspine_core::TableRow],
+    heading_texts_on_page: &[String],
+    other_blocks: &[&Block],
+) -> bool {
+    if sig.text_health.used_plain_fallback {
         return false;
-    };
-    let inside = |s: &&unspine_core::RawTextSpan| -> bool {
-        let cx = (s.bbox.left + s.bbox.right) * 0.5;
-        let cy = (s.bbox.top + s.bbox.bottom) * 0.5;
-        cx >= expanded.left && cx <= expanded.right && cy >= expanded.top && cy <= expanded.bottom
-    };
-    let first_ok = first_norms.is_empty()
-        || sig
-            .spans
-            .iter()
-            .filter(inside)
-            .any(|s| span_matches_row_norms(&s.text, &first_norms));
-    let last_ok = last_norms.is_empty()
-        || sig
-            .spans
-            .iter()
-            .filter(inside)
-            .any(|s| span_matches_row_norms(&s.text, &last_norms));
-    first_ok && last_ok
+    }
+    let sib_info =
+        collect_sibling_non_table_info(sig, headers, rows, heading_texts_on_page, other_blocks);
+    locate_first_and_last_rows_in_bbox(sig, bbox, headers, rows, &sib_info.sibling_span_indices)
+        .is_some()
+}
+
+fn bbox_swallows_sibling_lines(bbox: NormBox, sib_info: &SiblingNonTableInfo) -> bool {
+    let margin = 0.004f32;
+    let swallows_line = sib_info.sibling_line_boxes.iter().any(|sb| {
+        let cx = (sb.left + sb.right) * 0.5;
+        let cy = (sb.top + sb.bottom) * 0.5;
+        let x_overlap = (bbox.right.min(sb.right) - bbox.left.max(sb.left)).max(0.0);
+        let sb_w = (sb.right - sb.left).max(1e-4);
+        cy >= bbox.top + margin
+            && cy <= bbox.bottom - margin
+            && ((cx >= bbox.left && cx <= bbox.right) || x_overlap / sb_w >= 0.40)
+    });
+    if swallows_line {
+        return true;
+    }
+    sib_info
+        .sibling_figure_boxes
+        .iter()
+        .any(|fb| bbox.iou(fb) >= 0.15)
+}
+
+fn span_bbox_swallows_sibling_blocks(
+    sig: &PageSignals,
+    bbox: NormBox,
+    headers: &[unspine_core::TableRow],
+    rows: &[unspine_core::TableRow],
+    heading_texts_on_page: &[String],
+    other_blocks: &[&Block],
+) -> bool {
+    if sig.spans.is_empty() || sig.text_health.used_plain_fallback {
+        return false;
+    }
+    let sib_info =
+        collect_sibling_non_table_info(sig, headers, rows, heading_texts_on_page, other_blocks);
+    bbox_swallows_sibling_lines(bbox, &sib_info)
 }
 
 fn normalize_table_match_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut prev_space = false;
     for ch in s.trim().chars() {
-        if ch.is_whitespace() {
+        let mapped = match ch {
+            '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
+            | '\u{2212}' => '-',
+            other => other,
+        };
+        if mapped.is_whitespace() {
             if !prev_space && !out.is_empty() {
                 out.push(' ');
                 prev_space = true;
             }
         } else {
-            for lc in ch.to_lowercase() {
+            for lc in mapped.to_lowercase() {
                 out.push(lc);
             }
             prev_space = false;
@@ -2887,13 +4106,15 @@ fn text_overlap_score(a: &str, b: &str) -> f32 {
 }
 
 /// Deterministic $0 bounding box union of PDF text spans on `sig` matching `Block::Table` cells,
-/// using vertically contiguous Y-clustering and capping area at `<= 0.58` without vector grid support.
+/// using row-aligned first/last row verification, sibling non-table block exclusion, and tight
+/// row/column framing (`area <= 0.58`).
 pub(crate) fn resolve_table_bbox_from_spans(
     sig: &PageSignals,
     headers: &[unspine_core::TableRow],
     rows: &[unspine_core::TableRow],
     caption: Option<&[Inline]>,
     heading_texts_on_page: &[String],
+    other_blocks: &[&Block],
 ) -> Option<NormBox> {
     resolve_table_bbox_from_spans_with_max_area(
         sig,
@@ -2901,6 +4122,7 @@ pub(crate) fn resolve_table_bbox_from_spans(
         rows,
         caption,
         heading_texts_on_page,
+        other_blocks,
         0.58,
     )
 }
@@ -2909,13 +4131,18 @@ fn resolve_table_bbox_from_spans_with_max_area(
     sig: &PageSignals,
     headers: &[unspine_core::TableRow],
     rows: &[unspine_core::TableRow],
-    caption: Option<&[Inline]>,
+    _caption: Option<&[Inline]>,
     heading_texts_on_page: &[String],
+    other_blocks: &[&Block],
     max_area: f32,
 ) -> Option<NormBox> {
-    if sig.spans.is_empty() {
+    // Plain-fallback spans carry synthetic linear Y-positions, never real page geometry.
+    if sig.spans.is_empty() || sig.text_health.used_plain_fallback {
         return None;
     }
+
+    let sib_info =
+        collect_sibling_non_table_info(sig, headers, rows, heading_texts_on_page, other_blocks);
 
     let mut cell_exact: Vec<String> = Vec::new();
     let mut cell_tokens: HashSet<String> = HashSet::new();
@@ -2929,23 +4156,16 @@ fn resolve_table_bbox_from_spans_with_max_area(
                 .map(Inline::plain_text)
                 .collect::<String>();
             let norm = normalize_table_match_text(&raw);
-            if norm.chars().count() >= 2 && seen_exact.insert(norm.clone()) {
+            if !norm.is_empty() && seen_exact.insert(norm.clone()) {
                 cell_exact.push(norm.clone());
             }
-            for tok in norm.split(|c: char| {
-                !c.is_alphanumeric() && c != '.' && c != '%' && c != '-' && c != '+'
-            }) {
-                let t = tok.trim();
-                if t.chars().count() >= 2 && !is_bare_year_token(t) {
-                    cell_tokens.insert(t.to_string());
+            for t in split_table_cell_tokens(&norm) {
+                if t.chars().count() >= 2 && !is_bare_year_token(&t) {
+                    cell_tokens.insert(t);
                 }
             }
         }
     }
-
-    let caption_norm = caption
-        .map(|c| normalize_table_match_text(&c.iter().map(Inline::plain_text).collect::<String>()))
-        .filter(|s| s.chars().count() >= 4);
 
     if cell_exact.is_empty() && cell_tokens.is_empty() {
         return None;
@@ -2960,27 +4180,26 @@ fn resolve_table_bbox_from_spans_with_max_area(
 
     let mut matched: Vec<MatchedSpan> = Vec::new();
 
-    for span in &sig.spans {
+    for (span_idx, span) in sig.spans.iter().enumerate() {
+        if sib_info.sibling_span_indices.contains(&span_idx) {
+            continue;
+        }
         let trimmed = span.text.trim();
         if trimmed.is_empty() || trimmed.chars().count() > 140 {
             continue;
         }
         let s_norm = normalize_table_match_text(trimmed);
-        if s_norm.chars().count() < 2 {
+        if s_norm.is_empty() || is_bare_year_token(&s_norm) {
             continue;
         }
-        // Ignore headings on the same page so a title mentioning e.g. "2026" never pulls the box up.
         if heading_texts_on_page
             .iter()
             .any(|h| h == &s_norm || (s_norm.chars().count() >= 6 && h.contains(&s_norm)))
         {
             continue;
         }
-        if is_bare_year_token(&s_norm) {
-            continue;
-        }
 
-        let is_caption = caption_norm.as_ref().is_some_and(|c| c == &s_norm);
+        let s_len = s_norm.chars().count();
         let exact_hit = cell_exact.iter().any(|c| {
             if c == &s_norm {
                 return true;
@@ -2989,29 +4208,29 @@ fn resolve_table_bbox_from_spans_with_max_area(
                 return false;
             }
             let c_len = c.chars().count();
-            let s_len = s_norm.chars().count();
-            (c_len >= 3 && s_norm.contains(c.as_str()))
-                || (s_len >= 3
+            // Allow matching a word/sub-phrase inside a multi-word cell, or a tight cell+unit
+            // span (within +12 chars), without letting long non-table prose sentences match.
+            (c_len >= 3 && s_len <= c_len + 12 && s_norm.contains(c.as_str()))
+                || (s_len >= 2
                     && c.contains(s_norm.as_str())
                     && s_norm
                         .chars()
                         .any(|ch| ch.is_ascii_digit() || ch.is_alphabetic()))
         });
-        let tok_hits = s_norm
-            .split(|c: char| !c.is_alphanumeric() && c != '.' && c != '%' && c != '-' && c != '+')
-            .filter(|tok| {
-                let t = tok.trim();
-                t.chars().count() >= 2 && cell_tokens.contains(t)
-            })
+        let s_toks = split_table_cell_tokens(&s_norm);
+        let tok_hits = s_toks
+            .iter()
+            .filter(|t| t.chars().count() >= 2 && cell_tokens.contains(t.as_str()))
             .count();
 
-        if exact_hit || is_caption {
+        if exact_hit {
             matched.push(MatchedSpan {
                 bbox: span.bbox,
                 is_strong: true,
                 tok_hits: tok_hits.max(1),
             });
-        } else if tok_hits >= 1 {
+        } else if tok_hits >= 1 && s_len <= 48 && !s_toks.is_empty() && tok_hits * 2 >= s_toks.len()
+        {
             matched.push(MatchedSpan {
                 bbox: span.bbox,
                 is_strong: false,
@@ -3024,7 +4243,18 @@ fn resolve_table_bbox_from_spans_with_max_area(
         return None;
     }
 
-    let require_full_row_coverage = sig_has_first_and_last_row_spans(sig, headers, rows);
+    let require_full_row_coverage =
+        sig_has_first_and_last_row_spans(sig, headers, rows, heading_texts_on_page, other_blocks);
+
+    let sibling_separates = |prev_bottom: f32, next_top: f32| -> bool {
+        if next_top <= prev_bottom {
+            return false;
+        }
+        sib_info.sibling_line_boxes.iter().any(|sb| {
+            let cy = (sb.top + sb.bottom) * 0.5;
+            cy > prev_bottom + 0.002 && cy < next_top - 0.002
+        })
+    };
 
     let pick_best_cluster = |items: &[MatchedSpan], max_gap: f32| -> Option<NormBox> {
         if items.len() < 2 {
@@ -3037,7 +4267,7 @@ fn resolve_table_bbox_from_spans_with_max_area(
         let mut cur: Vec<MatchedSpan> = vec![sorted[0]];
         let mut cur_bottom = sorted[0].bbox.bottom;
         for m in sorted.into_iter().skip(1) {
-            if m.bbox.top <= cur_bottom + max_gap {
+            if m.bbox.top <= cur_bottom + max_gap && !sibling_separates(cur_bottom, m.bbox.top) {
                 cur_bottom = cur_bottom.max(m.bbox.bottom);
                 cur.push(m);
             } else {
@@ -3063,22 +4293,86 @@ fn resolve_table_bbox_from_spans_with_max_area(
                 }
                 tok_sum += item.tok_hits;
             }
-            let pad = 0.008f32;
-            let Ok(padded) = NormBox::try_new(
-                (acc.top - pad).clamp(0.0, 1.0),
-                (acc.bottom + pad).clamp(0.0, 1.0),
-                (acc.left - pad).clamp(0.0, 1.0),
-                (acc.right + pad).clamp(0.0, 1.0),
-            ) else {
-                continue;
-            };
-            let area = padded.area();
-            if !(0.005..=max_area).contains(&area) {
+            let prelim = NormBox::try_new(
+                (acc.top - 0.008).clamp(0.0, 1.0),
+                (acc.bottom + 0.008).clamp(0.0, 1.0),
+                (acc.left - 0.01).clamp(0.0, 1.0),
+                (acc.right + 0.01).clamp(0.0, 1.0),
+            )
+            .ok()?;
+
+            let row_bounds = locate_first_and_last_rows_in_bbox(
+                sig,
+                prelim,
+                headers,
+                rows,
+                &sib_info.sibling_span_indices,
+            );
+            if require_full_row_coverage && row_bounds.is_none() {
                 continue;
             }
-            if require_full_row_coverage
-                && !span_bbox_covers_first_and_last_rows(sig, padded, headers, rows)
-            {
+
+            let tight_box = if let Some(rb) = row_bounds {
+                // Tightly bound vertically to [matched_first_row_top - 0.008, matched_last_row_bottom + 0.008]
+                // and horizontally to matched non-sibling table columns within that vertical band.
+                let mut min_left = f32::MAX;
+                let mut max_right = f32::MIN;
+                for item in &cluster {
+                    let cy = (item.bbox.top + item.bbox.bottom) * 0.5;
+                    if cy >= rb.first_top - 0.008 && cy <= rb.last_bottom + 0.008 {
+                        min_left = min_left.min(item.bbox.left);
+                        max_right = max_right.max(item.bbox.right);
+                    }
+                }
+                // Also include any non-sibling spans inside the row band (e.g. bare-year sub-header cells).
+                for (span_idx, sp) in sig.spans.iter().enumerate() {
+                    if sib_info.sibling_span_indices.contains(&span_idx)
+                        || sp.text.trim().is_empty()
+                    {
+                        continue;
+                    }
+                    let cy = (sp.bbox.top + sp.bbox.bottom) * 0.5;
+                    if cy >= rb.first_top - 0.004 && cy <= rb.last_bottom + 0.004 {
+                        min_left = min_left.min(sp.bbox.left);
+                        max_right = max_right.max(sp.bbox.right);
+                    }
+                }
+                if min_left >= max_right {
+                    min_left = acc.left;
+                    max_right = acc.right;
+                }
+                let mut tight_top = (rb.first_top - 0.008).clamp(0.0, 1.0);
+                let mut tight_bottom = (rb.last_bottom + 0.008).clamp(0.0, 1.0);
+                let tight_left = (min_left - 0.01).clamp(0.0, 1.0);
+                let tight_right = (max_right + 0.01).clamp(0.0, 1.0);
+                // Clamp vertical padding away from any adjacent sibling non-table line.
+                for sb in &sib_info.sibling_line_boxes {
+                    let x_overlap = (tight_right.min(sb.right) - tight_left.max(sb.left)).max(0.0);
+                    if x_overlap <= 0.0 {
+                        continue;
+                    }
+                    let scy = (sb.top + sb.bottom) * 0.5;
+                    if scy < rb.first_top && sb.bottom > tight_top {
+                        tight_top = (sb.bottom + 0.001).min(rb.first_top);
+                    }
+                    if scy > rb.last_bottom && sb.top < tight_bottom {
+                        tight_bottom = (sb.top - 0.001).max(rb.last_bottom);
+                    }
+                }
+                let Ok(tb) = NormBox::try_new(tight_top, tight_bottom, tight_left, tight_right)
+                else {
+                    continue;
+                };
+                tb
+            } else {
+                prelim
+            };
+
+            if bbox_swallows_sibling_lines(tight_box, &sib_info) {
+                continue;
+            }
+            let area = tight_box.area();
+            if !(0.005..=max_area).contains(&area) {
                 continue;
             }
             let score = (strong_count * 4 + tok_sum) as f32 / area.max(0.04);
@@ -3090,7 +4384,7 @@ fn resolve_table_bbox_from_spans_with_max_area(
                 }
             };
             if better {
-                best = Some((score, cluster.len(), padded));
+                best = Some((score, cluster.len(), tight_box));
             }
         }
         best.map(|(_, _, b)| b)
@@ -4811,6 +6105,9 @@ impl EngineHandle for PipelineEngine {
             }
             let mut hmap: HashMap<u32, Vec<NormBox>> = HashMap::new();
             for sig in &inner.signals {
+                if sig.text_health.used_plain_fallback {
+                    continue;
+                }
                 let walls = sig
                     .spans
                     .iter()
@@ -4921,6 +6218,11 @@ impl EngineHandle for PipelineEngine {
             &message,
             &planned.truncated_block_ids,
         ) {
+            if turn_cost_usd > 0.0 {
+                session.total_cost_usd += turn_cost_usd;
+                session.updated_at_ms = now_ms();
+                let _ = crate::chat_edit::persist_chat_session(&job.job_dir, &session);
+            }
             self.guard
                 .reconcile_chat_turn(reservation, turn_cost_usd, !planned.used_fast_path)
                 .await;
@@ -4934,6 +6236,11 @@ impl EngineHandle for PipelineEngine {
                 .iter()
                 .any(|op| matches!(op, EditOp::ReanalyzePage { .. }))
         {
+            if turn_cost_usd > 0.0 {
+                session.total_cost_usd += turn_cost_usd;
+                session.updated_at_ms = now_ms();
+                let _ = crate::chat_edit::persist_chat_session(&job.job_dir, &session);
+            }
             self.guard
                 .reconcile_chat_turn(reservation, turn_cost_usd, !planned.used_fast_path)
                 .await;
@@ -5060,6 +6367,7 @@ impl EngineHandle for PipelineEngine {
                                 *bbox_override,
                                 &region_map,
                                 &hard_walls_map,
+                                session.total_cost_usd + turn_cost_usd,
                             )
                             .await?;
                         turn_cost_usd += extra_cost;
@@ -5103,6 +6411,7 @@ impl EngineHandle for PipelineEngine {
                                     None,
                                     &region_map,
                                     &hard_walls_map,
+                                    session.total_cost_usd + turn_cost_usd,
                                 )
                                 .await?;
                             turn_cost_usd += extra_cost;
@@ -5188,6 +6497,11 @@ impl EngineHandle for PipelineEngine {
             Ok(v) => v,
             Err(err) => {
                 crate::chat_edit::discard_undo_snapshot(&job.job_dir, undo_seq);
+                if turn_cost_usd > 0.0 {
+                    session.total_cost_usd += turn_cost_usd;
+                    session.updated_at_ms = now_ms();
+                    let _ = crate::chat_edit::persist_chat_session(&job.job_dir, &session);
+                }
                 self.guard
                     .reconcile_chat_turn(
                         reservation,
@@ -13050,6 +14364,11 @@ fn norm_toc_heading_key(s: &str) -> String {
     };
     base.chars()
         .filter(|c| !c.is_whitespace())
+        .map(|c| match c {
+            '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
+            | '\u{2212}' => '-',
+            other => other,
+        })
         .flat_map(char::to_lowercase)
         .collect()
 }
