@@ -149,7 +149,7 @@ Measured across **`1,268` cold live pages** (`29`-book `v2/dev` 2× cold + `5` l
 
 ### Estimated Monthly Capacity by Meta Muse Code Subscription Tier
 
-Meta Muse Code subscriptions enforce rolling **5-hour** and **weekly** allowances scaled by tier (`1× / 5× / 20× / 80×`). Observed weekly consumption on **Max Usage (`$200/mo`)** with prompt caching corresponds to **`~$820–$1,180/mo` (~4.1×–5.9×, ~5× conservative midpoint = `$1,000/mo`)** in direct `muse-ember-1.1` API value. The table below scales conservatively from that `5×` Max midpoint (`Everyday / High / Power` extrapolated via Meta's published tier multipliers):
+Meta Muse Code subscriptions enforce rolling **5-hour** and **weekly** allowances scaled by tier (`1× / 5× / 20× / 80×`). Based on empirical real-world measurements of **Max Usage (`$200/mo`)** accounts with prompt caching enabled, the effective allowance corresponds to roughly **`~$820–$1,180/mo` (~4.1×–5.9×, conservative `~5×` midpoint = `$1,000/mo`)** in direct `muse-ember-1.1` API value. The table below scales conservatively from that empirical `5×` Max midpoint (`Everyday / High / Power` extrapolated via Meta's published tier multipliers):
 
 | Plan | Monthly Price | Quota Multiplier | Est. Monthly API Equiv. (w/ Cache) | Est. Pages / Month (Avg) | **Korean** (`200p` books) | **English** (`200p` books) | **Chinese (`zh-Hans`)** (`200p` books) | **Japanese** (`200p` books) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -158,7 +158,7 @@ Meta Muse Code subscriptions enforce rolling **5-hour** and **weekly** allowance
 | **Power Usage** | `$50/mo` | `20×` | `~$250` *(~5.0×)* | `~314,500p` | `~1,500 books` | `~1,740 books` | `~1,615 books` | `~1,545 books` |
 | **Max Usage** | `$200/mo` | `80×` | `~$1,000` *(~5.0×)* | `~1,258,000p` | `~6,000 books` | `~6,970 books` | `~6,470 books` | `~6,190 books` |
 
-*Caveats: Subscription quotas are gated by rolling 5-hour and weekly windows (unused allowance does not roll over), depend on whether Contributor Mode is enabled, and may change with provider policy. Dense scans that trigger 300-DPI retries or `--cascade auto`/`archival` (`muse-spark-1.3` / `muse-wonder-1.0`) consume proportionally more quota per page. Without prompt caching, multiply page/book counts by `~0.79`.*
+*Note: These figures are approximate estimates derived from empirical measurements and **actual capacity in practice may differ** depending on document density, image/table complexity, prompt-cache hit rate, rolling 5-hour/weekly usage patterns (unused quota does not roll over), Contributor Mode settings, and provider pricing/quota policy updates. Dense scans triggering 300-DPI retries or `--cascade auto`/`archival` (`muse-spark-1.3` / `muse-wonder-1.0`) consume proportionally more quota per page. Without prompt caching, multiply page/book counts by `~0.79`.*
 
 ---
 
