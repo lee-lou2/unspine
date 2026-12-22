@@ -2,6 +2,12 @@
 
 **Cut the rigid print spine off PDFs and book photos—turn them into clean, validated, reflowable EPUB 3.3 books.**
 
+<div align="center">
+
+https://github.com/user-attachments/assets/465e793b-400d-433d-9ccb-b77a16523f13
+
+</div>
+
 `unspine` is an open-source **PDF & Image → EPUB 3.3** converter written in **Rust** (`axum` visual Web Studio + CLI + library crates). Instead of relying on brittle OCR heuristics that scramble multi-column layouts, Korean spacing, Japanese vertical text, and broken CJK CMaps—or chaining slow, redundant planner/verifier APIs—`unspine` runs a pruned **VLM-first, chunk-parallel rolling-state pipeline** (defaulting to any OpenAI-compatible Vision LLM such as `muse-ember-1.1`), fused with **Trust-Gated digital PDF text layers**, a **Book-Level Editor DSL**, **1-pass 300-DPI aged-scan recovery**, **EXIF-aware multi-image packing**, and a **pure-Rust EPUB 3.3 validator**.
 
 ![unspine Live Optical Analysis & EPUB 3.3 Conversion Demo](docs/screenshots/demo-analysis.gif)
