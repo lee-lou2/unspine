@@ -3439,6 +3439,23 @@ async function deleteGlobalRule(id) {
     toast(t("rulesDeletedToast"));
     return true;
   } catch (err) {
+    // In public/session mode, an unsynced local-only cached rule does not yet exist on the server
+    // (DELETE returns 404). Remove it cleanly from local state and localStorage anyway.
+    if (isSessionRulesMode() && (err?.status === 404 || /rule not found/i.test(String(err?.message || "")))) {
+      const targetKey = targetRule ? ruleIdentityKey(targetRule) : null;
+      const nextRules = state.globalRules.filter(
+        (r) => r && r.id !== id && (!targetKey || ruleIdentityKey(r) !== targetKey),
+      );
+      const remainingCached = readLocalGlobalRules().filter(
+        (r) => r && r.id !== id && (!targetKey || ruleIdentityKey(r) !== targetKey),
+      );
+      writeLocalGlobalRules(remainingCached);
+      state.globalRules = nextRules;
+      if (state.editingRuleId === id) state.editingRuleId = null;
+      renderRulesUi();
+      toast(t("rulesDeletedToast"));
+      return true;
+    }
     toast(formatApiError(err), "error");
     return false;
   }

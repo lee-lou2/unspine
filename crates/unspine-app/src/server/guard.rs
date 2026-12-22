@@ -39,11 +39,20 @@ impl PerIpUploadLimiter {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn try_acquire_owned(
         &self,
         client_ip: &str,
     ) -> Result<OwnedSemaphorePermit, AppError> {
-        let key = normalize_ip_for_bucket(client_ip);
+        self.try_acquire_owned_scoped(0, client_ip)
+    }
+
+    pub(crate) fn try_acquire_owned_scoped(
+        &self,
+        scope_id: usize,
+        client_ip: &str,
+    ) -> Result<OwnedSemaphorePermit, AppError> {
+        let key = format!("{scope_id:x}:{}", normalize_ip_for_bucket(client_ip));
         let sem = {
             let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
             map.retain(|k, s| {

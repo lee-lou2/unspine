@@ -22,6 +22,7 @@ use unspine_core::AppError;
 const MAX_DECODE_DIM: u32 = 16_384;
 const MAX_DECODE_PIXELS: u64 = 36_000_000;
 const MAX_DECODE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
+const DEFAULT_MAX_PACKED_PDF_BYTES: usize = 128 * 1024 * 1024;
 const MAX_EMBED_LONG_EDGE_PX: u32 = 3_000;
 const EMBED_JPEG_QUALITY: u8 = 93;
 const TARGET_EMBED_DPI: f32 = 150.0;
@@ -344,11 +345,27 @@ fn tiff_result_to_dynamic_image(
     }
 }
 
+fn check_packed_size_budget(
+    name: &str,
+    cumulative_bytes: usize,
+    max_output_bytes: usize,
+) -> Result<(), AppError> {
+    if cumulative_bytes > max_output_bytes {
+        let limit_mb = (max_output_bytes as f64 / (1024.0 * 1024.0)).max(0.1);
+        return Err(AppError::InvalidPdf(format!(
+            "packed PDF for '{name}' exceeds the {limit_mb:.0} MB size safety limit"
+        )));
+    }
+    Ok(())
+}
+
 fn decode_tiff_pages(
     name: &str,
     bytes: &[u8],
     existing_pages: usize,
     max_pages: u32,
+    cumulative_bytes: &mut usize,
+    max_output_bytes: usize,
 ) -> Result<Vec<(Vec<u8>, u32, u32)>, AppError> {
     let mut tiff_limits = TiffLimits::default();
     tiff_limits.decoding_buffer_size = MAX_DECODE_ALLOC_BYTES as usize;
@@ -366,7 +383,10 @@ fn decode_tiff_pages(
                 "'{name}' exceeds the {max_pages} page limit"
             )));
         }
-        return Ok(vec![decode_and_prepare_single_page(name, bytes)?]);
+        let page = decode_and_prepare_single_page(name, bytes)?;
+        *cumulative_bytes = cumulative_bytes.saturating_add(page.0.len());
+        check_packed_size_budget(name, *cumulative_bytes, max_output_bytes)?;
+        return Ok(vec![page]);
     }
 
     let mut pages = Vec::new();
@@ -417,7 +437,10 @@ fn decode_tiff_pages(
             ))
         })?;
         let img = tiff_result_to_dynamic_image(&frame_label, raw_w, raw_h, ct, decoded)?;
-        pages.push(prepare_dynamic_image(&frame_label, img, orientation)?);
+        let prepared = prepare_dynamic_image(&frame_label, img, orientation)?;
+        *cumulative_bytes = cumulative_bytes.saturating_add(prepared.0.len());
+        check_packed_size_budget(name, *cumulative_bytes, max_output_bytes)?;
+        pages.push(prepared);
 
         if !decoder.more_images() {
             break;
@@ -474,7 +497,7 @@ fn decode_and_prepare_single_page(
 /// Each image (and every frame of a multi-page TIFF) becomes a PDF page preserving
 /// exact aspect ratio, EXIF orientation, and alpha-over-white compositing.
 pub fn pack_images_to_pdf(images: &[(String, Vec<u8>)]) -> Result<Vec<u8>, AppError> {
-    pack_images_to_pdf_with_max_pages(images, 0)
+    pack_images_to_pdf_with_limits(images, 0, DEFAULT_MAX_PACKED_PDF_BYTES)
 }
 
 /// Pack one or more raster images (including multi-page TIFF frames) into a PDF while
@@ -483,13 +506,30 @@ pub fn pack_images_to_pdf_with_max_pages(
     images: &[(String, Vec<u8>)],
     max_pages: u32,
 ) -> Result<Vec<u8>, AppError> {
+    pack_images_to_pdf_with_limits(images, max_pages, DEFAULT_MAX_PACKED_PDF_BYTES)
+}
+
+/// Pack one or more raster images (including multi-page TIFF frames) into a PDF while
+/// enforcing both a total page cap and a cumulative encoded output size budget so a small
+/// multi-page TIFF cannot amplify into a multi-hundred-megabyte in-memory PDF.
+pub fn pack_images_to_pdf_with_limits(
+    images: &[(String, Vec<u8>)],
+    max_pages: u32,
+    max_output_bytes: usize,
+) -> Result<Vec<u8>, AppError> {
     if images.is_empty() {
         return Err(AppError::InvalidPdf("no images provided".into()));
     }
+    let effective_max_bytes = if max_output_bytes == 0 {
+        DEFAULT_MAX_PACKED_PDF_BYTES
+    } else {
+        max_output_bytes
+    };
 
     let mut doc = Document::with_version("1.4");
     let pages_id = doc.new_object_id();
     let mut page_ids: Vec<Object> = Vec::with_capacity(images.len());
+    let mut cumulative_bytes: usize = 0;
 
     for (name, raw_bytes) in images {
         if !is_supported_image_magic(raw_bytes) {
@@ -498,14 +538,24 @@ pub fn pack_images_to_pdf_with_max_pages(
             )));
         }
         let decoded_pages = if is_tiff_magic(raw_bytes) {
-            decode_tiff_pages(name, raw_bytes, page_ids.len(), max_pages)?
+            decode_tiff_pages(
+                name,
+                raw_bytes,
+                page_ids.len(),
+                max_pages,
+                &mut cumulative_bytes,
+                effective_max_bytes,
+            )?
         } else {
             if max_pages > 0 && page_ids.len().saturating_add(1) > max_pages as usize {
                 return Err(AppError::InvalidPdf(format!(
                     "uploaded images exceed the {max_pages} page limit"
                 )));
             }
-            vec![decode_and_prepare_single_page(name, raw_bytes)?]
+            let page = decode_and_prepare_single_page(name, raw_bytes)?;
+            cumulative_bytes = cumulative_bytes.saturating_add(page.0.len());
+            check_packed_size_budget(name, cumulative_bytes, effective_max_bytes)?;
+            vec![page]
         };
 
         for (jpeg_bytes, w, h) in decoded_pages {
@@ -899,5 +949,37 @@ mod tests {
             err_64mp.to_string().contains("36 megapixel"),
             "unexpected error: {err_64mp}"
         );
+    }
+
+    #[test]
+    fn pack_images_with_limits_rejects_multipage_tiff_amplification_early() {
+        // Build a small 10-page synthetic TIFF (compresses tiny in TIFF, expands per JPEG page).
+        let mut tiff_buf = Vec::new();
+        {
+            let mut enc = tiff::encoder::TiffEncoder::new(Cursor::new(&mut tiff_buf)).unwrap();
+            let pixels: Vec<u8> = (0..(256 * 256 * 3))
+                .map(|i| ((i * 37 + (i >> 3) * 17) & 0xFF) as u8)
+                .collect();
+            for _ in 0..10 {
+                enc.write_image::<tiff::encoder::colortype::RGB8>(256, 256, &pixels)
+                    .unwrap();
+            }
+        }
+        // Tight cumulative output budget (100 KiB) must abort mid-TIFF instead of packing all pages.
+        let err =
+            pack_images_to_pdf_with_limits(&[("amp.tif".into(), tiff_buf.clone())], 60, 100 * 1024)
+                .expect_err(
+                    "amplified multi-page TIFF must abort when cumulative output budget exceeded",
+                );
+        assert!(
+            err.to_string().contains("size safety limit"),
+            "unexpected error: {err}"
+        );
+
+        // With generous budget, the exact same multi-page TIFF packs cleanly.
+        let ok =
+            pack_images_to_pdf_with_limits(&[("amp.tif".into(), tiff_buf)], 60, 10 * 1024 * 1024)
+                .expect("multi-page TIFF within budget must succeed");
+        assert!(ok.starts_with(b"%PDF-"));
     }
 }

@@ -4823,3 +4823,188 @@ fn r3_table_span_bbox_rejects_scope3_bullet_and_isolates_kpi_table() {
         }
     }
 }
+
+#[test]
+fn r4_book_editor_merge_tables_preserves_pre_editor_drafts_on_reanalyze_p1() {
+    use std::collections::HashMap;
+    use unspine_ai::book_editor::{BookEditOp, BookEditPlan, apply_book_edit_plan};
+    use unspine_core::{
+        AnchorTrust, Block, BookIr, BookMetadata, Chapter, Inline, LangTag, PageDraft, PageRoute,
+        PageVerifyState, TableCell, TableRenderMode, TableRow, WritingDirection,
+    };
+
+    let make_row = |label: &str| TableRow {
+        cells: vec![
+            TableCell {
+                content: vec![Inline::Text {
+                    text: label.to_string(),
+                }],
+                colspan: 1,
+                rowspan: 1,
+                is_header: false,
+            },
+            TableCell {
+                content: vec![Inline::Text {
+                    text: format!("val-{label}"),
+                }],
+                colspan: 1,
+                rowspan: 1,
+                is_header: false,
+            },
+        ],
+    };
+    let header_row = TableRow {
+        cells: vec![
+            TableCell {
+                content: vec![Inline::Text {
+                    text: "Item".into(),
+                }],
+                colspan: 1,
+                rowspan: 1,
+                is_header: true,
+            },
+            TableCell {
+                content: vec![Inline::Text {
+                    text: "Value".into(),
+                }],
+                colspan: 1,
+                rowspan: 1,
+                is_header: true,
+            },
+        ],
+    };
+
+    let make_draft = |page_num: u32, blocks: Vec<Block>| PageDraft {
+        page_num,
+        revision: 1,
+        route: PageRoute::VlmAnchored,
+        anchor_trust: AnchorTrust::High,
+        verify_state: PageVerifyState::Verified,
+        human_locked: false,
+        writing_direction: WritingDirection::LtrHorizontal,
+        printed_folio: Some(page_num.to_string()),
+        is_chapter_break: false,
+        continues_prev_page: page_num > 1,
+        continues_next_page: page_num == 1,
+        blocks,
+        slot_accounting: Vec::new(),
+        dropped_elements: Vec::new(),
+        anchor_discrepancies: Vec::new(),
+        uncertainty_flags: Vec::new(),
+        degraded: None,
+    };
+
+    let p1_rows: Vec<TableRow> = (1..=22).map(|i| make_row(&format!("R{i:02}"))).collect();
+    let p2_rows: Vec<TableRow> = (23..=28).map(|i| make_row(&format!("R{i:02}"))).collect();
+
+    let pre_p1 = make_draft(
+        1,
+        vec![Block::Table {
+            id: "p0001_t1".into(),
+            caption: None,
+            headers: vec![header_row.clone()],
+            rows: p1_rows.clone(),
+            render_mode: TableRenderMode::NativeHtml,
+            fallback_asset_id: None,
+            original_bbox: None,
+            source_page: 1,
+        }],
+    );
+    let pre_p2 = make_draft(
+        2,
+        vec![Block::Table {
+            id: "p0002_t1".into(),
+            caption: None,
+            headers: vec![header_row.clone()],
+            rows: p2_rows,
+            render_mode: TableRenderMode::NativeHtml,
+            fallback_asset_id: None,
+            original_bbox: None,
+            source_page: 2,
+        }],
+    );
+
+    // Simulate default `book_editor = same` running `MergeTables`, which mutates `post_drafts` in place.
+    let pre_editor_drafts = vec![pre_p1, pre_p2];
+    let mut post_editor_drafts = pre_editor_drafts.clone();
+    let plan = BookEditPlan {
+        schema_version: 1,
+        ops: vec![BookEditOp::MergeTables {
+            first_block_id: "p0001_t1".into(),
+            second_block_id: "p0002_t1".into(),
+        }],
+    };
+    let outcome = apply_book_edit_plan(
+        &mut post_editor_drafts,
+        &plan,
+        &HashMap::new(),
+        &HashMap::new(),
+    );
+    assert_eq!(outcome.ops_applied, 1, "MergeTables must apply cleanly");
+
+    // Build IR from post-editor drafts (28 rows on page 1, 0 tables on page 2).
+    let mut ir = BookIr {
+        schema_version: 1,
+        metadata: BookMetadata {
+            identifier: "urn:uuid:00000000-0000-4000-8000-000000000099".into(),
+            title: "Split Table Test".into(),
+            subtitle: None,
+            authors: Vec::new(),
+            language: LangTag::En,
+            writing_direction: WritingDirection::LtrHorizontal,
+            cover_asset_id: None,
+            source_filename: "splittable.pdf".into(),
+            source_pages: 2,
+            modified_utc: "2026-01-01T00:00:00Z".into(),
+        },
+        chapters: vec![Chapter {
+            id: "ch-001".into(),
+            title: "Chapter 1".into(),
+            language: Some("en".into()),
+            writing_direction: None,
+            start_page: 1,
+            end_page: 2,
+            blocks: post_editor_drafts[0].blocks.clone(),
+            footnotes: Vec::new(),
+            is_titlepage: false,
+        }],
+        assets: Vec::new(),
+        style_overrides: None,
+    };
+
+    // Reanalyzing page 1 returns fresh 22 rows from page 1. Passing `pre_editor_drafts` preserves all 28 rows!
+    let fresh_p1_blocks = vec![Block::Table {
+        id: "p0001_t1_re".into(),
+        caption: None,
+        headers: vec![header_row],
+        rows: p1_rows,
+        render_mode: TableRenderMode::NativeHtml,
+        fallback_asset_id: None,
+        original_bbox: None,
+        source_page: 1,
+    }];
+    crate::pipeline::splice_reanalyzed_page_blocks(
+        &mut ir,
+        1,
+        fresh_p1_blocks,
+        false,
+        None,
+        Some(&pre_editor_drafts[0]),
+        Some(&pre_editor_drafts[1]),
+    );
+
+    let tables: Vec<&Vec<TableRow>> = ir.chapters[0]
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            Block::Table { rows, .. } => Some(rows),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tables.len(), 1);
+    assert_eq!(
+        tables[0].len(),
+        28,
+        "reanalyzing page 1 after book_editor MergeTables must retain all 28 rows"
+    );
+}

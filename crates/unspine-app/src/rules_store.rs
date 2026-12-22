@@ -1257,20 +1257,55 @@ fn has_korean_strip_verb(s: &str) -> bool {
 
 fn find_korean_contrastive_marker(segment: &str) -> Option<(usize, usize, &'static str)> {
     let mut best: Option<(usize, usize, &'static str)> = None;
-    for marker in ["대신에", "대신", "말고", "아니라"] {
+    for marker in [
+        "대신해서",
+        "대신에",
+        "대신",
+        "말고요",
+        "말고",
+        "말구",
+        "아니라",
+        "아니고",
+        "보다는",
+        "보다",
+        "빼고",
+        "없이",
+    ] {
         let mut from = 0usize;
         while let Some(rel) = segment[from..].find(marker) {
             let start = from + rel;
             let end = start + marker.len();
             let next_char = segment[end..].chars().next();
+            let left_slice = segment[..start].trim();
             let right_ok = match marker {
+                "말고요" | "말구" => {
+                    next_char.is_none_or(|c| !is_hangul_char(c) && !c.is_alphanumeric())
+                }
                 "말고" => next_char
                     .is_none_or(|c| !is_hangul_char(c) && !c.is_alphanumeric() || c == '도'),
-                "대신에" => next_char.is_none_or(|c| !is_hangul_char(c) && !c.is_alphanumeric()),
+                "대신해서" | "대신에" | "아니고" | "빼고" | "없이" => {
+                    next_char.is_none_or(|c| !is_hangul_char(c) && !c.is_alphanumeric())
+                }
                 "대신" => next_char
                     .is_none_or(|c| !is_hangul_char(c) && !c.is_alphanumeric() || c == '에'),
                 // Avoid conditional "아니라면"
                 "아니라" => next_char.is_none_or(|c| !is_hangul_char(c) && !c.is_alphanumeric()),
+                // Only treat "보다"/"보다는" as contrastive when comparing against an action/object
+                // (not style comparisons like "본문보다 크게").
+                "보다는" | "보다" => {
+                    next_char.is_none_or(|c| !is_hangul_char(c) && !c.is_alphanumeric())
+                        && (left_slice.contains("이미지")
+                            || left_slice.contains("사진")
+                            || left_slice.contains("그림")
+                            || left_slice.contains("캡처")
+                            || left_slice.contains("수식")
+                            || left_slice.contains("원어")
+                            || left_slice.contains("원문")
+                            || left_slice.contains("제거")
+                            || left_slice.contains("삭제")
+                            || left_slice.contains("바꾸")
+                            || left_slice.contains("변환"))
+                }
                 _ => false,
             };
             if right_ok {
@@ -1393,6 +1428,22 @@ fn split_sentence_polarized(sentence: &str, out: &mut Vec<PolarizedClause>) {
             && en_best.is_none_or(|(b_pos, _)| pos < b_pos)
         {
             en_best = Some((pos, pos + marker.len()));
+        }
+    }
+    // Also handle "prefer/choose/use/keep <Y> over <X>" (e.g. "Prefer text over images for tables")
+    // where `<X>` after "over" is the rejected option.
+    if en_best.is_none()
+        && let Some(pos) = find_ascii_phrase_word_boundary(trimmed, "over")
+    {
+        let left = trimmed[..pos].trim();
+        if has_ascii_word(left, "prefer")
+            || has_ascii_word(left, "choose")
+            || has_ascii_word(left, "use")
+            || has_ascii_word(left, "keep")
+            || has_ascii_word(left, "favor")
+            || has_ascii_word(left, "favour")
+        {
+            en_best = Some((pos, pos + "over".len()));
         }
     }
     if let Some((pos, end)) = en_best {
@@ -2240,6 +2291,26 @@ mod tests {
             assert_eq!(
                 act, expected,
                 "positive phrase wrongly blocked or misclassified: {text}"
+            );
+        }
+
+        // R4 extra colloquial Korean & English contrast phrases must NEVER invert to TablesAsImages.
+        for text in [
+            "표는 이미지 아니고 텍스트로 넣어줘",
+            "표는 이미지보다 텍스트로 넣어줘",
+            "표를 사진으로 바꾸기보다는 텍스트로 둬",
+            "표는 이미지 빼고 텍스트로 넣어줘",
+            "표는 이미지 없이 텍스트로 넣어줘",
+            "표는 이미지 말구 텍스트로 넣어줘",
+            "표는 이미지 말고요 텍스트로 넣어주세요",
+            "표는 이미지 대신해서 텍스트로 넣어줘",
+            "Prefer text over images for tables",
+        ] {
+            let (_, act) = infer_rule_action_and_category(text, None, None);
+            assert_eq!(
+                act,
+                RuleAction::CustomPrompt,
+                "R4 extra contrast phrase must stay CustomPrompt: {text}"
             );
         }
     }

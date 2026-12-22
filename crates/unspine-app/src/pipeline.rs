@@ -368,6 +368,7 @@ struct JobMutable {
     metadata: unspine_core::PdfMetadata,
     plans: BTreeMap<u32, PagePlan>,
     drafts: BTreeMap<u32, PageDraft>,
+    pre_editor_drafts: BTreeMap<u32, PageDraft>,
     summaries: BTreeMap<u32, PageVerifySummary>,
     reviews: BTreeMap<String, ReviewItem>,
     assets: BTreeMap<String, AssetEntry>,
@@ -608,6 +609,7 @@ impl PipelineEngine {
                 metadata: unspine_core::PdfMetadata::default(),
                 plans: BTreeMap::new(),
                 drafts: BTreeMap::new(),
+                pre_editor_drafts: BTreeMap::new(),
                 summaries: BTreeMap::new(),
                 reviews: BTreeMap::new(),
                 assets: BTreeMap::new(),
@@ -1248,6 +1250,10 @@ impl PipelineEngine {
         // to both `BookEditor` and cross-page seam stitching!
         let effective_lang = detect_drafts_language(&ordered_drafts, dominant_lang);
 
+        // Snapshot per-page drafts BEFORE book_editor mutates cross-page tables/seams so
+        // `reanalyze_single_page` always sees the true pre-merge page boundary.
+        let pre_editor_ordered_drafts = ordered_drafts.clone();
+
         // Opt-in decoupled Book-Level Editor DSL (disabled with zero change when `book_editor` is None/"off").
         let mut book_editor_telemetry: Option<BookEditorTelemetry> = None;
         let mut book_editor_caveats: Vec<String> = Vec::new();
@@ -1374,6 +1380,11 @@ impl PipelineEngine {
             }
             for draft in &ordered_drafts {
                 inner.drafts.insert(draft.page_num, draft.clone());
+            }
+            for draft in &pre_editor_ordered_drafts {
+                inner
+                    .pre_editor_drafts
+                    .insert(draft.page_num, draft.clone());
             }
             for summary in &ordered_summaries {
                 inner.summaries.insert(summary.page_num, summary.clone());
@@ -2308,8 +2319,16 @@ impl PipelineEngine {
                 .iter()
                 .find(|s| s.page_num == page_number)
                 .cloned();
-            let old_draft = inner.drafts.get(&page_number).cloned();
-            let next_draft = inner.drafts.get(&(page_number + 1)).cloned();
+            let old_draft = inner
+                .pre_editor_drafts
+                .get(&page_number)
+                .or_else(|| inner.drafts.get(&page_number))
+                .cloned();
+            let next_draft = inner
+                .pre_editor_drafts
+                .get(&(page_number + 1))
+                .or_else(|| inner.drafts.get(&(page_number + 1)))
+                .cloned();
             let mut amap: HashMap<String, String> = HashMap::new();
             // 1. Collect exact `slot_id -> asset_id` mappings from existing IR blocks on `page_number`.
             for ch in &ir.chapters {
@@ -2451,6 +2470,7 @@ impl PipelineEngine {
             false,
         )?;
 
+        let new_draft_for_store = new_draft.clone();
         splice_reanalyzed_page_blocks(
             ir,
             page_number,
@@ -2460,6 +2480,12 @@ impl PipelineEngine {
             old_page_draft.as_ref(),
             next_page_draft.as_ref(),
         );
+        {
+            let mut inner = job.inner.lock().await;
+            inner
+                .pre_editor_drafts
+                .insert(page_number, new_draft_for_store);
+        }
 
         Ok(unspine_core::AppliedChange {
             op: "reanalyze_page".into(),
@@ -6837,6 +6863,7 @@ impl PipelineEngine {
                 metadata: unspine_core::PdfMetadata::default(),
                 plans: BTreeMap::new(),
                 drafts: BTreeMap::new(),
+                pre_editor_drafts: BTreeMap::new(),
                 summaries: BTreeMap::new(),
                 reviews: BTreeMap::new(),
                 assets: assets_map,

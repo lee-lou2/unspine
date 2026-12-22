@@ -30,7 +30,7 @@ use unspine_core::{
 };
 use unspine_pdf::image_pack::{
     SUPPORTED_IMAGE_EXTENSIONS, is_supported_image_magic, natural_cmp,
-    pack_images_to_pdf_with_max_pages,
+    pack_images_to_pdf_with_limits,
 };
 
 use crate::chat_edit::GlobalRuleRef;
@@ -448,7 +448,8 @@ pub(crate) async fn submit_jobs(
     // Per-IP concurrent upload cap in public_mode BEFORE touching the global read semaphore,
     // so one client sending multiple slow uploads cannot starve unrelated visitors' uploads.
     let ip_read_permit = if raw_cfg.server.public_mode {
-        match PUBLIC_IP_UPLOAD_LIMITER.try_acquire_owned(&client_ip) {
+        let engine_scope = Arc::as_ptr(&engine) as *const () as usize;
+        match PUBLIC_IP_UPLOAD_LIMITER.try_acquire_owned_scoped(engine_scope, &client_ip) {
             Ok(permit) => Some(permit),
             Err(err) => return ApiError(err).into_response(),
         }
@@ -712,12 +713,13 @@ pub(crate) async fn submit_jobs(
         } else {
             &UPLOAD_DECODE_SEMAPHORE
         };
+        let max_packed_bytes = max_file_bytes.min(64 * 1024 * 1024) as usize;
         let packed = run_blocking_with_decode_permit(
             decode_sem,
             UPLOAD_DECODE_PERMIT_TIMEOUT,
             "server_busy: Server is currently decoding uploaded images. Please retry shortly.",
             move || {
-                let res = pack_images_to_pdf_with_max_pages(&image_files, max_pages);
+                let res = pack_images_to_pdf_with_limits(&image_files, max_pages, max_packed_bytes);
                 drop(image_files);
                 (res, read_permit, ip_read_permit)
             },
