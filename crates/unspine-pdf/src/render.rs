@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use image::codecs::jpeg::JpegEncoder;
-use image::codecs::png::PngEncoder;
+use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageEncoder, Rgb, RgbImage};
 use tempfile::TempDir;
@@ -1046,6 +1046,65 @@ pub fn encode_png(img: &DynamicImage) -> Result<Vec<u8>, AppError> {
     }
     .map_err(|e| AppError::Other(format!("PNG encode failed: {e}")))?;
     Ok(buf)
+}
+
+/// Encode a full-page raster as lossless PNG for disk and preview use.
+///
+/// zlib level 2 with adaptive filtering lands close to the size of Poppler's own `-png` output at
+/// a small fraction of its CPU cost.
+pub fn encode_page_png(rgb: &RgbImage) -> Result<Vec<u8>, AppError> {
+    encode_rgb_png(rgb, CompressionType::Level(2))
+}
+
+/// Encode a raster as lossless PNG favoring size over speed, for images that ship in the EPUB.
+pub fn encode_png_compact(rgb: &RgbImage) -> Result<Vec<u8>, AppError> {
+    encode_rgb_png(rgb, CompressionType::Default)
+}
+
+fn encode_rgb_png(rgb: &RgbImage, compression: CompressionType) -> Result<Vec<u8>, AppError> {
+    let mut buf = Vec::new();
+    PngEncoder::new_with_quality(&mut buf, compression, PngFilterType::Adaptive)
+        .write_image(
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .map_err(|e| AppError::Other(format!("PNG encode failed: {e}")))?;
+    Ok(buf)
+}
+
+/// Decode the 8-bit binary PPM (`P6`) that `pdftoppm` emits, reusing the input buffer for pixels.
+/// Returns `None` unless the payload holds exactly the pixels its header declares.
+pub fn decode_ppm_rgb8(mut bytes: Vec<u8>) -> Option<RgbImage> {
+    let mut rest = bytes.strip_prefix(b"P6")?;
+    let mut fields = [0u32; 3];
+    for field in &mut fields {
+        let start = rest.iter().position(|b| !b.is_ascii_whitespace())?;
+        if start == 0 {
+            return None;
+        }
+        rest = &rest[start..];
+        let end = rest.iter().position(|b| !b.is_ascii_digit())?;
+        *field = std::str::from_utf8(&rest[..end]).ok()?.parse().ok()?;
+        rest = &rest[end..];
+    }
+    let [width, height, max_value] = fields;
+    // Exactly one whitespace byte separates the header from the pixels.
+    let (separator, pixels) = rest.split_first()?;
+    let expected = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(3)?;
+    if !separator.is_ascii_whitespace()
+        || max_value != 255
+        || expected == 0
+        || pixels.len() != expected
+    {
+        return None;
+    }
+    let header_len = bytes.len() - expected;
+    bytes.drain(..header_len);
+    RgbImage::from_raw(width, height, bytes)
 }
 
 /// Encode image as JPEG strictly guaranteeing output length `<= max_bytes`.

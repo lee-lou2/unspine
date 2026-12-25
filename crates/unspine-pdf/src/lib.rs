@@ -44,6 +44,45 @@ mod tests {
     };
 
     #[test]
+    fn ppm_decoder_accepts_poppler_layout_and_rejects_anything_inexact() {
+        use crate::render::decode_ppm_rgb8;
+        let img = decode_ppm_rgb8(b"P6\n2 1\n255\n\x01\x02\x03\n\x05\x06".to_vec()).expect("ppm");
+        assert_eq!(img.dimensions(), (2, 1));
+        assert_eq!(img.as_raw(), &[1, 2, 3, b'\n', 5, 6]);
+
+        let bad: [&[u8]; 10] = [
+            b"",
+            b"P6",
+            b"P5\n1 1\n255\nabc",
+            b"P61 1\n255\nabc",
+            b"P6\n1 1\n65535\nabcdef",
+            b"P6\n0 1\n255\n",
+            b"P6\n1 1\n255\nab",
+            b"P6\n1 1\n255\nabcd",
+            b"P6\n4294967295 4294967295\n255\nabc",
+            b"P6\n99999999999 1\n255\nabc",
+        ];
+        for bytes in bad {
+            assert!(decode_ppm_rgb8(bytes.to_vec()).is_none(), "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn page_png_encoders_are_lossless() {
+        let rgb = image::RgbImage::from_fn(257, 131, |x, y| {
+            image::Rgb([(x * 7) as u8, (y * 13) as u8, (x ^ y) as u8])
+        });
+        for encode in [
+            crate::render::encode_page_png,
+            crate::render::encode_png_compact,
+        ] {
+            let png = encode(&rgb).expect("encode");
+            let back = image::load_from_memory_with_format(&png, image::ImageFormat::Png);
+            assert_eq!(back.expect("decode").as_rgb8(), Some(&rgb));
+        }
+    }
+
+    #[test]
     fn test_poppler_status_probe() {
         let st = check_poppler_available();
         if st.available {
