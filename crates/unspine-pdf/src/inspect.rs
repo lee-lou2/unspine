@@ -415,36 +415,14 @@ pub fn inspect_pdf(pdf_path: &Path) -> Result<(PdfMetadata, Vec<PageSignals>), A
         }
     }
 
-    let (bbox_pages, used_plain_fallback) = match run_pdftotext_bbox_layout(pdf_path) {
-        Ok(pages) if !pages.is_empty() => (pages, false),
-        Err(err) if is_subprocess_hard_limit_error(&err) => return Err(err),
-        bbox_outcome => {
-            if let Err(ref err) = bbox_outcome
-                && is_subprocess_resource_limit_error(err)
-            {
-                tracing::warn!(
-                    path = %pdf_path.display(),
-                    error = %err,
-                    "optional pdftotext -bbox-layout terminated by signal/resource limit; falling back to plain pdftotext"
-                );
-            }
-            match run_pdftotext_plain_fallback(pdf_path) {
-                Ok(pages) => (pages, true),
-                Err(err) if is_subprocess_hard_limit_error(&err) => return Err(err),
-                Err(err) => {
-                    if is_subprocess_resource_limit_error(&err) {
-                        tracing::warn!(
-                            path = %pdf_path.display(),
-                            error = %err,
-                            "optional pdftotext plain fallback terminated by signal/resource limit; continuing with empty text layer"
-                        );
-                    }
-                    (Vec::new(), true)
-                }
-            }
-        }
-    };
-    let pdfimages_by_page = run_pdfimages_list(pdf_path);
+    // `pdftotext` and `pdfimages` each interpret every page and dominate inspection of long books.
+    // They are independent, so overlap them; the global Poppler semaphore still caps processes.
+    let (text_layer, pdfimages_by_page) = std::thread::scope(|scope| {
+        let pdfimages = scope.spawn(|| run_pdfimages_list(pdf_path));
+        let text_layer = extract_text_layer(pdf_path);
+        (text_layer, pdfimages.join().unwrap_or_default())
+    });
+    let (bbox_pages, used_plain_fallback) = text_layer?;
     if metadata.page_count == 0 {
         metadata.page_count = bbox_pages.len() as u32;
     }
@@ -1219,11 +1197,13 @@ fn decode_xml_entity(name: &str) -> Option<String> {
 /// (or overlapping `IoU >= 0.85` with identical normalized text), setting `weight_est >= 700`.
 pub fn dedup_faux_bold(spans: Vec<RawTextSpan>) -> Vec<RawTextSpan> {
     let mut kept: Vec<RawTextSpan> = Vec::with_capacity(spans.len());
+    // NFC text of each kept span, so the 24-span look-back compares instead of renormalizing.
+    let mut kept_norms: Vec<String> = Vec::with_capacity(spans.len());
     for span in spans {
         let norm_new: String = span.text.nfc().collect();
         let mut merged = false;
-        for existing in kept.iter_mut().rev().take(24) {
-            if existing.text.nfc().collect::<String>() != norm_new {
+        for (existing, norm) in kept.iter_mut().zip(&kept_norms).rev().take(24) {
+            if *norm != norm_new {
                 continue;
             }
             let dx = (existing.bbox.left - span.bbox.left).abs();
@@ -1236,6 +1216,7 @@ pub fn dedup_faux_bold(spans: Vec<RawTextSpan>) -> Vec<RawTextSpan> {
         }
         if !merged {
             kept.push(span);
+            kept_norms.push(norm_new);
         }
     }
     kept
@@ -1376,6 +1357,41 @@ pub fn detect_two_up_spread(img: &DynamicImage) -> Option<SpreadSplit> {
         gutter_ink_ratio,
         confidence,
     })
+}
+
+/// Extract words with `pdftotext -bbox-layout`, degrading to plain `pdftotext` and then to an empty
+/// text layer. The flag reports whether the plain fallback was used. Only hard subprocess limits
+/// (timeout, output cap) are errors.
+fn extract_text_layer(pdf_path: &Path) -> Result<(Vec<BboxLayoutPage>, bool), AppError> {
+    match run_pdftotext_bbox_layout(pdf_path) {
+        Ok(pages) if !pages.is_empty() => Ok((pages, false)),
+        Err(err) if is_subprocess_hard_limit_error(&err) => Err(err),
+        bbox_outcome => {
+            if let Err(ref err) = bbox_outcome
+                && is_subprocess_resource_limit_error(err)
+            {
+                tracing::warn!(
+                    path = %pdf_path.display(),
+                    error = %err,
+                    "optional pdftotext -bbox-layout terminated by signal/resource limit; falling back to plain pdftotext"
+                );
+            }
+            match run_pdftotext_plain_fallback(pdf_path) {
+                Ok(pages) => Ok((pages, true)),
+                Err(err) if is_subprocess_hard_limit_error(&err) => Err(err),
+                Err(err) => {
+                    if is_subprocess_resource_limit_error(&err) {
+                        tracing::warn!(
+                            path = %pdf_path.display(),
+                            error = %err,
+                            "optional pdftotext plain fallback terminated by signal/resource limit; continuing with empty text layer"
+                        );
+                    }
+                    Ok((Vec::new(), true))
+                }
+            }
+        }
+    }
 }
 
 struct PdfInfoMeta {

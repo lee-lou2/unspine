@@ -120,6 +120,37 @@ mod tests {
     }
 
     #[test]
+    fn dedup_faux_bold_matches_across_normal_forms_within_the_24_span_look_back() {
+        let mk = |text: &str, left: f32| RawTextSpan {
+            text: text.into(),
+            bbox: NormBox::try_new(0.1, 0.12, left, left + 0.02).expect("bbox"),
+            font_name: "F1".into(),
+            size_pt: 11.0,
+            weight_est: 400,
+            is_italic: false,
+            is_mono: false,
+            angle_deg: 0.0,
+            tr_mode: 0,
+            fill_alpha: 1.0,
+            is_occluded: false,
+            trust: SpanTrust::Clean,
+        };
+        // NFD "한" then NFC "한" at the same place, with `gap` unrelated spans in between.
+        let run = |gap: usize| {
+            let mut spans = vec![mk("\u{1112}\u{1161}\u{11ab}", 0.1)];
+            spans.extend((0..gap).map(|i| mk(&format!("w{i}"), 0.1)));
+            spans.push(mk("\u{d55c}", 0.101));
+            let total = spans.len();
+            let out = dedup_faux_bold(spans);
+            (total - out.len(), out[0].weight_est, out[0].text.clone())
+        };
+        let nfd = "\u{1112}\u{1161}\u{11ab}".to_string();
+        assert_eq!(run(0), (1, 700, nfd.clone()));
+        assert_eq!(run(23), (1, 700, nfd.clone()));
+        assert_eq!(run(24), (0, 400, nfd));
+    }
+
+    #[test]
     fn test_dedup_faux_bold_collapses_micro_shift() {
         let mk = |left: f32, top: f32| RawTextSpan {
             text: "제목".into(),
