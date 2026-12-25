@@ -115,7 +115,7 @@ jobs:
           rmdir "bench/.tools/epubcheck/epubcheck-${EPUBCHECK_VER}"
           java -jar bench/.tools/epubcheck/epubcheck.jar --version
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt, clippy
 
