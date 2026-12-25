@@ -342,6 +342,46 @@ mod tests {
     }
 
     #[test]
+    fn figure_png_is_pixel_exact_and_smaller_than_the_fast_preview_encoder() {
+        // Antialiased line art on paper: gray levels and flat runs, like a rendered chart.
+        let gray = image::RgbImage::from_fn(640, 480, |x, y| {
+            let wave = (f64::from(x) / 23.0).sin() * 90.0 + 240.0;
+            let ink = (255.0 - (f64::from(y) - wave).abs() * 60.0).max(0.0) as u8;
+            let grid = if x % 80 == 0 || y % 60 == 0 { 40 } else { 0 };
+            image::Rgb([255 - ink.max(grid); 3])
+        });
+        let mut color = gray.clone();
+        for (x, y, px) in color.enumerate_pixels_mut() {
+            if (100..160).contains(&x) && y > 200 {
+                *px = image::Rgb([200, 30, 40]);
+            }
+        }
+        for (name, page) in [("gray", gray), ("color", color)] {
+            let page = image::DynamicImage::ImageRgb8(page);
+            let crop = crop_region(
+                &page,
+                NormBox::from([0.0, 1.0, 0.0, 1.0]),
+                &[],
+                RegionKind::Chart,
+                PhotoCodec::Jpeg,
+            )
+            .expect("crop");
+            assert_eq!(crop.media_type, "image/png", "{name}");
+            let (x, y, w, h) = crop.snapped_bbox.to_pixel_rect(page.width(), page.height());
+            let expected = page.crop_imm(x, y, w, h);
+            let decoded = image::load_from_memory(&crop.bytes).expect("decode");
+            assert_eq!(decoded.to_rgb8(), expected.to_rgb8(), "{name}");
+            let fast = crate::render::encode_png(&decoded).expect("fast png");
+            assert!(
+                crop.bytes.len() < fast.len(),
+                "{name}: {} vs {}",
+                crop.bytes.len(),
+                fast.len()
+            );
+        }
+    }
+
+    #[test]
     fn test_crop_region_photo_codec_jpeg_and_webp() {
         let mut photo = RgbImage::new(240, 200);
         let mut seed = 0xCAFE_BABEu32;
