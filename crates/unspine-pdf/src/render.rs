@@ -42,6 +42,13 @@ const MAX_RENDER_PIXELS: u64 = 100_000_000;
 pub(crate) const MAX_SUBPROCESS_STDOUT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SUBPROCESS_STDERR_HEAD_BYTES: usize = 512 * 1024;
 const MAX_SUBPROCESS_STDERR_TAIL_BYTES: usize = 64 * 1024;
+/// Initial buffer reservation ceiling (4 MiB) for raw PPM stdout streaming so huge raster
+/// ceilings never pre-allocate 50 MiB+ before `pdftoppm` emits its first byte.
+const MAX_STREAM_INITIAL_CAPACITY: usize = 4 * 1024 * 1024;
+
+pub(crate) fn stream_initial_capacity(max_bytes: usize) -> usize {
+    max_bytes.min(MAX_STREAM_INITIAL_CAPACITY)
+}
 
 /// Blocking fair counting semaphore protecting global Poppler subprocess concurrency.
 pub(crate) struct SyncSemaphore {
@@ -347,58 +354,10 @@ pub(crate) fn run_command_with_timeout(
     )
 }
 
-/// Execute a subprocess under a dedicated concurrency semaphore, optional Linux `RLIMIT_AS`
-/// memory cap, concurrent bounded stdout/stderr draining, and a hard wall timeout.
-/// Kills and reaps the child immediately on timeout or stdout overflow.
-pub(crate) fn run_bounded_command_with_mem(
-    cmd: &mut Command,
-    semaphore: &SyncSemaphore,
-    mem_limit_bytes: Option<u64>,
-    timeout: Duration,
-    max_stdout_bytes: usize,
-    label: &str,
-) -> Result<Output, AppError> {
-    let _permit = semaphore.acquire();
-    if let Some(limit_bytes) = mem_limit_bytes {
-        apply_poppler_mem_limit(cmd, limit_bytes);
-    }
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| AppError::InvalidPdf(format!("failed to invoke {label}: {e}")))?;
-
-    let mut stdout_pipe = child
-        .stdout
-        .take()
-        .ok_or_else(|| AppError::InvalidPdf(format!("failed to capture stdout for {label}")))?;
-    let mut stderr_pipe = child
-        .stderr
-        .take()
-        .ok_or_else(|| AppError::InvalidPdf(format!("failed to capture stderr for {label}")))?;
-
-    let stdout_overflow = Arc::new(AtomicBool::new(false));
-    let overflow_flag = Arc::clone(&stdout_overflow);
-    let stdout_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 64 * 1024];
-        loop {
-            match stdout_pipe.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if buf.len().saturating_add(n) > max_stdout_bytes {
-                        overflow_flag.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            }
-        }
-        buf
-    });
-
-    let stderr_handle = thread::spawn(move || {
+fn spawn_bounded_stderr_reader(
+    mut stderr_pipe: std::process::ChildStderr,
+) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
         let mut head = Vec::new();
         let mut tail = Vec::new();
         let mut truncated = false;
@@ -441,7 +400,139 @@ pub(crate) fn run_bounded_command_with_mem(
             head.extend_from_slice(&tail);
         }
         head
+    })
+}
+
+/// Run a Poppler subprocess streaming stdout with a hard `max_stdout_bytes` read bound through the
+/// shared global concurrency semaphore, Linux `RLIMIT_AS` memory cap, bounded stderr capture, and
+/// `classify_subprocess_resource_failure`.
+///
+/// Initial vector capacity is capped at 4 MiB so large raster limits do not eagerly allocate
+/// 50 MiB+ before the child emits data. Timeouts and memory/resource limit terminations return
+/// `Err(AppError::InvalidPdf(...))` so callers never retry an OOMing PDF; spawn failures and
+/// ordinary non-zero exits (including `SIGPIPE` on oversized stdout) return `Ok(None)`.
+pub fn run_poppler_stdout_bounded(
+    cmd: &mut Command,
+    max_stdout_bytes: usize,
+    timeout: Duration,
+    label: &str,
+) -> Result<Option<Vec<u8>>, AppError> {
+    let _permit = POPPLER_CONCURRENCY_SEMAPHORE.acquire();
+    if let Some(limit_bytes) = poppler_max_mem_bytes() {
+        apply_poppler_mem_limit(cmd, limit_bytes);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let Ok(mut child) = cmd.spawn() else {
+        return Ok(None);
+    };
+    let (Some(stdout_pipe), Some(stderr_pipe)) = (child.stdout.take(), child.stderr.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(None);
+    };
+    let stdout_handle = thread::spawn(move || {
+        let mut buf = Vec::with_capacity(stream_initial_capacity(max_stdout_bytes));
+        stdout_pipe
+            .take(max_stdout_bytes as u64)
+            .read_to_end(&mut buf)
+            .map(|_| buf)
     });
+    let stderr_handle = spawn_bounded_stderr_reader(stderr_pipe);
+
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(AppError::InvalidPdf(format!(
+                        "{label} timed out after {}s",
+                        timeout.as_secs()
+                    )));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Ok(None);
+            }
+        }
+    };
+    let raster = stdout_handle.join();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    if let Some(limit_err) = classify_subprocess_resource_failure(status, &stderr, label) {
+        return Err(limit_err);
+    }
+    if !status.success() {
+        return Ok(None);
+    }
+    Ok(match raster {
+        Ok(Ok(bytes)) => Some(bytes),
+        _ => None,
+    })
+}
+
+/// Execute a subprocess under a dedicated concurrency semaphore, optional Linux `RLIMIT_AS`
+/// memory cap, concurrent bounded stdout/stderr draining, and a hard wall timeout.
+/// Kills and reaps the child immediately on timeout or stdout overflow.
+pub(crate) fn run_bounded_command_with_mem(
+    cmd: &mut Command,
+    semaphore: &SyncSemaphore,
+    mem_limit_bytes: Option<u64>,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+    label: &str,
+) -> Result<Output, AppError> {
+    let _permit = semaphore.acquire();
+    if let Some(limit_bytes) = mem_limit_bytes {
+        apply_poppler_mem_limit(cmd, limit_bytes);
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| AppError::InvalidPdf(format!("failed to invoke {label}: {e}")))?;
+
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| AppError::InvalidPdf(format!("failed to capture stdout for {label}")))?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| AppError::InvalidPdf(format!("failed to capture stderr for {label}")))?;
+
+    let stdout_overflow = Arc::new(AtomicBool::new(false));
+    let overflow_flag = Arc::clone(&stdout_overflow);
+    let stdout_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            match stdout_pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf.len().saturating_add(n) > max_stdout_bytes {
+                        overflow_flag.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        buf
+    });
+
+    let stderr_handle = spawn_bounded_stderr_reader(stderr_pipe);
 
     let start = Instant::now();
     let status: ExitStatus = loop {
@@ -1053,17 +1144,8 @@ pub fn encode_png(img: &DynamicImage) -> Result<Vec<u8>, AppError> {
 /// zlib level 2 with adaptive filtering lands close to the size of Poppler's own `-png` output at
 /// a small fraction of its CPU cost.
 pub fn encode_page_png(rgb: &RgbImage) -> Result<Vec<u8>, AppError> {
-    encode_rgb_png(rgb, CompressionType::Level(2))
-}
-
-/// Encode a raster as lossless PNG favoring size over speed, for images that ship in the EPUB.
-pub fn encode_png_compact(rgb: &RgbImage) -> Result<Vec<u8>, AppError> {
-    encode_rgb_png(rgb, CompressionType::Default)
-}
-
-fn encode_rgb_png(rgb: &RgbImage, compression: CompressionType) -> Result<Vec<u8>, AppError> {
     let mut buf = Vec::new();
-    PngEncoder::new_with_quality(&mut buf, compression, PngFilterType::Adaptive)
+    PngEncoder::new_with_quality(&mut buf, CompressionType::Level(2), PngFilterType::Adaptive)
         .write_image(
             rgb.as_raw(),
             rgb.width(),
@@ -1071,6 +1153,19 @@ fn encode_rgb_png(rgb: &RgbImage, compression: CompressionType) -> Result<Vec<u8
             image::ExtendedColorType::Rgb8,
         )
         .map_err(|e| AppError::Other(format!("PNG encode failed: {e}")))?;
+    Ok(buf)
+}
+
+/// Encode an image as lossless PNG favoring size over speed, for images that ship in the EPUB.
+/// Preserves the input color mode (grayscale `L8`, alpha `RGBA8`, `RGB8`, etc.).
+pub fn encode_png_compact(img: &DynamicImage) -> Result<Vec<u8>, AppError> {
+    let mut buf = Vec::new();
+    img.write_with_encoder(PngEncoder::new_with_quality(
+        &mut buf,
+        CompressionType::Default,
+        PngFilterType::Adaptive,
+    ))
+    .map_err(|e| AppError::Other(format!("PNG encode failed: {e}")))?;
     Ok(buf)
 }
 

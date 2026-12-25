@@ -68,18 +68,128 @@ mod tests {
     }
 
     #[test]
-    fn page_png_encoders_are_lossless() {
+    fn page_png_encoders_are_lossless_and_preserve_color_modes() {
         let rgb = image::RgbImage::from_fn(257, 131, |x, y| {
             image::Rgb([(x * 7) as u8, (y * 13) as u8, (x ^ y) as u8])
         });
-        for encode in [
-            crate::render::encode_page_png,
-            crate::render::encode_png_compact,
-        ] {
-            let png = encode(&rgb).expect("encode");
-            let back = image::load_from_memory_with_format(&png, image::ImageFormat::Png);
-            assert_eq!(back.expect("decode").as_rgb8(), Some(&rgb));
-        }
+        let page_png = crate::render::encode_page_png(&rgb).expect("encode page png");
+        let page_back = image::load_from_memory_with_format(&page_png, image::ImageFormat::Png)
+            .expect("decode page png");
+        assert_eq!(page_back.as_rgb8(), Some(&rgb));
+
+        let compact_rgb = crate::render::encode_png_compact(&DynamicImage::ImageRgb8(rgb.clone()))
+            .expect("encode compact rgb");
+        let compact_rgb_back =
+            image::load_from_memory_with_format(&compact_rgb, image::ImageFormat::Png)
+                .expect("decode compact rgb");
+        assert_eq!(compact_rgb_back.as_rgb8(), Some(&rgb));
+
+        let luma =
+            image::GrayImage::from_fn(129, 67, |x, y| image::Luma([((x * 3 + y) % 256) as u8]));
+        let compact_luma =
+            crate::render::encode_png_compact(&DynamicImage::ImageLuma8(luma.clone()))
+                .expect("encode compact luma");
+        let compact_luma_back =
+            image::load_from_memory_with_format(&compact_luma, image::ImageFormat::Png)
+                .expect("decode compact luma");
+        assert_eq!(compact_luma_back.as_luma8(), Some(&luma));
+        assert!(compact_luma_back.as_rgb8().is_none());
+
+        let rgba = image::RgbaImage::from_fn(97, 53, |x, y| {
+            image::Rgba([
+                (x * 5) as u8,
+                (y * 11) as u8,
+                (x ^ y) as u8,
+                if (x + y) % 3 == 0 { 0 } else { 180 },
+            ])
+        });
+        let compact_rgba =
+            crate::render::encode_png_compact(&DynamicImage::ImageRgba8(rgba.clone()))
+                .expect("encode compact rgba");
+        let compact_rgba_back =
+            image::load_from_memory_with_format(&compact_rgba, image::ImageFormat::Png)
+                .expect("decode compact rgba");
+        assert_eq!(compact_rgba_back.as_rgba8(), Some(&rgba));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ppm_stream_runner_classifies_oom_and_bounds_stderr_and_capacity() {
+        use std::process::Command;
+        use std::time::Duration;
+
+        assert_eq!(
+            crate::render::stream_initial_capacity(50 * 1024 * 1024),
+            4 * 1024 * 1024
+        );
+        assert_eq!(crate::render::stream_initial_capacity(1024), 1024);
+
+        let sh = |script: &str| {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script]);
+            cmd
+        };
+        let timeout = Duration::from_secs(20);
+
+        let oom = crate::render::run_poppler_stdout_bounded(
+            &mut sh("printf 'std::bad_alloc: out of memory\\n' >&2; exit 1"),
+            1024,
+            timeout,
+            "pdftoppm test",
+        )
+        .expect_err("oom must return Err");
+        assert!(
+            oom.to_string().contains("pdf_resource_limit:"),
+            "unexpected error: {oom}"
+        );
+
+        let huge_stderr_oom = crate::render::run_poppler_stdout_bounded(
+            &mut sh(
+                "head -c 700000 /dev/zero | tr '\\0' x >&2; printf '\\ncannot allocate memory\\n' >&2; exit 1",
+            ),
+            1024,
+            timeout,
+            "pdftoppm test",
+        )
+        .expect_err("truncated stderr oom must still classify");
+        let msg = huge_stderr_oom.to_string();
+        assert!(msg.contains("pdf_resource_limit:"), "unexpected: {msg}");
+        assert!(
+            msg.len() < 512,
+            "error message must stay bounded: {}",
+            msg.len()
+        );
+
+        let killed = crate::render::run_poppler_stdout_bounded(
+            &mut sh("kill -9 $$"),
+            1024,
+            timeout,
+            "pdftoppm test",
+        )
+        .expect_err("SIGKILL must surface as resource limit error");
+        assert!(
+            killed.to_string().contains("pdf_resource_limit:"),
+            "unexpected: {killed}"
+        );
+
+        let sigpipe = crate::render::run_poppler_stdout_bounded(
+            &mut sh("head -c 1000000 /dev/zero"),
+            76,
+            timeout,
+            "pdftoppm test",
+        )
+        .expect("oversized stdout should not surface as hard error");
+        assert!(sigpipe.is_none());
+
+        let capped = crate::render::run_poppler_stdout_bounded(
+            &mut sh("trap '' PIPE; head -c 512 /dev/zero; exit 0"),
+            76,
+            timeout,
+            "pdftoppm test",
+        )
+        .expect("ignored SIGPIPE should still enforce hard read bound")
+        .expect("exit 0 bytes");
+        assert_eq!(capped.len(), 76);
     }
 
     #[test]

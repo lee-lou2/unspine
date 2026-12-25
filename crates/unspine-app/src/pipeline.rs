@@ -1,9 +1,9 @@
 //! End-to-end PDF-to-EPUB conversion pipeline orchestrator implementing `EngineHandle`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -65,6 +65,7 @@ use unspine_pdf::inspect::{detect_two_up_spread, inspect_pdf};
 use unspine_pdf::render::{
     PdfRenderer, PopplerRenderer, RenderPurpose, decode_ppm_rgb8, detect_aged_scan_low_contrast,
     encode_page_png, encode_png, encode_png_compact, is_image_visually_blank, quantize_dimensions,
+    run_poppler_stdout_bounded,
 };
 use unspine_verify::book_audit::run_tier3_book_audit;
 use unspine_verify::fusion::fuse_vlm_draft_with_digital_spans;
@@ -8233,6 +8234,7 @@ async fn process_physical_page(
                         &lp_image_path,
                         lp_w,
                         lp_h,
+                        &ctx.engine.high_dpi_render_sem,
                     )
                     .await?;
                     ctx.job.esc_raster_fallbacks.fetch_add(1, Ordering::Relaxed);
@@ -8299,6 +8301,7 @@ async fn process_physical_page(
                                 &lp_image_path,
                                 lp_w,
                                 lp_h,
+                                &ctx.engine.high_dpi_render_sem,
                             )
                             .await?;
                             ctx.job.esc_raster_fallbacks.fetch_add(1, Ordering::Relaxed);
@@ -8527,6 +8530,7 @@ async fn process_physical_page(
                                         &lp_image_path,
                                         lp_w,
                                         lp_h,
+                                        &ctx.engine.high_dpi_render_sem,
                                     )
                                     .await?;
                                     patch_raster_fallback_asset_id(&mut out.draft, &raster_id);
@@ -8588,6 +8592,7 @@ async fn process_physical_page(
                                         &lp_image_path,
                                         lp_w,
                                         lp_h,
+                                        &ctx.engine.high_dpi_render_sem,
                                     )
                                     .await?;
                                     ctx.job.esc_raster_fallbacks.fetch_add(1, Ordering::Relaxed);
@@ -8623,6 +8628,7 @@ async fn process_physical_page(
                             &lp_image_path,
                             lp_w,
                             lp_h,
+                            &ctx.engine.high_dpi_render_sem,
                         )
                         .await?;
                         ctx.job.esc_raster_fallbacks.fetch_add(1, Ordering::Relaxed);
@@ -12978,68 +12984,27 @@ fn render_spread_halves_direct_pdftoppm(
 /// and decode it. Poppler's own `-png` writer spends 75-90% of the page render in zlib, so callers
 /// that need a PNG encode it with `encode_page_png` instead (identical pixels).
 ///
-/// Returns `Ok(None)` when Poppler cannot be spawned, fails, or emits a truncated or oversized
-/// raster, so callers fall back exactly as they do for any failed render. A timeout is an error.
+/// Routed through `run_poppler_stdout_bounded` so it honors `POPPLER_CONCURRENCY_SEMAPHORE`
+/// (always acquired inside `render_sem`), Linux `RLIMIT_AS`, bounded `stderr` capture, and
+/// `classify_subprocess_resource_failure`. Returns `Ok(None)` when Poppler cannot be spawned,
+/// exits non-zero without a resource failure, or emits a truncated or oversized raster. Timeouts
+/// and memory/resource limit terminations return `Err` so callers never retry an OOMing PDF.
 fn run_pdftoppm_to_rgb(
     cmd: &mut Command,
     (expected_w, expected_h): (u32, u32),
     timeout: Duration,
     page_num: u32,
 ) -> Result<Option<image::RgbImage>, AppError> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let Ok(mut child) = cmd.spawn() else {
-        return Ok(None);
-    };
-    let Some(pipe) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Ok(None);
-    };
-    // Reserve the whole raster once: header plus pixels, never regrown, and never unbounded.
+    // Hard upper bound on the uncompressed PPM payload (header + pixels).
     let max_bytes = (expected_w as usize)
         .saturating_mul(expected_h as usize)
         .saturating_mul(3)
         .saturating_add(64);
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::with_capacity(max_bytes);
-        pipe.take(max_bytes as u64)
-            .read_to_end(&mut buf)
-            .map(|_| buf)
-    });
-
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = reader.join();
-                    return Err(AppError::InvalidPdf(format!(
-                        "pdftoppm timed out after {}s on page {page_num}",
-                        timeout.as_secs()
-                    )));
-                }
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-        }
-    };
-    let raster = reader.join();
-    if !status.is_some_and(|st| st.success()) {
+    let label = format!("pdftoppm on page {page_num}");
+    let Some(bytes) = run_poppler_stdout_bounded(cmd, max_bytes, timeout, &label)? else {
         return Ok(None);
-    }
-    Ok(match raster {
-        Ok(Ok(bytes)) => decode_ppm_rgb8(bytes),
-        _ => None,
-    })
+    };
+    Ok(decode_ppm_rgb8(bytes))
 }
 
 /// Rasterize a page straight to RGB using cached `PageTransform` dimensions & rotation (zero
@@ -13117,6 +13082,9 @@ fn render_page_png_to_path_with_transform(
 }
 
 /// Lazily register a full-page raster PNG from disk ONLY when a page actually falls back to raster.
+/// Guarded by `encode_sem` (`high_dpi_render_sem`) so concurrent fallback pages never stack
+/// full-page decode/re-encode buffers in RAM.
+#[allow(clippy::too_many_arguments)]
 async fn register_lazy_full_page_raster(
     job: &Arc<JobState>,
     page_num: u32,
@@ -13125,15 +13093,21 @@ async fn register_lazy_full_page_raster(
     image_path: &Path,
     width_px: u32,
     height_px: u32,
+    encode_sem: &Semaphore,
 ) -> Result<String, AppError> {
+    let _permit = encode_sem
+        .acquire()
+        .await
+        .map_err(|e| AppError::Other(format!("encode semaphore closed: {e}")))?;
     let page_bytes = tokio::fs::read(image_path).await?;
     let (w, h) = png_dimensions_from_bytes(&page_bytes).unwrap_or((width_px, height_px));
     // Working page PNGs favor encode speed. This one ships inside the EPUB, so spend the extra
-    // CPU on size here (and only here), keeping the original bytes if they were already smaller.
+    // CPU on size here (and only here), preserving color mode and keeping the original bytes if
+    // they were already smaller.
     let full_bytes = tokio::task::spawn_blocking(move || {
         let compact = image::load_from_memory_with_format(&page_bytes, image::ImageFormat::Png)
             .ok()
-            .and_then(|img| encode_png_compact(&img.into_rgb8()).ok());
+            .and_then(|img| encode_png_compact(&img).ok());
         match compact {
             Some(bytes) if bytes.len() < page_bytes.len() => bytes,
             _ => page_bytes,
@@ -13141,6 +13115,7 @@ async fn register_lazy_full_page_raster(
     })
     .await
     .map_err(|e| AppError::Other(format!("raster compress task failed: {e}")))?;
+    drop(_permit);
     let sha = DiskCache::compute_key(&[&full_bytes]);
     let slot_tag = if is_spread_half {
         format!("raster_p{page_num:04}_h{spread_idx}")
@@ -13196,7 +13171,8 @@ async fn encode_vlm_jpeg_from_path(
 
 /// Re-render a single source PDF page at an explicit target DPI & long-edge ceiling (`3200px` for
 /// 300 DPI aged-scan retry; `2400px` for 200 DPI archival escalation) under `render_sem` (and
-/// serialized 1-at-a-time under `high_dpi_render_sem` for `dpi >= 250.0` to bound Peak RSS),
+/// serialized 1-at-a-time under `high_dpi_render_sem` whenever `dpi >= 250.0`, `spread_crop` is
+/// set, or `render_max_long > 2400` to bound Peak RSS),
 /// crop the spread half if needed, encode JPEG synchronously, and drop all `DynamicImage` buffers
 /// immediately inside `spawn_blocking`. The raster never touches disk.
 #[allow(clippy::too_many_arguments)]
@@ -13209,7 +13185,12 @@ async fn render_cascade_page_jpeg(
     max_long_px: u32,
     spread_crop: Option<(f32, bool, u8)>,
 ) -> Result<Vec<u8>, AppError> {
-    let _high_dpi_permit = if dpi >= 250.0 {
+    let render_max_long = if spread_crop.is_some() {
+        max_long_px.max(4096)
+    } else {
+        max_long_px
+    };
+    let _high_dpi_permit = if dpi >= 250.0 || spread_crop.is_some() || render_max_long > 2400 {
         Some(
             ctx.engine
                 .high_dpi_render_sem
@@ -13230,11 +13211,6 @@ async fn render_cascade_page_jpeg(
     let renderer = Arc::clone(&ctx.engine.renderer);
     let pdf_path = ctx.job.input_pdf_path.clone();
     let tf = transform.clone();
-    let render_max_long = if spread_crop.is_some() {
-        max_long_px.max(4096)
-    } else {
-        max_long_px
-    };
 
     let jpeg = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, AppError> {
         let purpose = RenderPurpose::Custom {
@@ -15190,6 +15166,7 @@ fn append_event_jsonl(job_dir: &Path, event: &JobEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
     use unspine_core::ReaderProfile;
 
     /// One page with a colored rectangle in a corner plus text, so any axis swap, channel swap,
@@ -15287,38 +15264,50 @@ mod tests {
     #[test]
     fn spread_halves_match_poppler_png_pixels() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let pdf = tmp.path().join("probe.pdf");
-        std::fs::write(&pdf, raster_probe_pdf(0)).expect("write pdf");
-        let (_, signals) = inspect_pdf(&pdf).expect("inspect");
-        let pages_dir = tmp.path().join("pages");
-        let halves = render_spread_halves_direct_pdftoppm(
-            &pdf,
-            1,
-            &signals[0].transform,
-            RenderPurpose::VlmHd,
-            0.45,
-            false,
-            &pages_dir,
-        )
-        .expect("render halves")
-        .expect("direct halves");
-        assert_eq!(halves.len(), 2);
-        let full_w = halves[0].width_px + halves[1].width_px;
-        for (half, x) in halves.iter().zip([0, halves[0].width_px]) {
-            let geometry = [
-                ("-scale-to-x", full_w),
-                ("-scale-to-y", half.height_px),
-                ("-x", x),
-                ("-y", 0),
-                ("-W", half.width_px),
-                ("-H", half.height_px),
-            ]
-            .into_iter()
-            .flat_map(|(flag, v)| [flag.to_string(), v.to_string()])
-            .collect::<Vec<_>>();
-            let reference = poppler_png_reference(&pdf, tmp.path(), &geometry);
-            let actual = image::open(&half.path).expect("decode half").into_rgb8();
-            assert!(actual == reference, "{} half differs", half.side);
+        for (rotate, rtl) in [(0i64, false), (180i64, true)] {
+            let pdf = tmp.path().join(format!("probe_{rotate}_{rtl}.pdf"));
+            std::fs::write(&pdf, raster_probe_pdf(rotate)).expect("write pdf");
+            let (_, signals) = inspect_pdf(&pdf).expect("inspect");
+            let pages_dir = tmp.path().join(format!("pages_{rotate}_{rtl}"));
+            let halves = render_spread_halves_direct_pdftoppm(
+                &pdf,
+                1,
+                &signals[0].transform,
+                RenderPurpose::VlmHd,
+                0.45,
+                rtl,
+                &pages_dir,
+            )
+            .expect("render halves")
+            .expect("direct halves");
+            assert_eq!(halves.len(), 2);
+            let full_w = halves[0].width_px + halves[1].width_px;
+            let left_w = halves
+                .iter()
+                .find(|h| h.side == "left")
+                .expect("left half")
+                .width_px;
+            for half in &halves {
+                let x = if half.side == "right" { left_w } else { 0 };
+                let geometry = [
+                    ("-scale-to-x", full_w),
+                    ("-scale-to-y", half.height_px),
+                    ("-x", x),
+                    ("-y", 0),
+                    ("-W", half.width_px),
+                    ("-H", half.height_px),
+                ]
+                .into_iter()
+                .flat_map(|(flag, v)| [flag.to_string(), v.to_string()])
+                .collect::<Vec<_>>();
+                let reference = poppler_png_reference(&pdf, tmp.path(), &geometry);
+                let actual = image::open(&half.path).expect("decode half").into_rgb8();
+                assert!(
+                    actual == reference,
+                    "rotate={rotate} rtl={rtl} {} half differs",
+                    half.side
+                );
+            }
         }
     }
 
@@ -15349,6 +15338,14 @@ mod tests {
             1,
         );
         assert!(missing.expect("no hard error").is_none());
+
+        let mut oom = sh("printf 'std::bad_alloc\\n' >&2; exit 1");
+        let oom_err = run_pdftoppm_to_rgb(&mut oom, (1, 1), timeout, 3)
+            .expect_err("OOM failure must surface as Err");
+        assert!(
+            oom_err.to_string().contains("pdf_resource_limit:"),
+            "{oom_err}"
+        );
 
         let mut slow = Command::new("sleep");
         slow.arg("30");
