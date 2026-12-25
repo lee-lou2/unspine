@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{DynamicImage, GrayImage, Luma, Rgb, RgbImage};
 use sha2::{Digest, Sha256};
 use unspine_core::{AppError, CropAnomaly, DarkModeHint, NormBox, PhotoCodec, RegionKind};
@@ -251,7 +252,7 @@ pub fn crop_region(
         } else {
             DynamicImage::ImageRgb8(cropped_rgb)
         };
-        (encode_png(&out_img)?, "image/png", "png")
+        (encode_figure_png(&out_img)?, "image/png", "png")
     } else {
         match photo_codec {
             PhotoCodec::Webp => {
@@ -278,6 +279,19 @@ pub fn crop_region(
         dark_mode_hint,
         anomalies,
     })
+}
+
+/// Encode a figure as lossless PNG favoring size over speed: it is written once, then stored in the
+/// EPUB and downloaded by every reader. `encode_png` stays the fast choice for throwaway previews.
+fn encode_figure_png(img: &DynamicImage) -> Result<Vec<u8>, AppError> {
+    let mut buf = Vec::new();
+    img.write_with_encoder(PngEncoder::new_with_quality(
+        &mut buf,
+        CompressionType::Default,
+        FilterType::Adaptive,
+    ))
+    .map_err(|e| AppError::Other(format!("PNG encode failed: {e}")))?;
+    Ok(buf)
 }
 
 /// Render a preview PNG showing the proposed cut-line rectangle surrounded by a dimmed `halo_px`
