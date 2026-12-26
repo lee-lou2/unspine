@@ -782,7 +782,6 @@ def main() -> None:
         env_replay = dict(env_base)
         # Ensure zero accidental network calls in offline replay mode.
         env_replay.pop("UNSPINE_VISION_API_KEY", None)
-        env_replay.pop("UNSPINE_DECISIONS_API_KEY", None)
         env_replay["UNSPINE_VISION_CONCURRENCY"] = "2"
 
         # Choose stratified sample for EPUBCheck 5.4.0 (0 = every dev EPUB!)

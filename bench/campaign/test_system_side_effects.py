@@ -3,7 +3,7 @@
 W9 (val-system-se): System Side-Effects, Reliability & Provider Fault-Injection Suite.
 
 Runs entirely locally against `target/release/unspine serve` (127.0.0.1:18799)
-and a local mock OpenAI + Liquid HTTP server (127.0.0.1:18801).
+and a local mock OpenAI HTTP server (127.0.0.1:18801).
 Zero remote API calls. Zero real secrets.
 
 All temporary runtime directories, logs, fixtures, and raw JSON outputs go into:
@@ -51,7 +51,6 @@ SERVER_BASE = f"http://{SERVER_HOST}:{SERVER_PORT}"
 MOCK_BASE = f"http://{MOCK_HOST}:{MOCK_PORT}"
 
 DUMMY_VISION_KEY = "mock-local-vision-token"
-DUMMY_DECISIONS_KEY = "mock-local-decisions-token"
 
 
 # ---------------------------------------------------------------------------
@@ -156,7 +155,7 @@ def generate_fixtures() -> dict[str, Path]:
     c.save()
     fixtures["complex_anchored_1p"] = anchored_1p
 
-    # 5. Vertical-candidate 1-page PDF (Decisions mock returns vertical_rl)
+    # 5. Vertical-candidate 1-page PDF (VLM mock returns vertical_rl)
     vertical_1p = FIXTURES_DIR / "vertical_1p.pdf"
     c = canvas.Canvas(str(vertical_1p), pagesize=letter)
     c.drawImage(img_reader, 90, 220, width=420, height=420)
@@ -164,7 +163,7 @@ def generate_fixtures() -> dict[str, Path]:
     c.save()
     fixtures["vertical_1p"] = vertical_1p
 
-    # 6. Mixed 2-page PDF (prose + figure caption + image -> not spotless fast-path, hits Decisions)
+    # 6. Mixed 2-page PDF (prose + figure caption + image -> not spotless fast-path, hits VLM)
     mixed_2p = FIXTURES_DIR / "mixed_2p.pdf"
     c = canvas.Canvas(str(mixed_2p), pagesize=letter)
     for p in range(1, 3):
@@ -194,7 +193,7 @@ def make_tiny_png_reader(seed: int) -> ImageReader:
 
 
 # ---------------------------------------------------------------------------
-# Local mock OpenAI + Liquid HTTP server (deterministic fault injection)
+# Local mock OpenAI HTTP server (deterministic fault injection)
 # ---------------------------------------------------------------------------
 
 
@@ -208,21 +207,6 @@ class MockState:
     )
     vlm_queue: deque[dict[str, Any]] = field(default_factory=deque)
     vlm_default: dict[str, Any] = field(default_factory=lambda: {"mode": "ok"})
-    decisions_delay_ms: int = 0
-    decisions_cost: float | None = 0.00005
-    decisions_queue: deque[dict[str, Any]] = field(default_factory=deque)
-    decisions_default: dict[str, Any] = field(
-        default_factory=lambda: {
-            "mode": "ok",
-            "layout_type": "mixed_text_figures",
-            "writing_direction": "ltr_horizontal",
-            "native_text_trust": 2.0,
-            "human_review_risk": 2.0,
-            "has_readable_text": 0.95,
-            "has_tables": 0.1,
-            "has_figures": 0.1,
-        }
-    )
     seq: int = 0
 
     def reset(self) -> None:
@@ -232,19 +216,6 @@ class MockState:
             self.vlm_usage = {"prompt_tokens": 2000, "completion_tokens": 500}
             self.vlm_queue.clear()
             self.vlm_default = {"mode": "ok"}
-            self.decisions_delay_ms = 0
-            self.decisions_cost = 0.00005
-            self.decisions_queue.clear()
-            self.decisions_default = {
-                "mode": "ok",
-                "layout_type": "mixed_text_figures",
-                "writing_direction": "ltr_horizontal",
-                "native_text_trust": 2.0,
-                "human_review_risk": 2.0,
-                "has_readable_text": 0.95,
-                "has_tables": 0.1,
-                "has_figures": 0.1,
-            }
 
     def snapshot_log(self) -> list[dict[str, Any]]:
         with self.lock:
@@ -254,24 +225,11 @@ class MockState:
         with self.lock:
             return [r for r in self.requests_log if r["path"].endswith("/chat/completions")]
 
-    def decisions_calls(self) -> list[dict[str, Any]]:
-        with self.lock:
-            return [
-                r
-                for r in self.requests_log
-                if r["path"].endswith("/systemone") or r["path"].endswith("/decisions")
-            ]
-
     def count_calls(self) -> dict[str, int]:
         with self.lock:
             return {
                 "total": len(self.requests_log),
                 "vlm": sum(1 for r in self.requests_log if r["path"].endswith("/chat/completions")),
-                "decisions": sum(
-                    1
-                    for r in self.requests_log
-                    if r["path"].endswith("/systemone") or r["path"].endswith("/decisions")
-                ),
             }
 
 
@@ -354,122 +312,6 @@ def parse_vlm_meta(body: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def build_liquid_answers(questions: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
-    answers: dict[str, Any] = {}
-    wdir = cfg.get("writing_direction", "ltr_horizontal")
-    layout = cfg.get("layout_type", "mixed_text_figures")
-    trust = float(cfg.get("native_text_trust", 2.0))
-    risk = float(cfg.get("human_review_risk", 2.0))
-    for k, q in questions.items():
-        qtype = q.get("type")
-        if qtype == "noul":
-            if k == "has_readable_text":
-                p = float(cfg.get("has_readable_text", 0.95))
-            elif k == "has_tables":
-                p = float(cfg.get("has_tables", 0.1))
-            elif k == "has_figures":
-                p = float(cfg.get("has_figures", 0.1))
-            elif k in ("transcription_complete", "reading_order_correct"):
-                p = 0.98
-            elif k in ("header_footer_leaked", "any_unboxed_visual", "needs_human_review", "crop_clips_content", "crop_is_decorative", "crop_includes_body_or_caption"):
-                p = 0.02
-            else:
-                p = 0.05
-            answers[k] = {"type": "noul", "noul": p}
-        elif qtype == "choice":
-            if k == "layout_type":
-                answers[k] = {
-                    "type": "choice",
-                    "choice": layout,
-                    "probabilities": {layout: 0.95},
-                    "confidence": 0.95,
-                }
-            elif k == "column_layout":
-                answers[k] = {
-                    "type": "choice",
-                    "choice": "single",
-                    "probabilities": {"single": 0.98},
-                    "confidence": 0.98,
-                }
-            elif k == "writing_direction":
-                answers[k] = {
-                    "type": "choice",
-                    "choice": wdir,
-                    "probabilities": {wdir: 0.98},
-                    "confidence": 0.98,
-                }
-            else:
-                answers[k] = {
-                    "type": "choice",
-                    "choice": "none",
-                    "probabilities": {"none": 0.98},
-                    "confidence": 0.98,
-                }
-        elif qtype == "score":
-            if k == "native_text_trust":
-                s = trust
-            elif k == "human_review_risk":
-                s = risk
-            elif k == "overall_fidelity":
-                s = 3.8
-            else:
-                s = 2.0
-            answers[k] = {"type": "score", "score": s, "confidence": 0.95}
-        elif qtype == "boxes":
-            answers[k] = {"type": "boxes", "boxes": [], "count": 0, "at_least": False, "presence": []}
-    return answers
-
-
-def build_openai_decisions_answers(questions: list[dict[str, Any]], cfg: dict[str, Any]) -> list[dict[str, Any]]:
-    wdir = cfg.get("writing_direction", "ltr_horizontal")
-    layout = cfg.get("layout_type", "mixed_text_figures")
-    trust = float(cfg.get("native_text_trust", 2.0))
-    risk = float(cfg.get("human_review_risk", 2.0))
-    out: list[dict[str, Any]] = []
-    for q in questions:
-        qtype = q.get("type")
-        name = q.get("name", "")
-        if qtype == "predicate":
-            if name == "has_readable_text":
-                p = float(cfg.get("has_readable_text", 0.95))
-            elif name == "has_tables":
-                p = float(cfg.get("has_tables", 0.1))
-            elif name in ("transcription_complete", "reading_order_correct"):
-                p = 0.98
-            else:
-                p = 0.05
-            out.append({"type": "predicate", "name": name, "probability": p})
-        elif qtype == "choice":
-            if name == "layout_type":
-                val = layout
-            elif name == "column_layout":
-                val = "single"
-            elif name == "writing_direction":
-                val = wdir
-            else:
-                val = "none"
-            out.append(
-                {
-                    "type": "choice",
-                    "name": name,
-                    "choice": val,
-                    "probabilities": {val: 0.96},
-                    "confidence": 0.96,
-                }
-            )
-        elif qtype == "score":
-            if name == "native_text_trust":
-                s = trust
-            elif name == "human_review_risk":
-                s = risk
-            elif name == "overall_fidelity":
-                s = 3.8
-            else:
-                s = 2.0
-            out.append({"type": "score", "name": name, "score": s, "confidence": 0.95})
-    return out
-
-
 class MockHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -491,24 +333,13 @@ class MockHandler(BaseHTTPRequestHandler):
             pass
 
     def do_GET(self) -> None:
-        t0 = time.monotonic()
         if self.path.endswith("/models"):
-            if "/decisions/" in self.path:
-                body = json.dumps(
-                    {
-                        "data": [
-                            {"id": "d1.3-ultra", "input_modalities": ["text", "image"]},
-                            {"id": "d1.3", "input_modalities": ["text", "image"]},
-                        ]
-                    }
-                ).encode()
-            else:
-                body = json.dumps(
-                    {
-                        "object": "list",
-                        "data": [{"id": "mock-model-a"}, {"id": "mock-model-b"}],
-                    }
-                ).encode()
+            body = json.dumps(
+                {
+                    "object": "list",
+                    "data": [{"id": "mock-model-a"}, {"id": "mock-model-b"}],
+                }
+            ).encode()
             self._send(200, body)
             return
         self._send(404, b'{"error":{"message":"not found"}}')
@@ -526,10 +357,6 @@ class MockHandler(BaseHTTPRequestHandler):
 
         if self.path.endswith("/chat/completions"):
             self._handle_vlm(payload, body_sha, t0, ts_wall)
-        elif self.path.endswith("/systemone"):
-            self._handle_liquid_decisions(payload, body_sha, t0, ts_wall)
-        elif self.path.endswith("/decisions"):
-            self._handle_openai_decisions(payload, body_sha, t0, ts_wall)
         else:
             self._send(404, b'{"error":{"message":"unknown mock route"}}')
 
@@ -648,110 +475,6 @@ class MockHandler(BaseHTTPRequestHandler):
         self._record_finish(rec, status, round((time.monotonic() - t0) * 1000, 1))
         self._send(status, resp_bytes, extra_headers=extra_headers)
 
-    def _handle_liquid_decisions(self, payload: dict[str, Any], body_sha: str, t0: float, ts_wall: float) -> None:
-        model = payload.get("model", "unknown")
-        questions = payload.get("questions") or {}
-        stage_hint = ",".join(sorted(questions.keys()))[:80]
-        with MOCK_STATE.lock:
-            delay_ms = MOCK_STATE.decisions_delay_ms
-            cost = MOCK_STATE.decisions_cost
-            action = (
-                MOCK_STATE.decisions_queue.popleft()
-                if MOCK_STATE.decisions_queue
-                else dict(MOCK_STATE.decisions_default)
-            )
-
-        mode = action.get("mode", "ok")
-        extra_headers: dict[str, str] = {}
-        if mode == "http_error" and "retry_after" in action:
-            extra_headers["Retry-After"] = str(action["retry_after"])
-
-        rec = self._record_start(
-            {
-                "ts_mono": t0,
-                "ts_wall": ts_wall,
-                "method": "POST",
-                "path": self.path,
-                "model": model,
-                "page_num": (payload.get("state") or {}).get("page_num") if isinstance(payload.get("state"), dict) else None,
-                "stage_hint": stage_hint,
-                "body_sha16": body_sha,
-                "action": mode if "sleep_secs" not in action else f"sleep_{action['sleep_secs']}s",
-                "response_status": "in_flight",
-                "retry_after": extra_headers.get("Retry-After"),
-                "latency_ms": None,
-            }
-        )
-
-        if delay_ms > 0:
-            time.sleep(delay_ms / 1000.0)
-        if "sleep_secs" in action:
-            time.sleep(float(action["sleep_secs"]))
-
-        status = int(action.get("status", 200))
-        if mode == "http_error":
-            resp_bytes = json.dumps({"error": {"message": action.get("message", f"injected HTTP {status}")}}).encode()
-        else:
-            status = 200
-            answers = build_liquid_answers(questions, action)
-            usage: dict[str, Any] = {"input_tokens": 1000, "output_tokens": 0}
-            if cost is not None:
-                usage["cost"] = cost
-            resp_bytes = json.dumps({"model": model, "answers": answers, "usage": usage}).encode()
-
-        self._record_finish(rec, status, round((time.monotonic() - t0) * 1000, 1))
-        self._send(status, resp_bytes, extra_headers=extra_headers)
-
-    def _handle_openai_decisions(self, payload: dict[str, Any], body_sha: str, t0: float, ts_wall: float) -> None:
-        model = payload.get("model", "unknown")
-        questions = payload.get("questions") or []
-        stage_hint = ",".join(sorted(q.get("name", "") for q in questions))[:80]
-        with MOCK_STATE.lock:
-            delay_ms = MOCK_STATE.decisions_delay_ms
-            action = (
-                MOCK_STATE.decisions_queue.popleft()
-                if MOCK_STATE.decisions_queue
-                else dict(MOCK_STATE.decisions_default)
-            )
-        mode = action.get("mode", "ok")
-        extra_headers: dict[str, str] = {}
-        if mode == "http_error" and "retry_after" in action:
-            extra_headers["Retry-After"] = str(action["retry_after"])
-        rec = self._record_start(
-            {
-                "ts_mono": t0,
-                "ts_wall": ts_wall,
-                "method": "POST",
-                "path": self.path,
-                "model": model,
-                "page_num": None,
-                "stage_hint": stage_hint,
-                "body_sha16": body_sha,
-                "action": mode,
-                "response_status": "in_flight",
-                "retry_after": extra_headers.get("Retry-After"),
-                "latency_ms": None,
-            }
-        )
-        if delay_ms > 0:
-            time.sleep(delay_ms / 1000.0)
-        status = int(action.get("status", 200))
-        if mode == "http_error":
-            resp_bytes = json.dumps({"error": {"message": action.get("message", f"injected HTTP {status}")}}).encode()
-        else:
-            status = 200
-            answers = build_openai_decisions_answers(questions, action)
-            resp_bytes = json.dumps(
-                {
-                    "model": model,
-                    "answers": answers,
-                    "usage": {"input_tokens": 1000, "cached_tokens": 0, "output_tokens": 0},
-                }
-            ).encode()
-
-        self._record_finish(rec, status, round((time.monotonic() - t0) * 1000, 1))
-        self._send(status, resp_bytes, extra_headers=extra_headers)
-
 
 def start_mock_server() -> ThreadingHTTPServer:
     srv = ThreadingHTTPServer((MOCK_HOST, MOCK_PORT), MockHandler)
@@ -800,10 +523,6 @@ class UnspineServer:
             "UNSPINE_VISION_API_BASE": f"{MOCK_BASE}/v1",
             "UNSPINE_VISION_API_KEY": DUMMY_VISION_KEY,
             "UNSPINE_VISION_MODEL": "mock-model-a",
-            "UNSPINE_DECISIONS_PROVIDER": "liquid",
-            "UNSPINE_DECISIONS_API_BASE": f"{MOCK_BASE}/decisions/v1",
-            "UNSPINE_DECISIONS_API_KEY": DUMMY_DECISIONS_KEY,
-            "UNSPINE_DECISIONS_MODEL": "d1.3-ultra",
             "UNSPINE_HITL_MODE": "auto",
             "UNSPINE_MAX_COST_USD": "2.0",
             "UNSPINE_MAX_COST_USD_CAP": "2.0",
@@ -980,7 +699,7 @@ def inspect_epub_zip(epub_bytes: bytes) -> dict[str, Any]:
     return info
 
 
-def build_toml_config(data_dir: Path, cache_dir: Path, vision_timeout: int = 10, decisions_timeout: int = 2) -> str:
+def build_toml_config(data_dir: Path, cache_dir: Path, vision_timeout: int = 10) -> str:
     return f"""
 preset = "balanced"
 hitl_mode = "auto"
@@ -996,14 +715,6 @@ concurrency = 2
 timeout_secs = {vision_timeout}
 input_usd_per_1m = 0.15
 output_usd_per_1m = 0.60
-
-[decisions]
-provider = "liquid"
-base_url = "{MOCK_BASE}/decisions/v1"
-model = "d1.3-ultra"
-concurrency = 4
-timeout_secs = {decisions_timeout}
-input_usd_per_1m = 0.042
 
 [epub]
 reader_profile = "universal"
@@ -1052,7 +763,6 @@ def scenario_1_admission_control(fx: dict[str, Path]) -> dict[str, Any]:
             "UNSPINE_MAX_CONCURRENT_JOBS": "2",
             "UNSPINE_IP_MAX_JOBS_PER_DAY": "5",
             "UNSPINE_VISION_CONCURRENCY": "1",
-            "UNSPINE_DECISIONS_PROVIDER": "none",
         },
     ):
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
@@ -1086,7 +796,6 @@ def scenario_1_admission_control(fx: dict[str, Path]) -> dict[str, Any]:
             "UNSPINE_IP_MAX_CONCURRENT_JOBS": "2",
             "UNSPINE_IP_MAX_JOBS_PER_DAY": "5",
             "UNSPINE_VISION_CONCURRENCY": "1",
-            "UNSPINE_DECISIONS_PROVIDER": "none",
         },
     ):
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
@@ -1143,7 +852,6 @@ def scenario_1_admission_control(fx: dict[str, Path]) -> dict[str, Any]:
             "UNSPINE_MAX_CONCURRENT_JOBS": "1",
             "UNSPINE_IP_MAX_CONCURRENT_JOBS": "1",
             "UNSPINE_IP_MAX_JOBS_PER_DAY": "10",
-            "UNSPINE_DECISIONS_PROVIDER": "none",
         },
     ):
         r = upload_pdf(fx["vlm_1p"])
@@ -1197,7 +905,6 @@ def scenario_2_pause_resume_cancel(fx: dict[str, Path]) -> dict[str, Any]:
         base / "cache",
         env_overrides={
             "UNSPINE_VISION_CONCURRENCY": "1",
-            "UNSPINE_DECISIONS_PROVIDER": "none",
             "UNSPINE_MAX_CONCURRENT_JOBS": "2",
             "UNSPINE_IP_MAX_CONCURRENT_JOBS": "2",
         },
@@ -1276,7 +983,6 @@ def scenario_2_pause_resume_cancel(fx: dict[str, Path]) -> dict[str, Any]:
         base / "cache",
         env_overrides={
             "UNSPINE_VISION_CONCURRENCY": "6",
-            "UNSPINE_DECISIONS_PROVIDER": "none",
         },
     ):
         r = upload_pdf(fx["vlm_4p"])
@@ -1312,7 +1018,6 @@ def scenario_3_sigkill_restart(fx: dict[str, Path]) -> dict[str, Any]:
         cache_dir,
         env_overrides={
             "UNSPINE_VISION_CONCURRENCY": "1",
-            "UNSPINE_DECISIONS_PROVIDER": "liquid",
             "UNSPINE_MAX_CONCURRENT_JOBS": "2",
         },
         log_suffix="_run1",
@@ -1372,7 +1077,7 @@ def scenario_3_sigkill_restart(fx: dict[str, Path]) -> dict[str, Any]:
     cache_entries_before = count_cache_files(cache_dir)
 
     # Plant a corrupt cache file to verify self-healing eviction doesn't crash restart
-    corrupt_shard = cache_dir / "decisions" / "aa"
+    corrupt_shard = cache_dir / "nested" / "aa"
     corrupt_shard.mkdir(parents=True, exist_ok=True)
     corrupt_file = corrupt_shard / ("a" * 64 + ".json")
     corrupt_file.write_text("{truncated", encoding="utf-8")
@@ -1384,7 +1089,6 @@ def scenario_3_sigkill_restart(fx: dict[str, Path]) -> dict[str, Any]:
         cache_dir,
         env_overrides={
             "UNSPINE_VISION_CONCURRENCY": "1",
-            "UNSPINE_DECISIONS_PROVIDER": "liquid",
             "UNSPINE_MAX_CONCURRENT_JOBS": "2",
         },
         log_suffix="_run2",
@@ -1440,7 +1144,6 @@ def scenario_4_budget_and_cost_cap(fx: dict[str, Path]) -> dict[str, Any]:
         "UNSPINE_MAX_COST_USD": "0.0005",
         "UNSPINE_MAX_COST_USD_CAP": "0.0005",
         "UNSPINE_VISION_CONCURRENCY": "1",
-        "UNSPINE_DECISIONS_PROVIDER": "none",
         "UNSPINE_IP_MAX_JOBS_PER_DAY": "20",
     }
 
@@ -1507,7 +1210,6 @@ def scenario_4_budget_and_cost_cap(fx: dict[str, Path]) -> dict[str, Any]:
             "UNSPINE_MAX_COST_USD": "0.0005",
             "UNSPINE_MAX_COST_USD_CAP": "0.0005",
             "UNSPINE_VISION_CONCURRENCY": "4",
-            "UNSPINE_DECISIONS_PROVIDER": "none",
         },
     ):
         r = upload_pdf(fx["vlm_4p"])
@@ -1562,7 +1264,6 @@ def scenario_5_ttl_reaping(fx: dict[str, Path]) -> dict[str, Any]:
         cache_dir,
         env_overrides={
             "UNSPINE_JOB_TTL_SECS": "3",
-            "UNSPINE_DECISIONS_PROVIDER": "none",
         },
     ):
         r = upload_pdf(fx["prose_2p"])
@@ -1620,8 +1321,6 @@ def scenario_6_cache_key_isolation(fx: dict[str, Path]) -> dict[str, Any]:
         data_dir,
         cache_dir,
         env_overrides={
-            "UNSPINE_DECISIONS_PROVIDER": "liquid",
-            "UNSPINE_DECISIONS_MODEL": "d1.3-ultra",
             "UNSPINE_VISION_MODEL": "mock-model-a",
             "UNSPINE_IP_MAX_JOBS_PER_DAY": "50",
         },
@@ -1678,13 +1377,11 @@ def scenario_6_cache_key_isolation(fx: dict[str, Path]) -> dict[str, Any]:
             "opf_differs": ep_u["opf"] != ep_k["opf"],
             "universal_has_ncx": any(n.endswith(".ncx") for n in ep_u["files"]),
             "kindle_has_ncx": any(n.endswith(".ncx") for n in ep_k["files"]),
-            "decisions_hit_cache_on_run2": (ck["decisions"] - cu["decisions"]) == 0,
             "vlm_hit_cache_on_run2": (ck["vlm"] - cu["vlm"]) == 0,
         }
 
         # 6c: horizontalize_vertical=false vs true on vertical_1p.pdf (mock returns vertical_rl!)
         MOCK_STATE.reset()
-        MOCK_STATE.decisions_default["writing_direction"] = "vertical_rl"
         MOCK_STATE.vlm_default = {"mode": "ok", "writing_direction": "vertical_rl"}
 
         r_vf = upload_pdf(fx["vertical_1p"], query={"horizontalize_vertical": "false"})
@@ -1704,7 +1401,6 @@ def scenario_6_cache_key_isolation(fx: dict[str, Path]) -> dict[str, Any]:
             "true_has_rtl_or_vertical": ("vertical-rl" in ep_vt["css"] or 'page-progression-direction="rtl"' in ep_vt["opf"]),
             "opf_differs": ep_vf["opf"] != ep_vt["opf"],
             "css_differs": ep_vf["css"] != ep_vt["css"],
-            "decisions_hit_cache_on_run2": (cvt["decisions"] - cvf["decisions"]) == 0,
             "vlm_hit_cache_on_run2": (cvt["vlm"] - cvf["vlm"]) == 0,
         }
 
@@ -1737,105 +1433,6 @@ def scenario_6_cache_key_isolation(fx: dict[str, Path]) -> dict[str, Any]:
             "vlm_is_cached_at_all": (c_ma2["vlm"] - c_ma1["vlm"]) == 0,
         }
 
-        # 6e: Decisions model d1.3-ultra (liquid) vs gpt-6-luna (open_ai) + base_url omission + d1.3
-        MOCK_STATE.reset()
-        r_put_liq = requests.put(
-            f"{SERVER_BASE}/api/config",
-            json={
-                "decisions_provider": "liquid",
-                "decisions_base_url": f"{MOCK_BASE}/decisions/v1",
-                "decisions_model": "d1.3-ultra",
-                "decisions_api_key": DUMMY_DECISIONS_KEY,
-            },
-            timeout=5,
-        )
-        assert r_put_liq.status_code == 200, r_put_liq.text
-        r_d1 = upload_pdf(fx["mixed_2p"], query={"preset": "balanced"})
-        wait_job_terminal(r_d1.json()["jobs"][0]["job_id"], 20.0)
-        c_d1 = MOCK_STATE.count_calls()
-
-        # Test "openai" (what web UI index.html sends!) vs "open_ai" (serde snake_case!)
-        r_put_openai_bad = requests.put(
-            f"{SERVER_BASE}/api/config",
-            json={
-                "decisions_provider": "openai",
-                "decisions_base_url": f"{MOCK_BASE}/v1",
-                "decisions_model": "gpt-6-luna",
-                "decisions_api_key": DUMMY_DECISIONS_KEY,
-            },
-            timeout=5,
-        )
-        r_put_openai_ok = requests.put(
-            f"{SERVER_BASE}/api/config",
-            json={
-                "decisions_provider": "open_ai",
-                "decisions_base_url": f"{MOCK_BASE}/v1",
-                "decisions_model": "gpt-6-luna",
-                "decisions_api_key": DUMMY_DECISIONS_KEY,
-            },
-            timeout=5,
-        )
-        assert r_put_openai_ok.status_code == 200, r_put_openai_ok.text
-        r_d2 = upload_pdf(fx["mixed_2p"], query={"preset": "balanced"})
-        wait_job_terminal(r_d2.json()["jobs"][0]["job_id"], 20.0)
-        c_d2 = MOCK_STATE.count_calls()
-
-        # Repeat gpt-6-luna -> should hit Decisions cache
-        r_d2_rep = upload_pdf(fx["mixed_2p"], query={"preset": "balanced"})
-        wait_job_terminal(r_d2_rep.json()["jobs"][0]["job_id"], 20.0)
-        c_d2_rep = MOCK_STATE.count_calls()
-
-        # Switch back to liquid d1.3-ultra with DIFFERENT base_url (/alt/decisions/v1) to check base_url omission!
-        r_put_alt = requests.put(
-            f"{SERVER_BASE}/api/config",
-            json={
-                "decisions_provider": "liquid",
-                "decisions_base_url": f"{MOCK_BASE}/alt/decisions/v1",
-                "decisions_model": "d1.3-ultra",
-                "decisions_api_key": DUMMY_DECISIONS_KEY,
-            },
-            timeout=5,
-        )
-        assert r_put_alt.status_code == 200, r_put_alt.text
-        r_d3 = upload_pdf(fx["mixed_2p"], query={"preset": "balanced"})
-        wait_job_terminal(r_d3.json()["jobs"][0]["job_id"], 20.0)
-        c_d3 = MOCK_STATE.count_calls()
-
-        # Switch liquid model d1.3-ultra -> d1.3 (same provider, different model) -> must miss cache
-        r_put_d13 = requests.put(
-            f"{SERVER_BASE}/api/config",
-            json={
-                "decisions_provider": "liquid",
-                "decisions_base_url": f"{MOCK_BASE}/decisions/v1",
-                "decisions_model": "d1.3",
-                "decisions_api_key": DUMMY_DECISIONS_KEY,
-            },
-            timeout=5,
-        )
-        assert r_put_d13.status_code == 200, r_put_d13.text
-        r_d4 = upload_pdf(fx["mixed_2p"], query={"preset": "balanced"})
-        wait_job_terminal(r_d4.json()["jobs"][0]["job_id"], 20.0)
-        c_d4 = MOCK_STATE.count_calls()
-
-        decisions_trace = [
-            {"path": r["path"], "model": r["model"], "stage_hint": r.get("stage_hint")}
-            for r in MOCK_STATE.decisions_calls()
-        ]
-
-        res["s6e_decisions_model_and_baseurl"] = {
-            "put_openai_http_status": r_put_openai_bad.status_code,
-            "put_openai_error_body": r_put_openai_bad.text[:240],
-            "put_open_ai_http_status": r_put_openai_ok.status_code,
-            "liquid_d1_3_ultra_calls": c_d1["decisions"],
-            "openai_gpt_6_luna_calls_delta": c_d2["decisions"] - c_d1["decisions"],
-            "openai_gpt_6_luna_repeat_calls_delta": c_d2_rep["decisions"] - c_d2["decisions"],
-            "liquid_alt_baseurl_calls_delta": c_d3["decisions"] - c_d2_rep["decisions"],
-            "liquid_d1_3_calls_delta": c_d4["decisions"] - c_d3["decisions"],
-            "cache_hit_across_different_base_url": (c_d3["decisions"] - c_d2_rep["decisions"]) == 0,
-            "decisions_trace": decisions_trace,
-            "total_decisions_cache_files": len(count_cache_files(cache_dir)),
-        }
-
     return res
 
 
@@ -1845,18 +1442,17 @@ def scenario_7_fault_injection(fx: dict[str, Path]) -> dict[str, Any]:
     base = RAW_DIR / "s7_faults"
     data_dir = base / "data"
     cache_dir = base / "cache"
-    toml_cfg = build_toml_config(data_dir, cache_dir, vision_timeout=10, decisions_timeout=2)
+    toml_cfg = build_toml_config(data_dir, cache_dir, vision_timeout=10)
 
     def run_subtest(
         name: str,
         pdf_key: str,
         setup_fn: Callable[[], None],
-        use_decisions: bool = False,
         preset: str = "balanced",
         timeout: float = 60.0,
     ) -> dict[str, Any]:
         print(f"  -> {name}", flush=True)
-        # Wipe cache dir per subtest to prevent cross-test Decisions cache hits
+        # Wipe cache dir per subtest to prevent cross-test VLM cache hits
         if cache_dir.exists():
             shutil.rmtree(cache_dir)
         cache_dir.mkdir(parents=True, exist_ok=True)
@@ -1864,10 +1460,6 @@ def scenario_7_fault_injection(fx: dict[str, Path]) -> dict[str, Any]:
         requests.put(
             f"{SERVER_BASE}/api/config",
             json={
-                "decisions_provider": "liquid" if use_decisions else "none",
-                "decisions_base_url": f"{MOCK_BASE}/decisions/v1",
-                "decisions_model": "d1.3-ultra",
-                "decisions_api_key": DUMMY_DECISIONS_KEY,
                 "vision_model": "mock-model-a",
                 "vision_concurrency": 2,
             },
@@ -1925,7 +1517,6 @@ def scenario_7_fault_injection(fx: dict[str, Path]) -> dict[str, Any]:
             "error": st.get("error"),
             "elapsed_ms": elapsed_ms,
             "vlm_call_count": len(MOCK_STATE.vlm_calls()),
-            "decisions_call_count": len(MOCK_STATE.decisions_calls()),
             "degraded_pages": rep.get("degraded_pages", []),
             "pages_summary": [
                 {"page_num": p["page_num"], "state": p["state"], "proxy_score": p["proxy_score"]}
@@ -1952,14 +1543,6 @@ def scenario_7_fault_injection(fx: dict[str, Path]) -> dict[str, Any]:
             MOCK_STATE.vlm_queue.append({"mode": "http_error", "status": 429, "retry_after": 1, "message": "rate limit 2"})
         res["7a_vlm_429_x2_retry_after_1"] = run_subtest("7a VLM 429x2 Retry-After:1", "vlm_1p", setup_7a)
 
-        # 7b: Decisions 429 x2 with Retry-After: 1, then 200 OK
-        def setup_7b() -> None:
-            MOCK_STATE.decisions_queue.append({"mode": "http_error", "status": 429, "retry_after": 1, "message": "liq 429 1"})
-            MOCK_STATE.decisions_queue.append({"mode": "http_error", "status": 429, "retry_after": 1, "message": "liq 429 2"})
-        res["7b_decisions_429_x2_retry_after_1"] = run_subtest(
-            "7b Decisions 429x2 Retry-After:1", "mixed_2p", setup_7b, use_decisions=True, preset="fast"
-        )
-
         # 7c: VLM 500 x2, 502 x2, 503 x2 then 200
         for code in (500, 502, 503):
             def make_setup(c: int) -> Callable[[], None]:
@@ -1973,23 +1556,17 @@ def scenario_7_fault_injection(fx: dict[str, Path]) -> dict[str, Any]:
         def setup_503_persist() -> None:
             MOCK_STATE.vlm_default = {"mode": "http_error", "status": 503, "message": "overloaded"}
         res["7d_vlm_503_persist_anchored"] = run_subtest(
-            "7d VLM 503 persist (anchored)", "complex_anchored_1p", setup_503_persist, use_decisions=True, preset="max_accuracy"
+            "7d VLM 503 persist (anchored)", "complex_anchored_1p", setup_503_persist, preset="max_accuracy"
         )
         res["7d_vlm_503_persist_image_only"] = run_subtest(
             "7d VLM 503 persist (image-only)", "vlm_1p", setup_503_persist
         )
 
-        # 7e: Timeouts (VLM 10s client timeout vs 12s hang; Decisions 2s client timeout vs 4s hang)
+        # 7e: Timeout (VLM 10s client timeout vs 12s hang)
         def setup_vlm_hang() -> None:
             MOCK_STATE.vlm_default = {"mode": "http_error", "status": 200, "sleep_secs": 12}
         res["7e_vlm_timeout_hang"] = run_subtest(
             "7e VLM hang/timeout (12s > 10s)", "vlm_1p", setup_vlm_hang, timeout=140.0
-        )
-
-        def setup_dec_hang() -> None:
-            MOCK_STATE.decisions_default = {"mode": "ok", "sleep_secs": 4}
-        res["7e_decisions_timeout_hang"] = run_subtest(
-            "7e Decisions hang/timeout (4s > 2s)", "prose_2p", setup_dec_hang, use_decisions=True, preset="max_accuracy", timeout=60.0
         )
 
         # 7f: Malformed / truncated JSON
@@ -2011,7 +1588,7 @@ def scenario_7_fault_injection(fx: dict[str, Path]) -> dict[str, Any]:
         def setup_len_once() -> None:
             MOCK_STATE.vlm_queue.append({"mode": "length_exhausted"})
         res["7i_vlm_length_once_anchored"] = run_subtest(
-            "7i VLM finish_reason=length once (anchored)", "complex_anchored_1p", setup_len_once, use_decisions=True, preset="max_accuracy"
+            "7i VLM finish_reason=length once (anchored)", "complex_anchored_1p", setup_len_once, preset="max_accuracy"
         )
 
         def setup_len_persist() -> None:
@@ -2024,13 +1601,6 @@ def scenario_7_fault_injection(fx: dict[str, Path]) -> dict[str, Any]:
         def setup_401_vlm() -> None:
             MOCK_STATE.vlm_default = {"mode": "http_error", "status": 401, "message": "bad key"}
         res["7j_vlm_401_fail_fast"] = run_subtest("7j VLM 401 fail-fast", "vlm_1p", setup_401_vlm)
-
-        # 7k: 401 Unauthorized (Decisions) -> fail-fast (1 call!)
-        def setup_401_dec() -> None:
-            MOCK_STATE.decisions_default = {"mode": "http_error", "status": 401, "message": "bad liquid key"}
-        res["7k_decisions_401_fail_fast"] = run_subtest(
-            "7k Decisions 401 fail-fast", "prose_2p", setup_401_dec, use_decisions=True, preset="max_accuracy"
-        )
 
     return res
 
@@ -2051,7 +1621,6 @@ def scenario_8_disk_memory_hygiene(fx: dict[str, Path]) -> dict[str, Any]:
             "UNSPINE_MAX_CONCURRENT_JOBS": "4",
             "UNSPINE_IP_MAX_CONCURRENT_JOBS": "4",
             "UNSPINE_IP_MAX_JOBS_PER_DAY": "50",
-            "UNSPINE_DECISIONS_PROVIDER": "liquid",
             "UNSPINE_JOB_TTL_SECS": "3600",
         },
     ) as srv:

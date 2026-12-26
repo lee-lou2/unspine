@@ -53,9 +53,7 @@ FONT_PATH = "/Library/Fonts/Arial Unicode.ttf"
 FALLBACK_FONT_PATH = "/System/Library/Fonts/AppleSDGothicNeo.ttc"
 
 FAKE_VISION_KEY = "FAKE_SENTINEL_VISION_KEY_9911"
-FAKE_DECISIONS_KEY = "FAKE_SENTINEL_DECISIONS_KEY_8822"
 FAKE_MODEL_PREFIXED = "FAKE_ORG_ACCOUNT/test-vision-model"
-FAKE_DECISIONS_MODEL_PREFIXED = "FAKE_ORG_ACCOUNT/d1.3-ultra"
 
 XSS_PAYLOADS = [
     ("script_tag", "<script>alert('xss')</script>"),
@@ -120,7 +118,6 @@ def clean_base_env(data_dir: Path, cache_dir: Path, extra: dict[str, str] | None
     }
     env["UNSPINE_DATA_DIR"] = str(data_dir)
     env["UNSPINE_CACHE_DIR"] = str(cache_dir)
-    env["UNSPINE_DECISIONS_PROVIDER"] = "none"
     env["UNSPINE_HITL_MODE"] = "auto"
     env["RUST_BACKTRACE"] = "1"
     if extra:
@@ -788,7 +785,6 @@ def run_web_suite(paths: dict[str, Path], work_dir: Path) -> list[CheckResult]:
             "UNSPINE_IP_MAX_CONCURRENT_JOBS": "10",
             "UNSPINE_MAX_CONCURRENT_JOBS": "10",
             "UNSPINE_VISION_API_KEY": FAKE_VISION_KEY,
-            "UNSPINE_DECISIONS_API_KEY": FAKE_DECISIONS_KEY,
             "UNSPINE_VISION_API_BASE": "http://127.0.0.1:9/v1",
             "UNSPINE_TRUST_PROXY_HEADERS": "false",
         },
@@ -829,7 +825,7 @@ def run_web_suite(paths: dict[str, Path], work_dir: Path) -> list[CheckResult]:
         nosniff = hdr_get(hdrs, "x-content-type-options")
         refpol = hdr_get(hdrs, "referrer-policy")
         csp = hdr_get(hdrs, "content-security-policy")
-        leaked = (FAKE_VISION_KEY in cfg_txt) or (FAKE_DECISIONS_KEY in cfg_txt)
+        leaked = FAKE_VISION_KEY in cfg_txt
         st = "FAIL" if leaked else ("WARN" if cors_origin == "*" else "PASS")
         results.append(CheckResult(
             section="2_web",
@@ -1028,10 +1024,6 @@ def run_web_suite(paths: dict[str, Path], work_dir: Path) -> list[CheckResult]:
             "UNSPINE_VISION_API_KEY": FAKE_VISION_KEY,
             "UNSPINE_VISION_MODEL": FAKE_MODEL_PREFIXED,
             "UNSPINE_VISION_API_BASE": "http://127.0.0.1:9/v1",
-            "UNSPINE_DECISIONS_PROVIDER": "liquid",
-            "UNSPINE_DECISIONS_API_KEY": FAKE_DECISIONS_KEY,
-            "UNSPINE_DECISIONS_MODEL": FAKE_DECISIONS_MODEL_PREFIXED,
-            "UNSPINE_DECISIONS_API_BASE": "http://127.0.0.1:9/decisions/v1",
             "UNSPINE_TRUST_PROXY_HEADERS": "false",
         },
     )
@@ -1043,7 +1035,7 @@ def run_web_suite(paths: dict[str, Path], work_dir: Path) -> list[CheckResult]:
         gtxt = gbody.decode("utf-8", errors="replace")
         gjson = json.loads(gtxt)
         leak_items = []
-        for s in (FAKE_VISION_KEY, FAKE_DECISIONS_KEY, "FAKE_ORG_ACCOUNT", "127.0.0.1:9", "9911", "8822"):
+        for s in (FAKE_VISION_KEY, "FAKE_ORG_ACCOUNT", "127.0.0.1:9", "9911"):
             if s in gtxt:
                 leak_items.append(s)
         redacted_ok = (
@@ -1051,10 +1043,8 @@ def run_web_suite(paths: dict[str, Path], work_dir: Path) -> list[CheckResult]:
             and not leak_items
             and gjson.get("limits", {}).get("public_mode") is True
             and gjson.get("vision", {}).get("key_hint") is None
-            and gjson.get("decisions", {}).get("key_hint") is None
             and gjson.get("vision", {}).get("base_url") == "OpenAI-compatible VLM"
             and gjson.get("vision", {}).get("model") == "test-vision-model"
-            and gjson.get("decisions", {}).get("base_url") == "managed"
         )
         results.append(CheckResult(
             section="2_web",
@@ -1633,9 +1623,7 @@ def run_live_pi_suite(work_dir: Path, font_name: str, xss_single_pdf: Path) -> l
     dotenv = parse_env_file(REPO_ROOT / ".env")
     secret_values = [
         dotenv.get("UNSPINE_VISION_API_KEY", ""),
-        dotenv.get("UNSPINE_DECISIONS_API_KEY", ""),
         dotenv.get("UNSPINE_VISION_API_BASE", ""),
-        dotenv.get("UNSPINE_DECISIONS_API_BASE", ""),
     ]
     if not dotenv.get("UNSPINE_VISION_API_KEY"):
         results.append(CheckResult(

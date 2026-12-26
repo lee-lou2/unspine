@@ -33,7 +33,7 @@ pub struct VlmPageRequest {
     pub writing_dir: WritingDirection,
     pub prev_tail: Option<String>,
     pub open_thead_hint: Option<Vec<Vec<String>>>,
-    /// Optional Wave-0 `BookContextSeed` + chunk-parallel `RollingState` bundle (`--vlm-first`).
+    /// Optional Wave-0 `BookContextSeed` + chunk-parallel `RollingState` bundle (VLM-first pipeline).
     pub context_hint: Option<PageContextHint>,
     pub max_tokens: u32,
     pub reasoning_effort: Option<String>,

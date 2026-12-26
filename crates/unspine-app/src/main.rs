@@ -3,7 +3,6 @@ mod cli;
 pub mod engine_api;
 mod pipeline;
 mod rules_store;
-#[cfg(feature = "web")]
 mod server;
 mod showcase;
 

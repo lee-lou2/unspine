@@ -151,10 +151,10 @@ pub fn format_rules_prompt_section(rules: &RuleSet) -> Option<String> {
     Some(lines.join("\n"))
 }
 
-/// Prefix used for VLM-emitted figures in `--vlm-first` mode prior to post-VLM snapping/cropping.
+/// Prefix used for VLM-emitted figures in VLM-first mode prior to post-VLM snapping/cropping.
 pub const PENDING_VLM_ASSET_PREFIX: &str = "pending_vlm_asset:";
 
-/// Cacheable static system prompt for `--vlm-first` (`E2-NODEC`) mode.
+/// Cacheable static system prompt for the VLM-first (`E2-NODEC`) pipeline.
 /// Extends `PageTranscriptionV1` with book-context / rolling-state continuity rules and direct
 /// figure `bbox: [top, bottom, left, right]` emission without pre-VLM Set-of-Mark overlays.
 pub fn system_prompt_vlm_first() -> &'static str {

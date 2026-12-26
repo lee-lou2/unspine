@@ -4,7 +4,6 @@
 preset = "balanced"             # fast | balanced | max_accuracy
 hitl_mode = "review_later"      # review_later (default) | auto | ask_on_uncertain | always_review_complex
 max_cost_usd = 2.0
-vlm_first = true
 max_job_wall_secs = 1800
 render_timeout_secs = 60
 pdftotext_timeout_secs = 20
@@ -25,7 +24,6 @@ input_usd_per_1m = 0.15
 output_usd_per_1m = 0.60
 
 [pipeline]
-vlm_first = true
 book_editor = "same"            # same (default) | off | spark | wonder | explicit model ID
 digital_fusion = true
 cascade_mode = "aged-scan-300"  # aged-scan-300 (default) | off | archival | auto | aged-scan-wonder

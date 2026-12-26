@@ -2,15 +2,15 @@
 """Run Layer A robustness sweep against the unspine release binary.
 
 Subcommands / modes:
-  --mode offline    Run `unspine inspect --json` + `unspine convert --replay --preset fast --decisions none`
+  --mode offline    Run `unspine inspect --json` + `unspine convert --replay --preset fast`
                     + garbled-text audit + EPUBCheck 5.4.0 on every PDF in layer_a_manifest.json.
   --mode epubcheck  (Re-)run EPUBCheck 5.4.0 only on produced EPUBs.
   --mode live-slice Run rate-limited live VLM slice (20 diverse edge PDFs, <=2 pages each,
                     <=40 total pages, UNSPINE_VISION_CONCURRENCY=1, 4s sleep between docs).
   --mode summarize  Aggregate raw JSONL outputs into summary.json + print key metrics.
 
-Note: `unspine convert` has no `--offline` flag in this version; `--replay --preset fast
---decisions none` with stripped API env vars guarantees zero external API calls.
+Note: `unspine convert` has no `--offline` flag in this version; `--replay --preset fast`
+with stripped API env vars guarantees zero external API calls.
 """
 
 from __future__ import annotations
@@ -63,12 +63,9 @@ SECRET_REDACT_RE = re.compile(r"(Bearer\s+[A-Za-z0-9._-]+|sk-[A-Za-z0-9_-]{8,}|a
 
 API_ENV_VARS = [
     "UNSPINE_VISION_API_KEY",
-    "UNSPINE_DECISIONS_API_KEY",
     "OPENAI_API_KEY",
     "LIQUID_API_KEY",
     "UNSPINE_VISION_API_BASE",
-    "UNSPINE_DECISIONS_API_BASE",
-    "UNSPINE_DECISIONS_PROVIDER",
     "EPUBCHECK_JAR",
 ]
 
@@ -102,14 +99,6 @@ concurrency = 2
 timeout_secs = 5
 input_usd_per_1m = 0.0
 output_usd_per_1m = 0.0
-
-[decisions]
-provider = "none"
-base_url = "http://127.0.0.1:9/v1"
-model = "none"
-concurrency = 2
-timeout_secs = 5
-input_usd_per_1m = 0.0
 
 [epub]
 reader_profile = "universal"
@@ -427,7 +416,6 @@ def convert_one(item: dict[str, Any], timeout_s: float) -> dict[str, Any]:
         str(pdf_path),
         "--output", str(out_epub),
         "--preset", "fast",
-        "--decisions", "none",
         "--replay",
         "--report", str(out_report),
     ]
@@ -723,9 +711,6 @@ def run_live_slice(items: list[dict[str, Any]], sleep_s: float = 4.0) -> None:
         live_toml = LIVE_SLICES_DIR / "live.toml"
         v_base = env.get("UNSPINE_VISION_API_BASE", "https://api.meta.ai/v1")
         v_model = env.get("UNSPINE_VISION_MODEL", "muse-ember-1.1")
-        d_prov = env.get("UNSPINE_DECISIONS_PROVIDER", "liquid")
-        d_base = env.get("UNSPINE_DECISIONS_API_BASE", "https://api.liquid.ai/decisions/v1")
-        d_model = env.get("UNSPINE_DECISIONS_MODEL", "d1.3-ultra")
         live_toml.write_text(f"""preset = "balanced"
 hitl_mode = "auto"
 max_cost_usd = 0.50
@@ -740,14 +725,6 @@ concurrency = 1
 timeout_secs = 90
 input_usd_per_1m = 0.15
 output_usd_per_1m = 0.60
-
-[decisions]
-provider = "{d_prov}"
-base_url = "{d_base}"
-model = "{d_model}"
-concurrency = 1
-timeout_secs = 45
-input_usd_per_1m = 0.042
 
 [epub]
 reader_profile = "universal"

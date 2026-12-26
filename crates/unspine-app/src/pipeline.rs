@@ -141,37 +141,6 @@ pub struct ConvertTelemetry {
     pub book_editor: Option<BookEditorTelemetry>,
 }
 
-/// Public CLI entry point converting a single PDF file to a validated EPUB 3.3 file.
-#[allow(dead_code)]
-pub async fn convert_pdf_to_epub(
-    pdf_path: &Path,
-    output_epub: &Path,
-    config: &AppConfig,
-    replay_mode: bool,
-) -> Result<VerifyReport, AppError> {
-    convert_pdf_to_epub_with_telemetry(pdf_path, output_epub, config, replay_mode)
-        .await
-        .map(|(report, _)| report)
-}
-
-/// Convert a single PDF, a single image, or a directory of images to EPUB 3.3 and return both
-/// `VerifyReport` and exact `ConvertTelemetry`.
-#[allow(dead_code)]
-pub async fn convert_pdf_to_epub_with_telemetry(
-    input_path: &Path,
-    output_epub: &Path,
-    config: &AppConfig,
-    replay_mode: bool,
-) -> Result<(VerifyReport, ConvertTelemetry), AppError> {
-    convert_inputs_to_epub_with_telemetry(
-        &[input_path.to_path_buf()],
-        output_epub,
-        config,
-        replay_mode,
-    )
-    .await
-}
-
 /// Load a PDF or pack one or more raster images (or directories of images) into PDF bytes.
 pub async fn load_inputs_as_pdf_bytes(inputs: &[PathBuf]) -> Result<(String, Vec<u8>), AppError> {
     if inputs.is_empty() {
@@ -273,7 +242,8 @@ pub async fn load_inputs_as_pdf_bytes(inputs: &[PathBuf]) -> Result<(String, Vec
 }
 
 /// Convert one PDF, one image, multiple images, or an image directory into a validated EPUB 3.3 book.
-pub async fn convert_inputs_to_epub_with_telemetry(
+#[cfg(test)]
+async fn convert_inputs_to_epub_with_telemetry(
     inputs: &[PathBuf],
     output_epub: &Path,
     config: &AppConfig,
@@ -524,7 +494,6 @@ impl PipelineEngine {
         options: PipelineOptions,
     ) -> Result<Arc<JobState>, AppError> {
         let options = options.merged_with_config(&config);
-        config.vlm_first = options.vlm_first;
         config.pipeline = options.clone();
         if !has_pdf_magic_in_head(&pdf_bytes) {
             return Err(AppError::InvalidPdf(format!(
@@ -5131,18 +5100,9 @@ impl EngineHandle for PipelineEngine {
         } else {
             "replay"
         };
-        let client_ip = {
-            #[cfg(feature = "web")]
-            {
-                crate::server::guard::REQUEST_CLIENT_IP
-                    .try_with(Clone::clone)
-                    .unwrap_or_else(|_| "127.0.0.1".to_string())
-            }
-            #[cfg(not(feature = "web"))]
-            {
-                "127.0.0.1".to_string()
-            }
-        };
+        let client_ip = crate::server::guard::REQUEST_CLIENT_IP
+            .try_with(Clone::clone)
+            .unwrap_or_else(|_| "127.0.0.1".to_string());
         let job_id = format!(
             "smp_{}",
             ulid::Ulid::generate().to_string().to_ascii_lowercase()
@@ -9475,7 +9435,7 @@ fn route_page_vlm_first(
     }
 }
 
-/// Post-VLM deterministic figure snapping & false-figure hygiene (`--vlm-first`):
+/// Post-VLM deterministic figure snapping & false-figure hygiene (VLM-first pipeline):
 /// 1. Rejects full-page text-only false figures (`area >= 0.85` when the page already has
 ///    substantial transcribed prose, or full-page scan boxes on scanned prose pages).
 /// 2. Snaps VLM-emitted `Figure` bboxes to native PDF embedded image rects (`sig.images`)
@@ -9825,7 +9785,7 @@ async fn materialize_pending_vlm_figure_assets(
     Ok(())
 }
 
-/// Minimal deterministic HITL review gating for `--vlm-first` (`E2-NODEC`).
+/// Minimal deterministic HITL review gating for the VLM-first (`E2-NODEC`) pipeline.
 ///
 /// Emits a Critical review ONLY for genuine hard failures:
 /// 1. `FixedLayoutRaster` degraded fallback
@@ -15210,9 +15170,10 @@ mod tests {
         cfg.server.data_dir = tmp.path().join("jobs").to_string_lossy().into_owned();
         cfg.cache_dir = tmp.path().join("cache").to_string_lossy().into_owned();
 
-        let report = convert_pdf_to_epub(&pdf_path, &out_epub, &cfg, true)
-            .await
-            .expect("convert succeeds");
+        let (report, _telemetry) =
+            convert_inputs_to_epub_with_telemetry(&[pdf_path], &out_epub, &cfg, true)
+                .await
+                .expect("convert succeeds");
         assert!(out_epub.is_file());
         let epub_bytes = std::fs::read(&out_epub).expect("read epub");
         let validation = validate_epub_bytes(&epub_bytes, ReaderProfile::Universal);
@@ -18615,16 +18576,15 @@ mod tests {
     }
 
     #[test]
-    fn e2_nodec_pipeline_options_serde_default_true_and_chunk_sizing() {
+    fn e2_nodec_pipeline_options_serde_default_and_chunk_sizing() {
         let default_opts = PipelineOptions::default();
-        assert!(default_opts.vlm_first);
 
         let deser_empty: PipelineOptions = serde_json::from_str("{}").expect("serde default");
-        assert!(deser_empty.vlm_first);
+        assert_eq!(deser_empty, default_opts);
 
-        let deser_false: PipelineOptions =
-            serde_json::from_str(r#"{"vlm_first":false}"#).expect("serde false");
-        assert!(!deser_false.vlm_first);
+        let deser_legacy_false: PipelineOptions =
+            serde_json::from_str(r#"{"vlm_first":false}"#).expect("serde legacy false");
+        assert_eq!(deser_legacy_false, default_opts);
 
         // Chunk sizing is a pure deterministic function of page count clamped to 1..=8.
         assert_eq!(compute_vlm_first_chunk_size(0), 1);
@@ -18753,7 +18713,7 @@ mod tests {
     }
 
     #[test]
-    fn e2_nodec_deterministic_routing_zero_decisions_blank_guard_and_preset_fast() {
+    fn e2_deterministic_routing_blank_guard_and_preset_fast() {
         let make_sig =
             |page_num: u32, text: &str, verdict: Option<unspine_core::CmapVerdict>| PageSignals {
                 page_num,
@@ -19193,7 +19153,7 @@ mod tests {
                 None,
             )
             .is_empty(),
-            "soft Tier-0 diffs must not trigger noisy HITL reviews in --vlm-first"
+            "soft Tier-0 diffs must not trigger noisy HITL reviews in VLM-first pipeline"
         );
 
         // 2. SkipBlank -> ZERO reviews.
@@ -19406,7 +19366,6 @@ mod tests {
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut cfg = AppConfig {
-            vlm_first: true,
             preset: Preset::Balanced,
             hitl_mode: HitlMode::AskOnUncertain,
             ..Default::default()
@@ -19564,7 +19523,6 @@ mod tests {
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut cfg = AppConfig {
-            vlm_first: true,
             max_job_wall_secs: 1,
             ..Default::default()
         };
@@ -19688,7 +19646,6 @@ mod tests {
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut cfg = AppConfig {
-            vlm_first: true,
             preset: Preset::Balanced,
             ..Default::default()
         };
@@ -20139,7 +20096,6 @@ mod tests {
         assert_eq!(
             PipelineOptions::from(&cfg_check),
             PipelineOptions {
-                vlm_first: true,
                 book_editor: Some("same".into()),
                 digital_fusion: true,
                 cascade_mode: Some("aged-scan-300".into()),
@@ -20151,7 +20107,6 @@ mod tests {
         cfg_check.pipeline.cascade_mode = Some("auto".into());
         cfg_check.pipeline.escalation_budget_pct = 20;
         let merged = PipelineOptions {
-            vlm_first: true,
             book_editor: Some("spark".into()),
             digital_fusion: false,
             cascade_mode: Some("aged-scan-300".into()),
@@ -20160,7 +20115,6 @@ mod tests {
             rules: RuleSet::default(),
         }
         .merged_with_config(&cfg_check);
-        assert!(merged.vlm_first);
         assert_eq!(merged.book_editor.as_deref(), Some("spark"));
         assert!(!merged.digital_fusion);
         assert_eq!(merged.cascade_mode.as_deref(), Some("auto"));
@@ -20326,7 +20280,7 @@ mod tests {
             cfg
         };
 
-        // 1. Combined ON (`--vlm-first --book-editor same --digital-fusion`) via canonical PipelineOptions:
+        // 1. Combined ON (`--book-editor same --digital-fusion`) via canonical PipelineOptions:
         //    VLM-First (BookContextSeed) -> Digital Fusion (surgical typo repair) -> Book Editor DSL (H1 heading).
         let tmp_all = tempfile::tempdir().unwrap();
         let cfg_all = make_cfg(&tmp_all);
@@ -20335,7 +20289,6 @@ mod tests {
         std::fs::write(&pdf_path, build_clean_pdf()).unwrap();
 
         let combined_opts = PipelineOptions {
-            vlm_first: true,
             book_editor: Some("same".into()),
             digital_fusion: true,
             ..PipelineOptions::default()
@@ -20352,7 +20305,7 @@ mod tests {
 
         assert!(
             saw_book_context_seed.load(Ordering::SeqCst),
-            "--vlm-first must inject Wave-0 BookContextSeed into VLM request"
+            "VLM-first pipeline must inject Wave-0 BookContextSeed into VLM request"
         );
         assert_eq!(tel_all.vlm_pages, 1);
         assert_eq!(tel_all.fusion_pages_applied, 1);
@@ -20398,7 +20351,6 @@ mod tests {
         let tmp_off = tempfile::tempdir().unwrap();
         let mut cfg_off = make_cfg(&tmp_off);
         cfg_off.pipeline = PipelineOptions {
-            vlm_first: true,
             book_editor: None,
             digital_fusion: false,
             cascade_mode: None,
@@ -20933,7 +20885,6 @@ mod tests {
         let tmp0 = tempfile::tempdir().unwrap();
         let epub0 = tmp0.path().join("out_auto.epub");
         let opts_auto = PipelineOptions {
-            vlm_first: true,
             cascade_mode: Some("auto".into()),
             ..PipelineOptions::default()
         };
@@ -21062,7 +21013,6 @@ mod tests {
         let tmp2 = tempfile::tempdir().unwrap();
         let epub2 = tmp2.path().join("out_archival.epub");
         let opts_archival = PipelineOptions {
-            vlm_first: true,
             cascade_mode: Some("archival".into()),
             ..PipelineOptions::default()
         };
@@ -21137,7 +21087,6 @@ mod tests {
         recorded_calls.lock().await.clear();
         let tmp4 = tempfile::tempdir().unwrap();
         let opts_aged_300 = PipelineOptions {
-            vlm_first: true,
             cascade_mode: Some("aged-scan-300".into()),
             ..PipelineOptions::default()
         };
@@ -21172,7 +21121,6 @@ mod tests {
         recorded_calls.lock().await.clear();
         let tmp5 = tempfile::tempdir().unwrap();
         let opts_aged_wonder = PipelineOptions {
-            vlm_first: true,
             cascade_mode: Some("aged-scan-wonder".into()),
             ..PipelineOptions::default()
         };

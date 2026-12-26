@@ -378,7 +378,6 @@ def run_one_book(
         for k in list(env.keys()):
             if k.endswith("_API_KEY") or k.endswith("_API_BASE"):
                 env.pop(k, None)
-        env["UNSPINE_DECISIONS_PROVIDER"] = "none"
         env["UNSPINE_VISION_CONCURRENCY"] = str(concurrency)
         env["UNSPINE_DATA_DIR"] = str(book_out_dir / ".job_data")
         env["UNSPINE_CACHE_DIR"] = str(cache_dir or (out_dir / ".cache_offline"))

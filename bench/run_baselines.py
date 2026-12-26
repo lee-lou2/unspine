@@ -862,10 +862,8 @@ def main() -> int:
     env_vals = load_env_file(pathlib.Path(args.env_file))
     secrets = [
         get_cfg("UNSPINE_VISION_API_KEY", env_vals),
-        get_cfg("UNSPINE_DECISIONS_API_KEY", env_vals),
         get_cfg("UNSPINE_SUPERVISOR_API_KEY", env_vals),
         get_cfg("UNSPINE_VISION_API_BASE", env_vals),
-        get_cfg("UNSPINE_DECISIONS_API_BASE", env_vals),
     ]
     unspine_bin = find_unspine_bin(args.unspine_bin)
     tool_meta = detect_tool_versions(unspine_bin, env_vals)

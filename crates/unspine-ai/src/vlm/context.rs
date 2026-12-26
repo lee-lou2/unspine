@@ -1,5 +1,5 @@
 //! Wave-0 deterministic `BookContextSeed` and chunk-parallel `RollingState` / `PageContextHint`
-//! for the opt-in VLM-First (`--vlm-first`) pipeline (`E2-NODEC`).
+//! for the VLM-first chunk-parallel pipeline (`E2-NODEC`).
 
 use std::collections::BTreeSet;
 
@@ -53,7 +53,7 @@ pub struct RollingState {
     pub open_table_headers: Option<Vec<Vec<String>>>,
 }
 
-/// Prompt context bundle injected into `VlmPageRequest` strictly in `--vlm-first` mode.
+/// Prompt context bundle injected into `VlmPageRequest` in the VLM-first pipeline.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct PageContextHint {
     pub book_seed: BookContextSeed,

@@ -77,9 +77,6 @@ pub enum Commands {
         /// Run in offline replay mode (zero external API calls).
         #[arg(long)]
         replay: bool,
-        /// Use VLM-First chunk-parallel rolling-state pipeline (enabled by default).
-        #[arg(long)]
-        vlm_first: bool,
         /// Book-Level Editor DSL mode: same (default), off, spark, wonder, or explicit model ID.
         #[arg(long)]
         book_editor: Option<String>,
@@ -303,7 +300,6 @@ pub async fn run() -> anyhow::Result<()> {
             cache_dir,
             report,
             replay,
-            vlm_first,
             book_editor,
             cascade,
             escalation_budget_pct,
@@ -346,7 +342,6 @@ pub async fn run() -> anyhow::Result<()> {
             };
             let options = build_convert_pipeline_options(
                 &mut config,
-                vlm_first,
                 book_editor.as_deref(),
                 effective_digital_fusion,
                 cascade,
@@ -488,17 +483,9 @@ pub async fn run() -> anyhow::Result<()> {
         }
 
         Commands::Serve { host, port } => {
-            #[cfg(feature = "web")]
-            {
-                let engine = PipelineEngine::new(config)?;
-                println!("unspine Web Studio -> http://{host}:{port}");
-                crate::server::serve(engine, &host, port).await
-            }
-            #[cfg(not(feature = "web"))]
-            {
-                let _ = (host, port);
-                bail!("this binary was built without the `web` feature")
-            }
+            let engine = PipelineEngine::new(config)?;
+            println!("unspine Web Studio -> http://{host}:{port}");
+            crate::server::serve(engine, &host, port).await
         }
 
         Commands::Inspect { input, json } => {
@@ -1333,7 +1320,6 @@ fn epub_valid_score(report: &unspine_epub::validate::ValidationReport) -> f64 {
 #[allow(clippy::too_many_arguments)]
 fn build_convert_pipeline_options(
     config: &mut AppConfig,
-    vlm_first: bool,
     book_editor: Option<&str>,
     digital_fusion: Option<bool>,
     cascade: Option<CascadeArg>,
@@ -1342,10 +1328,6 @@ fn build_convert_pipeline_options(
     review_later: bool,
     titlepage_landmark: Option<bool>,
 ) -> PipelineOptions {
-    if vlm_first {
-        config.vlm_first = true;
-        config.pipeline.vlm_first = true;
-    }
     if let Some(df) = digital_fusion {
         config.pipeline.digital_fusion = df;
     }
@@ -1380,7 +1362,6 @@ mod tests {
         let default_cli = Cli::try_parse_from(["unspine", "convert", "in.pdf", "-o", "out.epub"])
             .expect("parse default convert");
         let Commands::Convert {
-            vlm_first,
             book_editor,
             digital_fusion,
             no_digital_fusion,
@@ -1400,7 +1381,6 @@ mod tests {
         let mut cfg_default = AppConfig::default();
         let opts_default = build_convert_pipeline_options(
             &mut cfg_default,
-            vlm_first,
             book_editor.as_deref(),
             if no_digital_fusion {
                 Some(false)
@@ -1418,7 +1398,6 @@ mod tests {
             },
         );
         assert_eq!(opts_default, PipelineOptions::default());
-        assert!(cfg_default.vlm_first);
         assert_eq!(cfg_default.pipeline.book_editor.as_deref(), Some("same"));
         assert!(cfg_default.pipeline.digital_fusion);
         assert_eq!(
@@ -1448,7 +1427,6 @@ mod tests {
         ])
         .expect("parse opt-out flags");
         let Commands::Convert {
-            vlm_first,
             book_editor,
             digital_fusion,
             no_digital_fusion,
@@ -1468,7 +1446,6 @@ mod tests {
         let mut cfg_opt_out = AppConfig::default();
         let opts_out = build_convert_pipeline_options(
             &mut cfg_opt_out,
-            vlm_first,
             book_editor.as_deref(),
             if no_digital_fusion {
                 Some(false)
@@ -1485,7 +1462,6 @@ mod tests {
                 titlepage_landmark
             },
         );
-        assert!(opts_out.vlm_first);
         assert!(opts_out.book_editor.is_none());
         assert!(!opts_out.digital_fusion);
         assert!(opts_out.cascade_mode.is_none());
@@ -1535,7 +1511,6 @@ mod tests {
         ])
         .expect("parse bare flags before input");
         let Commands::Convert {
-            vlm_first,
             book_editor,
             digital_fusion,
             no_digital_fusion,
@@ -1555,7 +1530,6 @@ mod tests {
         let mut cfg_combined = AppConfig::default();
         let opts_combined = build_convert_pipeline_options(
             &mut cfg_combined,
-            vlm_first,
             book_editor.as_deref(),
             if no_digital_fusion {
                 Some(false)
@@ -1572,7 +1546,6 @@ mod tests {
                 titlepage_landmark
             },
         );
-        assert!(opts_combined.vlm_first);
         assert_eq!(opts_combined.book_editor.as_deref(), Some("spark"));
         assert!(opts_combined.digital_fusion);
         assert_eq!(opts_combined.cascade_mode.as_deref(), Some("archival"));
