@@ -51,6 +51,7 @@ pub const DEFAULT_VISION_INPUT_USD_PER_1M: f64 = 0.15;
 pub const DEFAULT_VISION_OUTPUT_USD_PER_1M: f64 = 0.60;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct VisionConfig {
     pub base_url: String,
     pub model: String,
@@ -652,6 +653,61 @@ impl AppConfig {
             self.vision.timeout_secs = n.max(1);
         }
 
+        let sup_base = std::env::var("UNSPINE_SUPERVISOR_API_BASE")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let sup_key = std::env::var("UNSPINE_SUPERVISOR_API_KEY")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let sup_model = std::env::var("UNSPINE_SUPERVISOR_MODEL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        if sup_base.is_some() || sup_key.is_some() || sup_model.is_some() {
+            if let Some(sup) = self.supervisor.as_mut() {
+                let prev_model = sup.model.clone();
+                if let Some(base) = sup_base {
+                    if !same_api_base(&base, &sup.base_url) && sup_key.is_none() {
+                        sup.api_key = None;
+                    }
+                    sup.base_url = base;
+                }
+                if let Some(key) = sup_key {
+                    sup.api_key = Some(key);
+                }
+                if let Some(model) = sup_model {
+                    sup.model = model;
+                }
+                sup.sync_default_rates_for_model(&prev_model);
+            } else {
+                let same_endpoint = sup_base
+                    .as_deref()
+                    .is_none_or(|b| same_api_base(b, &self.vision.base_url));
+                let mut sup = VisionConfig {
+                    base_url: sup_base.unwrap_or_else(|| self.vision.base_url.clone()),
+                    model: sup_model.unwrap_or_else(|| self.vision.model.clone()),
+                    api_key: sup_key.or_else(|| {
+                        if same_endpoint {
+                            self.vision.api_key.clone()
+                        } else {
+                            None
+                        }
+                    }),
+                    reasoning_effort: self.vision.reasoning_effort.clone(),
+                    max_tokens: self.vision.max_tokens,
+                    max_tokens_ceiling: self.vision.max_tokens_ceiling,
+                    concurrency: self.vision.concurrency,
+                    timeout_secs: self.vision.timeout_secs,
+                    ..VisionConfig::default()
+                };
+                let baseline_model = VisionConfig::default().model;
+                sup.sync_default_rates_for_model(&baseline_model);
+                self.supervisor = Some(sup);
+            }
+        }
+
         if let Ok(v) = std::env::var("UNSPINE_PRESET") {
             match v.trim().to_ascii_lowercase().as_str() {
                 "fast" => self.preset = Preset::Fast,
@@ -882,6 +938,10 @@ impl AppConfig {
     }
 }
 
+fn same_api_base(a: &str, b: &str) -> bool {
+    a.trim().trim_end_matches('/') == b.trim().trim_end_matches('/')
+}
+
 fn parse_bool_env(v: &str) -> bool {
     matches!(
         v.trim().to_ascii_lowercase().as_str(),
@@ -956,9 +1016,13 @@ pub struct SafeConfigView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn apply_env_parses_timeouts_and_canonical_ip_quotas() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Use unique single-threaded test mutation and restore previous values cleanly.
         let keys = [
             "UNSPINE_VISION_TIMEOUT_SECS",
@@ -1071,6 +1135,7 @@ mod tests {
 
     #[test]
     fn cascade_mode_and_hitl_review_later_serde_and_validation() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut cfg = AppConfig::default();
         assert_eq!(cfg.pipeline.cascade_mode.as_deref(), Some("aged-scan-300"));
         assert_eq!(cfg.pipeline.escalation_budget_pct, 15);
@@ -1143,6 +1208,7 @@ mod tests {
 
     #[test]
     fn vision_model_aware_pricing_selects_suffix_rates_and_preserves_env_overrides() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let cases = [
             ("muse-ember-1.1", 0.15, 0.60),
             ("org-a/muse-ember-1.1", 0.15, 0.60),
@@ -1206,6 +1272,143 @@ mod tests {
         assert!((cfg.vision.input_usd_per_1m - 0.77).abs() < 1e-12);
         assert!((cfg.vision.output_usd_per_1m - 2.88).abs() < 1e-12);
         assert!((cfg.vision.estimate_cost_usd(1_000_000, 1_000_000) - 3.65).abs() < 1e-9);
+
+        unsafe {
+            for (k, v) in saved {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn apply_env_parses_supervisor_vars_and_guards_cross_host_key() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let keys = [
+            "UNSPINE_SUPERVISOR_API_BASE",
+            "UNSPINE_SUPERVISOR_API_KEY",
+            "UNSPINE_SUPERVISOR_MODEL",
+        ];
+        let saved: Vec<(&str, Option<String>)> =
+            keys.iter().map(|&k| (k, std::env::var(k).ok())).collect();
+
+        // 1. All unset/blank -> supervisor stays None.
+        unsafe {
+            for &k in &keys {
+                std::env::remove_var(k);
+            }
+            std::env::set_var("UNSPINE_SUPERVISOR_MODEL", "   ");
+        }
+        let mut cfg = AppConfig::default();
+        cfg.vision.base_url = "https://primary.example/v1".into();
+        cfg.vision.api_key = Some("primary-secret".into());
+        cfg.apply_env();
+        assert!(cfg.supervisor.is_none());
+
+        // 2. Only UNSPINE_SUPERVISOR_MODEL set -> inherits same-host base_url & api_key + model rates.
+        unsafe {
+            std::env::set_var("UNSPINE_SUPERVISOR_MODEL", "muse-wonder-1.0");
+        }
+        let mut cfg = AppConfig::default();
+        cfg.vision.base_url = "https://primary.example/v1".into();
+        cfg.vision.api_key = Some("primary-secret".into());
+        cfg.apply_env();
+        let sup = cfg.supervisor.as_ref().expect("supervisor configured");
+        assert_eq!(sup.base_url, "https://primary.example/v1");
+        assert_eq!(sup.api_key.as_deref(), Some("primary-secret"));
+        assert_eq!(sup.model, "muse-wonder-1.0");
+        assert!((sup.input_usd_per_1m - 1.50).abs() < 1e-12);
+        assert!((sup.output_usd_per_1m - 6.00).abs() < 1e-12);
+
+        // 2b. Trailing slash only difference on same endpoint still inherits vision.api_key.
+        unsafe {
+            std::env::set_var("UNSPINE_SUPERVISOR_API_BASE", "https://primary.example/v1/");
+            std::env::remove_var("UNSPINE_SUPERVISOR_API_KEY");
+            std::env::set_var("UNSPINE_SUPERVISOR_MODEL", "muse-wonder-1.0");
+        }
+        let mut cfg = AppConfig::default();
+        cfg.vision.base_url = "https://primary.example/v1".into();
+        cfg.vision.api_key = Some("primary-secret".into());
+        cfg.apply_env();
+        let sup = cfg.supervisor.as_ref().expect("supervisor configured");
+        assert_eq!(sup.api_key.as_deref(), Some("primary-secret"));
+
+        // 3. Different API_BASE without explicit SUPERVISOR_API_KEY -> never leaks vision.api_key.
+        unsafe {
+            std::env::set_var("UNSPINE_SUPERVISOR_API_BASE", "https://other.example/v1");
+            std::env::remove_var("UNSPINE_SUPERVISOR_API_KEY");
+            std::env::set_var("UNSPINE_SUPERVISOR_MODEL", "muse-spark-1.3");
+        }
+        let mut cfg = AppConfig::default();
+        cfg.vision.base_url = "https://primary.example/v1".into();
+        cfg.vision.api_key = Some("primary-secret".into());
+        cfg.apply_env();
+        let sup = cfg.supervisor.as_ref().expect("supervisor configured");
+        assert_eq!(sup.base_url, "https://other.example/v1");
+        assert!(sup.api_key.is_none());
+        assert_eq!(sup.model, "muse-spark-1.3");
+        assert!((sup.input_usd_per_1m - 0.35).abs() < 1e-12);
+        assert!((sup.output_usd_per_1m - 1.40).abs() < 1e-12);
+
+        // 4. All 3 explicit env vars set -> overrides base_url, api_key, model, and updates rates.
+        unsafe {
+            std::env::set_var("UNSPINE_SUPERVISOR_API_KEY", "sup-secret");
+            std::env::set_var("UNSPINE_SUPERVISOR_MODEL", "muse-wonder-full-1.0");
+        }
+        let mut cfg = AppConfig::default();
+        cfg.apply_env();
+        let sup = cfg.supervisor.as_ref().expect("supervisor configured");
+        assert_eq!(sup.base_url, "https://other.example/v1");
+        assert_eq!(sup.api_key.as_deref(), Some("sup-secret"));
+        assert_eq!(sup.model, "muse-wonder-full-1.0");
+        assert!((sup.input_usd_per_1m - 3.00).abs() < 1e-12);
+        assert!((sup.output_usd_per_1m - 12.00).abs() < 1e-12);
+
+        // 5. Partial TOML [supervisor] parses cleanly and env overrides take precedence.
+        let mut base_toml = toml::to_string(&AppConfig::default()).unwrap();
+        base_toml.push_str(
+            "\n[supervisor]\nbase_url = \"https://toml.example/v1\"\napi_key = \"toml-sup-secret\"\nmodel = \"muse-spark-1.3\"\n",
+        );
+        let mut parsed: AppConfig = toml::from_str(&base_toml).unwrap();
+        let toml_sup = parsed.supervisor.as_ref().expect("toml supervisor");
+        assert_eq!(toml_sup.base_url, "https://toml.example/v1");
+        assert_eq!(toml_sup.api_key.as_deref(), Some("toml-sup-secret"));
+        assert_eq!(toml_sup.model, "muse-spark-1.3");
+        unsafe {
+            std::env::remove_var("UNSPINE_SUPERVISOR_API_BASE");
+            std::env::set_var("UNSPINE_SUPERVISOR_API_KEY", "env-sup-key");
+            std::env::set_var("UNSPINE_SUPERVISOR_MODEL", "muse-wonder-1.0");
+        }
+        parsed.apply_env();
+        let sup = parsed.supervisor.as_ref().unwrap();
+        assert_eq!(sup.base_url, "https://toml.example/v1");
+        assert_eq!(sup.api_key.as_deref(), Some("env-sup-key"));
+        assert_eq!(sup.model, "muse-wonder-1.0");
+        assert!((sup.input_usd_per_1m - 1.50).abs() < 1e-12);
+
+        // 6. TOML [supervisor] with api_key + cross-host UNSPINE_SUPERVISOR_API_BASE (no env key)
+        // clears api_key rather than sending TOML's key to the new host.
+        let mut parsed_cross: AppConfig = toml::from_str(&base_toml).unwrap();
+        unsafe {
+            std::env::set_var("UNSPINE_SUPERVISOR_API_BASE", "https://other.example/v1");
+            std::env::remove_var("UNSPINE_SUPERVISOR_API_KEY");
+            std::env::remove_var("UNSPINE_SUPERVISOR_MODEL");
+        }
+        parsed_cross.apply_env();
+        let sup = parsed_cross.supervisor.as_ref().unwrap();
+        assert_eq!(sup.base_url, "https://other.example/v1");
+        assert!(sup.api_key.is_none());
+
+        // 6b. TOML [supervisor] with trailing-slash-only API_BASE override preserves TOML api_key.
+        let mut parsed_same: AppConfig = toml::from_str(&base_toml).unwrap();
+        unsafe {
+            std::env::set_var("UNSPINE_SUPERVISOR_API_BASE", "https://toml.example/v1/");
+        }
+        parsed_same.apply_env();
+        let sup = parsed_same.supervisor.as_ref().unwrap();
+        assert_eq!(sup.api_key.as_deref(), Some("toml-sup-secret"));
 
         unsafe {
             for (k, v) in saved {

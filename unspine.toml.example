@@ -23,6 +23,12 @@ timeout_secs = 120
 input_usd_per_1m = 0.15
 output_usd_per_1m = 0.60
 
+# Optional Supervisor / Escalation VLM (used only for flagged hard pages;
+# can also be set via UNSPINE_SUPERVISOR_API_BASE / _API_KEY / _MODEL)
+# [supervisor]
+# base_url = "https://api.meta.ai/v1"
+# model = "muse-wonder-1.0"
+
 [pipeline]
 book_editor = "same"            # same (default) | off | spark | wonder | explicit model ID
 digital_fusion = true
