@@ -187,7 +187,7 @@ impl DiskCache {
     /// Best-effort eviction of cached `.json` entries (and leftover `.tmp` files) under
     /// `root` whose modification time is at least `max_age` old.
     ///
-    /// Walks nested subdirectories (including `decisions/<shard>/`) without following
+    /// Walks nested subdirectories (including `nested/<shard>/`) without following
     /// symlinks and prunes empty subdirectories afterwards while keeping `root` itself.
     /// When `max_age.is_zero()`, every `.json` and `.tmp` entry under `root` is removed
     /// immediately regardless of clock skew.
@@ -454,7 +454,7 @@ mod tests {
     }
 
     #[test]
-    fn evict_older_than_purges_stale_vlm_and_decisions_entries_and_preserves_fresh() {
+    fn evict_older_than_purges_stale_vlm_and_nested_entries_and_preserves_fresh() {
         let dir = TempDirGuard::new("evict");
         let cache = DiskCache::new(&dir.0);
 
@@ -482,22 +482,22 @@ mod tests {
             )
             .expect("put fresh");
 
-        // Also seed a nested decisions/<shard>/<key>.json entry and a stale .tmp file.
-        let k_dec = DiskCache::compute_key(&[b"stale-decisions"]);
-        let dec_path = dir
+        // Also seed a nested/<shard>/<key>.json entry and a stale .tmp file.
+        let k_nested = DiskCache::compute_key(&[b"stale-nested"]);
+        let nested_path = dir
             .0
-            .join("decisions")
-            .join(&k_dec[..2])
-            .join(format!("{k_dec}.json"));
-        fs::create_dir_all(dec_path.parent().expect("dec parent")).expect("mkdir dec");
-        fs::write(&dec_path, br#"{"stale":true}"#).expect("write dec");
+            .join("nested")
+            .join(&k_nested[..2])
+            .join(format!("{k_nested}.json"));
+        fs::create_dir_all(nested_path.parent().expect("nested parent")).expect("mkdir nested");
+        fs::write(&nested_path, br#"{"stale":true}"#).expect("write nested");
 
         let stale_path = cache.path_for(&k_stale).expect("stale path");
         let tmp_path = stale_path.with_extension("tmp");
         fs::write(&tmp_path, b"partial").expect("write tmp");
 
         let old_time = SystemTime::now() - Duration::from_secs(600);
-        for p in [&stale_path, &dec_path, &tmp_path] {
+        for p in [&stale_path, &nested_path, &tmp_path] {
             fs::OpenOptions::new()
                 .write(true)
                 .open(p)
@@ -506,17 +506,14 @@ mod tests {
                 .expect("set_modified");
         }
 
-        // Evict entries older than 60s -> stale VLM + stale decisions (.json) removed (count=2),
+        // Evict entries older than 60s -> stale VLM + stale nested (.json) removed (count=2),
         // stale .tmp cleaned up, fresh VLM entry preserved.
         let evicted = cache.evict_older_than(Duration::from_secs(60));
         assert_eq!(evicted, 2);
         assert!(!stale_path.exists());
-        assert!(!dec_path.exists());
+        assert!(!nested_path.exists());
         assert!(!tmp_path.exists());
-        assert!(
-            !dir.0.join("decisions").exists(),
-            "empty decisions dir pruned"
-        );
+        assert!(!dir.0.join("nested").exists(), "empty nested dir pruned");
         assert!(
             cache
                 .get::<SamplePayload>(&k_fresh)

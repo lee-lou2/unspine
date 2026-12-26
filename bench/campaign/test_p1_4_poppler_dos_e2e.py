@@ -322,13 +322,12 @@ def main() -> int:
             "UNSPINE_PUBLIC_MODE": "true",
             "UNSPINE_DATA_DIR": str(data_dir),
             "UNSPINE_CACHE_DIR": str(cache_dir),
-            "UNSPINE_DECISIONS_PROVIDER": "none",
             "UNSPINE_HITL_MODE": "auto",
             "UNSPINE_POPPLER_MAX_MEM_MB": "768",
             "UNSPINE_MAX_POPPLER_PROCS": "2",
             "UNSPINE_MAX_PAGES_PER_PDF": "80",
             "UNSPINE_IP_MAX_JOBS_PER_DAY": "10",
-            "UNSPINE_MAX_FREE_JOBS_PER_IP_PER_DAY": "20",
+            "UNSPINE_IP_MAX_FREE_JOBS_PER_DAY": "20",
         })
 
         server_log = work / "server.log"

@@ -2826,7 +2826,6 @@ checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 name = "unspine-ai"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "base64",
  "hex",
@@ -2835,7 +2834,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "thiserror",
  "tokio",
  "tracing",
  "unicode-normalization",
@@ -2864,7 +2862,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
- "thiserror",
  "tokio",
  "tokio-stream",
  "toml",
@@ -2886,7 +2883,6 @@ dependencies = [
 name = "unspine-core"
 version = "0.1.0"
 dependencies = [
- "chrono",
  "hex",
  "serde",
  "serde_json",
@@ -2894,26 +2890,20 @@ dependencies = [
  "thiserror",
  "toml",
  "unicode-normalization",
- "unicode-segmentation",
- "uuid",
 ]
 
 [[package]]
 name = "unspine-epub"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "chrono",
  "hex",
  "image",
- "quick-xml",
  "regex",
  "roxmltree",
  "serde",
  "serde_json",
  "sha2",
- "thiserror",
- "tracing",
  "unicode-normalization",
  "unspine-core",
  "uuid",
@@ -2924,7 +2914,6 @@ dependencies = [
 name = "unspine-eval"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "hex",
  "image",
  "pulldown-cmark",
@@ -2934,7 +2923,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "thiserror",
  "unicode-normalization",
  "unicode-segmentation",
  "unspine-core",
@@ -2946,7 +2934,6 @@ dependencies = [
 name = "unspine-pdf"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "base64",
  "hex",
  "image",
@@ -2955,7 +2942,6 @@ dependencies = [
  "quick-xml",
  "regex",
  "serde",
- "serde_json",
  "sha2",
  "tempfile",
  "thiserror",
@@ -2969,18 +2955,10 @@ dependencies = [
 name = "unspine-verify"
 version = "0.1.0"
 dependencies = [
- "anyhow",
- "async-trait",
  "regex",
  "serde",
- "serde_json",
- "thiserror",
- "tracing",
  "unicode-normalization",
- "unicode-segmentation",
- "unspine-ai",
  "unspine-core",
- "unspine-epub",
 ]
 
 [[package]]

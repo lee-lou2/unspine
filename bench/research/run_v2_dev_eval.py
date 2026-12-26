@@ -491,7 +491,7 @@ def render_markdown(payload: dict[str, Any]) -> str:
     lines.append("")
     lines.append(f"- **Evaluated UTC:** `{payload['ts_utc']}`")
     lines.append(f"- **Binary Git SHA:** `{payload['binary_git_sha']}` (`{Path(payload['binary']).name}`)")
-    lines.append(f"- **Model / Decisions:** `{payload['model']}` / `{payload['decisions_provider']}` (`{payload['decisions_model']}`)")
+    lines.append(f"- **Model:** `{payload['model']}`")
     lines.append(f"- **Concurrency / Timeout / Mode:** `UNSPINE_VISION_CONCURRENCY={payload['concurrency']}` / `{payload['timeout_s']}s` / `{'replay' if payload['replay'] else 'live'}`")
     lines.append(
         f"- **Ruler:** `{payload['ruler_version']}` "
@@ -947,10 +947,6 @@ def main() -> int:
     base_env = api_client._load_dotenv()
     raw_model = env_overrides.get("UNSPINE_VISION_MODEL", base_env.get("UNSPINE_VISION_MODEL", "unknown"))
     model_label = _strip_model_prefix(raw_model)
-    decisions_provider = env_overrides.get("UNSPINE_DECISIONS_PROVIDER", base_env.get("UNSPINE_DECISIONS_PROVIDER", "liquid"))
-    decisions_model = _strip_model_prefix(
-        env_overrides.get("UNSPINE_DECISIONS_MODEL", base_env.get("UNSPINE_DECISIONS_MODEL", "unknown"))
-    )
 
     epubcheck_jar = None if args.no_epubcheck else find_epubcheck_jar()
     if not args.no_epubcheck and epubcheck_jar is None:
@@ -1058,8 +1054,6 @@ def main() -> int:
             "binary": str(binary),
             "binary_git_sha": _git_short_sha(),
             "model": model_label,
-            "decisions_provider": decisions_provider,
-            "decisions_model": decisions_model,
             "concurrency": args.concurrency,
             "timeout_s": args.timeout_s,
             "replay": args.replay,

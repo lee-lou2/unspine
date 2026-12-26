@@ -444,9 +444,6 @@ pub fn normalize_cascade_mode(raw: &str) -> Option<String> {
 /// Defaults to the validated M2 RC pipeline; every component remains cleanly opt-out via CLI/env.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PipelineOptions {
-    /// Run VLM-First chunk-parallel rolling state (`--vlm-first`, default `true`).
-    #[serde(default = "default_true")]
-    pub vlm_first: bool,
     /// Book-level editor DSL mode (`Some("same")` default; `"off"` / `None` disables; `"spark"`, `"wonder"`, or explicit model ID).
     #[serde(default = "default_book_editor")]
     pub book_editor: Option<String>,
@@ -472,7 +469,6 @@ pub struct PipelineOptions {
 impl Default for PipelineOptions {
     fn default() -> Self {
         Self {
-            vlm_first: true,
             book_editor: default_book_editor(),
             digital_fusion: true,
             cascade_mode: default_cascade_mode(),
@@ -486,7 +482,6 @@ impl Default for PipelineOptions {
 impl From<&AppConfig> for PipelineOptions {
     fn from(cfg: &AppConfig) -> Self {
         Self {
-            vlm_first: cfg.vlm_first && cfg.pipeline.vlm_first,
             book_editor: cfg.pipeline.book_editor.clone(),
             digital_fusion: cfg.pipeline.digital_fusion,
             cascade_mode: cfg.pipeline.cascade_mode.clone(),
@@ -503,13 +498,7 @@ impl PipelineOptions {
     /// `--no-digital-fusion`, or `--cascade off`) always take precedence over `cfg.pipeline`.
     pub fn merged_with_config(&self, cfg: &AppConfig) -> Self {
         let def = Self::default();
-        let cfg_vlm_first = cfg.vlm_first && cfg.pipeline.vlm_first;
         Self {
-            vlm_first: if self.vlm_first != def.vlm_first {
-                self.vlm_first
-            } else {
-                cfg_vlm_first
-            },
             book_editor: if self.book_editor != def.book_editor {
                 self.book_editor.clone()
             } else {
@@ -550,9 +539,6 @@ pub struct AppConfig {
     pub hitl_mode: HitlMode,
     pub max_cost_usd: f64,
     pub cache_dir: String,
-    /// VLM-First chunk-parallel rolling-state pipeline (default `true`).
-    #[serde(default = "default_true")]
-    pub vlm_first: bool,
     /// Hard wall-clock deadline (in seconds) for a running conversion job (`0` = disabled).
     #[serde(default = "default_max_job_wall_secs")]
     pub max_job_wall_secs: u64,
@@ -581,7 +567,6 @@ impl Default for AppConfig {
             hitl_mode: HitlMode::ReviewLater,
             max_cost_usd: default_max_cost_usd_cap(),
             cache_dir: default_cache_dir(),
-            vlm_first: true,
             max_job_wall_secs: default_max_job_wall_secs(),
             render_timeout_secs: default_render_timeout_secs(),
             pdftotext_timeout_secs: default_pdftotext_timeout_secs(),
@@ -637,16 +622,10 @@ impl AppConfig {
             self.vision.model = v;
         }
         self.vision.sync_default_rates_for_model(&prev_vision_model);
-        if let Some(rate) = parse_f64_env_any(&[
-            "UNSPINE_VISION_INPUT_COST_PER_1M",
-            "UNSPINE_VISION_INPUT_USD_PER_1M",
-        ]) {
+        if let Some(rate) = parse_f64_env("UNSPINE_VISION_INPUT_USD_PER_1M") {
             self.vision.input_usd_per_1m = rate.max(0.0);
         }
-        if let Some(rate) = parse_f64_env_any(&[
-            "UNSPINE_VISION_OUTPUT_COST_PER_1M",
-            "UNSPINE_VISION_OUTPUT_USD_PER_1M",
-        ]) {
+        if let Some(rate) = parse_f64_env("UNSPINE_VISION_OUTPUT_USD_PER_1M") {
             self.vision.output_usd_per_1m = rate.max(0.0);
         }
         if let Ok(v) = std::env::var("UNSPINE_VISION_REASONING_EFFORT") {
@@ -754,16 +733,8 @@ impl AppConfig {
             && let Ok(n) = v.parse::<u32>()
         {
             self.server.ip_max_jobs_per_day = n;
-        } else if let Ok(v) = std::env::var("UNSPINE_MAX_JOBS_PER_IP_PER_DAY")
-            && let Ok(n) = v.parse::<u32>()
-        {
-            self.server.ip_max_jobs_per_day = n;
         }
-        if let Ok(v) = std::env::var("UNSPINE_MAX_FREE_JOBS_PER_IP_PER_DAY")
-            && let Ok(n) = v.parse::<u32>()
-        {
-            self.server.ip_max_free_jobs_per_day = n;
-        } else if let Ok(v) = std::env::var("UNSPINE_IP_MAX_FREE_JOBS_PER_DAY")
+        if let Ok(v) = std::env::var("UNSPINE_IP_MAX_FREE_JOBS_PER_DAY")
             && let Ok(n) = v.parse::<u32>()
         {
             self.server.ip_max_free_jobs_per_day = n;
@@ -802,11 +773,6 @@ impl AppConfig {
             && let Ok(n) = v.parse::<u64>()
         {
             self.server.max_pause_secs = n.max(1);
-        }
-        if let Ok(v) = std::env::var("UNSPINE_VLM_FIRST") {
-            let enabled = parse_bool_env(&v);
-            self.vlm_first = enabled;
-            self.pipeline.vlm_first = enabled;
         }
         if let Ok(v) = std::env::var("UNSPINE_BOOK_EDITOR") {
             let trimmed = v.trim();
@@ -870,7 +836,6 @@ impl AppConfig {
             preset: self.preset,
             hitl_mode: self.hitl_mode,
             max_cost_usd: self.max_cost_usd,
-            vlm_first: true,
             vision: SafeVisionConfigView {
                 base_url: if public {
                     "OpenAI-compatible VLM".into()
@@ -924,16 +889,10 @@ fn parse_bool_env(v: &str) -> bool {
     )
 }
 
-fn parse_f64_env_any(keys: &[&str]) -> Option<f64> {
-    for &key in keys {
-        if let Ok(v) = std::env::var(key)
-            && let Ok(n) = v.trim().parse::<f64>()
-            && n.is_finite()
-        {
-            return Some(n);
-        }
-    }
-    None
+fn parse_f64_env(key: &str) -> Option<f64> {
+    let v = std::env::var(key).ok()?;
+    let n = v.trim().parse::<f64>().ok()?;
+    n.is_finite().then_some(n)
 }
 
 fn strip_account_prefix(model: &str) -> String {
@@ -988,8 +947,6 @@ pub struct SafeConfigView {
     pub preset: Preset,
     pub hitl_mode: HitlMode,
     pub max_cost_usd: f64,
-    #[serde(default)]
-    pub vlm_first: bool,
     pub vision: SafeVisionConfigView,
     pub epub: EpubConfig,
     #[serde(default)]
@@ -1001,7 +958,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn apply_env_parses_timeouts_and_ip_quota_alias() {
+    fn apply_env_parses_timeouts_and_canonical_ip_quotas() {
         // Use unique single-threaded test mutation and restore previous values cleanly.
         let keys = [
             "UNSPINE_VISION_TIMEOUT_SECS",
@@ -1011,11 +968,8 @@ mod tests {
             "UNSPINE_POPPLER_MAX_MEM_MB",
             "UNSPINE_MAX_POPPLER_PROCS",
             "UNSPINE_IP_MAX_JOBS_PER_DAY",
-            "UNSPINE_MAX_JOBS_PER_IP_PER_DAY",
-            "UNSPINE_MAX_FREE_JOBS_PER_IP_PER_DAY",
             "UNSPINE_IP_MAX_FREE_JOBS_PER_DAY",
             "UNSPINE_MAX_PAUSE_SECS",
-            "UNSPINE_VLM_FIRST",
             "UNSPINE_BOOK_EDITOR",
             "UNSPINE_DIGITAL_FUSION",
             "UNSPINE_CASCADE_MODE",
@@ -1034,12 +988,9 @@ mod tests {
             std::env::set_var("UNSPINE_PDFINFO_TIMEOUT_SECS", "25");
             std::env::set_var("UNSPINE_POPPLER_MAX_MEM_MB", "512");
             std::env::set_var("UNSPINE_MAX_POPPLER_PROCS", "4");
-            std::env::remove_var("UNSPINE_IP_MAX_JOBS_PER_DAY");
-            std::env::set_var("UNSPINE_MAX_JOBS_PER_IP_PER_DAY", "7");
-            std::env::remove_var("UNSPINE_IP_MAX_FREE_JOBS_PER_DAY");
-            std::env::set_var("UNSPINE_MAX_FREE_JOBS_PER_IP_PER_DAY", "35");
+            std::env::set_var("UNSPINE_IP_MAX_JOBS_PER_DAY", "7");
+            std::env::set_var("UNSPINE_IP_MAX_FREE_JOBS_PER_DAY", "35");
             std::env::set_var("UNSPINE_MAX_PAUSE_SECS", "45");
-            std::env::set_var("UNSPINE_VLM_FIRST", "true");
             std::env::set_var("UNSPINE_BOOK_EDITOR", "spark");
             std::env::set_var("UNSPINE_DIGITAL_FUSION", "true");
             std::env::set_var("UNSPINE_CASCADE_MODE", "archival");
@@ -1048,8 +999,6 @@ mod tests {
             std::env::set_var("UNSPINE_MAX_JOB_WALL_SECS", "420");
         }
         let mut cfg = AppConfig::default();
-        assert!(cfg.vlm_first);
-        assert!(cfg.pipeline.vlm_first);
         assert_eq!(cfg.pipeline.book_editor.as_deref(), Some("same"));
         assert!(cfg.pipeline.digital_fusion);
         assert_eq!(cfg.pipeline.cascade_mode.as_deref(), Some("aged-scan-300"));
@@ -1068,8 +1017,6 @@ mod tests {
         assert_eq!(cfg.server.max_pause_secs, 300);
         assert_eq!(cfg.server.ip_max_free_jobs_per_day, 20);
         cfg.apply_env();
-        assert!(cfg.vlm_first);
-        assert!(cfg.pipeline.vlm_first);
         assert_eq!(cfg.pipeline.book_editor.as_deref(), Some("spark"));
         assert!(cfg.pipeline.digital_fusion);
         assert_eq!(cfg.pipeline.cascade_mode.as_deref(), Some("archival"));
@@ -1086,13 +1033,6 @@ mod tests {
         assert_eq!(cfg.server.ip_max_free_jobs_per_day, 35);
         assert_eq!(cfg.server.max_pause_secs, 45);
 
-        // Primary env var takes precedence over fallback alias.
-        unsafe {
-            std::env::set_var("UNSPINE_IP_MAX_JOBS_PER_DAY", "12");
-        }
-        cfg.apply_env();
-        assert_eq!(cfg.server.ip_max_jobs_per_day, 12);
-
         unsafe {
             for (k, v) in saved {
                 match v {
@@ -1104,21 +1044,29 @@ mod tests {
     }
 
     #[test]
-    fn vlm_first_defaults_true_and_legacy_json_deserializes() {
+    fn legacy_vlm_first_json_and_toml_deserialize_cleanly() {
         let cfg = AppConfig::default();
-        assert!(cfg.vlm_first);
-        assert!(cfg.safe_view().vlm_first);
 
-        // Legacy serialized AppConfig JSON without `vlm_first` or `max_job_wall_secs` deserializes cleanly.
+        // Legacy serialized AppConfig JSON with extra `vlm_first` and missing `max_job_wall_secs` deserializes cleanly.
         let mut val = serde_json::to_value(&cfg).unwrap();
         let obj = val.as_object_mut().unwrap();
-        obj.remove("vlm_first");
+        obj.insert("vlm_first".into(), serde_json::json!(true));
         obj.remove("max_job_wall_secs");
         let back: AppConfig = serde_json::from_value(val).unwrap();
-        assert!(back.vlm_first);
         assert_eq!(back.max_job_wall_secs, 1800);
         assert!(back.validate().is_ok());
-        assert!(back.safe_view().vlm_first);
+        assert_eq!(back.safe_view().preset, cfg.preset);
+
+        // Legacy TOML containing `vlm_first = true` at top-level and under `[pipeline]` also deserializes cleanly.
+        let mut legacy_toml = toml::to_string(&cfg).unwrap();
+        legacy_toml = format!("vlm_first = true\n{legacy_toml}\n");
+        legacy_toml = legacy_toml.replace("[pipeline]\n", "[pipeline]\nvlm_first = true\n");
+        let back_toml: AppConfig = toml::from_str(&legacy_toml).unwrap();
+        assert_eq!(back_toml.pipeline, cfg.pipeline);
+
+        // Legacy `PipelineOptions` JSON with `vlm_first: false` also deserializes cleanly.
+        let back_opts: PipelineOptions = serde_json::from_str(r#"{"vlm_first":false}"#).unwrap();
+        assert_eq!(back_opts, PipelineOptions::default());
     }
 
     #[test]
@@ -1128,9 +1076,8 @@ mod tests {
         assert_eq!(cfg.pipeline.escalation_budget_pct, 15);
         assert!(cfg.validate().is_ok());
 
-        // Partial PipelineOptions JSON without cascade fields deserializes with winning M2 RC defaults.
+        // Partial PipelineOptions JSON with legacy `vlm_first` key and without cascade fields deserializes with winning M2 RC defaults.
         let legacy: PipelineOptions = serde_json::from_str(r#"{"vlm_first":true}"#).unwrap();
-        assert!(legacy.vlm_first);
         assert_eq!(legacy.book_editor.as_deref(), Some("same"));
         assert!(legacy.digital_fusion);
         assert_eq!(legacy.cascade_mode.as_deref(), Some("aged-scan-300"));
@@ -1175,7 +1122,6 @@ mod tests {
 
         // Explicit opt-out overrides survive `merged_with_config` against default-ON AppConfig.
         let opt_out = PipelineOptions {
-            vlm_first: true,
             book_editor: None,
             digital_fusion: false,
             cascade_mode: None,
@@ -1222,11 +1168,9 @@ mod tests {
             assert!((cost - (exp_in + exp_out)).abs() < 1e-9);
         }
 
-        // Env model selection updates default rates, while explicit env overrides take precedence.
+        // Env model selection updates default rates, while explicit canonical env overrides take precedence.
         let keys = [
             "UNSPINE_VISION_MODEL",
-            "UNSPINE_VISION_INPUT_COST_PER_1M",
-            "UNSPINE_VISION_OUTPUT_COST_PER_1M",
             "UNSPINE_VISION_INPUT_USD_PER_1M",
             "UNSPINE_VISION_OUTPUT_USD_PER_1M",
         ];
@@ -1253,10 +1197,10 @@ mod tests {
         assert!((cfg.vision.input_usd_per_1m - 0.35).abs() < 1e-12);
         assert!((cfg.vision.output_usd_per_1m - 1.40).abs() < 1e-12);
 
-        // Explicit env overrides win over model defaults.
+        // Explicit canonical env overrides win over model defaults.
         unsafe {
-            std::env::set_var("UNSPINE_VISION_INPUT_COST_PER_1M", "0.77");
-            std::env::set_var("UNSPINE_VISION_OUTPUT_COST_PER_1M", "2.88");
+            std::env::set_var("UNSPINE_VISION_INPUT_USD_PER_1M", "0.77");
+            std::env::set_var("UNSPINE_VISION_OUTPUT_USD_PER_1M", "2.88");
         }
         cfg.apply_env();
         assert!((cfg.vision.input_usd_per_1m - 0.77).abs() < 1e-12);
