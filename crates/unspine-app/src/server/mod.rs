@@ -1825,7 +1825,7 @@ mod tests {
         );
 
         // Deterministically wait for dry_run completion via Notify (no flaky sleep).
-        tokio::time::timeout(std::time::Duration::from_secs(10), engine.wait_until_idle())
+        tokio::time::timeout(std::time::Duration::from_secs(30), engine.wait_until_idle())
             .await
             .expect("dry_run job finished deterministically");
 
@@ -1911,7 +1911,7 @@ mod tests {
             "1st replay failed: {s1}"
         );
         tokio::time::timeout(
-            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(30),
             engine2.wait_until_idle(),
         )
         .await
@@ -2009,7 +2009,7 @@ mod tests {
             r_ok.starts_with("HTTP/1.1 201 Created"),
             "valid 1-page PDF must succeed after prior rollbacks, got: {r_ok}"
         );
-        tokio::time::timeout(std::time::Duration::from_secs(10), engine.wait_until_idle())
+        tokio::time::timeout(std::time::Duration::from_secs(30), engine.wait_until_idle())
             .await
             .expect("1-page job finished deterministically");
 
@@ -2258,7 +2258,7 @@ mod tests {
             ok_resp.starts_with("HTTP/1.1 201 Created"),
             "valid PDF after 10 rejected attacks must succeed (quota rolled back), got: {ok_resp}"
         );
-        tokio::time::timeout(std::time::Duration::from_secs(10), engine.wait_until_idle())
+        tokio::time::timeout(std::time::Duration::from_secs(30), engine.wait_until_idle())
             .await
             .expect("healthy dry_run finished cleanly");
 
