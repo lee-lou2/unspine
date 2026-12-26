@@ -18,6 +18,7 @@ bench/campaign/outputs/
 bench/campaign/cache/
 bench/cache/
 bench/spend.jsonl
+bench/.spend.lock
 bench/research/raw/
 bench/research/cache/
 corpus/v2/dev/*.pdf
